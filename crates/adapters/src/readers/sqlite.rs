@@ -165,7 +165,7 @@ pub fn read_sqlite_bounded(
     if !stmt.readonly() {
         return Err(ReaderError::Parse("write query rejected".into()));
     }
-    let names: Vec<_> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let names: Vec<_> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = stmt
         .query([])
         .map_err(|e| ReaderError::Parse(e.to_string()))?;
