@@ -32,4 +32,4 @@ jobs:
         run: npm ci
 
       - name: Run all test suites
-        run: bash tools/test-all.sh
+        run: bash tools/test-all.sh || { status=$?; for f in test-logs/vitest-app.txt test-logs/cargo-workspace.txt test-logs/cargo-app.txt; do echo "--- $f"; cat "$f"; done; exit $status; }
