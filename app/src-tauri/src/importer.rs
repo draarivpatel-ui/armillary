@@ -2076,7 +2076,7 @@ mod watcher_stop_race {
         let handle = std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::SeqCst) {
                 append_record(&session, &appended_user_record("still writing"));
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
         (stop, handle)
