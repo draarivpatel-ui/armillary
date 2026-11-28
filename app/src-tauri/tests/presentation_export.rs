@@ -44,7 +44,10 @@ fn generate_home(home: &Path, scratch: &Path) {
 /// `cargo test` builds examples before it runs the tests, next to this test binary's deps folder.
 fn exporter_path() -> PathBuf {
     let deps = std::env::current_exe().expect("test binary path");
-    let profile_dir = deps.parent().and_then(|d| d.parent()).expect("target/<profile>");
+    let profile_dir = deps
+        .ancestors()
+        .find(|p| matches!(p.file_name().and_then(|n| n.to_str()), Some("debug") | Some("release")))
+        .expect("target/<profile>");
     let exe = profile_dir.join("examples").join(format!("export-presentation{}", std::env::consts::EXE_SUFFIX));
     assert!(exe.is_file(), "the export-presentation example was not built at {}", exe.display());
     exe
