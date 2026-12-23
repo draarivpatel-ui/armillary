@@ -352,6 +352,27 @@ fn a_rotated_file_replaces_usage_it_reports_again() {
     a.import_batch(&rotated).unwrap();
     let got = a.get_session(&old.sessions[0].session.id).unwrap().unwrap();
     assert_eq!(got.usage.output_tokens, Some(90));
+    // The next import finds the same file again. That is a replay, not a conflict.
+    let again = a.import_batch(&rotated).unwrap();
+    assert_eq!(again.reason.as_deref(), Some("replay"));
+    // The same checkpoint with another count is still refused.
+    rotated.sessions[0].session.usage = Usage::from_observations(vec![delta("reply", 86)]).unwrap();
+    assert!(a.import_batch(&rotated).is_err());
+}
+#[test]
+fn a_rotated_file_with_less_history_can_be_imported_again() {
+    let a = archive();
+    let mut old = batch(4, 1, "p");
+    old.sessions[0].session.usage = Usage::from_observations(vec![delta("gone", 5)]).unwrap();
+    a.import_batch(&old).unwrap();
+    let mut rotated = old.clone();
+    rotated.source.generation = 2;
+    rotated.source.file_identity = "synthetic:inode:2".into();
+    rotated.sessions[0].session.usage = Usage::from_observations(vec![delta("new", 7)]).unwrap();
+    revision(&mut rotated, 1);
+    a.import_batch(&rotated).unwrap();
+    let again = a.import_batch(&rotated).unwrap();
+    assert_eq!(again.reason.as_deref(), Some("replay"));
 }
 #[test]
 fn a_rotated_file_read_by_a_newer_importer_does_not_add_to_the_old_count() {
