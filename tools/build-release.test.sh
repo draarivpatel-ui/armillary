@@ -24,3 +24,8 @@ case "$got" in
   "armillary/tauri/src/lib.rs true") echo "ok: built in a folder with a space, the caller's RUSTFLAGS kept: $got" ;;
   *) echo "FAIL: the binary names the build folder, or the caller's RUSTFLAGS were dropped: $got" >&2; exit 1 ;;
 esac
+
+# Encoded flags that the caller set to nothing switch RUSTFLAGS off, as they do for cargo itself.
+PATH="$BIN:$PATH" CARGO_ENCODED_RUSTFLAGS="" RUSTFLAGS="--no-such-flag" bash "$REPO/tools/build-release.sh" "$TMP/out2" > "$TMP/log" 2>&1 ||
+  { cat "$TMP/log"; echo "FAIL: RUSTFLAGS came back although CARGO_ENCODED_RUSTFLAGS is empty" >&2; exit 1; }
+echo "ok: empty CARGO_ENCODED_RUSTFLAGS switches RUSTFLAGS off"
