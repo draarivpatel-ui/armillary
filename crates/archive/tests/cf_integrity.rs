@@ -435,6 +435,25 @@ fn a_replaced_file_that_grows_keeps_the_usage_of_the_file_before_it() {
     assert_eq!(output(&a, &first), Some(345));
 }
 #[test]
+fn an_append_to_a_replaced_file_can_be_imported_again() {
+    let a = archive();
+    let mut old = batch(2, 1, "p");
+    old.sessions[0].session.usage = Usage::from_observations(vec![delta("old", 5)]).unwrap();
+    a.import_batch(&old).unwrap();
+    let new = replaced_by(&old, 2, vec![delta("new", 7)]);
+    a.import_batch(&new).unwrap();
+    let mut more = grown(&new, 3, vec![delta("more", 3)]);
+    more.mode = ImportMode::Append {
+        from: new.source.checkpoint.clone(),
+    };
+    more.sessions[0].messages.drain(..2);
+    import_twice(&a, &more);
+    assert_eq!(output(&a, &more), Some(15));
+    // The same append with another count is still refused.
+    more.sessions[0].session.usage = Usage::from_observations(vec![delta("more", 4)]).unwrap();
+    assert!(a.import_batch(&more).is_err());
+}
+#[test]
 fn a_reply_rewritten_inside_a_replaced_file_is_counted_once() {
     let a = archive();
     let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5), delta("both", 2)]);

@@ -1003,7 +1003,11 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         if b.source.generation > 1 {
             // What was accepted for a replaced file includes what the file before it held. Archives of
             // schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
-            let earlier = EarlierUsage::load(tx, &b.source.key(), &n.session.id)?;
+            // An append holds only what it added, so there it stands in for the rest of the new file too.
+            let earlier = match b.mode {
+                ImportMode::Append { .. } => None,
+                ImportMode::Snapshot => EarlierUsage::load(tx, &b.source.key(), &n.session.id)?,
+            };
             replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
             keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;
