@@ -740,8 +740,11 @@ fn normalize_one(
                     at,
                 };
                 // Records that share a mapped event id report the same event again, the later one
-                // with the more complete count.
-                let index = mapped_key.map(|k| *mapped_usage.entry(k).or_insert(observations.len()));
+                // with the more complete count. Cumulative counts depend on their order, so those
+                // are not merged and a conflicting repeat is still refused.
+                let index = mapped_key
+                    .filter(|_| observation.semantics == UsageSemantics::Delta)
+                    .map(|k| *mapped_usage.entry(k).or_insert(observations.len()));
                 match index.and_then(|i| observations.get_mut(i)) {
                     Some(earlier) => *earlier = observation,
                     None => observations.push(observation),

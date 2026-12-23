@@ -55,9 +55,11 @@ pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
     }
     Ok(records)
 }
-/// A line without its line break that ends before its JSON value does.
+/// A line without its line break that ends before its JSON value does. It may end inside a letter, but
+/// bytes that can never be UTF-8 are damage and not a cut.
 fn is_cut_off(line: &[u8]) -> bool {
     line.last() != Some(&b'\n')
         && !line.trim_ascii().is_empty()
+        && std::str::from_utf8(line).err().is_none_or(|e| e.error_len().is_none())
         && serde_json::from_slice::<Value>(line).is_err_and(|e| e.is_eof())
 }

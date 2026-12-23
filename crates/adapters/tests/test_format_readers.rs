@@ -33,6 +33,9 @@ fn test_jsonl_reader_skips_only_a_cut_off_last_line() {
     fails(format!("{whole}{{\"type\":\"cut\n").as_bytes()); // last, but the line was finished
     fails(format!("{whole}not json").as_bytes()); // unfinished, but not the start of a record
     fails(b"{\"type\":\"cut"); // nothing was read at all
+    // A last line with bytes that can never be UTF-8 is damaged, not only cut off.
+    let damaged = [whole.as_bytes(), b"{\"type\":\"\xffcut"].concat();
+    assert!(matches!(read(&damaged), Err(ReaderError::Io(_))));
 }
 
 #[test]
