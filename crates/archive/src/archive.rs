@@ -354,6 +354,16 @@ impl Archive {
                 let previous: Session = serde_json::from_str(&previous)?;
                 if matches!(batch.mode, ImportMode::Append { .. }) || new_generation {
                     let mut obs = previous.usage.observations;
+                    if new_generation {
+                        // The file was replaced: its own count of an event it still holds is the one
+                        // to keep. Another importer version may name the same events differently, and
+                        // then the old counts cannot be told apart from the new ones.
+                        let same_importer = previous.provenance.adapter_version
+                            == session.provenance.adapter_version;
+                        let again: std::collections::BTreeSet<_> =
+                            session.usage.observations.iter().map(|o| &o.event_id).collect();
+                        obs.retain(|o| same_importer && !again.contains(&o.event_id));
+                    }
                     obs.extend(session.usage.observations);
                     session.usage = Usage::from_observations(obs).map_err(ArchiveError::Invalid)?;
                     session.started_at = previous.started_at.or(session.started_at);

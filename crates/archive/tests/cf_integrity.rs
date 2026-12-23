@@ -327,3 +327,47 @@ fn later_snapshot_of_rotated_file_keeps_prior_generation_history() {
         1
     );
 }
+fn delta(event: &str, output: u64) -> UsageObservation {
+    UsageObservation {
+        event_id: event.into(),
+        semantics: UsageSemantics::Delta,
+        input_tokens: None,
+        output_tokens: Some(output),
+        at: None,
+    }
+}
+#[test]
+fn a_rotated_file_replaces_usage_it_reports_again() {
+    let a = archive();
+    let mut old = batch(4, 1, "p");
+    old.sessions[0].session.usage =
+        Usage::from_observations(vec![delta("gone", 5), delta("reply", 2)]).unwrap();
+    a.import_batch(&old).unwrap();
+    // The first read saw the reply half written; the file that replaced it has the whole reply.
+    let mut rotated = old.clone();
+    rotated.source.generation = 2;
+    rotated.source.file_identity = "synthetic:inode:2".into();
+    rotated.sessions[0].session.usage = Usage::from_observations(vec![delta("reply", 85)]).unwrap();
+    revision(&mut rotated, 1);
+    a.import_batch(&rotated).unwrap();
+    let got = a.get_session(&old.sessions[0].session.id).unwrap().unwrap();
+    assert_eq!(got.usage.output_tokens, Some(90));
+}
+#[test]
+fn a_rotated_file_read_by_a_newer_importer_does_not_add_to_the_old_count() {
+    let a = archive();
+    let mut old = batch(4, 1, "p");
+    old.sessions[0].session.usage =
+        Usage::from_observations(vec![delta("line-1", 85), delta("line-2", 85)]).unwrap();
+    a.import_batch(&old).unwrap();
+    // The newer importer names the same reply differently, so the two counts cannot be matched up.
+    let mut rotated = old.clone();
+    rotated.source.adapter_version = "2".into();
+    rotated.source.generation = 2;
+    rotated.source.file_identity = "synthetic:inode:2".into();
+    rotated.sessions[0].session.usage = Usage::from_observations(vec![delta("reply", 85)]).unwrap();
+    revision(&mut rotated, 1);
+    a.import_batch(&rotated).unwrap();
+    let got = a.get_session(&old.sessions[0].session.id).unwrap().unwrap();
+    assert_eq!(got.usage.output_tokens, Some(85));
+}
