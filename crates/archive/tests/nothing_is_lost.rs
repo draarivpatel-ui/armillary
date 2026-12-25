@@ -602,3 +602,65 @@ fn a_file_with_other_messages_of_a_session_does_not_take_its_tokens() {
     assert_eq!(input_tokens(&archive), 165);
     assert!(!archive.import_batch(&b).unwrap().applied, "the same read again changes nothing");
 }
+
+/// A backup ends with a token count. The resumed file has more messages but lacks that count.
+#[test]
+fn a_shorter_copy_read_last_still_contributes_its_token_counts() {
+    for named in [true, false] {
+        for usage in [counts, cumulative] {
+            let archive = archive();
+            let mut long = read_from(batch(4, 1, "p"), "long.jsonl", 1, 1);
+            usage(&mut long, &[60], named);
+            let mut short = read_from(batch(3, 1, "p"), "short.jsonl", 1, 1);
+            usage(&mut short, &[60, 100], named);
+            let expected = &short.sessions[0].session.usage;
+            assert!(archive.import_batch(&long).unwrap().applied);
+            assert!(archive.import_batch(&short).unwrap().applied);
+
+            let id = &long.sessions[0].session.id;
+            let saved = archive.get_session(id).unwrap().unwrap();
+            assert_eq!(saved.usage.input_tokens, expected.input_tokens);
+            assert_eq!(saved.usage.output_tokens, expected.output_tokens);
+            assert_eq!(saved.usage.observations.len(), 2);
+            assert_eq!(saved.provenance, long.source);
+            assert_eq!(archive.source_totals(&long.source.key()).unwrap(), (1, 4));
+            assert_eq!(archive.source_totals(&short.source.key()).unwrap(), (1, 0));
+            assert_eq!(canary(&archive, 4), 1);
+            for copy in [&long, &short] {
+                assert_eq!(archive.import_batch(copy).unwrap().reason.as_deref(), Some("replay"));
+            }
+
+            // The owner grows, first without the count, then with it.
+            for (n, tokens) in [(5, vec![60]), (6, vec![60, 100])] {
+                let mut grown = read_from(batch(n, 1, "p"), "long.jsonl", 1, u64::from(n - 3));
+                usage(&mut grown, &tokens, named);
+                assert!(archive.import_batch(&grown).unwrap().applied);
+                let got = archive.get_session(id).unwrap().unwrap().usage;
+                assert_eq!(got.input_tokens, expected.input_tokens);
+                assert_eq!(got.observations.len(), 2);
+                assert_eq!(canary(&archive, n), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shorter_copy_keeps_the_counts_of_an_earlier_file_too() {
+    use UsageSemantics::Delta;
+    let archive = archive();
+    let mut first = read_from(batch(2, 1, "p"), "first.jsonl", 1, 1);
+    counts_at(&mut first, Delta, &[(10, 1), (20, 2)]);
+    let mut owner = read_from(batch(4, 1, "p"), "owner.jsonl", 1, 1);
+    counts_at(&mut owner, Delta, &[(10, 1), (30, 3)]);
+    let mut copy = read_from(batch(3, 1, "p"), "copy.jsonl", 1, 1);
+    counts_at(&mut copy, Delta, &[(10, 1), (20, 2), (40, 4)]);
+    for file in [&first, &owner, &copy] {
+        assert!(archive.import_batch(file).unwrap().applied);
+    }
+    assert_eq!(input_tokens(&archive), 100);
+    assert_eq!(archive.import_batch(&owner).unwrap().reason.as_deref(), Some("replay"));
+    let mut grown = read_from(batch(5, 1, "p"), "owner.jsonl", 1, 2);
+    counts_at(&mut grown, Delta, &[(10, 1), (30, 3), (40, 4), (50, 5)]);
+    assert!(archive.import_batch(&grown).unwrap().applied);
+    assert_eq!(input_tokens(&archive), 150);
+}
