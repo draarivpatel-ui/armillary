@@ -798,3 +798,140 @@ fn a_copy_joins_a_session_of_an_archive_that_kept_no_counts_apart() {
     assert_eq!(input_tokens(&archive), 310);
     assert_eq!(archive.import_batch(&owner).unwrap().reason.as_deref(), Some("replay"));
 }
+
+fn upgraded(b: ImportBatch, newer: bool) -> ImportBatch {
+    if newer { newer_importer(b) } else { b }
+}
+
+/// Everything the table of kept counts holds, as text.
+fn kept_rows(path: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut rows = conn.prepare("SELECT payload FROM earlier_usage ORDER BY source_key").unwrap();
+    let rows = rows.query_map([], |r| r.get(0)).unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+/// An archive of schema 4 can have a row for each file of a session, from importers of different versions.
+#[test]
+fn kept_counts_of_another_importer_version_stay_when_the_session_is_read_again() {
+    use UsageSemantics::Delta;
+    for owner_newer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let archive = Archive::open(&path).unwrap();
+        archive.register_agent(&agent("test")).unwrap();
+        let read = |n: u32, revision: u64| {
+            let mut b = upgraded(read_from(batch(n, 1, "p"), "a.jsonl", 1, revision), owner_newer);
+            counts_at(&mut b, Delta, &[(60, 1)]);
+            b
+        };
+        let owner = read(3, 1);
+        archive.import_batch(&owner).unwrap();
+        let row = |file: &str, version: &str, tokens: u64| {
+            let id = &owner.sessions[0].session.id;
+            let payload = format!(
+                r#"{{"adapter_version":"{version}","observations":[{{"event_id":"{file}","semantics":"delta","input_tokens":{tokens},"output_tokens":1,"at":{tokens}}}]}}"#
+            );
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("INSERT INTO earlier_usage VALUES(?1,?2,?3)", [file, id, &payload]).unwrap();
+        };
+        row(&owner.source.key(), "1", 700);
+        row("another file", "2", 800);
+        drop(archive);
+        let archive = Archive::open(&path).unwrap();
+        for file in [read(4, 2), read(5, 3)] {
+            assert!(archive.import_batch(&file).unwrap().applied);
+            assert_eq!(archive.import_batch(&file).unwrap().reason.as_deref(), Some("replay"));
+            assert_eq!(input_tokens(&archive), if owner_newer { 860 } else { 760 });
+        }
+        let kept = kept_rows(&path).concat();
+        assert!(kept.contains(":700,") && kept.contains(":800,"), "{kept}");
+    }
+}
+
+/// A copy lost a count that only the older importer had read from it.
+#[test]
+fn a_count_only_an_older_importer_read_from_a_copy_stays_in_the_archive() {
+    use UsageSemantics::Delta;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("test")).unwrap();
+    let read = |n: u32, path: &str, generation: u64, revision: u64, newer: bool, list: &[(u64, i64)]| {
+        let mut b = upgraded(read_from(batch(n, 1, "p"), path, generation, revision), newer);
+        counts_at(&mut b, Delta, list);
+        assert!(archive.import_batch(&b).unwrap().applied);
+    };
+    read(4, "owner.jsonl", 1, 1, false, &[(60, 1)]);
+    read(3, "copy.jsonl", 1, 1, false, &[(60, 1), (70, 2), (100, 3)]);
+    read(3, "copy.jsonl", 2, 1, false, &[(60, 1), (70, 2)]);
+    assert_eq!(input_tokens(&archive), 230);
+    read(4, "owner.jsonl", 1, 2, true, &[(60, 1)]);
+    read(3, "copy.jsonl", 2, 2, true, &[(60, 1), (70, 2)]);
+    assert_eq!(input_tokens(&archive), 130);
+    assert!(kept_rows(&path).concat().contains(":100,"));
+}
+
+/// The next version of an importer can count in another way, and it can read the copy first.
+#[test]
+fn a_copy_with_another_kind_of_counter_leaves_the_total_of_the_owner() {
+    use UsageSemantics::{Cumulative, Delta};
+    for (owner_kind, copy_kind) in [(Delta, Cumulative), (Cumulative, Delta)] {
+        let archive = archive();
+        let read = |n: u32, path: &str, revision: u64, newer: bool, kind, list: &[(u64, i64)]| {
+            let mut b = upgraded(read_from(batch(n, 1, "p"), path, 1, revision), newer);
+            counts_at(&mut b, kind, list);
+            assert!(archive.import_batch(&b).unwrap().applied);
+        };
+        read(4, "owner.jsonl", 1, false, owner_kind, &[(60, 1)]);
+        read(3, "copy.jsonl", 1, true, copy_kind, &[(60, 1), (100, 2)]);
+        assert_eq!(input_tokens(&archive), 60);
+        // Now the owner is read by the same version, and the count of the copy joins it.
+        read(4, "owner.jsonl", 2, true, copy_kind, &[(60, 1)]);
+        assert_eq!(input_tokens(&archive), if copy_kind == Delta { 160 } else { 100 });
+    }
+}
+
+/// Each import looks for the kept counts of its session, and most have none or the same as before.
+#[test]
+fn kept_counts_are_found_by_session_and_written_only_when_they_change() {
+    use UsageSemantics::Delta;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let archive = Archive::open(&path).unwrap();
+    assert_eq!(archive.schema_version().unwrap(), 5, "released versions still open the archive");
+    archive.register_agent(&agent("test")).unwrap();
+    let read = |n: u32, path: &str, revision: u64, list: &[(u64, i64)]| {
+        let mut b = read_from(batch(n, 1, "p"), path, 1, revision);
+        counts_at(&mut b, Delta, list);
+        assert!(archive.import_batch(&b).unwrap().applied);
+    };
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let row = || conn.query_row("SELECT rowid FROM earlier_usage", [], |r| r.get::<_, i64>(0)).unwrap();
+    read(4, "owner.jsonl", 1, &[(60, 1)]);
+    read(3, "copy.jsonl", 1, &[(100, 2)]);
+    // A row that is written again gets another number.
+    conn.execute("UPDATE earlier_usage SET rowid=7", []).unwrap();
+    read(5, "owner.jsonl", 2, &[(60, 1), (70, 3)]);
+    read(3, "copy.jsonl", 2, &[(100, 2)]);
+    assert_eq!((row(), input_tokens(&archive)), (7, 230));
+    let plan: String = conn
+        .query_row("EXPLAIN QUERY PLAN SELECT payload FROM earlier_usage WHERE session_id=''", [], |r| r.get(3))
+        .unwrap();
+    assert!(plan.starts_with("SEARCH"), "{plan}");
+}
+
+/// The file that owned the messages is the copy now, and nobody read it again.
+#[test]
+fn a_count_of_the_former_owner_stays_when_the_new_one_loses_it() {
+    use UsageSemantics::Delta;
+    let archive = archive();
+    for (n, path, revision, list) in
+        [(3, "a", 1, &[(60, 1), (100, 2)][..]), (4, "b", 1, &[(60, 1), (100, 2)]), (5, "b", 2, &[(60, 1)])]
+    {
+        let mut b = read_from(batch(n, 1, "p"), path, 1, revision);
+        counts_at(&mut b, Delta, list);
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(input_tokens(&archive), 160);
+    }
+}
