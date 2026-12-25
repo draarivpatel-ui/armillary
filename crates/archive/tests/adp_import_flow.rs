@@ -148,3 +148,36 @@ fn cline_family_tool_results_without_ids_import() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn a_codex_backup_can_have_the_last_total_without_the_next_prompt() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("sessions/2026/12/24");
+    fs::create_dir_all(&dir).unwrap();
+    let shared = r#"{"type":"session_meta","payload":{"id":"same-session"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"first"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":60}}}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"done"}}
+"#;
+    let prompt = r#"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#;
+    let total = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100}}}}"#;
+    fs::write(dir.join("rollout-a.jsonl"), format!("{shared}{prompt}\n")).unwrap();
+    fs::write(dir.join("rollout-b.jsonl"), format!("{shared}{total}\n")).unwrap();
+
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("codex-cli")).unwrap();
+    let adapter = get_builtin_adapter("codex-cli").unwrap();
+    let batches = AdapterEngine::fixture_batches(&adapter, d.path()).unwrap();
+    assert_eq!(batches.len(), 2);
+    let long = &batches[0].sessions[0];
+    let short = &batches[1].sessions[0];
+    assert_eq!((long.messages.len(), short.messages.len()), (3, 2));
+    assert_eq!(long.session.id, short.session.id);
+    for batch in &batches {
+        assert!(a.import_batch(batch).unwrap().applied);
+    }
+    let saved = a.get_session(&long.session.id).unwrap().unwrap();
+    assert_eq!(saved.usage.input_tokens, Some(100));
+    assert_eq!(saved.usage.observations.len(), 2);
+    assert_eq!(a.session_messages(&saved.id).unwrap(), long.messages);
+}
