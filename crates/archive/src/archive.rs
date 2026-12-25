@@ -8,7 +8,7 @@ pub use armillary_model::stable_session_id;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
@@ -451,13 +451,10 @@ impl Archive {
                     None => EarlierUsage::load(&tx, &key, &session.id)?,
                 };
                 let mut all = dropped;
-                if let Some(kept) = kept {
-                    if kept.adapter_version == all.adapter_version {
-                        let known: BTreeSet<_> = kept.observations.iter().map(|o| o.event_id.clone()).collect();
-                        all.observations.retain(|o| !known.contains(&o.event_id));
-                        all.observations.splice(0..0, kept.observations);
-                    }
-                    all.copies = kept.copies;
+                if let Some(kept) = kept.filter(|k| k.adapter_version == all.adapter_version) {
+                    let known = ids(&kept.observations);
+                    all.observations.retain(|o| !known.contains(&o.event_id));
+                    all.observations.splice(0..0, kept.observations);
                 }
                 session.usage = all.with(&normalized.session)?;
                 replaced = Some(all);
@@ -467,8 +464,19 @@ impl Archive {
                 "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                 params![key, session.id],
             )?;
-            if let Some(earlier) = replaced {
-                earlier.save(&tx, &key, &session.id)?;
+            let kept = match replaced {
+                Some(earlier) => Some(earlier),
+                None => EarlierUsage::load(&tx, &key, &session.id)?,
+            };
+            if let Some(mut kept) = kept {
+                let read = ids(&normalized.session.usage.observations);
+                if matches!(batch.mode, ImportMode::Snapshot) {
+                    kept.added = Some(ids(&session.usage.observations));
+                }
+                if let Some(added) = &mut kept.added {
+                    added.retain(|id| !read.contains(id));
+                }
+                kept.save(&tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
                 // Source absence is not deletion. Only content for sessions
@@ -621,7 +629,9 @@ impl Archive {
             // The accepted counts of the deleted file follow the session in the same way. The session's usage has
             // every count once, also those that were kept apart before.
             if !session.usage.observations.is_empty() {
-                EarlierUsage::of(&session).save(&tx, &key, id)?;
+                let mut all = EarlierUsage::of(&session);
+                all.added = EarlierUsage::load(&tx, &key, id)?.and_then(|kept| kept.added);
+                all.save(&tx, &key, id)?;
             }
         }
         tx.execute(
@@ -1102,53 +1112,45 @@ fn validate_batch(b: &ImportBatch) -> Result<()> {
 struct EarlierUsage {
     adapter_version: String,
     observations: Vec<UsageObservation>,
-    // A copy read after the owner was compared with the already merged session. Replay
-    // these comparisons in the same order, since running totals depend on that order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    copies: Vec<CopyUsage>,
-}
-#[derive(Serialize, Deserialize)]
-struct CopyUsage {
-    adapter_version: String,
-    observations: Vec<UsageObservation>,
+    /// The events of the session that the file owning its messages did not have when it was read. A row of an
+    /// older version does not say, and then all of them count as read from that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    added: Option<BTreeSet<String>>,
 }
 impl EarlierUsage {
     fn of(previous: &Session) -> Self {
         Self {
             adapter_version: previous.provenance.adapter_version.clone(),
             observations: previous.usage.observations.clone(),
-            copies: Vec::new(),
+            added: None,
         }
     }
+    /// Keeps the counts of a file whose messages another file owns. All of them, because the owner can be read
+    /// without one that both have now. What is kept already stays: an event without a native id is named after its
+    /// place in the file, and that is another event once the file is written again.
     fn keep_copy(tx: &Transaction<'_>, copy: &Session) -> Result<()> {
-        if copy.usage.observations.is_empty() {
-            return Ok(());
-        }
         let Some(mut owner) = stored_session(tx, &copy.id)? else {
             return invalid("missing session for a copied file");
         };
-        // Compare matching counts only once. Two equal deltas in the copy can match
-        // one in the owner, leaving the second to contribute to the total.
-        let extra = if copy.provenance.adapter_version == owner.provenance.adapter_version {
-            Self::of(copy)
-        } else {
-            Self::missing_from(copy, &owner)
-        };
-        let usage = extra.with(&owner)?;
-        if usage == owner.usage {
+        let same_importer = copy.provenance.adapter_version == owner.provenance.adapter_version;
+        let mut kept = if same_importer { Self::of(copy) } else { Self::missing_from(copy, &owner) };
+        if kept.observations.is_empty() {
             return Ok(());
         }
         let key = owner.provenance.key();
-        if let Some(mut kept) = Self::load(tx, &key, &owner.id)? {
-            kept.copies.push(CopyUsage {
-                adapter_version: extra.adapter_version,
-                observations: extra.observations,
-            });
-            kept.save(tx, &key, &owner.id)?;
-        } else {
-            extra.save(tx, &key, &owner.id)?;
+        let before = match Self::load(tx, &key, &owner.id)? {
+            // Archives of schema 3 and older did not keep the counts of a replaced file apart.
+            None if owner.provenance.generation > 1 => Some(Self::of(&owner)),
+            before => before,
+        };
+        if let Some(before) = before.filter(|b| b.adapter_version == kept.adapter_version) {
+            kept.observations = merge_usage(&kept.observations, &before.observations);
         }
-        owner.usage = usage;
+        owner.usage = own_usage(tx, &owner)?;
+        let own = ids(&owner.usage.observations);
+        owner.usage = kept.with(&owner)?;
+        kept.added = Some(ids(&owner.usage.observations).difference(&own).cloned().collect());
+        kept.save(tx, &key, &owner.id)?;
         write_session(tx, &owner)
     }
     /// The counts of `previous`, another reading of the same session, that `session` does not have. Running totals
@@ -1158,7 +1160,6 @@ impl EarlierUsage {
     fn missing_from(previous: &Session, session: &Session) -> Self {
         let mut earlier = Self::of(previous);
         let mut new = session.usage.observations.clone();
-        let ids = |list: &[UsageObservation]| list.iter().map(|o| o.event_id.clone()).collect::<BTreeSet<_>>();
         let (old_ids, new_ids) = (ids(&earlier.observations), ids(&new));
         let times: BTreeSet<_> = new.iter().map(|o| o.at).collect();
         let same_importer = earlier.adapter_version == session.provenance.adapter_version;
@@ -1182,7 +1183,7 @@ impl EarlierUsage {
     /// The counts kept apart for the session. The row can belong to another file, also to one that was confirmed
     /// deleted: its counts belong to the session while a file has it. An archive of schema 4 can have several
     /// rows, each with counts of its own, and the first save puts one row in their place. So they are read together.
-    fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
+    fn load(tx: &Connection, key: &str, session_id: &str) -> Result<Option<Self>> {
         let mut rows = tx.prepare(
             "SELECT payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key<>?2,source_key",
         )?;
@@ -1208,27 +1209,36 @@ impl EarlierUsage {
     /// the same events differently, and then the old counts cannot be told apart from the new ones.
     fn with(&self, session: &Session) -> Result<Usage> {
         let new = &session.usage.observations;
-        let version = &session.provenance.adapter_version;
-        let mut all = if &self.adapter_version == version { merge_usage(&self.observations, new) } else { new.clone() };
-        for copy in &self.copies {
-            if &copy.adapter_version == version {
-                all = merge_usage(&copy.observations, &all);
-            }
-        }
+        let same_importer = self.adapter_version == session.provenance.adapter_version;
+        let all = if same_importer { merge_usage(&self.observations, new) } else { new.clone() };
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }
+}
+fn ids(list: &[UsageObservation]) -> BTreeSet<String> {
+    list.iter().map(|o| o.event_id.clone()).collect()
+}
+/// The counts that a stored session has from the file that owns its messages, without those of other files.
+fn own_usage(conn: &Connection, session: &Session) -> Result<Usage> {
+    let kept = EarlierUsage::load(conn, &session.provenance.key(), &session.id)?;
+    let added = kept.and_then(|kept| kept.added).unwrap_or_default();
+    let own = session.usage.observations.iter().filter(|o| !added.contains(&o.event_id)).cloned().collect();
+    Usage::from_observations(own).map_err(ArchiveError::Invalid)
 }
 /// Two readings of one session in one list, without the counts of `earlier` that `new` has as well.
 fn merge_usage(earlier: &[UsageObservation], new: &[UsageObservation]) -> Vec<UsageObservation> {
     let again: BTreeSet<_> = new.iter().map(|o| &o.event_id).collect();
     let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
-    let mut counts: Vec<_> = new.iter().map(count).collect();
+    let mut counts = BTreeMap::new();
+    for o in new {
+        *counts.entry(count(o)).or_insert(0) += 1;
+    }
     let mut seen = BTreeSet::new();
     let mut kept = Vec::new();
     for o in earlier {
         // An event the new reading still holds is counted from there. Without a native id its count and
         // time are the only thing the two readings can be compared by.
-        let duplicate = counts.iter().position(|c| *c == count(o)).map(|i| counts.swap_remove(i)).is_some();
+        let left = counts.get_mut(&count(o)).filter(|left| **left > 0);
+        let duplicate = left.map(|left| *left -= 1).is_some();
         if !again.contains(&o.event_id) && seen.insert(&o.event_id) && !duplicate {
             kept.push(o.clone());
         }
@@ -1265,11 +1275,7 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
     let mut observations = previous.usage.observations.clone();
     let mut part = std::mem::take(&mut session.usage.observations);
     let last = observations.last();
-    let from_earlier = earlier.is_some_and(|e| {
-        last.is_some_and(|last| {
-            e.observations.contains(last) || e.copies.iter().any(|copy| copy.observations.contains(last))
-        })
-    });
+    let from_earlier = earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
     let lower = part.last().and_then(running_total) < last.and_then(running_total);
     if from_earlier && lower && part.last().is_some_and(|o| running_total(o).is_some()) {
         // Repeated events alone must not move any accepted observation. Still pass them
@@ -1425,8 +1431,9 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             .optional()?;
         let Some(old) = old else { continue };
         let (old, new) = (serde_json::from_str::<Session>(&old)?, &new.session);
-        if new.usage.input_tokens < old.usage.input_tokens
-            || new.usage.output_tokens < old.usage.output_tokens
+        let own = own_usage(conn, &old)?;
+        if new.usage.input_tokens < own.input_tokens
+            || new.usage.output_tokens < own.output_tokens
             || (old.title.is_some() && new.title.is_none())
             || (old.project_root.is_some() && new.project_root.is_none())
             || (old.model.is_some() && new.model.is_none())
@@ -1482,7 +1489,7 @@ fn against_other_file(
         return Ok(None);
     }
     let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
-    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
+    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&own_usage(tx, &stored)?));
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll }))
 }
 /// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
@@ -1508,7 +1515,7 @@ fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
 }
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {
-        let Some(current) = stored_session(tx, &n.session.id)? else {
+        let Some(mut current) = stored_session(tx, &n.session.id)? else {
             return invalid("checkpoint replay contains an unknown session");
         };
         // The session is kept from another file now, which has all of this one. A replay writes nothing.
@@ -1527,6 +1534,10 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
             replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
             keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;
+        }
+        // The kept counts can have been merged in another order. The totals say whether that made a difference.
+        for session in [&mut current, &mut replayed] {
+            session.usage.observations.sort_by(|a, b| a.event_id.cmp(&b.event_id));
         }
         if current != replayed {
             return invalid("checkpoint replay changes session metadata");
