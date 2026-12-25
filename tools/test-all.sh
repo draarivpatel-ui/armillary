@@ -31,12 +31,12 @@ if wants app; then
   targets=""
   if [ -n "${ARMILLARY_APP_PART:-}" ]; then
     # One part of the test programs, so CI can run them on machines of their own. They are dealt out in turn, so
-    # a new file in tests/ always lands in a part.
+    # a new file in tests/ always lands in a part. Every part builds the examples: a test starts one of them.
     part="${ARMILLARY_APP_PART%/*}"; parts="${ARMILLARY_APP_PART#*/}"
     [ "$part" -ge 1 ] && [ "$part" -le "$parts" ] || { echo "ARMILLARY_APP_PART must look like 1/2" >&2; exit 2; }
     [ ! -e "$APP/src/lib.rs" ] || { echo "the app crate has a library now: add --lib and --doc to its parts" >&2; exit 2; }
-    i=0
-    for t in "--bins --examples" "$APP"/tests/*.rs "$APP"/tests/*/main.rs; do
+    targets=" --examples"; i=0
+    for t in "--bins" "$APP"/tests/*.rs "$APP"/tests/*/main.rs; do
       case "$t" in
         --*) ;;
         */main.rs) [ -e "$t" ] || continue; t="--test=$(basename "$(dirname "$t")")" ;;

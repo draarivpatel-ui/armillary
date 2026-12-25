@@ -16,7 +16,6 @@ concurrency:
 env:
   # Test failures still name the file and line, but cargo writes far less debug data.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_INCREMENTAL: 0
 
 jobs:
   # Nothing in the web tests depends on macOS, so they run on Linux, which starts sooner.
