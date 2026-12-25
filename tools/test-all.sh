@@ -4,7 +4,8 @@
 # Set ARMILLARY_OFFLINE=1 to run cargo without network access (crates must already be cached).
 # Suites: crates (the Rust workspace, crates/*), app (the Tauri app crate, app/src-tauri, its own
 # workspace), web (vitest in app, design, ui/orrery, ui/folio and ui/firstrun) and release (the release
-# script). Without a suite all four run, one after the other. CI runs them on machines of their own.
+# script). Without a suite all four run, one after the other. CI runs them on machines of their own, and the
+# app suite in two parts (ARMILLARY_APP_PART=1/2 and 2/2).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="${1:-$ROOT/test-logs}"
@@ -18,32 +19,36 @@ wants() { case "$SUITES" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 OFFLINE_FLAG=""; [ "${ARMILLARY_OFFLINE:-0}" = 1 ] && OFFLINE_FLAG="--offline"
 mkdir -p "$LOG"
 LOG="$(cd "$LOG" && pwd)"
-rm -f "$LOG"/cargo-workspace.txt "$LOG"/cargo-app*.txt "$LOG"/vitest-*.txt "$LOG/build-release.txt"
+rm -f "$LOG"/cargo-workspace.txt "$LOG"/cargo-app.txt "$LOG"/vitest-*.txt "$LOG/build-release.txt"
 status=0
 
 if wants crates; then
   (cd "$ROOT" && cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} 2>&1) > "$LOG/cargo-workspace.txt" || status=1
 fi
 
-# The test programs of the app crate mostly wait (for files, processes and timers), so three run side by side.
 if wants app; then
   APP="$ROOT/app/src-tauri"
-  if (cd "$APP" && cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} --no-run 2>&1) > "$LOG/cargo-app-build.txt"; then
-    {
-      echo "--bins"
-      for t in "$APP"/tests/*.rs; do echo "--test=$(basename "$t" .rs)"; done
-    } | (cd "$APP" && LOG="$LOG" OFFLINE_FLAG="$OFFLINE_FLAG" xargs -P 3 -I '{}' sh -c '
-      cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} "$1" > "$LOG/cargo-app$(echo "$1" | sed "s/^--\(test=\)*/-/").txt" 2>&1' _ '{}') || status=1
-    # Every test program cargo built must have run, or a new kind of test would be left out without a word.
-    built=$(grep -c "^ *Executable " "$LOG/cargo-app-build.txt")
-    ran=$(cat "$LOG"/cargo-app-*.txt | grep -c "^ *Running ")
-    if [ "$built" -eq 0 ] || [ "$built" -ne "$ran" ]; then
-      echo "FAIL: cargo built $built test programs for the app, but $ran ran" | tee -a "$LOG/cargo-app-build.txt"; status=1
-    fi
-  else
-    status=1
+  targets=""
+  if [ -n "${ARMILLARY_APP_PART:-}" ]; then
+    # One part of the test programs, so CI can run them on machines of their own. They are dealt out in turn, so
+    # a new file in tests/ always lands in a part.
+    part="${ARMILLARY_APP_PART%/*}"; parts="${ARMILLARY_APP_PART#*/}"
+    [ "$part" -ge 1 ] && [ "$part" -le "$parts" ] || { echo "ARMILLARY_APP_PART must look like 1/2" >&2; exit 2; }
+    [ ! -e "$APP/src/lib.rs" ] || { echo "the app crate has a library now: add --lib and --doc to its parts" >&2; exit 2; }
+    i=0
+    for t in "--bins --examples" "$APP"/tests/*.rs "$APP"/tests/*/main.rs; do
+      case "$t" in
+        --*) ;;
+        */main.rs) [ -e "$t" ] || continue; t="--test=$(basename "$(dirname "$t")")" ;;
+        *) t="--test=$(basename "$t" .rs)" ;;
+      esac
+      [ $((i % parts + 1)) -eq "$part" ] && targets="$targets $t"
+      i=$((i + 1))
+    done
+    echo "app part $part of $parts:$targets"
   fi
-  cat "$LOG"/cargo-app-*.txt > "$LOG/cargo-app.txt"
+  # The targets are separate words on purpose.
+  (cd "$APP" && cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} $targets 2>&1) > "$LOG/cargo-app.txt" || status=1
 fi
 
 if wants web; then
