@@ -82,6 +82,9 @@ jobs:
             ~/.cargo/registry/cache
             app/src-tauri/target
           key: app-${{ matrix.part }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+      # Cargo goes by file times. This way changed code always counts as newer than the restored build.
+      - name: Make the checked out files newer than the restored build
+        run: git ls-files -z | xargs -0 touch -c
       - name: Run part ${{ matrix.part }} of the app tests
         env:
           ARMILLARY_APP_PART: ${{ matrix.part }}/${{ strategy.job-total }}

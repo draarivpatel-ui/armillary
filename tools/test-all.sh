@@ -35,16 +35,16 @@ if wants app; then
     part="${ARMILLARY_APP_PART%/*}"; parts="${ARMILLARY_APP_PART#*/}"
     [ "$part" -ge 1 ] && [ "$part" -le "$parts" ] || { echo "ARMILLARY_APP_PART must look like 1/2" >&2; exit 2; }
     [ ! -e "$APP/src/lib.rs" ] || { echo "the app crate has a library now: add --lib and --doc to its parts" >&2; exit 2; }
+    names="--bins"
+    for t in "$APP"/tests/*.rs; do [ -e "$t" ] && names="$names --test=$(basename "$t" .rs)"; done
+    for t in "$APP"/tests/*/main.rs; do [ -e "$t" ] && names="$names --test=$(basename "$(dirname "$t")")"; done
     i=0
-    for t in "--bins" "$APP"/tests/*.rs "$APP"/tests/*/main.rs; do
-      case "$t" in
-        --*) ;;
-        */main.rs) [ -e "$t" ] || continue; t="--test=$(basename "$(dirname "$t")")" ;;
-        *) t="--test=$(basename "$t" .rs)" ;;
-      esac
+    for t in $names; do
       [ $((i % parts + 1)) -eq "$part" ] && targets="$targets $t"
       i=$((i + 1))
     done
+    # Without a name cargo would run everything, so an empty part is a mistake, never a green run.
+    [ -n "$targets" ] || { echo "app part $part of $parts holds no test programs" >&2; exit 2; }
     echo "app part $part of $parts:$targets"
   fi
   # A plain `cargo test` builds the examples too, and a test starts one of them; with named targets it does not.
