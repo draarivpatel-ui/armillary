@@ -380,14 +380,19 @@ impl Archive {
         }
         tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
         for normalized in &batch.sessions {
-            if held_elsewhere.contains(&normalized.session.id) {
+            let mut session = normalized.session.clone();
+            if held_elsewhere.contains(&session.id) {
+                // Only the other file owns the messages. This copy can still have counts of its own.
+                if let Some(dropped) = taken_over.remove(&session.id) {
+                    session.usage = dropped.with(&session)?;
+                }
+                EarlierUsage::keep_copy(&tx, &session)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
-                    params![key, normalized.session.id],
+                    params![key, session.id],
                 )?;
                 continue;
             }
-            let mut session = normalized.session.clone();
             let previous: Option<String> = tx
                 .query_row(
                     "SELECT payload FROM sessions WHERE id=?1",
@@ -446,10 +451,13 @@ impl Archive {
                     None => EarlierUsage::load(&tx, &key, &session.id)?,
                 };
                 let mut all = dropped;
-                if let Some(kept) = kept.filter(|k| k.adapter_version == all.adapter_version) {
-                    let known: BTreeSet<_> = kept.observations.iter().map(|o| o.event_id.clone()).collect();
-                    all.observations.retain(|o| !known.contains(&o.event_id));
-                    all.observations.splice(0..0, kept.observations);
+                if let Some(kept) = kept {
+                    if kept.adapter_version == all.adapter_version {
+                        let known: BTreeSet<_> = kept.observations.iter().map(|o| o.event_id.clone()).collect();
+                        all.observations.retain(|o| !known.contains(&o.event_id));
+                        all.observations.splice(0..0, kept.observations);
+                    }
+                    all.copies = kept.copies;
                 }
                 session.usage = all.with(&normalized.session)?;
                 replaced = Some(all);
@@ -1094,13 +1102,54 @@ fn validate_batch(b: &ImportBatch) -> Result<()> {
 struct EarlierUsage {
     adapter_version: String,
     observations: Vec<UsageObservation>,
+    // A copy read after the owner was compared with the already merged session. Replay
+    // these comparisons in the same order, since running totals depend on that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copies: Vec<CopyUsage>,
+}
+#[derive(Serialize, Deserialize)]
+struct CopyUsage {
+    adapter_version: String,
+    observations: Vec<UsageObservation>,
 }
 impl EarlierUsage {
     fn of(previous: &Session) -> Self {
         Self {
             adapter_version: previous.provenance.adapter_version.clone(),
             observations: previous.usage.observations.clone(),
+            copies: Vec::new(),
         }
+    }
+    fn keep_copy(tx: &Transaction<'_>, copy: &Session) -> Result<()> {
+        if copy.usage.observations.is_empty() {
+            return Ok(());
+        }
+        let Some(mut owner) = stored_session(tx, &copy.id)? else {
+            return invalid("missing session for a copied file");
+        };
+        // Compare matching counts only once. Two equal deltas in the copy can match
+        // one in the owner, leaving the second to contribute to the total.
+        let extra = if copy.provenance.adapter_version == owner.provenance.adapter_version {
+            Self::of(copy)
+        } else {
+            Self::missing_from(copy, &owner)
+        };
+        let usage = extra.with(&owner)?;
+        if usage == owner.usage {
+            return Ok(());
+        }
+        let key = owner.provenance.key();
+        if let Some(mut kept) = Self::load(tx, &key, &owner.id)? {
+            kept.copies.push(CopyUsage {
+                adapter_version: extra.adapter_version,
+                observations: extra.observations,
+            });
+            kept.save(tx, &key, &owner.id)?;
+        } else {
+            extra.save(tx, &key, &owner.id)?;
+        }
+        owner.usage = usage;
+        write_session(tx, &owner)
     }
     /// The counts of `previous`, another reading of the same session, that `session` does not have. Running totals
     /// all stay, because they show the order. An event that the agent gave no id is named after its file, so the
@@ -1159,8 +1208,13 @@ impl EarlierUsage {
     /// the same events differently, and then the old counts cannot be told apart from the new ones.
     fn with(&self, session: &Session) -> Result<Usage> {
         let new = &session.usage.observations;
-        let same_importer = self.adapter_version == session.provenance.adapter_version;
-        let all = if same_importer { merge_usage(&self.observations, new) } else { new.clone() };
+        let version = &session.provenance.adapter_version;
+        let mut all = if &self.adapter_version == version { merge_usage(&self.observations, new) } else { new.clone() };
+        for copy in &self.copies {
+            if &copy.adapter_version == version {
+                all = merge_usage(&copy.observations, &all);
+            }
+        }
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }
 }
@@ -1211,7 +1265,11 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
     let mut observations = previous.usage.observations.clone();
     let mut part = std::mem::take(&mut session.usage.observations);
     let last = observations.last();
-    let from_earlier = earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
+    let from_earlier = earlier.is_some_and(|e| {
+        last.is_some_and(|last| {
+            e.observations.contains(last) || e.copies.iter().any(|copy| copy.observations.contains(last))
+        })
+    });
     let lower = part.last().and_then(running_total) < last.and_then(running_total);
     if from_earlier && lower && part.last().is_some_and(|o| running_total(o).is_some()) {
         // Repeated events alone must not move any accepted observation. Still pass them
