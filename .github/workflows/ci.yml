@@ -55,7 +55,7 @@ jobs:
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
 
   app:
-    name: app tests ${{ matrix.part }}/2
+    name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
     runs-on: macos-latest
     timeout-minutes: 45
     permissions:
@@ -84,10 +84,10 @@ jobs:
           key: app-${{ matrix.part }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
       - name: Run part ${{ matrix.part }} of the app tests
         env:
-          ARMILLARY_APP_PART: ${{ matrix.part }}/2
+          ARMILLARY_APP_PART: ${{ matrix.part }}/${{ strategy.job-total }}
         run: bash tools/test-all.sh test-logs app || { status=$?; cat test-logs/*.txt; exit $status; }
       - name: Save compiled dependencies
-        if: steps.cache.outputs.cache-hit != 'true' # LAB
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
