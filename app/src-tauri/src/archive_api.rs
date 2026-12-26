@@ -316,7 +316,11 @@ pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<ArchiveProbl
         Ok(archive) => (archive, None),
         Err(err) => {
             let fallback = Archive::in_memory().expect("an in-memory archive always opens");
-            (Arc::new(fallback), Some(open_problem(&err.message)))
+            let problem = match named_problem(&err.message) {
+                None if disk_is_full(data_dir) => full_disk_problem(),
+                _ => open_problem(&err.message),
+            };
+            (Arc::new(fallback), Some(problem))
         }
     }
 }
@@ -331,22 +335,51 @@ pub struct ArchiveProblem {
 /// "not a database" and "malformed" errors, or a schema it cannot read, mean the file is damaged;
 /// anything else (a lock, permissions, a full disk, a folder in its place) is named as it is.
 fn open_problem(error: &str) -> ArchiveProblem {
+    named_problem(error).unwrap_or_else(|| {
+        let reason = error.strip_prefix("failed to open archive: ").unwrap_or(error);
+        ArchiveProblem {
+            message: format!("The archive file could not be opened ({reason}). It may be in use or not readable; it was not changed."),
+            can_move_aside: true,
+        }
+    })
+}
+
+/// The problems that the error names itself.
+fn named_problem(error: &str) -> Option<ArchiveProblem> {
     let lower = error.to_ascii_lowercase();
     if lower.contains("database or disk is full") || lower.contains("no space left on device") {
-        return ArchiveProblem {
-            message: "There is not enough space to open the archive. Free up space on your Mac, then try again.".into(),
-            can_move_aside: false,
-        };
+        return Some(full_disk_problem());
     }
     let message = if lower.contains("newer than this build") {
-        "The archive was made by a newer version of Armillary, so this version cannot open it.".into()
+        "The archive was made by a newer version of Armillary, so this version cannot open it."
     } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
-        "The archive file is damaged or is not an Armillary archive, so it could not be opened.".into()
+        "The archive file is damaged or is not an Armillary archive, so it could not be opened."
     } else {
-        let reason = error.strip_prefix("failed to open archive: ").unwrap_or(error);
-        format!("The archive file could not be opened ({reason}). It may be in use or not readable; it was not changed.")
+        return None;
     };
-    ArchiveProblem { message, can_move_aside: true }
+    Some(ArchiveProblem { message: message.into(), can_move_aside: true })
+}
+
+fn full_disk_problem() -> ArchiveProblem {
+    ArchiveProblem {
+        message: "There is not enough space to open the archive. Free up space on your Mac, then try again.".into(),
+        can_move_aside: false,
+    }
+}
+
+/// On a full disk SQLite often says only "unable to open database file" or "disk I/O error". The free space
+/// the system reports is no help either, so write a small file and remove it.
+fn disk_is_full(dir: &Path) -> bool {
+    use std::io::{ErrorKind, Write};
+    let path = dir.join(format!(".space-check-{}", std::process::id()));
+    let mut file = match std::fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(e) => return e.kind() == ErrorKind::StorageFull,
+    };
+    let written = file.write_all(&vec![0xA5; 4 << 20]).and_then(|()| file.sync_all());
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+    written.is_err_and(|e| e.kind() == ErrorKind::StorageFull)
 }
 
 /// Rename the archive (with its -wal and -shm) to `<name>.bak-<unix ms>` and start a new empty
@@ -1401,6 +1434,58 @@ mod tests {
             let message = problem.message;
             assert!(message.contains("Free up space"), "{message}");
             assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_disk_with_room_is_not_called_full_and_keeps_no_trace_of_the_check() {
+        let data = testkit::tmp();
+        assert!(!disk_is_full(data.path()));
+        assert!(!disk_is_full(&data.path().join("missing")));
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+        // A folder in the place of the archive is no full disk.
+        std::fs::create_dir(data.path().join(ARCHIVE_FILE)).unwrap();
+        let problem = open_or_recover_in(data.path()).1.unwrap();
+        assert!(problem.can_move_aside);
+        assert!(problem.message.contains("could not be opened"), "{}", problem.message);
+    }
+
+    /// Run with `cargo test -- --ignored full_disk_image`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates and mounts a small disk image"]
+    fn a_really_full_disk_image_asks_for_space_and_opens_after_it_is_freed() {
+        let hdiutil = |args: &[&std::ffi::OsStr]| {
+            assert!(std::process::Command::new("hdiutil").args(args).output().unwrap().status.success());
+        };
+        for format in ["APFS", "HFS+"] {
+            let work = testkit::tmp();
+            let (image, disk) = (work.path().join("small.dmg"), work.path().join("disk"));
+            hdiutil(&["create".as_ref(), "-size".as_ref(), "16m".as_ref(), "-fs".as_ref(), format.as_ref(), image.as_ref()]);
+            hdiutil(&["attach".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), disk.as_ref(), image.as_ref()]);
+            let outcome = std::panic::catch_unwind(|| {
+                drop(open_archive_in(&disk).unwrap());
+                let before = std::fs::read(disk.join(ARCHIVE_FILE)).unwrap();
+                let filler = disk.join("filler");
+                let mut file = std::fs::File::create(&filler).unwrap();
+                for size in [1 << 20, 4096, 512] {
+                    while std::io::Write::write_all(&mut file, &vec![7; size]).and_then(|()| file.sync_all()).is_ok() {}
+                }
+                drop(file);
+                let (fallback, problem) = open_or_recover_in(&disk);
+                let health = ArchiveHealth { problem: Mutex::new(problem) };
+                let status = health.status();
+                assert!(status.message.clone().unwrap().contains("Free up space"), "{format}: {status:?}");
+                assert!(!status.can_move_aside);
+                assert!(move_aside_core(&disk, &fallback, &health).is_err());
+                assert!(retry_archive_core(&disk, &fallback, &health).is_err());
+                assert_eq!(std::fs::read(disk.join(ARCHIVE_FILE)).unwrap(), before);
+                std::fs::remove_file(&filler).unwrap();
+                retry_archive_core(&disk, &fallback, &health).unwrap();
+                assert!(health.status().ok);
+            });
+            hdiutil(&["detach".as_ref(), "-force".as_ref(), disk.as_ref()]);
+            outcome.unwrap();
         }
     }
 
