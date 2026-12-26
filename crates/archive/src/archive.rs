@@ -200,6 +200,25 @@ impl Archive {
             }
             tx.commit()?;
         }
+        let read_again = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_again'";
+        if !conn.prepare(read_again)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            if !tx.prepare(read_again)?.exists([])? {
+                tx.execute_batch(schema::READ_AGAIN)?;
+            }
+            tx.commit()?;
+        }
+        // Older builds name the message columns on insert. Their rows remain ordinary history.
+        let restored = "SELECT 1 FROM pragma_table_info('messages') WHERE name='restored'";
+        if !conn.prepare(restored)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            if !tx.prepare(restored)?.exists([])? {
+                tx.execute_batch("ALTER TABLE messages ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;
+                    CREATE INDEX IF NOT EXISTS idx_source_sessions_session ON source_sessions(session_id);
+                    CREATE INDEX idx_restored ON messages(session_id) WHERE restored=1;")?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
@@ -243,31 +262,50 @@ impl Archive {
         Ok(out)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
-        let result = self.apply_batch(batch);
+        let key = batch.source.key();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = writing(&mut conn)?;
+        // Only a complete snapshot spends the request, even if refused. A failed read
+        // can be tried on the next scan, and a database failure rolls back the request.
+        let again = batch.read_status == ReadStatus::Complete
+            && matches!(batch.mode, ImportMode::Snapshot)
+            && is_read_again(&tx, &key)?;
+        if again {
+            tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
+            tx.execute_batch("SAVEPOINT reread")?;
+        }
+        let result = Self::apply_batch(&tx, batch, again);
         if let Err(e) = &result {
             let rejected = ImportDiagnostic {
-                source_key: batch.source.key(),
+                source_key: key,
                 code: "rejected".into(),
                 message: e.to_string(),
                 retryable: false,
             };
-            diagnostic(&self.conn.lock().unwrap(), &batch.source.adapter_id, &rejected)?;
+            if again && matches!(e, ArchiveError::Invalid(_)) {
+                tx.execute_batch("ROLLBACK TO reread")?;
+                diagnostic(&tx, &batch.source.adapter_id, &rejected)?;
+                tx.commit()?;
+            } else {
+                drop(tx);
+                diagnostic(&conn, &batch.source.adapter_id, &rejected)?;
+            }
+        } else {
+            tx.commit()?;
         }
         result
     }
-    fn apply_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
+    fn apply_batch(tx: &Transaction<'_>, batch: &ImportBatch, again: bool) -> Result<ImportOutcome> {
         let key = batch.source.key();
-        let mut conn = self.conn.lock().unwrap();
-        let tx = writing(&mut conn)?;
         for d in &batch.diagnostics {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
             }
-            diagnostic(&tx, &batch.source.adapter_id, d)?;
+            diagnostic(tx, &batch.source.adapter_id, d)?;
         }
         if batch.read_status != ReadStatus::Complete {
             diagnostic(
-                &tx,
+                tx,
                 &batch.source.adapter_id,
                 &ImportDiagnostic {
                     source_key: key,
@@ -277,7 +315,6 @@ impl Archive {
                     retryable: true,
                 },
             )?;
-            tx.commit()?;
             return Ok(ImportOutcome {
                 applied: false,
                 sessions: 0,
@@ -292,6 +329,7 @@ impl Archive {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let mut replay = false;
         let mut new_generation = false;
         let mut newer_reading = false;
         if let Some((payload, tombstoned)) = &prior {
@@ -303,8 +341,7 @@ impl Archive {
             let same_revision =
                 p.generation == old.generation && p.checkpoint.revision == old.checkpoint.revision;
             if stale || (*tombstoned && p.generation <= old.generation) {
-                diagnostic(&tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
-                tx.commit()?;
+                diagnostic(tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
                 return Ok(ImportOutcome {
                     applied: false,
                     sessions: 0,
@@ -317,22 +354,20 @@ impl Archive {
                 }
                 // Idempotent replay cannot smuggle content or a live mutation
                 // under a checkpoint accepted from a different payload.
-                verify_replay(&tx, batch)?;
-                tx.commit()?;
-                return Ok(ImportOutcome {
-                    applied: false,
-                    sessions: 0,
-                    reason: Some("replay".into()),
-                });
+                verify_replay(tx, batch)?;
+                if !again {
+                    return Ok(ImportOutcome { applied: false, sessions: 0, reason: Some("replay".into()) });
+                }
+                replay = true;
             }
             new_generation = p.generation > old.generation;
-            newer_reading = !new_generation && p.adapter_version != old.adapter_version;
+            newer_reading = !replay && !new_generation && p.adapter_version != old.adapter_version;
             let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
             // Another importer can count the same file differently. Its smaller numbers are no sign of a
             // truncation when the reading still has every accepted message.
             if !new_generation
                 && (p.file_identity != old.file_identity
-                    || (shorter && !(newer_reading && holds_accepted(&tx, &key, p.generation, &batch.sessions)?)))
+                    || (shorter && !(newer_reading && holds_accepted(tx, &key, p.generation, &batch.sessions)?)))
             {
                 return invalid("rotation or truncation requires a new observed generation");
             }
@@ -346,9 +381,9 @@ impl Archive {
         }
         // Sessions whose replaced file still holds every message accepted from the file before it.
         let mut carried_on = BTreeSet::new();
-        if matches!(batch.mode, ImportMode::Snapshot) {
+        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
-                if renumbered_only(&tx, &key, batch.source.generation, normalized)? {
+                if renumbered_only(tx, &key, batch.source.generation, normalized)? {
                     carried_on.insert(normalized.session.id.clone());
                 }
             }
@@ -357,9 +392,16 @@ impl Archive {
         // or copied. The file that has more of the session is the one it is kept from.
         let mut held_elsewhere = HashMap::new();
         let mut moved_here = BTreeSet::new();
+        let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
-                match against_other_file(&tx, &key, normalized)? {
+                match against_other_file(tx, &key, normalized, replay)? {
+                    Some(OtherFile::Conflict(seq)) => {
+                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                    }
+                    Some(OtherFile::Restore { common }) => {
+                        restore.insert(normalized.session.id.clone(), common);
+                    }
                     Some(OtherFile::HasAll { cleaned }) => {
                         held_elsewhere.insert(normalized.session.id.clone(), cleaned);
                     }
@@ -374,7 +416,7 @@ impl Archive {
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
         // Append batches keep their own typed "must advance" rejection below.
-        if !matches!(batch.mode, ImportMode::Append { .. }) {
+        if !replay && !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaces_own = matches!(batch.mode, ImportMode::Snapshot) && !new_generation;
             let checked = batch.sessions.iter().filter(|n| {
                 !held_elsewhere.contains_key(&n.session.id) && !moved_here.contains(&n.session.id)
@@ -383,7 +425,7 @@ impl Archive {
                 for message in &normalized.messages {
                     let existing: Option<(String, String, i64)> = tx
                         .query_row(
-                            "SELECT id,source_key,source_generation FROM messages WHERE session_id=?1 AND seq=?2",
+                            "SELECT id,source_key,source_generation FROM messages WHERE session_id=?1 AND seq=?2 AND restored=0",
                             params![normalized.session.id, message.seq],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
@@ -397,37 +439,42 @@ impl Archive {
                     {
                         continue;
                     }
-                    diagnostic(
-                        &tx,
-                        &batch.source.adapter_id,
-                        &ImportDiagnostic {
-                            source_key: key,
-                            code: "conflicting_sequence".into(),
-                            message: format!(
-                                "session {} already has a different accepted message at seq {}; a rebased or conflicting event sequence was refused and accepted data preserved",
-                                normalized.session.id, message.seq
-                            ),
-                            retryable: false,
-                        },
-                    )?;
-                    tx.commit()?;
-                    return Ok(ImportOutcome {
-                        applied: false,
-                        sessions: 0,
-                        reason: Some("conflicting_sequence".into()),
-                    });
+                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
                 }
             }
         }
         // Only now, because a refused batch must not take anything away.
         let mut taken_over = HashMap::new();
         if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
-            taken_over = drop_misread_sessions(&tx, &key, batch)?;
+            taken_over = drop_misread_sessions(tx, &key, batch)?;
         }
-        tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
+        if !replay {
+            tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
+        }
         for normalized in &batch.sessions {
+            // A requested replay only fills gaps, or takes over from a deleted owner.
+            // It must not replace unrelated sessions or reapply live actions.
+            if replay && !moved_here.contains(&normalized.session.id) {
+                if let Some(&common) = restore.get(&normalized.session.id) {
+                    restore_tail(tx, &key, normalized, common)?;
+                }
+                continue;
+            }
             if let Some(cleaned) = held_elsewhere.get(&normalized.session.id) {
-                replace_with_cleaned(&tx, &normalized.session.id, cleaned)?;
+                replace_with_cleaned(tx, &normalized.session.id, cleaned)?;
+                // A copy that got shorter can withdraw its own recovered suffix.
+                let id = &normalized.session.id;
+                let last = normalized.messages.last().map_or(0, |m| m.seq);
+                if tx.execute(
+                    "DELETE FROM messages WHERE session_id=?1 AND restored=1 AND source_key=?2 AND source_generation=?3 AND seq>?4",
+                    params![id, key, batch.source.generation as i64, last],
+                )? > 0 {
+                    // A third live file can still have them.
+                    read_others_again(tx, &key, id)?;
+                    if let Some(mut owner) = stored_session(tx, id)? {
+                        finish_session(tx, &mut owner)?;
+                    }
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                     params![key, normalized.session.id],
@@ -453,6 +500,10 @@ impl Archive {
                     let earlier = EarlierUsage::missing_from(&previous, &session);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
+                    if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?.exists(params![session.id])? {
+                        // The recovered messages go too. A third file can still have them.
+                        read_others_again(tx, &key, &session.id)?;
+                    }
                     tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
                     keep_earlier(previous, &mut session);
                 } else if carried_on.contains(&session.id) {
@@ -474,7 +525,7 @@ impl Archive {
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
                 } else if matches!(batch.mode, ImportMode::Append { .. }) {
-                    let earlier = EarlierUsage::load(&tx, &key, &session.id)?;
+                    let earlier = EarlierUsage::load(tx, &key, &session.id)?;
                     append_to(previous, &mut session, earlier)?;
                 } else if from.key() != key {
                     // Neither file has all of the other, so the counts of both belong to the session.
@@ -482,7 +533,7 @@ impl Archive {
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
-                } else if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
+                } else if let Some(earlier) = EarlierUsage::load(tx, &key, &session.id)? {
                     session.usage = earlier.with(&session)?;
                 }
             }
@@ -490,7 +541,7 @@ impl Archive {
                 // The tokens of the session that was taken for this one, together with what is kept apart already.
                 let kept = match replaced.take() {
                     Some(earlier) => Some(earlier),
-                    None => EarlierUsage::load(&tx, &key, &session.id)?,
+                    None => EarlierUsage::load(tx, &key, &session.id)?,
                 };
                 let mut all = dropped;
                 if let Some(kept) = kept.filter(|k| k.adapter_version == all.adapter_version) {
@@ -501,15 +552,19 @@ impl Archive {
                 session.usage = all.with(&normalized.session)?;
                 replaced = Some(all);
             }
-            write_session(&tx, &session)?;
+            write_session(tx, &session)?;
             tx.execute(
                 "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                 params![key, session.id],
             )?;
             if let Some(earlier) = replaced {
-                earlier.save(&tx, &key, &session.id)?;
+                earlier.save(tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
+                if only_got_shorter(tx, &key, batch.source.generation, normalized)? {
+                    // Another live file can still have the messages that go now.
+                    read_others_again(tx, &key, &session.id)?;
+                }
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
                 tx.execute(
@@ -523,6 +578,18 @@ impl Archive {
                     "DELETE FROM messages WHERE source_key=?1 AND session_id=?2",
                     params![key, session.id],
                 )?;
+            }
+            // Recovered rows can fill a gap, but never block a real message. A native event
+            // may also come back at a different position after the file was rewritten.
+            if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?
+                .exists(params![session.id])?
+            {
+                let mut remove = tx.prepare(
+                    "DELETE FROM messages WHERE restored=1 AND ((session_id=?1 AND seq=?2) OR id=?3)",
+                )?;
+                for m in &normalized.messages {
+                    remove.execute(params![session.id, m.seq, m.id])?;
+                }
             }
             for message in &normalized.messages {
                 let prior: Option<String> = tx
@@ -541,12 +608,12 @@ impl Archive {
                         return invalid("append or rotation changes an accepted native event; request a complete snapshot");
                     }
                     // The search text follows below, with the whole session.
-                    store_payload(&tx, message)?;
+                    store_payload(tx, message)?;
                     continue;
                 }
                 if matches!(batch.mode, ImportMode::Append { .. }) {
                     let maximum: Option<u32> = tx.query_row(
-                        "SELECT max(seq) FROM messages WHERE session_id=?1",
+                        "SELECT max(seq) FROM messages WHERE session_id=?1 AND restored=0",
                         params![session.id],
                         |r| r.get(0),
                     )?;
@@ -556,23 +623,19 @@ impl Archive {
                 }
                 tx.execute("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![message.id,session.id,key,batch.source.generation as i64,message.seq,message.at,serde_json::to_string(message)?])?;
             }
-            let messages = load_messages(&tx, &session.id)?;
-            session.turns = messages
-                .iter()
-                .filter(|m| {
-                    m.role == "user"
-                        && m.blocks.iter().any(|b| {
-                            matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
-                        })
-                })
-                .count() as u32;
-            write_session(&tx, &session)?;
-            index_session(&tx, &session, &messages)?;
+            finish_session(tx, &mut session)?;
+        }
+        if replay {
+            let sessions = (restore.len() + moved_here.len()) as u64;
+            return Ok(ImportOutcome {
+                applied: sessions > 0,
+                sessions,
+                reason: (sessions == 0).then(|| "replay".into()),
+            });
         }
         for mutation in &batch.live_updates {
-            apply_live(&tx, mutation)?;
+            apply_live(tx, mutation)?;
         }
-        tx.commit()?;
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
@@ -590,6 +653,10 @@ impl Archive {
             .optional()?;
         p.map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
+    }
+    /// Whether a source has to be read whole although it did not change, see `read_again` in the schema.
+    pub fn needs_reading(&self, key: &str) -> Result<bool> {
+        is_read_again(&self.conn.lock().unwrap(), key)
     }
     /// How many sessions and messages the archive keeps from a source, for an importer that does not read an
     /// unchanged source again.
@@ -695,6 +762,7 @@ impl Archive {
             "UPDATE sources SET tombstoned=1 WHERE source_key=?1",
             params![key],
         )?;
+        tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
         diagnostic(
             &tx,
             &deletion.source.adapter_id,
@@ -998,6 +1066,49 @@ fn decode_rows<T: DeserializeOwned, P: rusqlite::Params>(
 fn load_messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
     let mut s = conn.prepare("SELECT payload FROM messages WHERE session_id=?1 ORDER BY seq")?;
     decode_rows(&mut s, params![id])
+}
+fn is_read_again(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM read_again JOIN sources USING(source_key) WHERE source_key=?1 AND tombstoned=0)", params![key], |r| r.get(0))?)
+}
+/// Asks for one more read of the other live files that have a session.
+fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO read_again(source_key)
+         SELECT o.source_key FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+         WHERE o.session_id=?1 AND o.source_key<>?2 AND s.tombstoned=0",
+        params![session, key],
+    )?;
+    Ok(())
+}
+/// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
+fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
+    let kept: u32 = tx.query_row(
+        "SELECT count(*) FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3",
+        params![normalized.session.id, key, generation as i64],
+        |r| r.get(0),
+    )?;
+    if normalized.messages.len() >= kept as usize {
+        return Ok(false);
+    }
+    let mut stmt = tx.prepare(
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 ORDER BY seq",
+    )?;
+    let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
+    Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
+}
+fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
+    let messages = load_messages(tx, &session.id)?;
+    session.turns = messages
+        .iter()
+        .filter(|m| {
+            m.role == "user"
+                && m.blocks.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
+                })
+        })
+        .count() as u32;
+    write_session(tx, session)?;
+    index_session(tx, session, &messages)
 }
 fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.execute("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;
@@ -1331,7 +1442,7 @@ fn renumbered_only(
     normalized: &NormalizedSession,
 ) -> Result<bool> {
     let mut accepted = tx.prepare(
-        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3",
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3 AND restored=0",
     )?;
     let accepted: Vec<Message> =
         decode_rows(&mut accepted, params![normalized.session.id, key, generation as i64])?;
@@ -1527,11 +1638,33 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
+fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: u32) -> Result<ImportOutcome> {
+    diagnostic(
+        tx,
+        &source.adapter_id,
+        &ImportDiagnostic {
+            source_key: source.key(),
+            code: "conflicting_sequence".into(),
+            message: format!(
+                "session {id} already has a different accepted message at seq {seq}; a rebased or conflicting event sequence was refused and accepted data preserved"
+            ),
+            retryable: false,
+        },
+    )?;
+    Ok(ImportOutcome {
+        applied: false,
+        sessions: 0,
+        reason: Some("conflicting_sequence".into()),
+    })
+}
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
     /// With the messages whose picture data the new reading leaves out, as they are without it.
     HasAll { cleaned: Vec<Message> },
     HasLess,
+    /// A known backup can supply only the part beyond the owner's messages.
+    Restore { common: usize },
+    Conflict(u32),
 }
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
 /// the two went different ways, and then neither can stand for the other.
@@ -1539,27 +1672,121 @@ fn against_other_file(
     tx: &Transaction<'_>,
     key: &str,
     normalized: &NormalizedSession,
+    replay: bool,
 ) -> Result<Option<OtherFile>> {
     let Some(stored) = stored_session(tx, &normalized.session.id)?.filter(|s| s.provenance.key() != key) else {
         return Ok(None);
     };
-    let accepted = load_messages(tx, &stored.id)?;
+    // A request is for a whole source. Only sessions already shared with it qualify.
+    if replay && !tx.prepare_cached(
+        "SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2
+         UNION ALL SELECT 1 FROM messages WHERE source_key=?1 AND session_id=?2 AND restored=1",
+    )?.exists(params![key, stored.id])? {
+        return Ok(None);
+    }
+    // A changed copy must cover the entire accepted history to take over. Only
+    // an unchanged copy filling a gap compares with the live owner's part alone.
+    let recovering = replay && tx.prepare_cached(
+        "SELECT 1 FROM sources WHERE source_key=?1 AND tombstoned=0",
+    )?.exists(params![stored.provenance.key()])?;
+    let mut real = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq")?;
+    let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
+    let mut cleaned = same_start(&accepted, &normalized.messages);
+    if let Err(at) = cleaned {
+        // Recovered rows only fill gaps. A copy that goes on in another way there is
+        // compared with what the owner itself has, as if nothing had been recovered.
+        if recovering || !tx.prepare_cached(
+            "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
+        )?.exists(params![stored.id, accepted[at].seq])? {
+            return Ok(None);
+        }
+        accepted = decode_rows(&mut real, params![stored.id])?;
+        cleaned = same_start(&accepted, &normalized.messages);
+    }
+    let Ok(cleaned) = cleaned else {
+        return Ok(None);
+    };
     let (old, new) = (accepted.len(), normalized.messages.len());
+    let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
+    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
+    if recovering && more {
+        // Another copy may already have filled a gap. Only skip an identical
+        // message, and check the whole batch before restoring any of it.
+        let mut rows = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=1")?;
+        let recovered: Vec<Message> = decode_rows(&mut rows, params![stored.id])?;
+        let positions: HashMap<_, _> = recovered.iter().map(|m| (m.seq, m)).collect();
+        let ids: HashMap<_, _> = recovered.iter().map(|m| (&m.id, m.seq)).collect();
+        for m in &normalized.messages {
+            if positions.get(&m.seq).is_some_and(|old| !same_message(old, m))
+                || ids.get(&m.id).is_some_and(|seq| *seq != m.seq)
+            {
+                return Ok(Some(OtherFile::Conflict(m.seq)));
+            }
+        }
+        return Ok(Some(OtherFile::Restore { common: old }));
+    }
+    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
+}
+/// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the
+/// new reading leaves out, as they are without it, or the place of the first one that differs.
+fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<Message>, usize> {
     let mut cleaned = Vec::new();
-    for (stored, now) in accepted.iter().zip(&normalized.messages) {
+    for (at, (stored, now)) in accepted.iter().zip(now).enumerate() {
         if same_message(stored, now) {
             continue;
         }
         let stored = Accepted::new(stored);
         if !stored.is(|stored| same_message(stored, now)) {
-            return Ok(None);
+            return Err(at);
         }
         cleaned.extend(stored.cleaned().cloned());
     }
-    let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
-    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
-    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
+    Ok(cleaned)
 }
+/// The files agree up to the end of the shorter one. Leave the owner's provenance
+/// and message ids alone. Another copy may already have filled some gaps.
+fn restore_tail(
+    tx: &Transaction<'_>,
+    key: &str,
+    copy: &NormalizedSession,
+    common: usize,
+) -> Result<()> {
+    let id = &copy.session.id;
+    let Some(mut owner) = stored_session(tx, id)? else {
+        return invalid("missing session for a live copy");
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+        params![key, id],
+    )?;
+    let generation = copy.session.provenance.generation as i64;
+    let mut add = tx.prepare(
+        "INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload,restored)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(session_id,seq) DO NOTHING",
+    )?;
+    for m in &copy.messages[common..] {
+        add.execute(params![m.id, id, key, generation, m.seq, m.at, serde_json::to_string(m)?])?;
+    }
+    // Keep the copy's observations alongside any already retained from older generations.
+    // Reuse the same merge on the owner's next snapshot and on checkpoint replay.
+    let mut earlier = EarlierUsage::of(&copy.session);
+    if let Some(kept) = EarlierUsage::load(tx, &owner.provenance.key(), id)? {
+        // A different importer may have counted the same events differently. Its
+        // observations cannot be merged and must not displace the owner's saved counts.
+        if earlier.adapter_version != owner.provenance.adapter_version {
+            return finish_session(tx, &mut owner);
+        }
+        if kept.adapter_version == earlier.adapter_version {
+            // Keep the ids already in the owner's usage when another copy reports
+            // the same counts. A replay merges this row with the owner alone.
+            earlier.observations = merge_usage(&earlier.observations, &kept.observations);
+        }
+    }
+    owner.usage = earlier.with(&owner)?;
+    earlier.save(tx, key, id)?;
+    finish_session(tx, &mut owner)
+}
+
 /// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
 /// no id name the file they were read from.
 fn same_message(a: &Message, b: &Message) -> bool {
@@ -1586,7 +1813,8 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         let Some(current) = stored_session(tx, &n.session.id)? else {
             return invalid("checkpoint replay contains an unknown session");
         };
-        // The session is kept from another file now, which has all of this one. A replay writes nothing.
+        // Another file owns the session metadata and may have replaced some of
+        // this copy's messages since its last read. A requested reread checks the prefix separately.
         if current.provenance.key() != b.source.key() {
             continue;
         }
