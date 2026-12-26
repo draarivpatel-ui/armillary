@@ -72,24 +72,26 @@ export const FolioView: React.FC = () => {
     };
   }, [folioTarget]);
 
-  const folio = useMemo(
-    () => {
-      if (load.status !== "ready") return null;
-      const out = fromContract(load.session, load.messages);
-      // show the derived title when the agent recorded none (the contract title stays unknown)
-      const display = (load.session as Session & { display_title?: string | null }).display_title;
-      if (!out.session.title && display) out.session.title = display;
-      return out;
-    },
-    [load],
-  );
-
   const anchorSeq = useMemo(() => {
     if (load.status !== "ready" || !folioTarget?.anchor) return null;
     const { seq, message_id } = folioTarget.anchor;
     if (typeof seq === "number") return seq;
     return message_id ? anchorSeqFor(load.messages, message_id) : null;
   }, [load, folioTarget]);
+
+  const blockIndex = folioTarget?.anchor?.block_index;
+  const folio = useMemo(
+    () => {
+      if (load.status !== "ready") return null;
+      const anchor = anchorSeq !== null && blockIndex !== undefined ? { seq: anchorSeq, block_index: blockIndex } : undefined;
+      const out = fromContract(load.session, load.messages, anchor);
+      // show the derived title when the agent recorded none (the contract title stays unknown)
+      const display = (load.session as Session & { display_title?: string | null }).display_title;
+      if (!out.session.title && display) out.session.title = display;
+      return out;
+    },
+    [load, anchorSeq, blockIndex],
+  );
 
   // With an anchor, wait until its message has arrived so the reader opens exactly there.
   const partial = load.status === "ready" && load.finished && load.messages.length < load.total;
@@ -127,6 +129,7 @@ export const FolioView: React.FC = () => {
           toolCalls={folio.toolCalls}
           theme={theme}
           anchorSeq={missingAnchor ? null : anchorSeq}
+          anchorPart={folio.anchorPart}
           eyebrow="Folio"
         />
       )}

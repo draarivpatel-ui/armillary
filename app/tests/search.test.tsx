@@ -312,6 +312,10 @@ describe("Search View (SPEC 2.7)", () => {
 
   it("opens the Folio at the hit when clicking or pressing Enter", async () => {
     const { client } = fakeClient(4);
+    client.search = async () => ({
+      items: [hit(1), hit(1, { block_index: 3 }), hit(2), hit(3)],
+      limit: 4, offset: 0, has_more: false,
+    });
     setArchiveClient(client);
     const onOpenFolio = vi.fn();
     render(<SearchView initialQuery="lantern" onOpenFolio={onOpenFolio} />);
@@ -320,11 +324,11 @@ describe("Search View (SPEC 2.7)", () => {
     const hits = screen.getAllByTestId("search-hit-item");
     expect(hits[0].tagName).toBe("BUTTON");
     await userEvent.click(hits[0]);
-    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", 1);
+    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", { message_id: "m-1", seq: 1, block_index: 0 });
 
     hits[1].focus();
     await userEvent.keyboard("{Enter}");
-    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", 2);
+    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", { message_id: "m-1", seq: 1, block_index: 3 });
   });
 
   it("moves through interleaved sessions in the order displayed", async () => {

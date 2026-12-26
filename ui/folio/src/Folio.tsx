@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildBlocks, type MarginalNote, type TocEntry } from "./blockify";
+import type { AnchorPart } from "./contract";
 import { ContentsRail } from "./ContentsRail";
 import { Marginalia } from "./components/Marginalia";
 import { Row } from "./components/Row";
@@ -60,6 +61,7 @@ export interface FolioProps {
   exportEnabled?: boolean;
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
+  anchorPart?: AnchorPart;
   /** A small-caps line above the title (the app shows "Folio" there, like every view's eyebrow). */
   eyebrow?: string;
 }
@@ -133,19 +135,27 @@ export function Folio(props: FolioProps) {
   }, []);
 
   // Only a new anchor moves the view; live content updates must not yank the reader back.
-  const { anchorSeq } = props;
+  const { anchorSeq, anchorPart } = props;
+  const partKind = anchorPart?.kind;
+  const partIndex = anchorPart?.index;
+  const pending = useRef<{ row: number; part: AnchorPart } | null>(null);
   const latest = useRef({ plan, scrollToBlock });
   latest.current = { plan, scrollToBlock };
-  useEffect(() => {
+  useLayoutEffect(() => {
+    pending.current = null;
+    if (anchorSeq == null) return;
     const { plan: current, scrollToBlock: scroll } = latest.current;
-    if (anchorSeq === undefined || anchorSeq === null || current.blocks.length === 0) return;
-    let target = current.blocks[0];
-    for (const block of current.blocks) {
-      if (block.seq <= anchorSeq) target = block;
-      else break;
+    const note = partKind === "note" && partIndex !== undefined ? current.marginalia[partIndex] : undefined;
+    let row = note?.anchorIndex ?? 0;
+    if (!note) {
+      for (const block of current.blocks) {
+        if (block.seq <= anchorSeq) row = block.index;
+        else break;
+      }
     }
-    scroll(target.index);
-  }, [anchorSeq]);
+    if (partKind && partIndex !== undefined) pending.current = { row, part: { kind: partKind, index: partIndex } };
+    if (current.blocks.length) scroll(row);
+  }, [anchorSeq, partKind, partIndex]);
 
   const jumpToMatch = (index: number) => {
     const total = find.matches.length;
@@ -185,6 +195,20 @@ export function Folio(props: FolioProps) {
   useLayoutEffect(() => {
     relayout();
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
+
+  // A virtual row may mount only after the first scroll. Finish the jump once,
+  // after its notes have been laid out, without following later content updates.
+  useLayoutEffect(() => {
+    if (!pending.current) return;
+    const { row, part } = pending.current;
+    const node = pageRef.current?.querySelector(`#row-${row}`);
+    if (!node) return;
+    const target = part.kind === "note"
+      ? node.querySelector(`[data-note-id="${plan.marginalia[part.index]?.id}"]`)
+      : node.querySelector("[data-folio-body]")?.children[part.index];
+    target?.scrollIntoView?.({ block: "start" });
+    pending.current = null;
+  });
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {

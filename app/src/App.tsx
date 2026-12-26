@@ -326,7 +326,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
       case "launchpad":
         return <LaunchpadView />;
       case "search":
-        return <SearchView onOpenFolio={(id, seq) => nav.openSession(id, { seq })} />;
+        return <SearchView onOpenFolio={nav.openSession} />;
     }
   };
 
