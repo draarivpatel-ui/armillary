@@ -665,6 +665,30 @@ fn search_snippets_keep_words_across_nul() {
 }
 
 #[test]
+fn search_upgrade_marks_version_two_without_rewriting_clean_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.refresh_search(|| false).unwrap();
+    a.import_batch(&multiline_tool()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    // Both ordinary and tool hits already have the right text. FTS5 replaces
+    // a content row even when an UPDATE writes back the very same text.
+    db.execute_batch(
+        "UPDATE search_rows SET text_version=2;
+         CREATE TRIGGER keep_content BEFORE INSERT ON search_index_content
+         BEGIN SELECT RAISE(ABORT,'unexpected FTS rewrite'); END;",
+    ).unwrap();
+    a.refresh_search(|| false).unwrap();
+    let marked: i64 = db.query_row(
+        "SELECT count(*) FROM search_rows WHERE text_version=3", [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(marked, 4);
+    assert_eq!((hits(&a, "zebraflag"), hits(&a, "nestedword")), (1, 1));
+}
+
+#[test]
 fn search_upgrade_repairs_nul_in_old_snippets() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
