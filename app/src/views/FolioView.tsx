@@ -130,6 +130,7 @@ export const FolioView: React.FC = () => {
           theme={theme}
           anchorSeq={missingAnchor ? null : anchorSeq}
           anchorPart={folio.anchorPart}
+          totalMessages={anchorSeq == null ? undefined : load.total}
           eyebrow="Folio"
         />
       )}

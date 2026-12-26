@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 export interface VirtualOptions {
   count: number;
@@ -42,7 +42,7 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
     offsets.current = table;
   }, [count, estimate]);
 
-  const recompute = useCallback(() => {
+  const recompute = useCallback((measured = false) => {
     if (count === 0) {
       setWindow({ first: 0, last: 0 });
       return;
@@ -59,7 +59,9 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
     const nextFirst = Math.max(0, first - overscan);
     const nextLast = Math.min(count, last + overscan);
     setWindow((previous) =>
-      previous.first === nextFirst && previous.last === nextLast ? previous : { first: nextFirst, last: nextLast },
+      !measured && previous.first === nextFirst && previous.last === nextLast
+        ? previous
+        : { first: nextFirst, last: nextLast },
     );
   }, [count, overscan]);
 
@@ -96,18 +98,18 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
       if (heights.current.get(index) === height) return;
       heights.current.set(index, height);
       computeOffsets();
-      if (enabled) recompute();
+      // Row positions can change even if the visible range stays the same.
+      if (enabled) recompute(true);
     },
     [computeOffsets, enabled, recompute],
   );
 
   useLayoutEffect(() => {
-    computeOffsets();
-    recompute();
-  }, [computeOffsets, recompute]);
-
-  useEffect(() => {
-    heights.current = new Map();
+    // Pages append to the same session. Keep the heights already measured by
+    // the row refs, including the first window measured during mount.
+    for (const index of heights.current.keys()) {
+      if (index >= count) heights.current.delete(index);
+    }
     computeOffsets();
     recompute();
   }, [count, computeOffsets, recompute]);
@@ -127,10 +129,12 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
   const range: number[] = [];
   for (let index = window.first; index < window.last; index++) range.push(index);
 
+  // Do not shrink the scroll area back to estimates while a new page mounts.
+  const known = Math.min(count, Math.max(0, offsets.current.length - 1));
   return {
     scrollRef,
     measure,
-    totalHeight: offsets.current[count] ?? 0,
+    totalHeight: (offsets.current[known] ?? 0) + (count - known) * estimate,
     offsetOf: (index: number) => offsets.current[index] ?? 0,
     first: window.first,
     last: window.last,

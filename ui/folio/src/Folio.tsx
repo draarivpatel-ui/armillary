@@ -56,6 +56,8 @@ export interface FolioProps {
   defaultViewportHeight?: number;
   /** Sessions longer than this many blocks window themselves when virtualize is "auto". */
   autoThreshold?: number;
+  /** When opening a paged session, keep the same scrolling mode as pages arrive. */
+  totalMessages?: number;
   onExport?: (result: ExportResult) => void;
   /** Show the Export controls. Defaults to the build flag, which is off for 0.1.0. */
   exportEnabled?: boolean;
@@ -90,7 +92,8 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
-  const enabled = plan.blocks.length > 0 && (virtualize === true || (virtualize === "auto" && plan.blocks.length > autoThreshold));
+  const size = props.totalMessages ?? plan.blocks.length;
+  const enabled = plan.blocks.length > 0 && (virtualize === true || (virtualize === "auto" && size > autoThreshold));
   const list = useVirtualList({
     count: plan.blocks.length,
     estimate: itemEstimateHeight,
@@ -138,13 +141,12 @@ export function Folio(props: FolioProps) {
   const { anchorSeq, anchorPart } = props;
   const partKind = anchorPart?.kind;
   const partIndex = anchorPart?.index;
-  const pending = useRef<{ row: number; part: AnchorPart } | null>(null);
-  const latest = useRef({ plan, scrollToBlock });
-  latest.current = { plan, scrollToBlock };
+  const [jump, setJump] = useState<{ row: number; corrections: number } | null>(null);
+  const latest = useRef({ plan, enabled, list });
+  latest.current = { plan, enabled, list };
   useLayoutEffect(() => {
-    pending.current = null;
     if (anchorSeq == null) return;
-    const { plan: current, scrollToBlock: scroll } = latest.current;
+    const { plan: current, enabled: windowed, list: virtualList } = latest.current;
     const note = partKind === "note" && partIndex !== undefined ? current.marginalia[partIndex] : undefined;
     let row = note?.anchorIndex ?? 0;
     if (!note) {
@@ -153,8 +155,9 @@ export function Folio(props: FolioProps) {
         else break;
       }
     }
-    if (partKind && partIndex !== undefined) pending.current = { row, part: { kind: partKind, index: partIndex } };
-    if (current.blocks.length) scroll(row);
+    setCurrentBlock(row);
+    if (windowed) virtualList.scrollToIndex(row);
+    setJump({ row, corrections: 0 });
   }, [anchorSeq, partKind, partIndex]);
 
   const jumpToMatch = (index: number) => {
@@ -196,19 +199,27 @@ export function Folio(props: FolioProps) {
     relayout();
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
 
-  // A virtual row may mount only after the first scroll. Finish the jump once,
-  // after its notes have been laid out, without following later content updates.
+  // Mount the target window, then account for the actual heights measured by
+  // its row refs. Finish in synchronous layout passes, never on a later scroll.
+  const renderedOffset = jump && list.offsetOf(jump.row);
   useLayoutEffect(() => {
-    if (!pending.current) return;
-    const { row, part } = pending.current;
+    if (!jump) return;
+    const { row, corrections } = jump;
+    if (enabled && corrections < 3 && list.offsetOf(row) !== renderedOffset) {
+      list.scrollToIndex(row);
+      setJump({ row, corrections: corrections + 1 });
+      return;
+    }
+    setJump(null);
     const node = pageRef.current?.querySelector(`#row-${row}`);
     if (!node) return;
-    const target = part.kind === "note"
-      ? node.querySelector(`[data-note-id="${plan.marginalia[part.index]?.id}"]`)
-      : node.querySelector("[data-folio-body]")?.children[part.index];
-    target?.scrollIntoView?.({ block: "start" });
-    pending.current = null;
-  });
+    const target = partKind === "note" && partIndex !== undefined
+      ? node.querySelector(`[data-note-id="${plan.marginalia[partIndex]?.id}"]`)
+      : partKind === "body" && partIndex !== undefined
+        ? node.querySelector("[data-folio-body]")?.children[partIndex]
+        : null;
+    (target ?? node).scrollIntoView?.({ block: "start" });
+  }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {

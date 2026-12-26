@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeLongSession } from "../src/data/makeLongSession";
 import { mockSessions } from "../src/data/mockSessions";
-import { renderFolio, scrollTo } from "./helpers";
+import { render, renderFolio, scrollTo, setViewport } from "./helpers";
+import { Folio } from "../src/Folio";
 
 describe("virtualised page", () => {
   const long = makeLongSession(2000);
@@ -39,6 +40,56 @@ describe("virtualised page", () => {
     expect(after.length).toBeLessThanOrEqual(40);
     // the first block of the session has left the DOM
     expect(after).not.toContain(before[0]);
+  });
+
+  it("settles a distant hit among tall rows and keeps the reading position as pages append", async () => {
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(739);
+    const session = makeLongSession(300);
+    const page = (count: number) => (
+      <Folio {...session} messages={session.messages.slice(0, count)} totalMessages={300} toolCalls={[]}
+        anchorSeq={session.messages[89].seq} anchorPart={{ kind: "body", index: 0 }} />
+    );
+    try {
+      const view = render(page(100));
+      const area = view.container.querySelector<HTMLElement>("[data-folio-scroll]")!;
+      const target = () => view.container.querySelector<HTMLElement>("#row-89");
+      expect(target()?.style.transform).toBe(`translateY(${area.scrollTop + 8}px)`);
+      const position = area.scrollTop - 1200;
+      await scrollTo(area, position);
+      const before = target()?.style.transform;
+      expect(before).toBeTruthy();
+      view.rerender(page(300));
+      expect(area.scrollTop).toBe(position);
+      expect(target()?.style.transform).toBe(before);
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it("abandons an unmounted search target when the reader scrolls away", async () => {
+    // No viewport yet. The first row only mounts when the reader returns to the top.
+    const session = makeLongSession(200);
+    session.messages[0].text = "Heading\n\nSelected paragraph";
+    const original = HTMLElement.prototype.scrollIntoView;
+    const jump = vi.fn();
+    HTMLElement.prototype.scrollIntoView = jump;
+    try {
+      const { container } = render(
+        <Folio {...session} anchorSeq={1} anchorPart={{ kind: "body", index: 0 }}
+          defaultViewportHeight={0} overscan={0} />,
+      );
+      const area = container.querySelector<HTMLElement>("[data-folio-scroll]")!;
+      expect(container.querySelector("#row-0")).toBeNull();
+      setViewport(area, 800);
+      await scrollTo(area, 12_000);
+      expect(container.querySelector("#row-100")).not.toBeNull();
+      await scrollTo(area, 0);
+      expect(container.querySelector("#row-0")).not.toBeNull();
+      expect(jump).not.toHaveBeenCalled();
+    } finally {
+      if (original) HTMLElement.prototype.scrollIntoView = original;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
   });
 
   it("shows the whole document when the session is short", () => {
