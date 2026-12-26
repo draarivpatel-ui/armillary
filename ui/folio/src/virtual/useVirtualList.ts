@@ -18,6 +18,8 @@ export interface VirtualList {
   last: number;
   range: number[];
   scrollToIndex: (index: number) => void;
+  /** Take the real scroll position over at once, before the browser reports it, and return it. */
+  readScroll: () => number;
 }
 
 /** Windowed list with measured heights and a per-item estimate for anything not on screen. */
@@ -73,6 +75,11 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
     if (measured > 0) viewport.current = measured;
     if (enabled) recompute();
   }, [enabled, recompute]);
+
+  const readScroll = useCallback(() => {
+    handleScroll();
+    return scrollPosition.current;
+  }, [handleScroll]);
 
   const scrollRef = useCallback(
     (node: HTMLElement | null) => {
@@ -140,5 +147,6 @@ export function useVirtualList(options: VirtualOptions): VirtualList {
     last: window.last,
     range,
     scrollToIndex,
+    readScroll,
   };
 }

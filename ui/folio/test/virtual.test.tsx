@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { makeLongSession } from "../src/data/makeLongSession";
 import { mockSessions } from "../src/data/mockSessions";
-import { render, renderFolio, scrollTo, setViewport } from "./helpers";
+import { act, render, renderFolio, scrollTo, setViewport } from "./helpers";
 import { Folio } from "../src/Folio";
 
 describe("virtualised page", () => {
@@ -63,6 +63,61 @@ describe("virtualised page", () => {
       expect(target()?.style.transform).toBe(before);
     } finally {
       height.mockRestore();
+    }
+  });
+
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])("keeps a hit at the end of a long session in view, heights %i", async (seed) => {
+    // Rows of mixed height, and a scroll position that stops at the bottom as in a browser.
+    const heightOf = (index: number) => {
+      const random = ((index * 7919 + seed * 104729) * 2654435761) % 1000;
+      return random < 600 ? 55 + (random % 106) : 200 + ((random * 7) % 700);
+    };
+    const row = (element: Element) => element.closest<HTMLElement>("[id^='row-']");
+    const topOf = (element: Element) => Number(/translateY\((.+)px\)/.exec(row(element)?.style.transform ?? "")?.[1]);
+    const proto = HTMLElement.prototype;
+    const original = proto.scrollIntoView;
+    const scrolled = new WeakMap<Element, number>();
+    const mocks = [
+      vi.spyOn(proto, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+        return this.id.startsWith("row-") ? heightOf(Number(this.id.slice(4))) : 0;
+      }),
+      vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+        return this.hasAttribute("data-folio-scroll") ? 800 : 0;
+      }),
+      vi.spyOn(Element.prototype, "scrollTop", "get").mockImplementation(function (this: Element) {
+        return scrolled.get(this) ?? 0;
+      }),
+      vi.spyOn(Element.prototype, "scrollTop", "set").mockImplementation(function (this: Element, top: number) {
+        const total = parseFloat(this.querySelector<HTMLElement>(".folio-viewport")?.style.height ?? "0");
+        scrolled.set(this, Math.max(0, Math.min(top, total - 800)));
+      }),
+    ];
+    proto.scrollIntoView = function (this: HTMLElement) {
+      this.closest("[data-folio-scroll]")!.scrollTop = topOf(this);
+    };
+    try {
+      const session = makeLongSession(200);
+      for (const last of [199, 198, 100]) {
+        const view = render(
+          <Folio {...session} toolCalls={[]} anchorSeq={session.messages[last].seq} anchorPart={{ kind: "body", index: 0 }} />,
+        );
+        const area = view.container.querySelector<HTMLElement>("[data-folio-scroll]")!;
+        const placed = () => topOf(area.querySelector(`#row-${last}`)!) - area.scrollTop;
+        const before = placed();
+        // What the browser does next: it reports the new position, and rows mount around it.
+        for (let turn = 0; turn < 6; turn++) {
+          await act(async () => { area.dispatchEvent(new Event("scroll")); });
+        }
+        expect(area.querySelector(`#row-${last}`)).not.toBeNull();
+        expect(placed()).toBe(before);
+        expect(before).toBeGreaterThanOrEqual(0);
+        expect(before).toBeLessThan(800);
+        view.unmount();
+      }
+    } finally {
+      mocks.forEach((mock) => mock.mockRestore());
+      if (original) proto.scrollIntoView = original;
+      else Reflect.deleteProperty(proto, "scrollIntoView");
     }
   });
 

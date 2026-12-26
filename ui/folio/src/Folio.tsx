@@ -39,6 +39,9 @@ function ExportGlyph() {
 const EXPORT_BUILD_FLAG =
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_ARMILLARY_EXPORT === "1";
 
+/** Layout passes a jump may take. It needs a few; the limit only keeps it from going on for ever. */
+const MAX_JUMP_PASSES = 20;
+
 export interface FolioProps {
   session: Session;
   messages: Message[];
@@ -141,7 +144,7 @@ export function Folio(props: FolioProps) {
   const { anchorSeq, anchorPart } = props;
   const partKind = anchorPart?.kind;
   const partIndex = anchorPart?.index;
-  const [jump, setJump] = useState<{ row: number; corrections: number } | null>(null);
+  const [jump, setJump] = useState<{ row: number; passes: number; top: number | null } | null>(null);
   const latest = useRef({ plan, enabled, list });
   latest.current = { plan, enabled, list };
   useLayoutEffect(() => {
@@ -157,7 +160,7 @@ export function Folio(props: FolioProps) {
     }
     setCurrentBlock(row);
     if (windowed) virtualList.scrollToIndex(row);
-    setJump({ row, corrections: 0 });
+    setJump({ row, passes: 0, top: null });
   }, [anchorSeq, partKind, partIndex]);
 
   const jumpToMatch = (index: number) => {
@@ -200,25 +203,32 @@ export function Folio(props: FolioProps) {
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
 
   // Mount the target window, then account for the actual heights measured by
-  // its row refs. Finish in synchronous layout passes, never on a later scroll.
+  // its row refs. Near the end the browser stops short of the target, which mounts
+  // more rows above it, so go on until neither the row nor the page moves.
+  // Finish in synchronous layout passes, never on a later scroll.
   const renderedOffset = jump && list.offsetOf(jump.row);
   useLayoutEffect(() => {
     if (!jump) return;
-    const { row, corrections } = jump;
-    if (enabled && corrections < 3 && list.offsetOf(row) !== renderedOffset) {
+    const { row, passes, top } = jump;
+    const again = enabled && passes < MAX_JUMP_PASSES;
+    if (again && list.offsetOf(row) !== renderedOffset) {
       list.scrollToIndex(row);
-      setJump({ row, corrections: corrections + 1 });
+      setJump({ row, passes: passes + 1, top: null });
       return;
     }
-    setJump(null);
     const node = pageRef.current?.querySelector(`#row-${row}`);
-    if (!node) return;
+    if (!node) {
+      setJump(null);
+      return;
+    }
     const target = partKind === "note" && partIndex !== undefined
       ? node.querySelector(`[data-note-id="${plan.marginalia[partIndex]?.id}"]`)
       : partKind === "body" && partIndex !== undefined
         ? node.querySelector("[data-folio-body]")?.children[partIndex]
         : null;
     (target ?? node).scrollIntoView?.({ block: "start" });
+    const reached = enabled ? list.readScroll() : null;
+    setJump(again && reached !== top ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
