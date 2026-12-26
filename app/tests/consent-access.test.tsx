@@ -339,13 +339,24 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
 });
 
 describe("damaged or newer archive (R2-REV-7)", () => {
+  it("asks for free space without offering to replace the archive", async () => {
+    const message = "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.";
+    core({ consented: true, completed: true }, { archive_status: { ok: false, message, canMoveAside: false } });
+    mount();
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Move it aside/ })).toBeNull();
+    expect(screen.queryByText(/rename the old file/)).toBeNull();
+    expect(commands()).not.toContain("archive_move_aside");
+    for (const c of READS) expect(commands()).not.toContain(c);
+  });
+
   it("explains the problem instead of failing, and moves the file aside only when asked", async () => {
     let moved = false;
     core(
       { consented: true, completed: true },
       {
         archive_status: () =>
-          moved ? { ok: true, message: null } : { ok: false, message: "The archive file is damaged or is not an Armillary archive, so it could not be opened." },
+          moved ? { ok: true, message: null } : { ok: false, canMoveAside: true, message: "The archive file is damaged or is not an Armillary archive, so it could not be opened." },
         archive_move_aside: () => {
           moved = true;
           return { ok: true, message: null };

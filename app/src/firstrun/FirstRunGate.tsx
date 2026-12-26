@@ -19,6 +19,12 @@ export interface FirstRunGateApi {
   deleteArchive: () => Promise<void>;
 }
 
+interface ArchiveStatus {
+  ok: boolean;
+  message: string | null;
+  canMoveAside: boolean;
+}
+
 type Phase = "pending" | "running" | "done" | "broken";
 
 const FRESH: FirstRunStatus = { consented: false, completed: false };
@@ -40,7 +46,7 @@ export function FirstRunGate({
   const live = useRef<LiveListResult | null>(null);
   const orreryMountedAt = useRef<number | null>(null);
 
-  const [archiveProblem, setArchiveProblem] = useState<string | null>(null);
+  const [archiveProblem, setArchiveProblem] = useState<ArchiveStatus | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
 
   // Decide once on mount (and again after a damaged archive is moved aside).
@@ -49,13 +55,13 @@ export function FirstRunGate({
     // R2-REV-7: a damaged or newer archive is explained, not a failed launch. Asked alongside the status.
     const [health, status] = isCoreAvailable()
       ? await Promise.all([
-          call<{ ok?: boolean; message?: string | null } | null>("archive_status").catch(() => null),
+          call<ArchiveStatus | null>("archive_status").catch(() => null),
           statusFromCore().catch(() => ({ ...FRESH })),
         ])
       : [null, readLocalStatus()];
     if (isCancelled()) return;
     if (health && health.ok === false) {
-      setArchiveProblem(health.message ?? "The archive could not be opened.");
+      setArchiveProblem(health);
       setPhase("broken");
       return;
     }
@@ -252,19 +258,23 @@ export function FirstRunGate({
           <h2 id="archive-problem-title" className="no-access__title">
             The archive could not be opened
           </h2>
-          <p className="no-access__body">{archiveProblem}</p>
-          <p className="no-access__body">
-            Nothing was changed. Armillary can rename the old file (it is kept next to the new one, with
-            .bak and the time added to its name) and start a new, empty archive.
-          </p>
-          {moveError ? (
-            <p className="delete-confirm__error" role="alert">
-              The archive was not moved: {moveError}
-            </p>
-          ) : null}
-          <button type="button" className="obs-button obs-button--gilt" onClick={() => void moveArchiveAside()}>
-            Move it aside and start fresh
-          </button>
+          <p className="no-access__body">{archiveProblem?.message ?? "The archive could not be opened."}</p>
+          {archiveProblem?.canMoveAside && (
+            <>
+              <p className="no-access__body">
+                Nothing was changed. Armillary can rename the old file (it is kept next to the new one, with
+                .bak and the time added to its name) and start a new, empty archive.
+              </p>
+              {moveError ? (
+                <p className="delete-confirm__error" role="alert">
+                  The archive was not moved: {moveError}
+                </p>
+              ) : null}
+              <button type="button" className="obs-button obs-button--gilt" onClick={() => void moveArchiveAside()}>
+                Move it aside and start fresh
+              </button>
+            </>
+          )}
         </section>
       </div>
     );

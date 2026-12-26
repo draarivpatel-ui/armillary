@@ -311,31 +311,42 @@ fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(),
 /// Open the archive, or, when it is damaged or from a newer version, fall back to an empty
 /// in-memory archive and return a plain reason (R2-REV-7). The file is never changed here: the
 /// user decides to move it aside (`move_archive_aside_in`).
-pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<String>) {
+pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<ArchiveProblem>) {
     match open_archive_in(data_dir) {
         Ok(archive) => (archive, None),
         Err(err) => {
             let fallback = Archive::in_memory().expect("an in-memory archive always opens");
-            (Arc::new(fallback), Some(open_problem_text(&err.message)))
+            (Arc::new(fallback), Some(open_problem(&err.message)))
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveProblem {
+    message: String,
+    can_move_aside: bool,
 }
 
 /// The plain reason shown when the archive does not open (R2-REV-7, V-REG-10). Only SQLite's own
 /// "not a database" and "malformed" errors, or a schema it cannot read, mean the file is damaged;
 /// anything else (a lock, permissions, a full disk, a folder in its place) is named as it is.
-fn open_problem_text(error: &str) -> String {
+fn open_problem(error: &str) -> ArchiveProblem {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("newer than this build") {
+    if lower.contains("database or disk is full") || lower.contains("no space left on device") {
+        return ArchiveProblem {
+            message: "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.".into(),
+            can_move_aside: false,
+        };
+    }
+    let message = if lower.contains("newer than this build") {
         "The archive was made by a newer version of Armillary, so this version cannot open it.".into()
-    } else if lower.contains("database or disk is full") || lower.contains("no space left on device") {
-        "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.".into()
     } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
         "The archive file is damaged or is not an Armillary archive, so it could not be opened.".into()
     } else {
         let reason = error.strip_prefix("failed to open archive: ").unwrap_or(error);
         format!("The archive file could not be opened ({reason}). It may be in use or not readable; it was not changed.")
-    }
+    };
+    ArchiveProblem { message, can_move_aside: true }
 }
 
 /// Rename the archive (with its -wal and -shm) to `<name>.bak-<unix ms>` and start a new empty
@@ -367,30 +378,46 @@ pub fn move_archive_aside_in(data_dir: &Path, archive: &Archive) -> Result<PathB
 /// Whether the archive opened at launch, and if not, why (shown by the UI with a way out).
 #[derive(Debug, Default)]
 pub struct ArchiveHealth {
-    pub problem: Mutex<Option<String>>,
+    pub problem: Mutex<Option<ArchiveProblem>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArchiveStatus {
     pub ok: bool,
     pub message: Option<String>,
+    pub can_move_aside: bool,
+}
+
+impl ArchiveHealth {
+    fn status(&self) -> ArchiveStatus {
+        let problem = self.problem.lock().unwrap_or_else(|e| e.into_inner());
+        ArchiveStatus {
+            ok: problem.is_none(),
+            message: problem.as_ref().map(|p| p.message.clone()),
+            can_move_aside: problem.as_ref().is_some_and(|p| p.can_move_aside),
+        }
+    }
 }
 
 #[tauri::command]
 pub fn archive_status(health: tauri::State<'_, ArchiveHealth>) -> ArchiveStatus {
-    let problem = health.problem.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    ArchiveStatus { ok: problem.is_none(), message: problem }
+    health.status()
 }
 
 /// The testable part of `archive_move_aside`.
 pub fn move_aside_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<ArchiveStatus, ApiError> {
     // Only an archive that failed to open is moved aside: a healthy one is the user's history.
-    if health.problem.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(failure) = problem.as_ref() else {
         return Err(ApiError::invalid("the archive opened normally, so there is nothing to move aside"));
+    };
+    if !failure.can_move_aside {
+        return Err(ApiError::invalid(failure.message.clone()));
     }
     move_archive_aside_in(data_dir, archive)?;
-    *health.problem.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    Ok(ArchiveStatus { ok: true, message: None })
+    *problem = None;
+    Ok(ArchiveStatus { ok: true, message: None, can_move_aside: false })
 }
 
 /// Open (creating if needed) the archive SQLite file inside the app data folder.
@@ -1329,7 +1356,7 @@ mod tests {
         // A folder where the archive file should be: the open fails, the file is not damaged.
         std::fs::create_dir_all(data.path().join(ARCHIVE_FILE)).unwrap();
         let (_archive, problem) = open_or_recover_in(data.path());
-        let problem = problem.expect("the open failure is reported");
+        let problem = problem.expect("the open failure is reported").message;
         assert!(!problem.contains("damaged"), "{problem}");
         assert!(problem.starts_with("The archive file could not be opened"), "{problem}");
     }
@@ -1345,10 +1372,27 @@ mod tests {
             format!("failed to open archive: {}", orrery_archive::ArchiveError::Sqlite(err)),
             format!("failed to create data dir: {}", std::io::Error::from_raw_os_error(libc::ENOSPC)),
         ] {
-            let message = open_problem_text(&error);
+            let problem = open_problem(&error);
+            assert!(!problem.can_move_aside);
+            let message = problem.message;
             assert!(message.contains("Free up space"), "{message}");
             assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
         }
+    }
+
+    #[test]
+    fn move_aside_is_refused_when_the_disk_is_full() {
+        let data = testkit::tmp();
+        let path = data.path().join(ARCHIVE_FILE);
+        std::fs::write(&path, b"original archive").unwrap();
+        let health = ArchiveHealth {
+            problem: Mutex::new(Some(open_problem("database or disk is full"))),
+        };
+        assert!(!health.status().can_move_aside);
+        let archive = Archive::in_memory().unwrap();
+        assert!(move_aside_core(data.path(), &archive, &health).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original archive");
+        assert!(health.problem.lock().unwrap().is_some());
     }
 
     /// V-REG-10 (a): Move it aside is refused while the archive opened normally.
@@ -1364,7 +1408,8 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(data.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(!names.iter().any(|n| n.contains(".bak-")), "{names:?}");
         // With a recorded problem the move goes ahead and the problem is cleared.
-        *health.problem.lock().unwrap() = Some("damaged".into());
+        *health.problem.lock().unwrap() = Some(open_problem("not a database"));
+        assert!(health.status().can_move_aside);
         move_aside_core(data.path(), &archive, &health).unwrap();
         assert!(health.problem.lock().unwrap().is_none());
     }
@@ -1379,7 +1424,7 @@ mod tests {
         std::fs::write(&path, b"this is not a database, it is a damaged archive file").unwrap();
         let before = std::fs::read(&path).unwrap();
         let (archive, problem) = open_or_recover_in(data.path());
-        let problem = problem.expect("a damaged archive is reported");
+        let problem = problem.expect("a damaged archive is reported").message;
         assert!(problem.contains("damaged"), "{problem}");
         assert_eq!(archive.stats().unwrap().sessions, 0, "the app runs on an empty archive");
         assert_eq!(std::fs::read(&path).unwrap(), before, "the file is left untouched");
@@ -1402,7 +1447,7 @@ mod tests {
         let _ = std::fs::remove_file(newer.path().join(format!("{ARCHIVE_FILE}-wal")));
         let _ = std::fs::remove_file(newer.path().join(format!("{ARCHIVE_FILE}-shm")));
         let (_a, problem) = open_or_recover_in(newer.path());
-        assert!(problem.unwrap().contains("newer version"));
+        assert!(problem.unwrap().message.contains("newer version"));
     }
 
     fn state_with_fixtures(tmp: &Path) -> CoreState {
