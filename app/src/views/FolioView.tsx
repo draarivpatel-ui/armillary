@@ -100,6 +100,11 @@ export const FolioView: React.FC = () => {
   const showFolio = load.status === "ready" &&
     (anchorSeq === null || load.finished || load.messages.some((m) => m.seq >= anchorSeq));
 
+  // A message that holds only tool calls makes no block, so judge the whole session by the pages at hand.
+  const expectedBlocks = load.status === "ready" && folio && load.messages.length > 0
+    ? Math.round((folio.messages.length * load.total) / load.messages.length)
+    : undefined;
+
   return (
     <section className="folio-view" aria-label="Folio" data-data-mode={mode} data-folio-state={load.status}>
       {mode === "mock" && (
@@ -130,7 +135,7 @@ export const FolioView: React.FC = () => {
           theme={theme}
           anchorSeq={missingAnchor ? null : anchorSeq}
           anchorPart={folio.anchorPart}
-          totalMessages={anchorSeq == null ? undefined : load.total}
+          expectedBlocks={anchorSeq == null ? undefined : expectedBlocks}
           eyebrow="Folio"
         />
       )}

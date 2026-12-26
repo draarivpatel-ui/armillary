@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { makeLongSession } from "../src/data/makeLongSession";
 import { mockSessions } from "../src/data/mockSessions";
 import { act, render, renderFolio, scrollTo, setViewport } from "./helpers";
+import { buildBlocks } from "../src/blockify";
 import { Folio } from "../src/Folio";
 
 describe("virtualised page", () => {
@@ -46,7 +47,7 @@ describe("virtualised page", () => {
     const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(739);
     const session = makeLongSession(300);
     const page = (count: number) => (
-      <Folio {...session} messages={session.messages.slice(0, count)} totalMessages={300} toolCalls={[]}
+      <Folio {...session} messages={session.messages.slice(0, count)} expectedBlocks={300} toolCalls={[]}
         anchorSeq={session.messages[89].seq} anchorPart={{ kind: "body", index: 0 }} />
     );
     try {
@@ -119,6 +120,40 @@ describe("virtualised page", () => {
       if (original) proto.scrollIntoView = original;
       else Reflect.deleteProperty(proto, "scrollIntoView");
     }
+  });
+
+  it("decides from the expected blocks whether a paged session is windowed, and stays with it", () => {
+    const session = makeLongSession(400);
+    const mode = (count: number, expected: number) => (
+      <Folio {...session} messages={session.messages.slice(0, count)} toolCalls={[]} expectedBlocks={expected} />
+    );
+    const shown = (view: ReturnType<typeof render>) =>
+      view.container.querySelector(".folio-page")!.getAttribute("data-virtualized");
+    const short = render(mode(30, 62));
+    expect(shown(short)).toBe("false");
+    short.rerender(mode(170, 170));
+    expect(shown(short)).toBe("false");
+    // Far more than expected: a page this long has to be windowed after all.
+    short.rerender(mode(400, 400));
+    expect(shown(short)).toBe("true");
+    const long = render(mode(100, 300));
+    expect(shown(long)).toBe("true");
+    long.rerender(mode(140, 140));
+    expect(shown(long)).toBe("true");
+  });
+
+  it("keeps the row of a margin note that was asked for while its notes hang below it", async () => {
+    const session = makeLongSession(300);
+    const index = buildBlocks(session.messages, session.toolCalls).marginalia.findIndex((note) => note.anchorIndex! > 100);
+    const { container } = render(<Folio {...session} anchorSeq={200} anchorPart={{ kind: "note", index }} />);
+    const row = container.querySelector<HTMLElement>("[data-current='true']")!;
+    const area = container.querySelector<HTMLElement>("[data-folio-scroll]")!;
+    expect(row.querySelector("[data-marginalia]")).not.toBeNull();
+    await scrollTo(area, area.scrollTop + 3000);
+    expect(container.querySelector(`#${row.id}`)).toBe(row);
+    expect(row.querySelector("[data-marginalia]")).not.toBeNull();
+    // Other rows still leave the page.
+    expect(container.querySelector(`#row-${Number(row.dataset.messageIndex) + 1}`)).toBeNull();
   });
 
   it("abandons an unmounted search target when the reader scrolls away", async () => {

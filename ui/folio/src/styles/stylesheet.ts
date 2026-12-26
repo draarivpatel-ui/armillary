@@ -364,9 +364,12 @@ const RULES = `
   padding: 14px 0 14px 56px;
 }
 
+/* a floating row looks the same whatever row is mounted before it, so its height does not depend on the window */
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]),
 .folio-row + .folio-row[data-block-kind="prompt"] { margin-top: 12px; padding-top: 26px; }
 
 /* a turn begins: a short ruled line with a diamond, set into the left margin */
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"])::before,
 .folio-row + .folio-row[data-block-kind="prompt"]::before {
   content: "";
   position: absolute;
@@ -405,9 +408,11 @@ const RULES = `
   z-index: 1;
   transform: translateY(var(--note-shift, 0px));
 }
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]) .folio-margin,
 .folio-row--sidenotes + .folio-row--sidenotes[data-block-kind="prompt"] .folio-margin { top: 26px; }
 /* a tall note group above makes the reading column yield: the layout pass writes the extra top margin */
 .folio-row--sidenotes { margin-top: var(--note-push, 0px); }
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]),
 .folio-row--sidenotes + .folio-row--sidenotes[data-block-kind="prompt"] { margin-top: calc(12px + var(--note-push, 0px)); }
 
 .folio-prompt { margin: 0; }

@@ -59,8 +59,8 @@ export interface FolioProps {
   defaultViewportHeight?: number;
   /** Sessions longer than this many blocks window themselves when virtualize is "auto". */
   autoThreshold?: number;
-  /** When opening a paged session, keep the same scrolling mode as pages arrive. */
-  totalMessages?: number;
+  /** About how many blocks a paged session will have. The first value decides whether it windows itself. */
+  expectedBlocks?: number;
   onExport?: (result: ExportResult) => void;
   /** Show the Export controls. Defaults to the build flag, which is off for 0.1.0. */
   exportEnabled?: boolean;
@@ -95,8 +95,11 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
-  const size = props.totalMessages ?? plan.blocks.length;
-  const enabled = plan.blocks.length > 0 && (virtualize === true || (virtualize === "auto" && size > autoThreshold));
+  // Decided once: later pages must not switch the mode under the reader, unless the guess was far too low.
+  const [expected] = useState(props.expectedBlocks);
+  const rows = plan.blocks.length;
+  const long = expected === undefined ? rows > autoThreshold : expected > autoThreshold || rows > autoThreshold * 2;
+  const enabled = rows > 0 && (virtualize === true || (virtualize === "auto" && long));
   const list = useVirtualList({
     count: plan.blocks.length,
     estimate: itemEstimateHeight,
@@ -195,7 +198,11 @@ export function Folio(props: FolioProps) {
   const total = find.matches.length;
   const shown = active >= 0 && total > 0 ? active + 1 : 0;
 
-  const visible = enabled ? plan.blocks.slice(list.first, list.last) : plan.blocks;
+  // Notes can hang far below their row. Keep the row of the note that was asked for, or the note goes with it.
+  const noteRow = partKind === "note" && partIndex !== undefined ? plan.marginalia[partIndex]?.anchorIndex : undefined;
+  const visible = enabled
+    ? plan.blocks.filter(({ index }) => (index >= list.first && index < list.last) || index === noteRow)
+    : plan.blocks;
 
   // content, search, window, theme and the notes column switch all change what sits where
   useLayoutEffect(() => {
@@ -228,7 +235,9 @@ export function Folio(props: FolioProps) {
         : null;
     (target ?? node).scrollIntoView?.({ block: "start" });
     const reached = enabled ? list.readScroll() : null;
-    setJump(again && reached !== top ? { row, passes: passes + 1, top: reached } : null);
+    // Browsers round the position, so a step of one pixel is no move.
+    const moved = reached !== null && (top === null || Math.abs(reached - top) > 1);
+    setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
