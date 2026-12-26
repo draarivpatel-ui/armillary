@@ -339,13 +339,50 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
 });
 
 describe("damaged or newer archive (R2-REV-7)", () => {
+  it("asks for free space without offering to replace the archive", async () => {
+    const message = "There is not enough space to open the archive. Free up space on your Mac, then try again.";
+    core({ consented: true, completed: true }, { archive_status: { ok: false, message, canMoveAside: false } });
+    mount();
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Move it aside/ })).toBeNull();
+    expect(screen.queryByText(/rename the old file/)).toBeNull();
+    expect(commands()).not.toContain("archive_move_aside");
+    for (const c of READS) expect(commands()).not.toContain(c);
+  });
+
+  it.each([true, false])("retries a full disk without replacing the archive, consent %s", async (consented) => {
+    let opened = false;
+    let attempts = 0;
+    core({ consented, completed: true }, {
+      archive_status: () => opened
+        ? { ok: true, message: null, canMoveAside: false }
+        : { ok: false, message: "Free up space on your Mac, then try again.", canMoveAside: false },
+      archive_retry: () => {
+        if (++attempts === 1) throw new Error("Still full");
+        opened = true;
+      },
+    });
+    mount();
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    fireEvent.click(retry);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Still full");
+    expect(commands()).not.toContain("services_start");
+    for (const c of READS) expect(commands()).not.toContain(c);
+    fireEvent.click(retry);
+    await waitFor(() => expect(document.querySelector("[data-archive-problem]")).toBeNull());
+    expect(attempts).toBe(2);
+    expect(commands()).not.toContain("archive_move_aside");
+    expect(commands().filter((c) => c === "services_start")).toHaveLength(consented ? 1 : 0);
+    if (!consented) for (const c of READS) expect(commands()).not.toContain(c);
+  });
+
   it("explains the problem instead of failing, and moves the file aside only when asked", async () => {
     let moved = false;
     core(
       { consented: true, completed: true },
       {
         archive_status: () =>
-          moved ? { ok: true, message: null } : { ok: false, message: "The archive file is damaged or is not an Armillary archive, so it could not be opened." },
+          moved ? { ok: true, message: null } : { ok: false, canMoveAside: true, message: "The archive file is damaged or is not an Armillary archive, so it could not be opened." },
         archive_move_aside: () => {
           moved = true;
           return { ok: true, message: null };

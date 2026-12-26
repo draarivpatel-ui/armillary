@@ -16,6 +16,7 @@ import {
   type SearchResult,
   type SearchFilter,
 } from "../../api/archive";
+import type { SessionAnchor } from "../../api/types";
 import { agents_list, type Agent } from "../../api/agents";
 import { useAccess } from "../../access";
 import { appNow } from "../../api/client";
@@ -25,7 +26,7 @@ import "./Search.css";
 
 export interface SearchProps {
   initialQuery?: string;
-  onOpenFolio?: (sessionId: string, hitSeq: number) => void;
+  onOpenFolio?: (sessionId: string, anchor: SessionAnchor) => void;
 }
 
 /** The most hits one search asks for. */
@@ -242,7 +243,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
 
   const open = (hit: SearchResult, index: number) => {
     setSelectedHitIndex(index);
-    onOpenFolio?.(hit.session_id, hit.seq);
+    onOpenFolio?.(hit.session_id, { message_id: hit.message_id, seq: hit.seq, block_index: hit.block_index });
   };
 
   const hasQuery = query.trim().length > 0;

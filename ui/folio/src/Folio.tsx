@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildBlocks, type MarginalNote, type TocEntry } from "./blockify";
+import type { AnchorPart } from "./contract";
 import { ContentsRail } from "./ContentsRail";
 import { Marginalia } from "./components/Marginalia";
 import { Row } from "./components/Row";
@@ -38,6 +39,9 @@ function ExportGlyph() {
 const EXPORT_BUILD_FLAG =
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_ARMILLARY_EXPORT === "1";
 
+/** Layout passes a jump may take. It needs a few; the limit only keeps it from going on for ever. */
+const MAX_JUMP_PASSES = 20;
+
 export interface FolioProps {
   session: Session;
   messages: Message[];
@@ -55,11 +59,14 @@ export interface FolioProps {
   defaultViewportHeight?: number;
   /** Sessions longer than this many blocks window themselves when virtualize is "auto". */
   autoThreshold?: number;
+  /** About how many blocks a paged session will have. The first value decides whether it windows itself. */
+  expectedBlocks?: number;
   onExport?: (result: ExportResult) => void;
   /** Show the Export controls. Defaults to the build flag, which is off for 0.1.0. */
   exportEnabled?: boolean;
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
+  anchorPart?: AnchorPart;
   /** A small-caps line above the title (the app shows "Folio" there, like every view's eyebrow). */
   eyebrow?: string;
 }
@@ -88,7 +95,11 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
-  const enabled = plan.blocks.length > 0 && (virtualize === true || (virtualize === "auto" && plan.blocks.length > autoThreshold));
+  // Decided once: later pages must not switch the mode under the reader, unless the guess was far too low.
+  const [expected] = useState(props.expectedBlocks);
+  const rows = plan.blocks.length;
+  const long = expected === undefined ? rows > autoThreshold : expected > autoThreshold || rows > autoThreshold * 2;
+  const enabled = rows > 0 && (virtualize === true || (virtualize === "auto" && long));
   const list = useVirtualList({
     count: plan.blocks.length,
     estimate: itemEstimateHeight,
@@ -133,19 +144,27 @@ export function Folio(props: FolioProps) {
   }, []);
 
   // Only a new anchor moves the view; live content updates must not yank the reader back.
-  const { anchorSeq } = props;
-  const latest = useRef({ plan, scrollToBlock });
-  latest.current = { plan, scrollToBlock };
-  useEffect(() => {
-    const { plan: current, scrollToBlock: scroll } = latest.current;
-    if (anchorSeq === undefined || anchorSeq === null || current.blocks.length === 0) return;
-    let target = current.blocks[0];
-    for (const block of current.blocks) {
-      if (block.seq <= anchorSeq) target = block;
-      else break;
+  const { anchorSeq, anchorPart } = props;
+  const partKind = anchorPart?.kind;
+  const partIndex = anchorPart?.index;
+  const [jump, setJump] = useState<{ row: number; passes: number; top: number | null } | null>(null);
+  const latest = useRef({ plan, enabled, list });
+  latest.current = { plan, enabled, list };
+  useLayoutEffect(() => {
+    if (anchorSeq == null) return;
+    const { plan: current, enabled: windowed, list: virtualList } = latest.current;
+    const note = partKind === "note" && partIndex !== undefined ? current.marginalia[partIndex] : undefined;
+    let row = note?.anchorIndex ?? 0;
+    if (!note) {
+      for (const block of current.blocks) {
+        if (block.seq <= anchorSeq) row = block.index;
+        else break;
+      }
     }
-    scroll(target.index);
-  }, [anchorSeq]);
+    setCurrentBlock(row);
+    if (windowed) virtualList.scrollToIndex(row);
+    setJump({ row, passes: 0, top: null });
+  }, [anchorSeq, partKind, partIndex]);
 
   const jumpToMatch = (index: number) => {
     const total = find.matches.length;
@@ -179,12 +198,49 @@ export function Folio(props: FolioProps) {
   const total = find.matches.length;
   const shown = active >= 0 && total > 0 ? active + 1 : 0;
 
-  const visible = enabled ? plan.blocks.slice(list.first, list.last) : plan.blocks;
+  // Notes can hang far below their row. Keep the row of the note that was asked for, or the note goes with it.
+  // The rows just before it stay too: their notes push it down, so it would move whenever they came or went.
+  const noteRow = partKind === "note" && partIndex !== undefined ? plan.marginalia[partIndex]?.anchorIndex ?? null : null;
+  const visible = enabled
+    ? plan.blocks.filter(({ index }) =>
+        (index >= list.first && index < list.last) || (noteRow !== null && index >= noteRow - overscan && index <= noteRow))
+    : plan.blocks;
 
   // content, search, window, theme and the notes column switch all change what sits where
   useLayoutEffect(() => {
     relayout();
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
+
+  // Mount the target window, then account for the actual heights measured by
+  // its row refs. Near the end the browser stops short of the target, which mounts
+  // more rows above it, so go on until neither the row nor the page moves.
+  // Finish in synchronous layout passes, never on a later scroll.
+  const renderedOffset = jump && list.offsetOf(jump.row);
+  useLayoutEffect(() => {
+    if (!jump) return;
+    const { row, passes, top } = jump;
+    const again = enabled && passes < MAX_JUMP_PASSES;
+    if (again && list.offsetOf(row) !== renderedOffset) {
+      list.scrollToIndex(row);
+      setJump({ row, passes: passes + 1, top: null });
+      return;
+    }
+    const node = pageRef.current?.querySelector(`#row-${row}`);
+    if (!node) {
+      setJump(null);
+      return;
+    }
+    const target = partKind === "note" && partIndex !== undefined
+      ? node.querySelector(`[data-note-id="${plan.marginalia[partIndex]?.id}"]`)
+      : partKind === "body" && partIndex !== undefined
+        ? node.querySelector("[data-folio-body]")?.children[partIndex]
+        : null;
+    (target ?? node).scrollIntoView?.({ block: "start" });
+    const reached = enabled ? list.readScroll() : null;
+    // Browsers round the position, so a step of one pixel is no move.
+    const moved = reached !== null && (top === null || Math.abs(reached - top) > 1);
+    setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
+  }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {
