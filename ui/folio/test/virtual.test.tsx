@@ -152,7 +152,10 @@ describe("virtualised page", () => {
     await scrollTo(area, area.scrollTop + 3000);
     expect(container.querySelector(`#${row.id}`)).toBe(row);
     expect(row.querySelector("[data-marginalia]")).not.toBeNull();
+    // So do the rows whose notes push it down.
+    expect(container.querySelector(`#row-${Number(row.dataset.messageIndex) - 5}`)).not.toBeNull();
     // Other rows still leave the page.
+    expect(container.querySelector(`#row-${Number(row.dataset.messageIndex) - 6}`)).toBeNull();
     expect(container.querySelector(`#row-${Number(row.dataset.messageIndex) + 1}`)).toBeNull();
   });
 

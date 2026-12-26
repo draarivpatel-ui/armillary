@@ -199,9 +199,11 @@ export function Folio(props: FolioProps) {
   const shown = active >= 0 && total > 0 ? active + 1 : 0;
 
   // Notes can hang far below their row. Keep the row of the note that was asked for, or the note goes with it.
-  const noteRow = partKind === "note" && partIndex !== undefined ? plan.marginalia[partIndex]?.anchorIndex : undefined;
+  // The rows just before it stay too: their notes push it down, so it would move whenever they came or went.
+  const noteRow = partKind === "note" && partIndex !== undefined ? plan.marginalia[partIndex]?.anchorIndex ?? null : null;
   const visible = enabled
-    ? plan.blocks.filter(({ index }) => (index >= list.first && index < list.last) || index === noteRow)
+    ? plan.blocks.filter(({ index }) =>
+        (index >= list.first && index < list.last) || (noteRow !== null && index >= noteRow - overscan && index <= noteRow))
     : plan.blocks;
 
   // content, search, window, theme and the notes column switch all change what sits where
