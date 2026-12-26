@@ -334,7 +334,7 @@ fn open_problem(error: &str) -> ArchiveProblem {
     let lower = error.to_ascii_lowercase();
     if lower.contains("database or disk is full") || lower.contains("no space left on device") {
         return ArchiveProblem {
-            message: "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.".into(),
+            message: "There is not enough space to open the archive. Free up space on your Mac, then try again.".into(),
             can_move_aside: false,
         };
     }
@@ -403,6 +403,30 @@ impl ArchiveHealth {
 #[tauri::command]
 pub fn archive_status(health: tauri::State<'_, ArchiveHealth>) -> ArchiveStatus {
     health.status()
+}
+
+#[tauri::command]
+pub fn archive_retry(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CoreState>,
+    health: tauri::State<'_, ArchiveHealth>,
+) -> Result<(), ApiError> {
+    retry_archive_core(&app_data_dir_of(&app)?, &state.archive, &health)
+}
+
+fn retry_archive_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<(), ApiError> {
+    let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
+    if !problem.as_ref().is_some_and(|p| !p.can_move_aside) {
+        return Err(ApiError::invalid("retry is only available after a full disk"));
+    }
+    let failed = || ApiError::archive_failed(
+        "The archive still could not be opened. Check the free space, then quit and reopen Armillary.",
+    );
+    // SQLite NOFOLLOW checks every component. Resolve aliases in the directory only.
+    let dir = data_dir.canonicalize().map_err(|_| failed())?;
+    archive.retry_open(&dir.join(ARCHIVE_FILE)).map_err(|_| failed())?;
+    *problem = None;
+    Ok(())
 }
 
 /// The testable part of `archive_move_aside`.
@@ -1378,6 +1402,47 @@ mod tests {
             assert!(message.contains("Free up space"), "{message}");
             assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
         }
+    }
+
+    #[test]
+    fn retry_keeps_the_fallback_until_the_existing_archive_opens() {
+        let data = testkit::tmp();
+        let home = testkit::tmp();
+        let expected = {
+            let state = CoreState::new(open_archive_in(data.path()).unwrap(), staged_targets(home.path()));
+            import_now_core(&state, None, &|_| {}).unwrap();
+            state.archive.stats().unwrap()
+        };
+        assert!(expected.sessions > 0);
+        let fallback = Arc::new(Archive::in_memory().unwrap());
+        let state = CoreState::new(fallback.clone(), vec![]);
+        let health = ArchiveHealth {
+            problem: Mutex::new(Some(open_problem("database or disk is full"))),
+        };
+
+        let missing = testkit::tmp();
+        let path = missing.path().join(ARCHIVE_FILE);
+        assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, b"unreadable").unwrap();
+        assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unreadable");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(data.path().join(ARCHIVE_FILE), &path).unwrap();
+            assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        }
+        assert!(!health.status().ok);
+        assert!(!health.status().can_move_aside);
+        assert_eq!(state.archive.stats().unwrap().sessions, 0);
+
+        retry_archive_core(data.path(), &fallback, &health).unwrap();
+        assert!(health.status().ok);
+        assert_eq!(state.archive.stats().unwrap(), expected);
+        assert!(retry_archive_core(data.path(), &fallback, &health).is_err());
+        assert!(fallback.retry_open(&data.path().join(ARCHIVE_FILE)).is_err());
+        assert_eq!(state.archive.stats().unwrap(), expected);
     }
 
     #[test]

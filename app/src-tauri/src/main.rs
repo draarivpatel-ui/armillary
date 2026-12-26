@@ -69,6 +69,7 @@ fn main() {
             launch::services_start,
             launch::archive_delete,
             archive_api::archive_status,
+            archive_api::archive_retry,
             launch::archive_move_aside,
             launch::ui_trace,
             launch::display_context,

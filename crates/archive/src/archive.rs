@@ -100,6 +100,9 @@ impl Archive {
         Self::init(Connection::open_in_memory()?)
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_file(path, true)
+    }
+    fn open_file(path: &Path, create: bool) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -107,7 +110,7 @@ impl Archive {
             options
                 .read(true)
                 .write(true)
-                .create(true)
+                .create(create)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW);
             let file = options
@@ -116,7 +119,25 @@ impl Archive {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| ArchiveError::Invalid(e.to_string()))?;
         }
-        Self::init(Connection::open(path)?)
+        if create {
+            Self::init(Connection::open(path)?)
+        } else {
+            use rusqlite::OpenFlags;
+            Self::init(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?)
+        }
+    }
+    /// Replace the in-memory fallback only after the existing file opens successfully.
+    pub fn retry_open(&self, path: &Path) -> Result<()> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.path().is_some_and(|p| !p.is_empty()) {
+            return invalid("the archive is already open");
+        }
+        let reopened = Self::open_file(path, false)?;
+        *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok(())
     }
     /// Delete archive and reset (R2-REV-3): close the database file, delete it with its -wal,
     /// -shm and -journal files, and open a new empty archive at the same path. Runs under the
