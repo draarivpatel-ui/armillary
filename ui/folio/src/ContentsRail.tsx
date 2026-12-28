@@ -1,6 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useRef, type KeyboardEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import type { TocEntry } from "./blockify";
-import { useVirtualList } from "./virtual/useVirtualList";
 
 export interface ContentsRailProps {
   entries: TocEntry[];
@@ -8,206 +18,252 @@ export interface ContentsRailProps {
   onJump: (entry: TocEntry) => void;
 }
 
-/** Estimate for entries not yet measured; a measured height replaces it as soon as the row renders. */
-const ESTIMATED_ENTRY_HEIGHT = 28;
+/** Chats up to this many entries build all at once, as before. */
+const ALL_AT_ONCE = 500;
+/** The first render of a longer chat builds this many entries; the rest follows in steps of this size. */
+const FIRST_STEP = 300;
+const STEP = 300;
+/** Timer behind each step, for browsers where idle callbacks are missing or never come. */
+const STEP_DELAY_MS = 120;
 
-/** Extra entries rendered above and below the visible window, so small scrolls do not re-render. */
-const OVERSCAN = 20;
-
-/** Sessions with at most this many entries render all of them, exactly as before windowing existed. */
-const FULL_RENDER_THRESHOLD = 500;
-
-/** Viewport height assumed before the real one is known (server render, jsdom). */
-const FALLBACK_VIEWPORT = 600;
-
-interface Range {
-  start: number;
-  end: number;
+function linkId(listId: string, entry: TocEntry): string {
+  return `${listId}-${entry.blockIndex}-${entry.level}-${entry.label}`;
 }
 
-/** Table of contents. Arrow keys walk it, Home and End jump to the ends, Enter or Space opens the section.
- * Long sessions render only the entries near the visible part of the rail, plus the current and focused
- * entries so the current mark and keyboard focus are never lost. Rendered entries sit at their measured
- * offsets inside a list as tall as the whole contents, the same way the message rows window themselves,
- * so the scroll bar stays honest and scrolling never changes what an entry's position is. Short sessions
- * render every entry in normal flow, as they always did. Entries, order, labels, jump targets, keyboard
- * navigation and the rail never scrolling by itself are unchanged; only how many sit in the DOM at one
- * time changes.
- *
- * The shared useVirtualList hook measures each rendered row. The 2 px spacing between entries lives on
- * the item as padding-bottom instead of a flex gap, in every rail, so the measured height includes it;
- * item positions and the total height are exactly what the flex gap gave before. Heights measured while
- * a session is still short stay valid when later pages push it past the windowing threshold. The label
- * above the list shifts positions by about 46 px, which the overscan covers; the hint below sits after
- * the sized list. Height memory belongs to one session: Folio keys this component by session id, the
- * same way it keys the message sheet, so another chat never inherits measured heights. */
+interface GroupProps {
+  entries: TocEntry[];
+  start: number;
+  end: number;
+  listId: string;
+  currentEntry: number;
+  onJump: (entry: TocEntry) => void;
+}
+
+function sameEntry(a: TocEntry | undefined, b: TocEntry | undefined): boolean {
+  return (
+    a === b ||
+    (a !== undefined &&
+      b !== undefined &&
+      a.id === b.id &&
+      a.label === b.label &&
+      a.blockIndex === b.blockIndex &&
+      a.level === b.level)
+  );
+}
+
+/**
+ * A group re-renders only when its own rows change. A step mounts one new group and leaves the
+ * earlier ones alone; a page that arrives re-renders only groups whose rows actually changed; a
+ * moved current mark re-renders only the groups holding the old and the new mark.
+ */
+function groupUnchanged(prev: GroupProps, next: GroupProps): boolean {
+  if (
+    prev.start !== next.start ||
+    prev.end !== next.end ||
+    prev.listId !== next.listId ||
+    prev.onJump !== next.onJump
+  ) {
+    return false;
+  }
+  if (prev.entries !== next.entries) {
+    for (let i = prev.start; i < prev.end; i++) {
+      if (!sameEntry(prev.entries[i], next.entries[i])) return false;
+    }
+  }
+  if (prev.currentEntry !== next.currentEntry) {
+    const holds = (index: number) => index >= prev.start && index < prev.end;
+    return !holds(prev.currentEntry) && !holds(next.currentEntry);
+  }
+  return true;
+}
+
+const TocGroup = memo(function TocGroup({
+  entries,
+  start,
+  end,
+  listId,
+  currentEntry,
+  onJump,
+}: GroupProps) {
+  const items: ReactNode[] = [];
+  for (let index = start; index < end; index++) {
+    const entry = entries[index];
+    items.push(
+      <li key={`${entry.id}-${index}`} role="listitem" className="folio-toc__item">
+        <a
+          id={linkId(listId, entry)}
+          data-index={index}
+          className={entry.level === 1 ? "folio-toc__link" : "folio-toc__link folio-toc__link--minor"}
+          href={`#${entry.id}`}
+          aria-current={index === currentEntry ? "true" : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            onJump(entry);
+          }}
+        >
+          {entry.label}
+        </a>
+      </li>,
+    );
+  }
+  return <>{items}</>;
+}, groupUnchanged);
+
+/**
+ * Table of contents. Arrow keys walk it, Home and End jump to the ends, Enter or Space opens the
+ * section. Every entry stays an ordinary link in normal flow and in order; a long chat builds the
+ * first entries on the first render and the rest in steps, and nothing is ever taken out again.
+ */
 export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProps) {
   const listId = useId();
-  const pendingFocusRef = useRef<number | null>(null);
-  const focusedIndexRef = useRef<number | null>(null);
-  const rangesRef = useRef<Range[]>([]);
-
   const count = entries.length;
-  const virtualized = count > FULL_RENDER_THRESHOLD;
-
-  const list = useVirtualList({
-    count,
-    estimate: ESTIMATED_ENTRY_HEIGHT,
-    overscan: OVERSCAN,
-    fallbackViewport: FALLBACK_VIEWPORT,
-    enabled: virtualized,
-  });
 
   // the first entry of the current section, or the last one behind it when the reader scrolled past
-  const exact = entries.findIndex((entry) => entry.blockIndex === currentBlock);
-  const currentEntry =
-    exact === -1
+  const currentEntry = useMemo(() => {
+    const exact = entries.findIndex((entry) => entry.blockIndex === currentBlock);
+    return exact === -1
       ? entries.reduce((best, entry, index) => (entry.blockIndex <= currentBlock ? index : best), -1)
       : exact;
+  }, [entries, currentBlock]);
 
-  // Ids are built only for entries that are rendered or looked up, never for the whole list.
-  const linkIdAt = (index: number) => {
-    const entry = entries[index];
-    return `${listId}-${entry.blockIndex}-${entry.level}-${entry.label}`;
-  };
+  // How many leading entries are in the page. Short chats build all at once; a longer chat builds
+  // the first step now, or up to the current entry when that is further down, and the rest in steps.
+  const [built, setBuilt] = useState(() =>
+    count <= ALL_AT_ONCE ? count : Math.min(count, Math.max(FIRST_STEP, currentEntry + 1)),
+  );
 
-  // The visible window plus the current and the focused entry when they sit outside it. Overlapping
-  // ranges are merged. In a short session every entry is rendered.
-  let ranges: Range[];
-  if (!virtualized || count === 0) {
-    ranges = count === 0 ? [] : [{ start: 0, end: count }];
-  } else {
-    const first = list.first;
-    const last = list.last;
-    const all: Range[] = [{ start: first, end: last }];
-    for (const special of [currentEntry, focusedIndexRef.current]) {
-      if (special !== null && special >= 0 && special < count && (special < first || special >= last)) {
-        all.push({ start: special, end: special + 1 });
-      }
-    }
-    all.sort((a, b) => a.start - b.start);
-    const merged: Range[] = [];
-    for (const range of all) {
-      const previous = merged[merged.length - 1];
-      if (previous && range.start <= previous.end) {
-        previous.end = Math.max(previous.end, range.end);
-      } else {
-        merged.push({ ...range });
-      }
-    }
-    ranges = merged;
-  }
+  // Messages can arrive after the rail is in the page: build the first part of them at once too.
+  const least = count <= ALL_AT_ONCE ? count : FIRST_STEP;
+  if (built < least) setBuilt(least);
 
-  // Event handlers run between renders, so they read the ranges of the last committed render.
+  // The jump handler Folio passes is new on every render of its own; groups must not see that.
+  const onJumpRef = useRef(onJump);
   useLayoutEffect(() => {
-    rangesRef.current = ranges;
+    onJumpRef.current = onJump;
   });
+  const stableOnJump = useCallback((entry: TocEntry) => onJumpRef.current(entry), []);
 
-  // Focus an entry that was outside the window, now that it is rendered. Runs after every render
-  // because the ranges are recomputed each time; it does nothing until the entry exists.
+  // The rest of the entries follow in steps, once the first messages are on the screen. Each step
+  // adds one group; the memoized groups keep a step from building or comparing the earlier ones.
+  // An idle callback runs a step when the page is quiet; a short timer is the fallback where idle
+  // callbacks are missing or never come, so a step always happens.
   useEffect(() => {
-    const pending = pendingFocusRef.current;
-    if (pending === null) return;
-    const element = document.getElementById(linkIdAt(pending));
-    if (element) {
-      element.focus();
-      pendingFocusRef.current = null;
+    if (built >= count) return;
+    let done = false;
+    let idle: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const fire = () => {
+      if (done) return;
+      done = true;
+      setBuilt((b) => Math.min(count, b + STEP));
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      idle = w.requestIdleCallback(fire, { timeout: 500 });
     }
-  });
+    timer = setTimeout(fire, STEP_DELAY_MS);
+    return () => {
+      done = true;
+      if (idle !== null && typeof w.cancelIdleCallback === "function") w.cancelIdleCallback(idle);
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [built, count]);
 
-  // Focus the entry at `index`. When it is rendered the browser scrolls it into view on focus, as
-  // it always did; when it is outside the window, scroll the rail to it first and focus once rendered.
-  const focusAt = (index: number) => {
-    if (index < 0 || index >= count) return;
-    const inRange = rangesRef.current.some((range) => index >= range.start && index < range.end);
-    if (inRange || !virtualized) {
-      document.getElementById(linkIdAt(index))?.focus();
+  // A jump from outside the rail (find, an anchor) can move the current entry past what is built.
+  // Build up to it; within a chat built only grows, so no entry is ever taken out again.
+  useEffect(() => {
+    if (currentEntry >= built && currentEntry < count) {
+      setBuilt(currentEntry + 1);
+    }
+  }, [currentEntry, built, count]);
+
+  // A key that targets an entry not built yet waits for the steps to build up to it, then moves
+  // the focus. Another key, or a focus that went somewhere else, ends the wait.
+  const pendingFocus = useRef<{ target: number; from: Element | null } | null>(null);
+  const focusIndex = (index: number) => {
+    if (count === 0) return;
+    const target = Math.max(0, Math.min(count - 1, index));
+    pendingFocus.current = null;
+    if (target < built) {
+      document.getElementById(linkId(listId, entries[target]))?.focus();
     } else {
-      pendingFocusRef.current = index;
-      list.scrollToIndex(index);
+      pendingFocus.current = { target, from: document.activeElement };
     }
   };
 
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    if (pending === null) return;
+    const { target, from } = pending;
+    if (target >= count || document.activeElement !== from) {
+      pendingFocus.current = null;
+      return;
+    }
+    if (target < built) {
+      pendingFocus.current = null;
+      document.getElementById(linkId(listId, entries[target]))?.focus();
+    }
+  }, [built, count, entries, listId]);
+
+  // One lookup per press: the focused link carries its own index, so no scan of the entries.
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    const activeIndex = focusedIndexRef.current;
-    if (activeIndex === null || activeIndex < 0 || activeIndex >= count) return;
+    const active = document.activeElement as HTMLElement | null;
+    const raw = active?.dataset?.index;
+    if (raw === undefined) return;
+    const activeIndex = Number(raw);
+    if (!Number.isInteger(activeIndex) || activeIndex < 0 || activeIndex >= count) return;
     switch (event.key) {
       case "ArrowDown":
         event.preventDefault();
-        focusAt(Math.min(count - 1, activeIndex + 1));
+        focusIndex(activeIndex + 1);
         break;
       case "ArrowUp":
         event.preventDefault();
-        focusAt(Math.max(0, activeIndex - 1));
+        focusIndex(activeIndex - 1);
         break;
       case "Home":
         event.preventDefault();
-        focusAt(0);
+        focusIndex(0);
         break;
       case "End":
         event.preventDefault();
-        focusAt(count - 1);
+        focusIndex(count - 1);
         break;
       case "Enter":
       case " ":
       case "Spacebar":
         event.preventDefault();
-        onJump(entries[activeIndex]);
+        pendingFocus.current = null;
+        onJumpRef.current(entries[activeIndex]);
         break;
     }
   };
 
-  const renderEntry = (entry: TocEntry, index: number, floating: boolean) => (
-    <li
-      key={`${entry.id}-${index}`}
-      ref={list.measure(index)}
-      role="listitem"
-      className={floating ? "folio-toc__item folio-toc__item--floating" : "folio-toc__item"}
-      style={
-        floating
-          ? { transform: `translateY(${list.offsetOf(index)}px)`, paddingBottom: index === count - 1 ? 0 : undefined }
-          : index === count - 1
-            ? { paddingBottom: 0 }
-            : undefined
-      }
-      aria-setsize={floating ? count : undefined}
-      aria-posinset={floating ? index + 1 : undefined}
-    >
-      <a
-        id={linkIdAt(index)}
-        className={entry.level === 1 ? "folio-toc__link" : "folio-toc__link folio-toc__link--minor"}
-        href={`#${entry.id}`}
-        aria-current={index === currentEntry ? "true" : undefined}
-        onFocus={() => {
-          focusedIndexRef.current = index;
-        }}
-        onBlur={() => {
-          if (focusedIndexRef.current === index) focusedIndexRef.current = null;
-        }}
-        onClick={(event) => {
-          event.preventDefault();
-          onJump(entry);
-        }}
-      >
-        {entry.label}
-      </a>
-    </li>
-  );
+  const renderCount = Math.min(built, count);
+  const groups: ReactNode[] = [];
+  for (let start = 0; start < renderCount; start += STEP) {
+    groups.push(
+      <TocGroup
+        key={start}
+        entries={entries}
+        start={start}
+        end={Math.min(start + STEP, renderCount)}
+        listId={listId}
+        currentEntry={currentEntry}
+        onJump={stableOnJump}
+      />,
+    );
+  }
 
   return (
-    <nav className="folio-rail" aria-label="Session contents" onKeyDown={onKeyDown} ref={list.scrollRef}>
+    <nav className="folio-rail" aria-label="Session contents" onKeyDown={onKeyDown}>
       <h2 className="folio-rail__label">Contents</h2>
-      {virtualized ? (
-        <ul className="folio-toc__list folio-toc__list--windowed" role="list" style={{ height: list.totalHeight }}>
-          {ranges.map((range) =>
-            entries.slice(range.start, range.end).map((entry, offset) => renderEntry(entry, range.start + offset, true)),
-          )}
-        </ul>
-      ) : (
-        <ul className="folio-toc__list" role="list">
-          {entries.map((entry, index) => renderEntry(entry, index, false))}
-        </ul>
-      )}
+      <ul className="folio-toc__list" role="list">
+        {groups}
+      </ul>
       <p className="folio-rail__hint">Use the up and down arrows to move through the contents, Enter to open.</p>
     </nav>
   );

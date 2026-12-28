@@ -1,23 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { waitFor } from "@testing-library/react";
 import { makeLongSession } from "../src/data/makeLongSession";
 import { mockSessions } from "../src/data/mockSessions";
-import { renderFolio, screen, tocNav, user, act } from "./helpers";
-import { render } from "@testing-library/react";
-import { Folio } from "../src/Folio";
+import { Folio } from "../src/index";
+import { render, renderFolio, screen, tocLinks, tocNav, user } from "./helpers";
 
-/** Set the scroll geometry of the rail the way a real browser would report it:
- * scrollHeight is the full content height including spacers, not a hand-picked small number.
- * makeLongSession(2000) yields 667 TOC entries (one per user prompt, every third message). */
-const TOTAL_ENTRIES = 667;
-const ITEM_H = 28;
-const HEADER_H = 30;
-const HINT_H = 40;
+// makeLongSession(n) puts one contents entry on every third message, so n messages make ceil(n/3) entries.
+const ENTRIES_2000 = 667;
 
-function setRailGeometry(nav: HTMLElement, scrollTop: number, clientHeight: number) {
-  const fullHeight = HEADER_H + TOTAL_ENTRIES * ITEM_H + HINT_H;
-  Object.defineProperty(nav, "scrollTop", { configurable: true, writable: true, value: scrollTop });
-  Object.defineProperty(nav, "clientHeight", { configurable: true, value: clientHeight });
-  Object.defineProperty(nav, "scrollHeight", { configurable: true, value: fullHeight });
+/** Wait until the rail has built every entry; waitFor polls inside act, so the step timers flush. */
+async function waitForAllBuilt(total: number) {
+  await waitFor(() => expect(tocLinks()).toHaveLength(total), { timeout: 4000 });
 }
 
 describe("contents rail", () => {
@@ -72,201 +65,130 @@ describe("contents rail", () => {
     expect(links[1]).toHaveAttribute("aria-current", "true");
   });
 
+  it("reaches a block far down a virtualised session", async () => {
+    const { rows, scrollArea } = renderFolio(makeLongSession(2000));
+    await waitForAllBuilt(ENTRIES_2000);
+    const links = [...tocNav().querySelectorAll("a")];
+    const last = links[links.length - 1];
+    last.focus();
+    await user.keyboard("{Enter}");
+    expect(last).toHaveAttribute("aria-current", "true");
+    expect(scrollArea().scrollTop).toBeGreaterThan(0);
+    expect(rows().some((row) => row.getAttribute("data-current") === "true")).toBe(true);
+  });
+
   it("is a labelled navigation landmark", () => {
     renderFolio(mockSessions.refactor);
     expect(tocNav()).toHaveAccessibleName("Session contents");
   });
+});
 
-  it("renders only a window of entries for a long session, not all of them", () => {
-    renderFolio(makeLongSession(2000));
-    const links = [...tocNav().querySelectorAll("a")];
-    expect(links.length).toBeLessThan(300);
-    expect(links.length).toBeGreaterThan(0);
+describe("contents rail steps for long chats", () => {
+  it("builds a chat of up to 500 entries all at once", () => {
+    renderFolio(makeLongSession(1500));
+    expect(tocLinks()).toHaveLength(500);
   });
 
-  it("shows entries in the middle of a long rail when scrolled there", async () => {
-    // Scroll to the middle (~entry 333, label "Step 1000: ...").
-    // On the old batched code the spacer made scrollHeight about 18,700 px, so
-    // "near the bottom" was false at the middle and no middle entries ever rendered.
+  it("builds a long rail in steps after the first render", async () => {
     renderFolio(makeLongSession(2000));
-    const nav = tocNav();
-    const middleScrollTop = Math.floor((TOTAL_ENTRIES / 2) * ITEM_H); // ~9,300 px
-    setRailGeometry(nav, middleScrollTop, 600);
-    await act(async () => {
-      nav.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    const links = [...nav.querySelectorAll("a")];
-    expect(links.length).toBeLessThan(300);
-    expect(links.length).toBeGreaterThan(0);
-    // Entries around the middle must be in the DOM now. Entry 333 is "Step 1000: ...".
-    const labels = links.map((l) => l.textContent ?? "");
-    expect(labels.some((l) => l.includes("Step 1000"))).toBe(true);
+    // the first render holds only the first step, not all 667 entries
+    const first = tocLinks();
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.length).toBeLessThan(ENTRIES_2000);
+    await waitForAllBuilt(ENTRIES_2000);
+    const links = tocLinks();
+    expect(links[0].textContent).toContain("Step 1");
+    // every entry is an ordinary link, in order, with its words intact
+    const indexes = links.map((link) => Number(link.dataset.index));
+    expect(indexes).toEqual([...indexes].sort((a, b) => a - b));
+    expect(indexes[0]).toBe(0);
+    expect(indexes[indexes.length - 1]).toBe(ENTRIES_2000 - 1);
+    expect(links[links.length - 1].textContent).toContain("Step 1999");
   });
 
-  it("End then Home keeps the rendered entry count low", async () => {
-    // On the old code End set renderCount to entries.length, rendering all 667 entries.
+  it("builds up to the last entry on End and then moves the focus", async () => {
     renderFolio(makeLongSession(2000));
-    const nav = tocNav();
-    setRailGeometry(nav, 0, 600);
-    const firstLink = nav.querySelector("a");
-    expect(firstLink).not.toBeNull();
-    firstLink!.focus();
+    const links = tocLinks();
+    expect(links.length).toBeLessThan(ENTRIES_2000);
+    links[0].focus();
     await user.keyboard("{End}");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    const afterEnd = nav.querySelectorAll("a").length;
-    expect(afterEnd).toBeLessThan(300);
-    // The last entry must be focused and rendered.
-    const labels = [...nav.querySelectorAll("a")].map((l) => l.textContent ?? "");
-    expect(labels.some((l) => l.includes("Step 1999"))).toBe(true);
+    // the steps build up to the last entry first; the focus follows when it exists
+    await waitForAllBuilt(ENTRIES_2000);
+    const all = tocLinks();
+    expect(document.activeElement).toBe(all[all.length - 1]);
+    // keyboard use continues from there
     await user.keyboard("{Home}");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    const afterHome = nav.querySelectorAll("a").length;
-    expect(afterHome).toBeLessThan(300);
+    expect(document.activeElement).toBe(all[0]);
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(all[1]);
   });
 
-  it("renders entries that arrive after mounting", async () => {
-    // The real app loads messages in pages. Start with a few entries, then many arrive.
-    // On the old code renderCount was fixed at mount, so late entries never rendered.
-    const session = makeLongSession(2000);
-    const few = {
-      ...session,
-      messages: session.messages.slice(0, 10),
-      toolCalls: session.toolCalls.slice(0, 2),
-    };
-    const view = render(
-      <Folio
-        session={few.session}
-        messages={few.messages}
-        toolCalls={few.toolCalls}
-        height={900}
-      />,
-    );
-    const nav = view.container.querySelector<HTMLElement>(".folio-rail")!;
-    const initialLinks = nav.querySelectorAll("a").length;
-    expect(initialLinks).toBeLessThanOrEqual(10);
-
-    // Now the rest of the pages arrive.
-    view.rerender(
-      <Folio
-        session={session.session}
-        messages={session.messages}
-        toolCalls={session.toolCalls}
-        height={900}
-      />,
-    );
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    // Scroll to the middle of the now-long rail.
-    setRailGeometry(nav, 9300, 600);
-    await act(async () => {
-      nav.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    const links = [...nav.querySelectorAll("a")];
-    expect(links.length).toBeGreaterThan(0);
-    expect(links.length).toBeLessThan(300);
-    const labels = links.map((l) => l.textContent ?? "");
-    expect(labels.some((l) => l.includes("Step 1000"))).toBe(true);
-  });
-
-  it("opening at the last message stays at a few hundred nodes", () => {
-    // On the old code the initial renderCount was max(200, currentEntry + 200),
-    // so opening at the last entry rendered everything up to it.
-    const session = makeLongSession(2000);
-    const lastMessage = session.messages[session.messages.length - 1];
-    const view = render(
-      <Folio
-        session={session.session}
-        messages={session.messages}
-        toolCalls={session.toolCalls}
-        height={900}
-        anchorSeq={lastMessage.seq}
-      />,
-    );
-    const nav = view.container.querySelector<HTMLElement>(".folio-rail")!;
-    const links = nav.querySelectorAll("a");
-    expect(links.length).toBeLessThan(300);
-    expect(links.length).toBeGreaterThan(0);
-    // The current entry (near the end) must be rendered and marked.
-    const current = nav.querySelector("[aria-current='true']");
-    expect(current).not.toBeNull();
-  });
-
-  it("keeps focus when the focused entry would leave the window", async () => {
+  it("does not pull the focus back when it went elsewhere after End", async () => {
     renderFolio(makeLongSession(2000));
-    const nav = tocNav();
-    setRailGeometry(nav, 0, 600);
-    const firstLink = nav.querySelector("a")!;
-    firstLink.focus();
-    // Scroll far down so the focused entry would leave the visible window.
-    setRailGeometry(nav, 15000, 600);
-    await act(async () => {
-      nav.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // The focused entry must still be in the DOM and still focused.
-    expect(document.activeElement).toBe(firstLink);
-    expect(nav.contains(firstLink)).toBe(true);
+    const links = tocLinks();
+    links[0].focus();
+    await user.keyboard("{End}");
+    expect(tocLinks().length).toBeLessThan(ENTRIES_2000);
+    links[5].focus();
+    await waitForAllBuilt(ENTRIES_2000);
+    expect(document.activeElement).toBe(links[5]);
   });
 
-  it("sets aria-setsize and aria-posinset on windowed entries", () => {
-    renderFolio(makeLongSession(2000));
-    const nav = tocNav();
-    const items = [...nav.querySelectorAll("[role='listitem']")];
-    expect(items.length).toBeGreaterThan(0);
-    for (const item of items) {
-      expect(item.getAttribute("aria-setsize")).toBe(String(TOTAL_ENTRIES));
-      const posinset = Number(item.getAttribute("aria-posinset"));
-      expect(posinset).toBeGreaterThan(0);
-      expect(posinset).toBeLessThanOrEqual(TOTAL_ENTRIES);
-    }
+  it("builds at once what arrives in a chat that opened empty", () => {
+    const full = makeLongSession(900, "sess-late-01");
+    const view = render(<Folio session={full.session} messages={[]} toolCalls={[]} height={900} />);
+    view.rerender(<Folio session={full.session} messages={full.messages} toolCalls={full.toolCalls} height={900} />);
+    expect(tocLinks()).toHaveLength(300);
   });
 
-  it("does not move the rail when more entries arrive", async () => {
-    // The real app loads messages in pages. On 92f31b3 an effect scrolled the rail to the
-    // current entry whenever the count changed, so pages arriving while the reader had
-    // scrolled the rail away yanked it back. On main the rail never scrolls by itself.
-    const session = makeLongSession(2000);
-    const view = renderFolio(session);
-    const nav = tocNav();
-    setRailGeometry(nav, 9300, 600);
-    await act(async () => {
-      nav.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(nav.scrollTop).toBe(9300);
+  it("jumps to a built entry with Enter while the rest is still building", async () => {
+    const { rows } = renderFolio(makeLongSession(2000));
+    const links = tocLinks();
+    expect(links.length).toBeLessThan(ENTRIES_2000);
+    links[1].focus();
+    await user.keyboard("{Enter}");
+    expect(links[1]).toHaveAttribute("aria-current", "true");
+    expect(rows().some((row) => row.getAttribute("data-current") === "true")).toBe(true);
+    await waitForAllBuilt(ENTRIES_2000);
+    expect(tocLinks()[1]).toHaveAttribute("aria-current", "true");
+  });
 
-    // More pages arrive: the same session, more messages.
-    const larger = makeLongSession(3000);
-    view.rerender(
-      <Folio
-        session={larger.session}
-        messages={larger.messages}
-        toolCalls={larger.toolCalls}
-        height={900}
-      />,
+  it("keeps focus when a growing chat passes 500 entries", async () => {
+    const small = makeLongSession(1500, "sess-grow-01");
+    const view = render(
+      <Folio session={small.session} messages={small.messages} toolCalls={small.toolCalls} height={900} />,
     );
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(nav.scrollTop).toBe(9300);
+    expect(tocLinks()).toHaveLength(500);
+    const first = tocLinks()[0];
+    first.focus();
+    // the next page arrives: the same chat, one more entry
+    const grown = makeLongSession(1501, "sess-grow-01");
+    view.rerender(
+      <Folio session={grown.session} messages={grown.messages} toolCalls={grown.toolCalls} height={900} />,
+    );
+    // the rail goes on from where it is: the new entry follows in a step, nothing is rebuilt or removed
+    expect(tocLinks()).toHaveLength(500);
+    expect(document.activeElement).toBe(first);
+    await waitForAllBuilt(501);
+    expect(document.activeElement).toBe(first);
+    expect(tocLinks()[500].textContent).toContain("Step 1501");
   });
 
-  it("renders short sessions in full, exactly as before", () => {
-    renderFolio(mockSessions.refactor);
-    const links = [...tocNav().querySelectorAll("a")];
-    expect(links).toHaveLength(3);
-    // No aria-setsize on short sessions (not windowed).
-    const items = [...tocNav().querySelectorAll("[role='listitem']")];
-    for (const item of items) {
-      expect(item.getAttribute("aria-setsize")).toBeNull();
-    }
+  it("stops the old chat's steps and starts the new chat fresh", async () => {
+    const a = makeLongSession(2000, "sess-a-01");
+    const b = makeLongSession(2000, "sess-b-01");
+    const view = render(
+      <Folio session={a.session} messages={a.messages} toolCalls={a.toolCalls} height={900} />,
+    );
+    await waitForAllBuilt(ENTRIES_2000);
+    view.rerender(
+      <Folio session={b.session} messages={b.messages} toolCalls={b.toolCalls} height={900} />,
+    );
+    // the new chat starts from its own first step, not from where the old one stopped
+    const links = tocLinks();
+    expect(links.length).toBeGreaterThan(0);
+    expect(links.length).toBeLessThan(ENTRIES_2000);
+    await waitForAllBuilt(ENTRIES_2000);
+    expect(tocLinks()[ENTRIES_2000 - 1].textContent).toContain("Step 1999");
   });
 });

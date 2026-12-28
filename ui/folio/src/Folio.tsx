@@ -87,12 +87,6 @@ export function Folio(props: FolioProps) {
     autoThreshold = 150,
   } = props;
 
-  // Ref callbacks measure geometry before any layout effect runs, so the stylesheet must be
-  // in the document during render: an unstyled rail measures its full content height as the
-  // viewport and windows far too many entries on open. The injection is idempotent; the
-  // layout effect below stays as the backup for the first note-stacking pass.
-  if (typeof document !== "undefined") injectFolioCss();
-
   const plan = useMemo(() => buildBlocks(messages, toolCalls), [messages, toolCalls]);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(-1);
@@ -293,7 +287,7 @@ export function Folio(props: FolioProps) {
     >
       {showContents && (
         <ContentsRail
-          key={session.id}
+          key={`rail-${session.id}`}
           entries={plan.toc}
           currentBlock={currentBlock}
           onJump={(entry: TocEntry) => {
