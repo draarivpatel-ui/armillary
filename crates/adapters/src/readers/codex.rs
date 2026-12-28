@@ -166,15 +166,14 @@ pub(crate) fn taken_back(rows: &[Value]) -> Vec<bool> {
     let mut effective: Vec<usize> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if row["type"] == "event_msg" && row["payload"]["type"] == "thread_rolled_back" {
-            let n = row["payload"]["num_turns"].as_u64().unwrap_or(0) as usize;
-            for _ in 0..n {
-                let Some(start) = effective.pop() else { break };
-                // The turn spans from its user message to this marker; the marker
-                // itself and what follows stay in the conversation.
-                for j in start..i {
-                    gone[j] = true;
-                }
+            let turns = row["payload"]["num_turns"].as_u64().unwrap_or(0);
+            let kept = effective.len().saturating_sub(usize::try_from(turns).unwrap_or(usize::MAX));
+            // From the first of those turns to this marker. The marker itself and what follows
+            // stay in the conversation.
+            if let Some(&start) = effective.get(kept) {
+                gone[start..i].fill(true);
             }
+            effective.truncate(kept);
         } else if row["type"] == "event_msg"
             && (row["payload"]["item"]["type"] == "UserMessage"
                 || row["payload"]["type"] == "user_message")
