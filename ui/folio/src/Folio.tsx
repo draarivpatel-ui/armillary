@@ -287,6 +287,7 @@ export function Folio(props: FolioProps) {
     >
       {showContents && (
         <ContentsRail
+          key={`rail-${session.id}`}
           entries={plan.toc}
           currentBlock={currentBlock}
           onJump={(entry: TocEntry) => {
