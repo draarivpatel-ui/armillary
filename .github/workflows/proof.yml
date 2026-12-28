@@ -1,0 +1,55 @@
+name: Armillary Linux
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [original, workspace, app, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 12
+      - run: rm .github/workflows/proof.yml
+      - if: matrix.suite == 'app'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - if: matrix.suite == 'web'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - if: matrix.suite == 'original'
+        run: |
+          export TMPDIR=$(mktemp -d)
+          git restore --source=81eec4aa5ceabccd02d4be16f5816d9b4143cdfd -- crates/adapters/src
+          cargo test --locked -p orrery-adapters --test codex_current > results 2>&1 && exit 1
+          tail -65 results
+          grep 'test result: FAILED. 0 passed; 4 failed' results
+      - if: matrix.suite == 'workspace'
+        run: |
+          export TMPDIR=$(mktemp -d)
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee results
+          bash tools/build-release.test.sh
+      - if: matrix.suite == 'app'
+        run: |
+          export TMPDIR=$(mktemp -d)
+          cargo test --locked --manifest-path app/src-tauri/Cargo.toml --no-fail-fast 2>&1 | tee results
+      - if: matrix.suite == 'web'
+        run: |
+          export TMPDIR=$(mktemp -d)
+          npm ci
+          for p in app design ui/orrery ui/folio ui/firstrun; do
+            (cd "$p" && npx vitest run)
+          done
+    defaults:
+      run:
+        shell: bash
