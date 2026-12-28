@@ -1,0 +1,57 @@
+name: Cline archive proof
+on:
+  push:
+    branches: ['proof/**']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [archive, app, web, upgrade]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rm .github/workflows/proof.yml
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: matrix.suite == 'web' || matrix.suite == 'app'
+        with:
+          node-version: 22
+      - if: matrix.suite == 'app'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+          rustup update stable --no-self-update
+          rustup default stable
+          npm ci
+      - if: matrix.suite == 'archive' || matrix.suite == 'app'
+        run: |
+          rustc --version
+          if [[ "${{ matrix.suite }}" == app ]]; then
+            args=(--manifest-path app/src-tauri/Cargo.toml)
+          else
+            args=(--workspace)
+          fi
+          status=0
+          cargo test --locked "${args[@]}" --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/result" || status=$?
+          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "TOTAL",p,f,i}' "$RUNNER_TEMP/result"
+          exit $status
+      - if: matrix.suite == 'web'
+        run: |
+          npm ci
+          status=0
+          for path in app design ui/folio ui/orrery ui/firstrun; do
+            (cd "$path" && npx vitest run) || status=1
+          done
+          exit $status
+      - if: matrix.suite == 'upgrade'
+        run: bash proof.sh
