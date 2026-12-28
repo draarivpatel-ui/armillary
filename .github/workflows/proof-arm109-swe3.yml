@@ -18,4 +18,5 @@ jobs:
       - name: Focused archive proofs
         run: cargo test -p orrery-archive --test codex_fork_growth -- --nocapture
       - name: Whole Rust workspace suite
+        if: always()
         run: cargo test --workspace --all-targets
