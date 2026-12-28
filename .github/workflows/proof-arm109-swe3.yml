@@ -1,0 +1,21 @@
+name: proof arm109 swe3
+
+on:
+  push:
+    branches: [proof/arm109-swe3-*]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Focused archive proofs
+        run: cargo test -p orrery-archive --test codex_fork_growth -- --nocapture
+      - name: Whole Rust workspace suite
+        run: cargo test --workspace --all-targets

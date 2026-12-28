@@ -800,6 +800,131 @@ fn open_interpreter_fork_grows_the_same_way() {
     assert_eq!(archive.session_message_count(&session(&archive, FORK).id).unwrap(), 4);
 }
 
+
+/// Review probe: after a shortened reading was merged, an unchanged scan of the same child
+/// file is still the same accepted checkpoint. It should be a replay, not a refusal.
+#[test]
+fn review_probe_unchanged_missing_parent_child_is_not_refused() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    f.set_parent(ParentState::Missing);
+    f.grow("Fork continues");
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    assert!(outcome_for(&pairs, FORK).applied);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    let outcome = outcome_for(&pairs, FORK);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("replay"),
+        "an unchanged file must not look like a refused change: {outcome:?}"
+    );
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+}
+
+/// Review probe: token records are part of the growing rollout even when they add no message.
+#[test]
+fn review_probe_token_only_records_still_update_usage() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    let before = session(&archive, FORK).usage.input_tokens.unwrap();
+    f.set_parent(ParentState::Missing);
+    f.tokens += 100;
+    f.child_records.push(used(f.ordinal, f.tokens));
+    f.ordinal += 1;
+    f.write_child();
+
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    let outcome = outcome_for(&pairs, FORK);
+    assert!(outcome.applied, "token-only growth must be accepted: {outcome:?}");
+    assert_eq!(
+        session(&archive, FORK).usage.input_tokens,
+        Some(before + 100),
+        "the new cumulative token count must reach the archive"
+    );
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork"]);
+}
+
+/// Review probe: when no inherited rows were ever stored, SameStart must not let the same
+/// reader rewrite the first own message as if it were only a reader-wording difference.
+#[test]
+fn review_probe_same_reader_cannot_rewrite_first_own_message() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.set_parent(ParentState::Missing);
+    let own_ordinal = f.ordinal;
+    f.child_records.push(said(FORK, own_ordinal, "Only fork"));
+    f.ordinal += 1;
+    f.write_child();
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Only fork"]);
+
+    f.child_records[0] = said(FORK, own_ordinal, "Changed words");
+    f.grow("New message");
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    let outcome = outcome_for(&pairs, FORK);
+    assert!(!outcome.applied, "a changed own message must be refused: {outcome:?}");
+    assert_eq!(texts(&archive, FORK), vec!["Only fork"], "the stored message must stay");
+}
+
+/// Review probe: a compressed archived copy beside the live plain file stays one conversation,
+/// and the live plain file can still grow after the parent goes away.
+#[test]
+fn review_probe_live_archived_copy_does_not_double_or_block_plain_growth() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    let away = f.root.join("archived_sessions");
+    fs::create_dir_all(&away).unwrap();
+    let packed = away.join(format!("{}.zst", rollout_name(FORK)));
+    fs::write(&packed, zstd::stream::encode_all(&fs::read(&f.child_path).unwrap()[..], 0).unwrap()).unwrap();
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork"]);
+
+    f.set_parent(ParentState::Missing);
+    f.grow("Fork continues");
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    let plain = pairs
+        .iter()
+        .find(|(b, _)| b.source.source_path.ends_with(&rollout_name(FORK)))
+        .expect("plain child batch");
+    assert!(plain.1.applied, "the live plain child must grow: {:?}", plain.1);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+    assert_eq!(archive.session_message_count(&session(&archive, FORK).id).unwrap(), 3);
+}
+
+/// Review probe: the parent can come back as a compressed archived rollout.
+#[test]
+fn review_probe_parent_returning_compressed_restores_the_full_reading() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    let parent_bytes = log(&f.parent_prefix);
+    f.set_parent(ParentState::Missing);
+    f.grow("Fork continues");
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+
+    let away = f.root.join("archived_sessions");
+    fs::create_dir_all(&away).unwrap();
+    fs::write(
+        away.join(format!("{}.zst", rollout_name(PARENT))),
+        zstd::stream::encode_all(parent_bytes.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    let pairs = run_scan(&archive, &f.root, f.adapter);
+    assert!(outcome_for(&pairs, FORK).applied);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+    assert_eq!(archive.session_message_count(&session(&archive, FORK).id).unwrap(), 3);
+}
+
 /// A small deterministic generator, so every history can be replayed by its seed.
 struct Rng(u64);
 
