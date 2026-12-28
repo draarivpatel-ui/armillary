@@ -352,3 +352,230 @@ fn reading_the_same_file_again_changes_nothing() {
     assert_eq!(before, after, "rescan changes nothing");
     assert_eq!(count_before, count_after, "message count unchanged");
 }
+
+#[test]
+fn rollback_in_a_compressed_copy() {
+    let mut f = RolloutFile::new(&["one", "two", "three"]);
+    let archive = make_archive();
+    run_scan(&archive, &f.root);
+    assert_eq!(texts(&archive, THREAD), vec!["one", "two", "three"]);
+
+    // Codex packs the finished chat away in compressed form.
+    let packed = f.path.with_extension("jsonl.zst");
+    fs::write(&packed, zstd::stream::encode_all(&fs::read(&f.path).unwrap()[..], 0).unwrap()).unwrap();
+    fs::remove_file(&f.path).unwrap();
+    run_scan(&archive, &f.root);
+    assert_eq!(texts(&archive, THREAD), vec!["one", "two", "three"]);
+
+    // The user takes back a turn and goes on; Codex unpacks the file to append.
+    fs::remove_file(&packed).unwrap();
+    f.rollback(1);
+    f.grow("four");
+    let pairs = run_scan(&archive, &f.root);
+    let outcome = pairs
+        .iter()
+        .find(|(b, _)| b.sessions.iter().any(|s| s.session.native_id.as_deref() == Some(THREAD)))
+        .map(|(_, o)| o)
+        .unwrap_or_else(|| panic!("no batch"));
+    assert!(outcome.applied, "growth after rollback in a formerly compressed file: {outcome:?}");
+
+    let all = all_texts(&archive);
+    let conversation = all
+        .iter()
+        .find(|(nid, parent, _)| nid.as_deref() == Some(THREAD) && parent.is_none())
+        .map(|(_, _, t)| t.clone())
+        .unwrap_or_else(|| panic!("no conversation"));
+    assert_eq!(conversation, vec!["one", "two", "four"], "conversation after rollback: {all:?}");
+    let taken_back = all
+        .iter()
+        .find(|(nid, parent, _)| nid.as_deref() != Some(THREAD) && parent.as_deref() == Some(THREAD))
+        .map(|(_, _, t)| t.clone());
+    assert_eq!(taken_back, Some(vec!["three".to_string()]), "taken-back turn kept: {all:?}");
+}
+
+#[test]
+fn rollback_in_a_forked_chat() {
+    const PARENT: &str = "12345678-1234-4123-8123-123456789abc";
+    const FORK: &str = "12345678-1234-4123-8123-123456789def";
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let dir = root.join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+
+    // The parent rollout with two messages.
+    let mut parent_records = vec![header(PARENT, 0)];
+    let mut ordinal = 1u64;
+    for text in ["Shared", "parent two"] {
+        parent_records.push(said(PARENT, ordinal, text));
+        ordinal += 1;
+    }
+    let parent_prefix = log(&parent_records);
+    let parent_path = dir.join(rollout_name(PARENT));
+    fs::write(&parent_path, &parent_prefix).unwrap();
+
+    // The fork child starts from the parent's frozen boundary.
+    let boundary_end = parent_records.len() as u64;
+    let boundary_offset = parent_prefix.len();
+    let mut child_records = vec![
+        json!({
+            "timestamp": at(boundary_end), "ordinal": boundary_end, "type": "session_meta",
+            "payload": {
+                "id": FORK, "session_id": FORK, "timestamp": at(boundary_end),
+                "cwd": "/work", "originator": "codex_cli_rs", "cli_version": "0.180.0",
+                "source": "cli", "model_provider": "openai", "history_mode": "paginated",
+                "forked_from_id": PARENT,
+                "history_base": {"thread_id": PARENT, "end_ordinal_exclusive": boundary_end, "end_byte_offset": boundary_offset}
+            }
+        })
+        .to_string(),
+    ];
+    let mut child_ordinal = boundary_end + 1;
+    child_records.push(said(FORK, child_ordinal, "Only fork"));
+    child_ordinal += 1;
+    let child_path = dir.join(rollout_name(FORK));
+    fs::write(&child_path, log(&child_records)).unwrap();
+
+    let archive = make_archive();
+    run_scan(&archive, &root);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "parent two", "Only fork"]);
+
+    // The user takes back the fork's own last turn and goes on.
+    child_records.push(rolled_back(child_ordinal, 1));
+    child_ordinal += 1;
+    child_records.push(said(FORK, child_ordinal, "Fork continues"));
+    child_ordinal += 1;
+    fs::write(&child_path, log(&child_records)).unwrap();
+
+    let pairs = run_scan(&archive, &root);
+    let outcome = pairs
+        .iter()
+        .find(|(b, _)| b.sessions.iter().any(|s| s.session.native_id.as_deref() == Some(FORK)))
+        .map(|(_, o)| o)
+        .unwrap_or_else(|| panic!("no batch for fork"));
+    assert!(outcome.applied, "fork growth after rollback must be taken in: {outcome:?}");
+
+    let all = all_texts(&archive);
+    let conversation = all
+        .iter()
+        .find(|(nid, parent, _)| nid.as_deref() == Some(FORK) && parent.is_none())
+        .map(|(_, _, t)| t.clone())
+        .unwrap_or_else(|| panic!("no fork conversation"));
+    assert_eq!(
+        conversation,
+        vec!["Shared", "parent two", "Fork continues"],
+        "fork conversation drops the taken-back turn: {all:?}"
+    );
+    let taken_back = all
+        .iter()
+        .find(|(nid, parent, _)| nid.as_deref() != Some(FORK) && parent.as_deref() == Some(FORK))
+        .map(|(_, _, t)| t.clone());
+    assert_eq!(taken_back, Some(vec!["Only fork".to_string()]), "fork taken-back turn kept: {all:?}");
+}
+
+/// A small deterministic generator, so every history can be replayed by its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E3779B97F4A7C15)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+    fn chance(&mut self, n: u64, d: u64) -> bool {
+        self.range(1, d) <= n
+    }
+}
+
+/// The independent model: the conversation is every user turn that no rollback
+/// marker dropped, in the order they were written, plus the messages after the
+/// last marker. The taken-back turns are kept next to it, once each.
+#[test]
+fn rollback_histories_match_an_independent_model() {
+    const HISTORIES: u64 = 500;
+    const WORDS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+    for seed in 0..HISTORIES {
+        let mut rng = Rng::new(seed);
+        let mut f = RolloutFile::new(&[]);
+        let archive = make_archive();
+
+        // Build a random history of messages and rollbacks.
+        let steps = rng.range(3, 10);
+        // The model: effective user turns (texts), and taken-back turns (texts).
+        let mut effective: Vec<String> = Vec::new();
+        let mut taken: Vec<String> = Vec::new();
+        for _ in 0..steps {
+            match rng.range(0, 3) {
+                0 | 1 => {
+                    // Add a message.
+                    let text = WORDS[rng.range(0, 3) as usize].to_string();
+                    f.grow(&text);
+                    effective.push(text);
+                }
+                _ => {
+                    // Roll back 1 or 2 turns.
+                    let n = rng.range(1, 2);
+                    f.rollback(n as u32);
+                    for _ in 0..n {
+                        if let Some(text) = effective.pop() {
+                            taken.push(text);
+                        }
+                    }
+                }
+            }
+            run_scan(&archive, &f.root);
+
+            let all = all_texts(&archive);
+            let conversation = all
+                .iter()
+                .find(|(nid, parent, _)| nid.as_deref() == Some(THREAD) && parent.is_none())
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_else(|| panic!("seed {seed}: no conversation"));
+            assert_eq!(
+                conversation, effective,
+                "seed {seed}: conversation mismatch, all: {all:?}"
+            );
+
+            let mut taken_texts: Vec<String> = all
+                .iter()
+                .filter(|(nid, parent, _)| nid.as_deref() != Some(THREAD) && parent.as_deref() == Some(THREAD))
+                .flat_map(|(_, _, t)| t.clone())
+                .collect();
+            taken_texts.sort();
+            let mut expected_taken = taken.clone();
+            expected_taken.sort();
+            assert_eq!(
+                taken_texts, expected_taken,
+                "seed {seed}: taken-back mismatch, all: {all:?}"
+            );
+
+            // No message is doubled in any session.
+            for (nid, _, texts) in &all {
+                let mut sorted = texts.clone();
+                sorted.sort();
+                for w in WORDS {
+                    let count = sorted.iter().filter(|t| t.as_str() == w).count();
+                    assert!(
+                        count <= 1 || effective.iter().filter(|t| t.as_str() == w).count() > 1,
+                        "seed {seed}: word {w} doubled in {nid:?}: {texts:?}"
+                    );
+                }
+            }
+        }
+
+        // A final rescan changes nothing.
+        let before = all_texts(&archive);
+        run_scan(&archive, &f.root);
+        let after = all_texts(&archive);
+        assert_eq!(before, after, "seed {seed}: rescan changed the archive");
+    }
+}
