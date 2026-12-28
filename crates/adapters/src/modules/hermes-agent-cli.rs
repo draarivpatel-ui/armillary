@@ -547,7 +547,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
             r.content.as_ref().map_or(0, String::len) + r.tool_calls_raw.as_ref().map_or(0, String::len)
         };
         let copies = group.iter().copied().filter(|r| !live(r) || r.id == shown.id);
-        copies.min_by_key(|r| (std::cmp::Reverse(size(r)), r.id)).unwrap_or(shown)
+        copies.min_by_key(|r| (size(r), r.id)).unwrap_or(shown)
     }
     fn live(row: &HermRow) -> bool {
         row.active.unwrap_or(1) == 1
