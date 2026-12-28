@@ -70,4 +70,27 @@ describe("contents rail", () => {
     renderFolio(mockSessions.refactor);
     expect(tocNav()).toHaveAccessibleName("Session contents");
   });
+
+  it("renders only the first batch of entries for a long session, not all of them", () => {
+    // makeLongSession(2000) has 667 prompts, so 667 contents entries.
+    // On the old code every one was rendered at once; now only the first batch is.
+    renderFolio(makeLongSession(2000));
+    const links = [...tocNav().querySelectorAll("a")];
+    expect(links.length).toBeLessThan(300);
+    expect(links.length).toBeGreaterThan(0);
+  });
+
+  it("renders more entries when the reader scrolls the contents to the bottom", async () => {
+    renderFolio(makeLongSession(2000));
+    const nav = tocNav();
+    const before = nav.querySelectorAll("a").length;
+    // Scroll to the bottom of the contents rail.
+    Object.defineProperty(nav, "scrollTop", { configurable: true, writable: true, value: 999999 });
+    Object.defineProperty(nav, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(nav, "scrollHeight", { configurable: true, value: 1000 });
+    nav.dispatchEvent(new Event("scroll", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const after = nav.querySelectorAll("a").length;
+    expect(after).toBeGreaterThan(before);
+  });
 });
