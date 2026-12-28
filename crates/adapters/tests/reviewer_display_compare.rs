@@ -439,3 +439,16 @@ fn partial_schema_and_null_column_matrix_keeps_rows_readable() {
         assert!(words.contains("live canary"), "{name}: live words remain readable");
     }
 }
+
+#[test]
+fn same_timestamp_distinct_uids_upstream_stays_separate() {
+    let same_tick = write_direct_fixture(
+        "INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+         ('s1', 'assistant', 'same tick repeated answer canary', 1001.0, 1, 0, 1, 'tick-a'),
+         ('s1', 'assistant', 'same tick repeated answer canary', 1001.0, 1, 0, 2, 'tick-b');",
+    );
+    let upstream = upstream_ids(&same_tick.path().join("state.db"));
+    let actual = conversation_ids(same_tick.path());
+    assert_eq!(upstream, vec![1, 2], "pinned upstream keeps distinct uids separate even at one timestamp");
+    assert_eq!(actual, vec![1, 2], "Armillary must not fold distinct uids by content: upstream {upstream:?}, actual {actual:?}");
+}
