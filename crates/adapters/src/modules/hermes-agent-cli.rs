@@ -562,7 +562,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
             .map(|r| r.display_order.unwrap_or(r.id))
             .min()
             .unwrap();
-        let position = (position, group[0].id);
+        let position = (position, -group[0].id);
         if removed(group.last().unwrap()) {
             // Really gone from the display. Keep the generation the display last showed: in the
             // display set first, then the live row, then the newest.
