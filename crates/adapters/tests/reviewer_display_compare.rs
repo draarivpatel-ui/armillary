@@ -439,3 +439,30 @@ fn partial_schema_and_null_column_matrix_keeps_rows_readable() {
         assert!(words.contains("live canary"), "{name}: live words remain readable");
     }
 }
+
+#[test]
+fn multiple_live_copies_keep_their_physical_positions_upstream() {
+    let normal = write_direct_fixture(
+        "INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+         ('s1', 'user', 'repeated carried words', 1001.0, 0, 1, 1, 'multi'),
+         ('s1', 'user', 'unrelated middle words', 1002.0, 1, 0, 2, 'other'),
+         ('s1', 'user', 'repeated carried words', 1001.0, 1, 0, 3, 'multi'),
+         ('s1', 'user', 'repeated carried words', 1001.0, 1, 0, 4, 'multi');",
+    );
+    let shared = write_direct_fixture(
+        "INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+         ('s1', 'user', 'repeated carried words', 1001.0, 0, 1, 1, 'multi'),
+         ('s1', 'user', 'unrelated middle words', 1002.0, 1, 0, 2, 'other'),
+         ('s1', 'user', 'repeated carried words', 1001.0, 1, 0, 1, 'multi'),
+         ('s1', 'user', 'repeated carried words', 1001.0, 1, 0, 1, 'multi');",
+    );
+    let upstream_normal = upstream_ids(&normal.path().join("state.db"));
+    let actual_normal = conversation_ids(normal.path());
+    let upstream_shared = upstream_ids(&shared.path().join("state.db"));
+    let actual_shared = conversation_ids(shared.path());
+    assert_eq!(
+        (upstream_normal, actual_normal, upstream_shared, actual_shared),
+        (vec![2, 3, 4], vec![2, 3, 4], vec![2, 3, 4], vec![2, 3, 4]),
+        "pinned upstream puts each live reused-uid row at its physical position, whether or not every copy shares display_order"
+    );
+}

@@ -11,68 +11,24 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  arm110:
-    name: arm110 reviewer evidence
+  probe:
+    name: multiple live copy order probe
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-
-      - name: Remove the proof workflow from the checked out tree
+      - name: Check out pinned Hermes
         run: |
           set -o pipefail
-          rm .github/workflows/proof.yml
-
-      - name: Prepare the released sources and invented inputs
-        run: |
-          set -o pipefail
-          rm -rf /tmp/arm110-review /tmp/arm018 /tmp/hermes-upstream
-          mkdir -p /tmp/arm018
-          git archive v0.1.8 | tar -x -C /tmp/arm018
+          rm -rf /tmp/hermes-upstream
           git clone --depth 1 --filter=blob:none --branch v1.1.2 https://github.com/NousResearch/hermes-agent.git /tmp/hermes-upstream
-          cp crates/archive/tests/reviewer_v018_write.rs /tmp/arm018/crates/archive/tests/
-          python3 --version
-          rustc -V
-
-      - name: Write archives with the real released 0.1.8 code
-        env:
-          CARGO_TARGET_DIR: /tmp/arm018-target
-        run: |
-          set -o pipefail
-          cd /tmp/arm018
-          cargo test -p orrery-archive --test reviewer_v018_write -- --nocapture
-
-      - name: Import those archives with this head
-        env:
-          CARGO_TARGET_DIR: /tmp/arm110-target
-        run: |
-          set -o pipefail
-          cargo test -p orrery-archive --test reviewer_arm110_endtoend -- --nocapture
-
-      - name: Compare the display reading with Hermes itself
-        if: always()
+          test "$(git -C /tmp/hermes-upstream rev-parse HEAD)" = d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+      - name: Run the multiple live copy order probe
         env:
           HERMES_UPSTREAM: /tmp/hermes-upstream
-          CARGO_TARGET_DIR: /tmp/arm110-target
         run: |
           set -o pipefail
-          cargo test -p orrery-adapters --test reviewer_display_compare -- --nocapture
-
-      - name: Run the whole Rust workspace suite
-        if: always()
-        env:
-          CARGO_TARGET_DIR: /tmp/arm110-target
-        run: |
-          set -o pipefail
-          rm crates/archive/tests/reviewer_v018_write.rs crates/archive/tests/reviewer_arm110_endtoend.rs crates/adapters/tests/reviewer_display_compare.rs
-          cargo test --workspace -- --nocapture
-
-      - name: Remove temporary review sources
-        if: always()
-        run: |
-          set -o pipefail
-          rm -rf /tmp/arm110-review /tmp/arm018 /tmp/hermes-upstream
+          cargo test -p orrery-adapters --test reviewer_display_compare multiple_live_copies_keep_their_physical_positions_upstream -- --nocapture
