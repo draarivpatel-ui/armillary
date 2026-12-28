@@ -229,6 +229,36 @@ describe("contents rail", () => {
     }
   });
 
+  it("does not move the rail when more entries arrive", async () => {
+    // The real app loads messages in pages. On 92f31b3 an effect scrolled the rail to the
+    // current entry whenever the count changed, so pages arriving while the reader had
+    // scrolled the rail away yanked it back. On main the rail never scrolls by itself.
+    const session = makeLongSession(2000);
+    const view = renderFolio(session);
+    const nav = tocNav();
+    setRailGeometry(nav, 9300, 600);
+    await act(async () => {
+      nav.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(nav.scrollTop).toBe(9300);
+
+    // More pages arrive: the same session, more messages.
+    const larger = makeLongSession(3000);
+    view.rerender(
+      <Folio
+        session={larger.session}
+        messages={larger.messages}
+        toolCalls={larger.toolCalls}
+        height={900}
+      />,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(nav.scrollTop).toBe(9300);
+  });
+
   it("renders short sessions in full, exactly as before", () => {
     renderFolio(mockSessions.refactor);
     const links = [...tocNav().querySelectorAll("a")];

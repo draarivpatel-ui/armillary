@@ -236,7 +236,15 @@ const RULES = `
   margin: 0 10px 12px;
 }
 
-.folio-toc__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.folio-toc__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+
+/* The 2 px between entries sits on the item, not in a flex gap, so a measured item height includes
+   it. Positions and total height are exactly what the gap gave; the last entry keeps no trailing
+   space (the component zeroes its padding-bottom). Windowed rails position each rendered entry at
+   its measured offset inside a list sized to the whole contents, like the message rows. */
+.folio-toc__item { padding-bottom: 2px; }
+.folio-toc__list--windowed { position: relative; }
+.folio-toc__item--floating { position: absolute; left: 0; right: 0; top: 0; }
 
 .folio-toc__link {
   position: relative;
