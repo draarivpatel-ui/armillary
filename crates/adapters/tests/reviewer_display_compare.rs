@@ -439,3 +439,16 @@ fn partial_schema_and_null_column_matrix_keeps_rows_readable() {
         assert!(words.contains("live canary"), "{name}: live words remain readable");
     }
 }
+
+#[test]
+fn edited_live_copy_upstream_replaces_the_archived_original() {
+    let edited = write_direct_fixture(
+        "INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+         ('s1', 'user', 'the long original question before the edit', 1001.0, 0, 1, 1, 'edit-a'),
+         ('s1', 'user', 'short', 1001.0, 1, 0, 1, 'edit-a');",
+    );
+    let upstream = upstream_ids(&edited.path().join("state.db"));
+    let actual = conversation_ids(edited.path());
+    assert_eq!(upstream, vec![2], "pinned upstream shows the live edited row for the uid");
+    assert_eq!(actual, vec![2], "Armillary must not show the archived pre-edit copy beside it: upstream {upstream:?}, actual {actual:?}");
+}
