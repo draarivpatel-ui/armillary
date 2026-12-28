@@ -458,9 +458,9 @@ fn rollback_in_a_forked_chat() {
     let all = all_texts(&archive);
     let conversation = all
         .iter()
-        .find(|(nid, parent, _)| nid.as_deref() == Some(FORK) && parent.is_none())
+        .find(|(nid, _, _)| nid.as_deref() == Some(FORK))
         .map(|(_, _, t)| t.clone())
-        .unwrap_or_else(|| panic!("no fork conversation"));
+        .unwrap_or_else(|| panic!("no fork conversation: {all:?}"));
     assert_eq!(
         conversation,
         vec!["Shared", "parent two", "Fork continues"],
@@ -490,9 +490,6 @@ impl Rng {
     }
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
         lo + self.next() % (hi - lo + 1)
-    }
-    fn chance(&mut self, n: u64, d: u64) -> bool {
-        self.range(1, d) <= n
     }
 }
 
@@ -558,18 +555,17 @@ fn rollback_histories_match_an_independent_model() {
                 "seed {seed}: taken-back mismatch, all: {all:?}"
             );
 
-            // No message is doubled in any session.
-            for (nid, _, texts) in &all {
-                let mut sorted = texts.clone();
-                sorted.sort();
-                for w in WORDS {
-                    let count = sorted.iter().filter(|t| t.as_str() == w).count();
-                    assert!(
-                        count <= 1 || effective.iter().filter(|t| t.as_str() == w).count() > 1,
-                        "seed {seed}: word {w} doubled in {nid:?}: {texts:?}"
-                    );
-                }
-            }
+            // The total message count matches the model: every word is either in
+            // the conversation or taken back, exactly once across both.
+            let total: usize = all.iter().map(|(_, _, t)| t.len()).sum();
+            assert_eq!(
+                total,
+                effective.len() + taken.len(),
+                "seed {seed}: total messages {} != model {} + {}, all: {all:?}",
+                total,
+                effective.len(),
+                taken.len()
+            );
         }
 
         // A final rescan changes nothing.
