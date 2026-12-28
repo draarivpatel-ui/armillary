@@ -23,8 +23,8 @@ const ALL_AT_ONCE = 500;
 /** The first render of a longer chat builds this many entries; the rest follows in steps of this size. */
 const FIRST_STEP = 300;
 const STEP = 300;
-/** Short timer behind each step, as a backstop where idle callbacks never come. */
-const STEP_DELAY_MS = 30;
+/** Timer behind each step, for browsers where idle callbacks are missing or never come. */
+const STEP_DELAY_MS = 120;
 
 function linkId(listId: string, entry: TocEntry): string {
   return `${listId}-${entry.blockIndex}-${entry.level}-${entry.label}`;
@@ -132,6 +132,10 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
     count <= ALL_AT_ONCE ? count : Math.min(count, Math.max(FIRST_STEP, currentEntry + 1)),
   );
 
+  // Messages can arrive after the rail is in the page: build the first part of them at once too.
+  const least = count <= ALL_AT_ONCE ? count : FIRST_STEP;
+  if (built < least) setBuilt(least);
+
   // The jump handler Folio passes is new on every render of its own; groups must not see that.
   const onJumpRef = useRef(onJump);
   useLayoutEffect(() => {
@@ -160,7 +164,7 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
     if (typeof w.requestIdleCallback === "function") {
       idle = w.requestIdleCallback(fire, { timeout: 500 });
     }
-    timer = setTimeout(fire, STEP_DELAY_MS * 4);
+    timer = setTimeout(fire, STEP_DELAY_MS);
     return () => {
       done = true;
       if (idle !== null && typeof w.cancelIdleCallback === "function") w.cancelIdleCallback(idle);
@@ -177,8 +181,8 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
   }, [currentEntry, built, count]);
 
   // A key that targets an entry not built yet waits for the steps to build up to it, then moves
-  // the focus. Any new key press cancels an earlier wait.
-  const pendingFocus = useRef<number | null>(null);
+  // the focus. Another key, or a focus that went somewhere else, ends the wait.
+  const pendingFocus = useRef<{ target: number; from: Element | null } | null>(null);
   const focusIndex = (index: number) => {
     if (count === 0) return;
     const target = Math.max(0, Math.min(count - 1, index));
@@ -186,14 +190,15 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
     if (target < built) {
       document.getElementById(linkId(listId, entries[target]))?.focus();
     } else {
-      pendingFocus.current = target;
+      pendingFocus.current = { target, from: document.activeElement };
     }
   };
 
   useLayoutEffect(() => {
-    const target = pendingFocus.current;
-    if (target === null) return;
-    if (target >= count) {
+    const pending = pendingFocus.current;
+    if (pending === null) return;
+    const { target, from } = pending;
+    if (target >= count || document.activeElement !== from) {
       pendingFocus.current = null;
       return;
     }
@@ -231,6 +236,7 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
       case " ":
       case "Spacebar":
         event.preventDefault();
+        pendingFocus.current = null;
         onJumpRef.current(entries[activeIndex]);
         break;
     }

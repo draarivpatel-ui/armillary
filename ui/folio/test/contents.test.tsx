@@ -123,6 +123,24 @@ describe("contents rail steps for long chats", () => {
     expect(document.activeElement).toBe(all[1]);
   });
 
+  it("does not pull the focus back when it went elsewhere after End", async () => {
+    renderFolio(makeLongSession(2000));
+    const links = tocLinks();
+    links[0].focus();
+    await user.keyboard("{End}");
+    expect(tocLinks().length).toBeLessThan(ENTRIES_2000);
+    links[5].focus();
+    await waitForAllBuilt(ENTRIES_2000);
+    expect(document.activeElement).toBe(links[5]);
+  });
+
+  it("builds at once what arrives in a chat that opened empty", () => {
+    const full = makeLongSession(900, "sess-late-01");
+    const view = render(<Folio session={full.session} messages={[]} toolCalls={[]} height={900} />);
+    view.rerender(<Folio session={full.session} messages={full.messages} toolCalls={full.toolCalls} height={900} />);
+    expect(tocLinks()).toHaveLength(300);
+  });
+
   it("jumps to a built entry with Enter while the rest is still building", async () => {
     const { rows } = renderFolio(makeLongSession(2000));
     const links = tocLinks();
