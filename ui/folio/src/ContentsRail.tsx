@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import type { TocEntry } from "./blockify";
 
 export interface ContentsRailProps {
@@ -180,33 +181,13 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
     }
   }, [currentEntry, built, count]);
 
-  // A key that targets an entry not built yet waits for the steps to build up to it, then moves
-  // the focus. Another key, or a focus that went somewhere else, ends the wait.
-  const pendingFocus = useRef<{ target: number; from: Element | null } | null>(null);
+  // A key can ask for an entry that is not built yet. Then everything up to it is built at once, so
+  // the focus moves with the key press and the next key starts from the right entry.
   const focusIndex = (index: number) => {
-    if (count === 0) return;
     const target = Math.max(0, Math.min(count - 1, index));
-    pendingFocus.current = null;
-    if (target < built) {
-      document.getElementById(linkId(listId, entries[target]))?.focus();
-    } else {
-      pendingFocus.current = { target, from: document.activeElement };
-    }
+    if (target >= built) flushSync(() => setBuilt(Math.min(count, target + STEP)));
+    document.getElementById(linkId(listId, entries[target]))?.focus();
   };
-
-  useLayoutEffect(() => {
-    const pending = pendingFocus.current;
-    if (pending === null) return;
-    const { target, from } = pending;
-    if (target >= count || document.activeElement !== from) {
-      pendingFocus.current = null;
-      return;
-    }
-    if (target < built) {
-      pendingFocus.current = null;
-      document.getElementById(linkId(listId, entries[target]))?.focus();
-    }
-  }, [built, count, entries, listId]);
 
   // One lookup per press: the focused link carries its own index, so no scan of the entries.
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -236,7 +217,6 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
       case " ":
       case "Spacebar":
         event.preventDefault();
-        pendingFocus.current = null;
         onJumpRef.current(entries[activeIndex]);
         break;
     }

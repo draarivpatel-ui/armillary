@@ -106,32 +106,20 @@ describe("contents rail steps for long chats", () => {
     expect(links[links.length - 1].textContent).toContain("Step 1999");
   });
 
-  it("builds up to the last entry on End and then moves the focus", async () => {
+  it("moves the focus with the key press while the rest is still building", async () => {
     renderFolio(makeLongSession(2000));
-    const links = tocLinks();
-    expect(links.length).toBeLessThan(ENTRIES_2000);
-    links[0].focus();
-    await user.keyboard("{End}");
-    // the steps build up to the last entry first; the focus follows when it exists
-    await waitForAllBuilt(ENTRIES_2000);
-    const all = tocLinks();
-    expect(document.activeElement).toBe(all[all.length - 1]);
-    // keyboard use continues from there
-    await user.keyboard("{Home}");
-    expect(document.activeElement).toBe(all[0]);
+    tocLinks()[299].focus();
+    expect(tocLinks()).toHaveLength(300);
     await user.keyboard("{ArrowDown}");
-    expect(document.activeElement).toBe(all[1]);
-  });
-
-  it("does not pull the focus back when it went elsewhere after End", async () => {
-    renderFolio(makeLongSession(2000));
-    const links = tocLinks();
-    links[0].focus();
+    expect(document.activeElement).toHaveAttribute("data-index", "300");
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toHaveAttribute("data-index", "299");
     await user.keyboard("{End}");
-    expect(tocLinks().length).toBeLessThan(ENTRIES_2000);
-    links[5].focus();
-    await waitForAllBuilt(ENTRIES_2000);
-    expect(document.activeElement).toBe(links[5]);
+    expect(document.activeElement).toHaveAttribute("data-index", String(ENTRIES_2000 - 1));
+    await user.keyboard("{Enter}");
+    expect(tocLinks()[ENTRIES_2000 - 1]).toHaveAttribute("aria-current", "true");
+    await user.keyboard("{Home}");
+    expect(document.activeElement).toBe(tocLinks()[0]);
   });
 
   it("builds at once what arrives in a chat that opened empty", () => {
