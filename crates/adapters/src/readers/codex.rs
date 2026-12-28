@@ -153,6 +153,38 @@ pub(crate) fn with_history(
     Ok((joined, shortened))
 }
 
+/// Which records belong to user turns that a legacy `thread_rolled_back` marker
+/// dropped from the effective history (codex-rs/core/src/thread_rollout_truncation.rs,
+/// user_message_positions_in_rollout, openai/codex@8eb11e4). The marker names the
+/// last N user turns; a turn spans its user message and every record up to the next
+/// user message or marker. The marker itself and what follows it stay in the
+/// conversation. Records keep their places, so nothing is numbered anew.
+pub(crate) fn taken_back(rows: &[Value]) -> Vec<bool> {
+    let mut gone = vec![false; rows.len()];
+    // The effective user turns, as the Codex CLI tracks them: a rollback marker
+    // truncates the last N entries, and those turns leave the conversation.
+    let mut effective: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row["type"] == "event_msg" && row["payload"]["type"] == "thread_rolled_back" {
+            let n = row["payload"]["num_turns"].as_u64().unwrap_or(0) as usize;
+            for _ in 0..n {
+                let Some(start) = effective.pop() else { break };
+                // The turn spans from its user message to this marker; the marker
+                // itself and what follows stay in the conversation.
+                for j in start..i {
+                    gone[j] = true;
+                }
+            }
+        } else if row["type"] == "event_msg"
+            && (row["payload"]["item"]["type"] == "UserMessage"
+                || row["payload"]["type"] == "user_message")
+        {
+            effective.push(i);
+        }
+    }
+    gone
+}
+
 /// Paginated history also stores completed turn items. Prefer the original
 /// response halves, which have the provider's name, input and unabridged result.
 /// Fill only missing halves, without changing any record positions.

@@ -338,6 +338,11 @@ impl AdapterEngine {
             if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
                 taken_back = qwen::taken_back(rows);
             }
+            if codex::keeps_rollouts(&adapter.id) {
+                if let Raw::Rows(rows) = &raw {
+                    taken_back = codex::taken_back(rows);
+                }
+            }
             normalize(
                 adapter,
                 source,
