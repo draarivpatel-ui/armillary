@@ -1,0 +1,26 @@
+name: reviewer proof
+
+on:
+  push:
+    branches: ['proof/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  mutation:
+    name: hermes display fuzz mutation evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the display-history random test
+        run: |
+          set -o pipefail
+          cargo test -p orrery-adapters --test hermes_fuzz four_thousand_seeded_display_histories_match_the_independent_reference -- --nocapture

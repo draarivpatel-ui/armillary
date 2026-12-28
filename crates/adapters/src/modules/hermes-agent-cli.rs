@@ -583,7 +583,6 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 live(r) && r.message_uid.is_some() && r.message_uid == shown.message_uid
             });
             let shown = same_uid.next().unwrap_or(shown);
-            conversation.extend(same_uid.map(|r| ((r.display_order.unwrap_or(r.id), r.id), *r)));
             conversation.push((position, fullest(group, shown)));
         }
     }
