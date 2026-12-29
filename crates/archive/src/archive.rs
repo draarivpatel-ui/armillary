@@ -2831,7 +2831,7 @@ fn same_database_branch(stored: &[Message], now: &[Message]) -> bool {
     if stored.len() <= now.len() && stored.iter().zip(now).all(|(old, now)| same_database_event(old, now)) {
         return true;
     }
-    now.len() < stored.len() && now.iter().zip(stored).all(|(now, old)| same_database_event(old, now))
+    now.len() < stored.len() && now.iter().zip(stored).all(|(now, old)| same_database_event_exact(old, now))
 }
 
 /// The copy documents directly under one session of this source. No title is part of this.

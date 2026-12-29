@@ -353,6 +353,55 @@ fn a_copy_message_that_streams_longer_is_kept() {
 }
 
 #[test]
+fn a_rewound_stream_does_not_join_an_older_sibling_copy() {
+    let archive = hermes();
+    let (_first, branch) = import_first_and_branch(&archive);
+    assert_eq!(copies(&archive).len(), 1);
+
+    let split = database(
+        3,
+        1,
+        rows(&[
+            ("m1", "shared start"),
+            ("m2", "branch turn"),
+            ("m4", "second tail"),
+        ]),
+        rows(&[("b1", "other start"), ("b2", "other continues")]),
+    );
+    let rewound = split.sessions[0].messages[2].clone();
+    archive.import_batch(&split).unwrap();
+    assert_eq!(copies(&archive).iter().filter(|s| s.title.as_deref() == Some("Saved copy of First chat")).count(), 2);
+
+    let mut shortened = database(
+        4,
+        1,
+        rows(&[("m1", "shared start"), ("m2", "branch turn")]),
+        rows(&[("b1", "other start"), ("b2", "other continues")]),
+    );
+    add_taken_back_message(&mut shortened, rewound.clone(), "second tail");
+    archive.import_batch(&shortened).unwrap();
+
+    let mut streamed = database(
+        5,
+        1,
+        rows(&[("m1", "shared start"), ("m2", "branch turn and more words")]),
+        rows(&[("b1", "other start"), ("b2", "other continues")]),
+    );
+    add_taken_back_message(&mut streamed, rewound, "second tail");
+    let outcome = archive.import_batch(&streamed).unwrap();
+    assert_eq!(outcome.reason, None);
+
+    let conversations: Vec<_> = copies(&archive)
+        .into_iter()
+        .filter(|s| s.title.as_deref() == Some("Saved copy of First chat"))
+        .collect();
+    assert_eq!(conversations.len(), 3);
+    assert!(conversations.iter().any(|s| words(&archive, &s.id) == ["shared start", "branch turn and more words"]));
+    assert!(conversations.iter().any(|s| words(&archive, &s.id) == ["shared start", "branch turn", "branch continues"]));
+    assert!(conversations.iter().any(|s| words(&archive, &s.id) == ["shared start", "branch turn", "second tail"]));
+}
+
+#[test]
 fn a_copy_goes_on_when_its_messages_have_no_ids() {
     let archive = hermes();
     let first = without_message_ids(first_reading());
