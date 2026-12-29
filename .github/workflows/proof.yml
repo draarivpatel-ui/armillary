@@ -1,0 +1,28 @@
+name: Isolate unchanged replays
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy: { fail-fast: false, matrix: { revision: [b42bad6, f348d3c, 5e618e3] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          git checkout -q ${{ matrix.revision }} -- crates/archive/src crates/adapters/src crates/model/src
+          if [ "${{ matrix.revision }}" = b42bad6 ]; then sed -i '/assert.*outcome\.refused/d' crates/archive/tests/taken_back.rs; fi
+          sed -i '/if current != replayed {/a\            eprintln!("MISMATCH {:?} turns {} vs {} counts {:?} vs {:?}, same except usage {}",current.native_id,current.turns,replayed.turns,current.usage.observations.iter().map(|o|o.at).collect::<Vec<_>>(),replayed.usage.observations.iter().map(|o|o.at).collect::<Vec<_>>(), Session{ usage:replayed.usage.clone(), ..current.clone() }==replayed);' crates/archive/src/archive.rs
+          cargo test --release -p orrery-archive --test taken_back --no-run 2>&1 | tee build.log | tail -30
+          export B=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' build.log)
+          export T=a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is
+          test -x "$B"
+          mkdir out
+          for start in 47001 54001 70251 91251; do
+            seq $start $((start+249)) | xargs -P4 -I@ bash -c 'ARMILLARY_SEEDS=@-@ "$B" --exact "$T" > out/@ 2>&1 && grep -q "1 passed" out/@ && rm out/@ || true'
+          done
+          echo Failures: $(ls out | xargs)
+          grep -h -E 'MISMATCH|panicked|seed [0-9]+' out/* | cut -c1-1500 || true
+          test "$(ls out | xargs)" = "47057 54073 70484 91400"
