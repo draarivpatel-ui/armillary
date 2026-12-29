@@ -318,6 +318,41 @@ fn a_second_split_gets_a_second_copy_and_repeated_reads_add_nothing() {
 }
 
 #[test]
+fn a_copy_message_that_streams_longer_is_kept() {
+    let archive = hermes();
+    let (_first, branch) = import_first_and_branch(&archive);
+    let copy = copies(&archive)[0].id.clone();
+
+    let continued = branch.sessions[0].messages[2].clone();
+    let mut shortened = database(
+        3,
+        1,
+        rows(&[("m1", "shared start"), ("m2", "branch turn")]),
+        rows(&[("b1", "other start"), ("b2", "other continues")]),
+    );
+    add_taken_back_message(&mut shortened, continued.clone(), "branch continues");
+    archive.import_batch(&shortened).unwrap();
+
+    let mut streamed = database(
+        4,
+        1,
+        rows(&[("m1", "shared start"), ("m2", "branch turn and more words")]),
+        rows(&[("b1", "other start"), ("b2", "other continues")]),
+    );
+    add_taken_back_message(&mut streamed, continued, "branch continues");
+    let outcome = archive.import_batch(&streamed).unwrap();
+    assert_eq!(outcome.reason, None);
+    assert_eq!(words(&archive, &copy), ["shared start", "branch turn", "branch continues"]);
+    let conversations: Vec<_> = copies(&archive)
+        .into_iter()
+        .filter(|s| s.title.as_deref() == Some("Saved copy of First chat"))
+        .collect();
+    assert_eq!(conversations.len(), 2);
+    let grown = conversations.iter().find(|s| s.id != copy).unwrap();
+    assert_eq!(words(&archive, &grown.id), ["shared start", "branch turn and more words"]);
+}
+
+#[test]
 fn a_copy_goes_on_when_its_messages_have_no_ids() {
     let archive = hermes();
     let first = without_message_ids(first_reading());
