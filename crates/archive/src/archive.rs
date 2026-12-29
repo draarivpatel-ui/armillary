@@ -377,7 +377,9 @@ impl Archive {
                 ..Default::default()
             });
         }
-        validate_batch(batch)?;
+        if !pass.internal {
+            validate_batch(batch)?;
+        }
         let dated = with_task_times(tx, batch)?;
         // A growing fork child read without its parent is merged with what is stored, see the guard below.
         let merged_batch: ImportBatch;
@@ -498,6 +500,20 @@ impl Archive {
                 ForkMerge::Refused(reason) => return Ok(shorter_fork(reason)),
             }
         }
+        // A divergent shared-database reading is decided before anything is moved out of it, so the first
+        // version really stays as it is when the reading becomes a copy.
+        let mut carried_before = BTreeSet::new();
+        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
+            for normalized in &batch.sessions {
+                if renumbered_only(tx, &key, batch.source.generation, normalized)? {
+                    carried_before.insert(normalized.session.id.clone());
+                }
+            }
+        }
+        carried_before.extend(fork_merged.iter().cloned());
+        let copies_before = copies_shown(batch);
+        let database_branches_before =
+            database_branches(tx, &key, batch, new_generation, &carried_before, &copies_before, replay)?;
         // Turns that this file says were taken back do not stay in the conversation. The rules below then
         // compare what is left. A refused file has moved nothing.
         tx.execute_batch("SAVEPOINT apart")?;
@@ -506,7 +522,7 @@ impl Archive {
         let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
             BTreeSet::new()
         } else {
-            let (changed, other_words) = set_taken_back_apart(tx, &batch.source, &batch.sessions)?;
+            let (changed, other_words) = set_taken_back_apart(tx, &batch.source, &batch.sessions, &database_branches_before)?;
             misfits.extend(other_words.into_iter().map(|(s, seq)| (s, Some(seq))));
             changed
         };
@@ -557,7 +573,10 @@ impl Archive {
         // shared with the session may be gone from it, so it is written like a new reading.
         let shared = batch;
         let own;
-        let (batch, replay) = if went_another_way {
+        let database_copy_batch: ImportBatch;
+        let database_copy_sessions: BTreeSet<String>;
+        let mut copy_originals = HashMap::new();
+        let (mut batch, replay) = if went_another_way {
             own = as_saved_copy(batch);
             (&own, false)
         } else {
@@ -578,6 +597,24 @@ impl Archive {
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
         // Append batches keep their own typed "must advance" rejection below.
+        if !went_another_way {
+            let branches = database_branches_before;
+            if !branches.is_empty() {
+                let copied = as_database_copies(tx, batch, &branches)?;
+                database_copy_sessions = copied.1;
+                copy_originals = copied.2;
+                database_copy_batch = copied.0;
+                batch = &database_copy_batch;
+                misfits.retain(|(session, _)| !database_copy_sessions.contains(&session.id));
+                // Messages without a native id are named after the generation. Those of a copy
+                // that goes on in a new one need the same replacement as those of the chat itself.
+                for normalized in &batch.sessions {
+                    if renumbered_only(tx, &key, batch.source.generation, normalized)? {
+                        carried_on.insert(normalized.session.id.clone());
+                    }
+                }
+            }
+        }
         let copies = copies_shown(batch);
         if !replay && !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaced = (matches!(batch.mode, ImportMode::Snapshot) && !new_generation).then_some(batch.source.generation);
@@ -615,13 +652,14 @@ impl Archive {
                 // makes sure that these are tried again, also when the file does not change.
                 tx.execute_batch("ROLLBACK TO apart")?;
                 let rest = only(batch, |n| !out.contains(&n.session.id));
-                let outcome = Self::apply_batch(tx, &rest, Pass { listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
+                let outcome = Self::apply_batch(tx, &rest, Pass { internal: true, listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
                 for (session, seq) in &misfits {
                     conflicting_message(tx, &batch.source, &session.id, *seq)?;
                 }
                 diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, &misfits))?;
                 request_reading(tx, &key)?;
-                let refused = [outcome.refused, out.into_iter().collect()].concat();
+                let original = |id: String| copy_originals.get(&id).cloned().unwrap_or(id);
+                let refused = [outcome.refused, out.into_iter().collect()].concat().into_iter().map(original).collect();
                 return Ok(ImportOutcome { reason: Some("conflicting_sequence".into()), refused, ..outcome });
             }
             let part = pass.listed.is_some() || batch.sessions.len() > 1;
@@ -638,7 +676,7 @@ impl Archive {
                 diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, if part { &misfits } else { &[] }))?;
                 return Ok(ImportOutcome {
                     reason: Some("conflicting_sequence".into()),
-                    refused: out.into_iter().collect(),
+                    refused: out.into_iter().map(|id| copy_originals.get(&id).cloned().unwrap_or(id)).collect(),
                     ..Default::default()
                 });
             }
@@ -2346,6 +2384,8 @@ fn conflicting_sequence(
 struct Pass<'a> {
     /// The source was noted for another read, see `read_again` in the schema.
     again: bool,
+    /// This part came from a batch that was already checked. Internal copy ids need not be native identity.
+    internal: bool,
     /// Sessions that did not fit when the rest of this unchanged source was accepted.
     waiting: bool,
     /// Every session of the reading, when this batch has only some of them.
@@ -2694,6 +2734,210 @@ fn as_saved_copy(batch: &ImportBatch) -> ImportBatch {
     }
     batch
 }
+/// The agents whose sessions share one database. A session that went another way there becomes a saved copy,
+/// while every fitting session of the same database still comes in.
+fn keeps_database_copies(source: &SourceProvenance) -> bool {
+    if matches!(source.adapter_id.as_str(), "crush" | "goose" | "hermes-agent-cli" | "opencode") {
+        return true;
+    }
+    source.adapter_id == "kilo-code"
+        && (source.source_path.ends_with(".db") || source.source_path.ends_with(".sqlite"))
+}
+
+/// The sessions of a shared database reading that do not continue what their first reading stored. One that still has every stored message is the same session.
+fn database_branches(tx: &Transaction<'_>, key: &str, batch: &ImportBatch, new_generation: bool, carried_on: &BTreeSet<String>, copies: &CopiesShown, replay: bool) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    if replay || !matches!(batch.mode, ImportMode::Snapshot) || !keeps_database_copies(&batch.source) {
+        return Ok(out);
+    }
+    let replaced = (!new_generation).then_some(batch.source.generation);
+    for normalized in &batch.sessions {
+        let id = &normalized.session.id;
+        if carried_on.contains(id) && matching_database_copy(&database_copy_children(tx, key, id)?, &normalized.messages).is_none() { continue; }
+        let Some(stored) = stored_session(tx, id)? else { continue };
+        if stored.provenance.key() != key || stored.provenance.generation >= batch.source.generation {
+            continue;
+        }
+        let left = Beside::load(tx, key, normalized, replaced)?;
+        if matches!(left.fits(tx, normalized, false)?, Fits::Yes) {
+            continue;
+        }
+        if accounts_for(tx, key, normalized, batch, copies)? {
+            continue;
+        }
+        let stored_messages = load_messages(tx, id)?;
+        if !database_own_words(&stored_messages, &normalized.messages) || !plain_database_branch(&stored_messages, &normalized.messages) {
+            continue;
+        }
+        out.insert(id.clone());
+    }
+    Ok(out)
+}
+
+/// Whether a reading adds words of its own. Exact blocks are spent first; only different ones use the wider comparison.
+fn database_own_words(stored: &[Message], reading: &[Message]) -> bool {
+    let key = |m: &Message| format!("{:?}", (&m.role, &m.blocks));
+    let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, old) in stored.iter().enumerate() {
+        exact.entry(key(old)).or_default().push(at);
+    }
+    let mut used = vec![false; stored.len()];
+    let mut wider = Vec::new();
+    for now in reading {
+        if let Some(at) = exact.get_mut(&key(now)).and_then(|places| places.pop()) {
+            used[at] = true;
+        } else {
+            wider.push(now);
+        }
+    }
+    wider.iter().any(|now| {
+        let Some(at) = stored.iter().enumerate().position(|(at, old)| !used[at] && same_database_content(old, now)) else { return true };
+        used[at] = true;
+        false
+    })
+}
+
+/// Whether a reading adds words of its own, apart from when and how the agent numbered an event.
+fn same_database_content(stored: &Message, now: &Message) -> bool {
+    still_says(stored, now, true)
+}
+
+/// The plain branch this copy rule accepts: every row is marked, both sides share a first event, and
+/// each has different words after it. Anything less clear is refused as before.
+fn plain_database_branch(stored: &[Message], reading: &[Message]) -> bool {
+    let marked = |m: &Message| m.native_id.is_some() || m.at.is_some();
+    if stored.iter().chain(reading.iter()).any(|m| !marked(m)) { return false }
+    let common = stored.iter().zip(reading).take_while(|(old, now)| {
+        same_database_event(old, now) && old.blocks.iter().any(|b| !b.search_text().trim().is_empty())
+    }).count();
+    common > 0 && common < stored.len() && common < reading.len()
+}
+
+/// Whether a reading's message is a stored event. A newer reader can show more of the same event; without the agent's id the exact time or their place tells them apart.
+fn same_database_event(stored: &Message, now: &Message) -> bool {
+    let same_time = stored.at.is_some() && stored.at == now.at;
+    if stored.native_id.is_some() && stored.native_id == now.native_id {
+        return (stored.at.is_none() || same_time) && still_says(stored, now, true);
+    }
+    let no_marker = stored.native_id.is_none() && now.native_id.is_none() && stored.at.is_none() && now.at.is_none();
+    (same_time || no_marker) && still_says(stored, now, true)
+}
+
+/// Whether one side of these two readings holds the other at its start. A shorter reading is still the same branch.
+fn same_database_branch(stored: &[Message], now: &[Message]) -> bool {
+    if stored.is_empty() || now.is_empty() {
+        return false;
+    }
+    if stored.len() <= now.len() && stored.iter().zip(now).all(|(old, now)| same_database_event(old, now)) {
+        return true;
+    }
+    now.len() < stored.len() && now.iter().zip(stored).all(|(now, old)| same_database_event(old, now))
+}
+
+/// The copy documents directly under one session of this source. No title is part of this.
+fn database_copy_children(tx: &Transaction<'_>, key: &str, parent: &str) -> Result<Vec<(Session, Vec<Message>)>> {
+    let sql = "SELECT s.id FROM source_sessions o JOIN sessions s ON s.id=o.session_id
+        WHERE o.source_key=?1 AND s.native_id IS NULL AND json_extract(s.payload,'$.parent_id')=?2";
+    let mut stmt = tx.prepare_cached(sql)?;
+    let ids = stmt.query_map(params![key, parent], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(session) = stored_session(tx, &id)? { out.push((session, load_messages(tx, &id)?)) }
+    }
+    Ok(out)
+}
+
+fn matching_database_copy(copies: &[(Session, Vec<Message>)], messages: &[Message]) -> Option<String> {
+    copies.iter()
+        .filter(|(_, old)| same_database_branch(old, messages))
+        .map(|(session, old)| (old.len().min(messages.len()), session.id.clone()))
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, id)| id)
+}
+
+/// A deterministic id for one branch under one owner. Content decides which existing copy goes on.
+fn new_database_copy_id(store_id: &str, owner: &str, original: &str, source: &SourceProvenance) -> String {
+    let generation = source.generation.to_string();
+    stable_id("session-database-copy", &[store_id, owner, original, &generation, &source.checkpoint.digest])
+}
+
+fn database_copy_for(tx: &Transaction<'_>, key: &str, store_id: &str, owner: &str, original: &str, messages: &[Message], source: &SourceProvenance) -> Result<String> {
+    let copies = database_copy_children(tx, key, owner)?;
+    Ok(matching_database_copy(&copies, messages).unwrap_or_else(|| new_database_copy_id(store_id, owner, original, source)))
+}
+
+/// Makes documents of their own out of the divergent sessions of a shared database, with the turns taken back in them.
+fn as_database_copies(tx: &Transaction<'_>, batch: &ImportBatch, branches: &BTreeSet<String>) -> Result<(ImportBatch, BTreeSet<String>, HashMap<String, String>)> {
+    let mut batch = batch.clone();
+    let key = batch.source.key();
+    let generation = batch.source.generation;
+    let store_id = batch.source.store.id.clone();
+    let mut copy_sessions = branches.clone();
+    loop {
+        let added: Vec<String> = batch.sessions.iter().filter(|n| !copy_sessions.contains(&n.session.id))
+            .filter(|n| batch.sessions.iter().any(|other| copy_sessions.contains(&other.session.id) && belong_together(&other.session, &n.session)))
+            .map(|n| n.session.id.clone()).collect();
+        if added.is_empty() { break }
+        copy_sessions.extend(added);
+    }
+    let taken_back: HashMap<_, _> = batch.sessions.iter().filter(|n| copy_sessions.contains(&n.session.id))
+        .filter_map(|n| batch.sessions.iter().find_map(|other| {
+            (other.session.id != n.session.id && copy_sessions.contains(&other.session.id) && is_taken_back_in(&n.session, &other.session))
+                .then(|| (n.session.id.clone(), other.session.id.clone()))
+        }))
+        .collect();
+    let copied = |n: &NormalizedSession| copy_sessions.contains(&n.session.id);
+    let back = |n: &NormalizedSession| taken_back.contains_key(&n.session.id);
+    let mut order: Vec<_> = batch.sessions.iter().enumerate().filter(|(_, n)| copied(n) && !back(n)).map(|(at, _)| at).collect();
+    order.extend(batch.sessions.iter().enumerate().filter(|(_, n)| back(n)).map(|(at, _)| at));
+
+    let mut renamed = HashMap::new();
+    let mut claimed = BTreeSet::new();
+    let mut copies = Vec::new();
+    for at in order {
+        let n = &batch.sessions[at];
+        let original = n.session.id.clone();
+        let owner = match taken_back.get(&original) {
+            Some(parent) => renamed.get(parent).cloned().ok_or_else(|| ArchiveError::Invalid("database copy parent missing".into()))?,
+            None => original.clone(),
+        };
+        let copy_id = database_copy_for(tx, &key, &store_id, &owner, &original, &n.messages, &batch.source)?;
+        if !claimed.insert(copy_id.clone()) {
+            return Ok((batch, BTreeSet::new(), HashMap::new()));
+        }
+        renamed.insert(original.clone(), copy_id.clone());
+        copies.push((at, original, copy_id));
+    }
+    for (at, original, copy_id) in copies {
+        let n = &mut batch.sessions[at];
+        let name = n.session.title.clone().or_else(|| n.session.native_id.clone()).unwrap_or_else(|| n.session.provenance.source_path.clone());
+        n.session.id = copy_id;
+        n.session.native_id = None;
+        n.session.title = Some(format!("Saved copy of {name}"));
+        if let Some(parent) = taken_back.get(&original) {
+            n.session.parent_id = renamed.get(parent).cloned();
+            n.session.native_parent_id = None;
+        } else {
+            n.session.parent_id = Some(original.clone());
+        }
+        for m in &mut n.messages {
+            m.session_id.clone_from(&n.session.id);
+            m.id = normalized_message_id(&n.session.id, m.native_id.as_deref(), &key, generation, m.seq);
+        }
+    }
+    for mutation in &mut batch.live_updates {
+        if let Some(copy) = renamed.get(&mutation.session_id) {
+            mutation.session_id.clone_from(copy);
+            if let LiveAction::Update { value } = &mut mutation.action {
+                value.session_id.clone_from(copy);
+            }
+        }
+    }
+    let copied = renamed.keys().cloned().collect();
+    let originals = renamed.into_iter().map(|(original, copy)| (copy, original)).collect();
+    Ok((batch, copied, originals))
+}
+
 /// Takes a file out of a session that another file has. Messages that it had put into a gap there go with it.
 fn leave_session(tx: &Transaction<'_>, key: &str, id: &str) -> Result<()> {
     if tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2 AND restored=1", params![id, key])? > 0 {
@@ -2741,6 +2985,7 @@ fn set_taken_back_apart<'a>(
     tx: &Transaction<'_>,
     source: &SourceProvenance,
     sessions: &'a [NormalizedSession],
+    database_branches: &BTreeSet<String>,
 ) -> Result<(BTreeSet<String>, Vec<(&'a Session, u32)>)> {
     let key = source.key();
     let key = key.as_str();
@@ -2748,6 +2993,9 @@ fn set_taken_back_apart<'a>(
     for back in sessions {
         let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
         let id = &now.session.id;
+        if database_branches.contains(id) {
+            continue;
+        }
         let Some(mut stored) = stored_session(tx, id)? else { continue };
         let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
         let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();

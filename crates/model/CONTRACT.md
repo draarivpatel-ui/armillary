@@ -37,6 +37,14 @@ hashes, platform-native byte encodings or hidden adapter-version inputs.
 - Session without a native ID: `H("session-path", [store_id, relative_source_path])`.
   Its `native_id` remains null; no native identifier is fabricated.
 - Native message: `H("message", [session_id, native_message_id])`.
+- Shared-database branch copy: `H("session-database-copy", [store_id,
+  owner_session_id, original_session_id, generation_decimal, checkpoint_digest])`.
+  Its `native_id` remains null; no native identifier is fabricated. The owner is
+  the original session for a conversation branch, or the copied conversation for
+  a copy of what was taken back in it. Copies are made only for the plain marked
+  branch: every row has a native id or a time, both readings share at least one
+  first event with words, and each has different words after it. A later reading is the
+  same copy when its messages continue the copy, or are a part of it, from the start.
 - Message without a native ID: `H("message-path", [session_id, source_key,
   generation_decimal, record_position_decimal])`. `native_id` remains null. An
   explicit missing message-ID pointer never falls back to a session's `id` field.
@@ -178,6 +186,13 @@ with the reason `conflicting_sequence`. When none does, it has this reason and i
 `applied`. `refused` lists the IDs of the rejected sessions. They are tried again from the
 same reading, and one that fits then gets its live mutation, unless something newer is known.
 A removal in the meantime is not known any more, so the older live state can come back.
+In a shared database of Crush, Hermes, OpenCode, Kilo Code or Goose, other than T3 Code,
+a new generation whose reading of a session does not fit the first stored version is not
+rejected when it has a message of its own and is the plain marked branch above. That reading, with what was taken back in it,
+is a saved copy under the branch-copy ID above. Its parent points at its owner, and only
+copies under that owner are compared when the reading comes again, so two sessions never
+share one copy document. The first version stays. A reading with nothing of its own gets
+no copy and is still rejected. Different branches are never spliced.
 
 A message from an earlier file that moves into the session for what was taken back is matched
 by its native ID, and must have the same time, a matching role and all accepted words. If not,

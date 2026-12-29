@@ -1,6 +1,6 @@
 //! The database of an agent that keeps many sessions in one file got smaller, or a copy took its place, and then
-//! Armillary was updated from 0.1.8. The sessions that are stored stay, and what is new comes in, for each session on
-//! its own. All data is made up.
+//! Armillary was updated from 0.1.8. The sessions that are stored stay, a plain branch comes in on its own, and an
+//! unclear foreign branch is named and refused. All data is made up.
 #[path = "../src/archive_api.rs"]
 mod archive_api;
 #[path = "../src/importer.rs"]
@@ -241,21 +241,68 @@ impl Lab {
         assert_eq!(self.import_into(&fresh), [""; 0], "{about}");
         let (now, wanted) = (sessions(&self.archive), sessions(&fresh));
         let told = |m: &Message| (m.native_id.clone(), m.seq, m.role.clone(), m.at, m.blocks.clone());
+        let mut copied_new = 0;
         for (id, (session, messages)) in &wanted {
-            let (stored, held) = now.get(id).unwrap_or_else(|| panic!("{about}: {id} did not come in"));
-            assert_eq!(held.iter().map(told).collect::<Vec<_>>(), messages.iter().map(told).collect::<Vec<_>>(), "{about}: {id}");
-            assert_eq!((&stored.title, &stored.usage.input_tokens, stored.turns), (&session.title, &session.usage.input_tokens, session.turns), "{about}: {id}");
+            let direct = now.get(id);
+            let same = |held: &[Message]| held.iter().map(told).collect::<Vec<_>>() == messages.iter().map(told).collect::<Vec<_>>();
+            let copy_title = format!("Saved copy of {}", session.title.as_deref().unwrap_or_default());
+            let copy = now.values().find(|(stored, held)| {
+                stored.native_id.is_none() && stored.title.as_deref() == Some(copy_title.as_str()) && same(held)
+            });
+            let (stored, copied) = if direct.is_some_and(|direct| same(&direct.1)) {
+                (&direct.unwrap().0, false)
+            } else if let Some(copy) = copy {
+                (&copy.0, true)
+            } else {
+                panic!("{about}: {id} neither fits nor has its saved copy");
+            };
+            if copied {
+                if before.contains_key(id) {
+                    let direct = direct.unwrap_or_else(|| panic!("{about}: the first version of {id} is gone"));
+                    let first = &before[id];
+                    assert_eq!(
+                        direct.1.iter().map(told).collect::<Vec<_>>(),
+                        first.1.iter().map(told).collect::<Vec<_>>(),
+                        "{about}: the first version of {id} changed"
+                    );
+                } else {
+                    copied_new += 1;
+                }
+            }
+            let title = if copied { Some(copy_title) } else { session.title.clone() };
+            assert_eq!((&stored.title, &stored.usage.input_tokens, stored.turns), (&title, &session.usage.input_tokens, session.turns), "{about}: {id}");
         }
         for (id, (_, messages)) in before.iter().filter(|(id, _)| !wanted.contains_key(*id)) {
-            assert_eq!(&now[id].1, messages, "{about}: {id} is gone from the agent and stays here");
+            if id.starts_with("copy:") {
+                let grown = &now[id].1;
+                assert!(grown.len() >= messages.len(), "{about}: {id} lost a message");
+                assert_eq!(
+                    grown.iter().take(messages.len()).map(told).collect::<Vec<_>>(),
+                    messages.iter().map(told).collect::<Vec<_>>(),
+                    "{about}: {id} changed"
+                );
+            } else {
+                assert_eq!(&now[id].1, messages, "{about}: {id} is gone from the agent and stays here");
+            }
         }
-        assert_eq!(now.len(), wanted.len() + before.keys().filter(|id| !wanted.contains_key(*id)).count(), "{about}");
-        for (_, messages) in wanted.values() {
+        let extra = now.values().filter(|(session, _)| session.native_id.is_none()).count();
+        let before_copies = before.values().filter(|(session, _)| session.native_id.is_none()).count();
+        assert!(extra >= before_copies, "{about}: a saved copy is gone");
+        let before_native_gone = before
+            .iter()
+            .filter(|(id, (session, _))| session.native_id.is_some() && !wanted.contains_key(id.as_str()))
+            .count();
+        assert_eq!(
+            now.values().filter(|(session, _)| session.native_id.is_some()).count(),
+            wanted.len() + before_native_gone - copied_new,
+            "{about}"
+        );
+        for (_, messages) in now.values() {
             for word in messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
                 ContentBlock::Text { text } if !text.is_empty() => Some(text),
                 _ => None,
             }) {
-                let said = wanted.values().flat_map(|(_, m)| m).filter(|m| m.blocks.iter().any(|b| b.search_text() == *word)).count();
+                let said = now.values().flat_map(|(_, m)| m).filter(|m| m.blocks.iter().any(|b| b.search_text() == *word)).count();
                 assert_eq!(self.archive.search(word, &Default::default()).unwrap().len(), said, "{about}: {word}");
             }
         }
@@ -274,9 +321,16 @@ fn sessions(archive: &Archive) -> Sessions {
     assert_eq!(page.total as usize, page.items.len());
     page.items.into_iter().map(|s| {
         let messages = archive.session_messages(&s.id).unwrap();
-        (s.native_id.clone().unwrap(), (s, messages))
+        (s.native_id.clone().unwrap_or_else(|| format!("copy:{}", s.id)), (s, messages))
     }).collect()
 }
+fn copy_of<'a>(all: &'a Sessions, title: &str) -> &'a (Session, Vec<Message>) {
+    let title = format!("Saved copy of {title}");
+    all.values()
+        .find(|(session, _)| session.native_id.is_none() && session.title.as_deref() == Some(title.as_str()))
+        .unwrap_or_else(|| panic!("no saved copy of {title}"))
+}
+
 fn two_chats() -> World {
     let mut world = World::default();
     world.talk("one", "alpha");
@@ -377,6 +431,7 @@ fn another_history_is_not_mixed_into_a_stored_session() {
                 for (id, (_, messages)) in &before {
                     assert_eq!(&now[id].1, messages, "{agent}, {about}: {id}");
                 }
+                assert!(!now.values().any(|(stored, _)| stored.title.as_deref() == Some("Saved copy of Chat one")), "{agent}, {about}");
                 assert!(lab.archive.search("xrayask", &Default::default()).unwrap().is_empty());
                 now
             };
@@ -403,9 +458,9 @@ fn another_history_is_not_mixed_into_a_stored_session() {
     }
 }
 
-/// The same file got smaller, and nothing in it fits. It stays another history when it has grown beyond its first size.
+/// The same file got smaller, and nothing in it fits. Without a shared beginning it is refused, also when it has grown.
 #[test]
-fn a_smaller_history_is_known_again_when_it_has_grown() {
+fn a_smaller_foreign_history_is_refused_when_it_has_grown() {
     for agent in AGENTS {
         for chats in [&["one"][..], &["one", "two"]] {
             let about = format!("{agent}, {} chats", chats.len());
@@ -425,25 +480,28 @@ fn a_smaller_history_is_known_again_when_it_has_grown() {
             write(&mut other, "xray", 0);
             lab.write(&other, false);
             assert!(size() < first);
-            let stays = |when: &str| {
-                let notices = lab.import();
-                assert!(notices.len() == 1 && notices[0].starts_with("Not updated, conflicting messages in "), "{about}, {when}: {notices:?}");
+            let stays = |when: &str, _branch: usize| {
+                assert_eq!(lab.import().len(), 1, "{about}, {when}");
                 let now = sessions(&lab.archive);
                 for (id, (_, messages)) in &before {
                     assert_eq!(&now[id].1, messages, "{about}, {when}: {id}");
                 }
+                for chat in chats {
+                    let title = format!("Saved copy of Chat {chat}");
+                    assert!(!now.values().any(|(stored, _)| stored.title.as_deref() == Some(title.as_str())), "{about}, {when}: {chat}");
+                }
                 now
             };
-            stays("smaller");
-            stays("smaller, unchanged");
+            stays("smaller", 5);
+            stays("smaller, unchanged", 5);
             write(&mut other, "yankee", 600);
             lab.write(&other, false);
             assert!(size() > first);
-            stays("grown");
-            stays("grown, unchanged");
+            stays("grown", 610);
+            stays("grown, unchanged", 610);
             other.talk("theirs", "zulu");
             lab.write(&other, false);
-            assert_eq!(stays("one more chat")["theirs"].1.len(), 5);
+            assert_eq!(stays("one more chat", 610)["theirs"].1.len(), 5);
             // The own history is back.
             own.talk("one", "whiskey");
             lab.write(&own, false);
@@ -482,26 +540,25 @@ fn a_chat_deleted_in_crush_makes_the_file_smaller() {
         world.chats.retain(|c| c.id != "big");
         conn.execute_batch("DELETE FROM messages WHERE session_id='big'; DELETE FROM sessions WHERE id='big'; PRAGMA incremental_vacuum;").unwrap();
         assert!(size() < whole);
-        let goes_on = |when: &str, fits: bool| {
-            let notices = lab.import();
-            if fits {
-                assert_eq!(notices, [""; 0], "{import_between}, {when}");
-            } else {
-                assert!(notices.len() == 1 && notices[0].ends_with(".db: \"Chat two\""), "{when}: {notices:?}");
-            }
+        let goes_on = |when: &str, copied: bool| {
+            assert_eq!(lab.import(), [""; 0], "{import_between}, {when}");
             if import_between {
                 lab.holds_all_of_the_file(&before, when);
             } else {
-                assert_eq!(sessions(&lab.archive)["two"].1, first["two"].1, "{when}");
+                let now = sessions(&lab.archive);
+                assert_eq!(now["two"].1, first["two"].1, "{when}");
+                if copied {
+                    assert_eq!(copy_of(&now, "Chat two").1.len(), 8, "{when}");
+                }
             }
         };
-        goes_on("smaller", true);
-        goes_on("unchanged", true);
+        goes_on("smaller", false);
+        goes_on("unchanged", false);
         world.talk("two", "charlie");
         world.talk("later", "delta");
         lab.write(&world, false);
-        goes_on("went on", import_between);
-        goes_on("went on, unchanged", import_between);
+        goes_on("went on", !import_between);
+        goes_on("went on, unchanged", !import_between);
         assert_eq!(sessions(&lab.archive)["later"].1.len(), 5);
         assert_eq!(sessions(&lab.archive)["big"].1, first["big"].1);
     }
