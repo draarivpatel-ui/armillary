@@ -355,7 +355,7 @@ fn a_copy_message_that_streams_longer_is_kept() {
 #[test]
 fn a_rewound_stream_does_not_join_an_older_sibling_copy() {
     let archive = hermes();
-    let (_first, branch) = import_first_and_branch(&archive);
+    let (_first, _branch) = import_first_and_branch(&archive);
     assert_eq!(copies(&archive).len(), 1);
 
     let split = database(
