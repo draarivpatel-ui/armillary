@@ -1,0 +1,69 @@
+name: Archive compatibility
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+env: { CARGO_PROFILE_DEV_DEBUG: 0 }
+jobs:
+  orders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { start: [1, 25001, 50001, 75001] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          cargo test --release -p orrery-archive --test taken_back --no-run 2>&1 | tail -15
+          export B=$(find target/release/deps -name 'taken_back-*' -executable -type f | head -1)
+          export T=a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is
+          test -x "$B"
+          start=${{ matrix.start }}
+          seq "$start" 250 "$((start+24999))" | xargs -P4 -I@ bash -c 'export ARMILLARY_SEEDS=@-$((@+249)); "$B" --exact "$T" > result-@ 2>&1 && grep -q "1 passed" result-@ && echo "PASS $ARMILLARY_SEEDS" || { tail -20 result-@; exit 1; }'
+  upgrades:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Build importers
+        run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          for v in old=v0.1.8 main=b42bad6 was=f348d3c red=786bf17 new=HEAD; do
+            w=$RUNNER_TEMP/w-${v%=*}
+            git worktree add -q --detach "$w" "${v#*=}"
+            mkdir -p "$w/proof"; cp -R proof/lane "$w/proof/"
+            (cd "$w"; cp app/src-tauri/Cargo.lock proof/lane/
+             { sed '/^mod tests {/,$d' app/src-tauri/src/importer.rs; echo 'mod cut {}'; } > proof/lane/src/importer.rs
+             sed -i '/^\[\[test\]\]/,$d' proof/lane/Cargo.toml
+             cd proof/lane; cargo build 2>&1 | tail -20
+             cp target/debug/lane "$RUNNER_TEMP/lane-${v%=*}")
+          done
+      - name: Six failure cases and controls
+        run: |
+          set -o pipefail
+          L=$RUNNER_TEMP/lane
+          python3 proof/son_replaced.py $L-old $L-red $L-new | tee review.txt
+          test "$(grep -c 'main .*MORE1=False MORE2=False' review.txt)" = 6
+          test "$(grep -c 'branch .*MORE1=True MORE2=True notices=\[\]' review.txt)" = 9
+      - name: Additional cases
+        if: always()
+        run: |
+          L=$RUNNER_TEMP/lane
+          CASEDIR=$RUNNER_TEMP python3 proof/extra.py $L-old $L-main $L-new
+          python3 proof/replaced_more.py $L-old was=$L-was new=$L-new
+      - name: Reader upgrades
+        if: always()
+        run: |
+          L=$RUNNER_TEMP/lane
+          sed -i "s/if d\['notices'\]: bad/if any(d['notices']): bad/" proof/cases.py
+          python3 proof/cases.py $L-old $L-main $L-new
+      - name: Check the two known Hermes exceptions against the import change alone
+        if: always()
+        run: |
+          L=$RUNNER_TEMP/lane
+          python3 proof/old_archives.py $L-old $L-main $L-was $L-new > old.log || { cat old.log; test "$(grep -c '^BAD' old.log)" = 2; }
+          grep '^BAD hermes_older_copy' old.log
+          grep '^BAD hermes_shown_again' old.log
+          ! grep -E '^  new(-late)? stage .*(: LOST|: NOT IN|notices|; LOST|; NOT IN)' old.log
+          diff <(grep -E '^  was(-late)? stage .*TWICE' old.log | sed 's/^  was/  new/') <(grep -E '^  new(-late)? stage .*TWICE' old.log)
