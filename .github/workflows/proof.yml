@@ -1,0 +1,32 @@
+name: Compare all orders with main
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+env: { CARGO_PROFILE_DEV_DEBUG: 0 }
+jobs:
+  orders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { start: [1, 25001, 50001, 75001] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          mkdir bin
+          for v in main joined; do
+            git checkout -q HEAD -- crates/archive/tests/taken_back.rs
+            python3 proof/trace.py
+            if [ "$v" = main ]; then
+              git checkout -q b42bad6 -- crates/archive/src crates/adapters/src crates/model/src
+              sed -i '/assert.*outcome\.refused/d' crates/archive/tests/taken_back.rs
+            else
+              git checkout -q HEAD -- crates/archive/src crates/adapters/src crates/model/src
+            fi
+            touch crates/{archive,adapters,model}/src/lib.rs
+            cargo test --release -p orrery-archive --test taken_back --no-run 2>&1 | tee build.log | tail -24
+            cp "$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' build.log)" bin/$v
+          done
+          start=${{ matrix.start }}
+          seq "$start" 250 "$((start+24999))" | xargs -P4 -n1 bash proof/compare.sh | tee compared
+          awk '/^MATCH /{n++; i+=$4; r+=$5; e+=$6} END {print "SUMMARY",n*250,i,r,e; exit n!=100}' compared
