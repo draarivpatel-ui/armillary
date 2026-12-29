@@ -503,7 +503,7 @@ impl Archive {
         // A divergent shared-database reading is decided before anything is moved out of it, so the first
         // version really stays as it is when the reading becomes a copy.
         let mut carried_before = BTreeSet::new();
-        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
+        if !replay && matches!(batch.mode, ImportMode::Snapshot) && keeps_database_copies(&batch.source) {
             for normalized in &batch.sessions {
                 if renumbered_only(tx, &key, batch.source.generation, normalized)? {
                     carried_before.insert(normalized.session.id.clone());
@@ -2897,9 +2897,9 @@ fn as_database_copies(tx: &Transaction<'_>, batch: &ImportBatch, branches: &BTre
     for at in order {
         let n = &batch.sessions[at];
         let original = n.session.id.clone();
-        let owner = match taken_back.get(&original) {
-            Some(parent) => renamed.get(parent).cloned().ok_or_else(|| ArchiveError::Invalid("database copy parent missing".into()))?,
-            None => original.clone(),
+        // Turns taken back out of turns that were taken back themselves can come before those. Then nothing is copied.
+        let Some(owner) = taken_back.get(&original).map_or(Some(&original), |parent| renamed.get(parent)).cloned() else {
+            return Ok((batch, BTreeSet::new(), HashMap::new()));
         };
         let copy_id = database_copy_for(tx, &key, &store_id, &owner, &original, &n.messages, &batch.source)?;
         if !claimed.insert(copy_id.clone()) {
