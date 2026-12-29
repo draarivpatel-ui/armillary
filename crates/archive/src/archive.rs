@@ -2753,7 +2753,7 @@ fn database_branches(tx: &Transaction<'_>, key: &str, batch: &ImportBatch, new_g
     let replaced = (!new_generation).then_some(batch.source.generation);
     for normalized in &batch.sessions {
         let id = &normalized.session.id;
-        if carried_on.contains(id) && matching_database_copy(&database_copy_children(tx, key, id)?, &normalized.messages).is_none() { continue; }
+        if carried_on.contains(id) && matching_database_copy(&database_copy_children(tx, key, id)?, &normalized.messages, &[]).is_none() { continue; }
         let Some(stored) = stored_session(tx, id)? else { continue };
         if stored.provenance.key() != key || stored.provenance.generation >= batch.source.generation {
             continue;
@@ -2847,12 +2847,30 @@ fn database_copy_children(tx: &Transaction<'_>, key: &str, parent: &str) -> Resu
     Ok(out)
 }
 
-fn matching_database_copy(copies: &[(Session, Vec<Message>)], messages: &[Message]) -> Option<String> {
+fn matching_database_copy(copies: &[(Session, Vec<Message>)], messages: &[Message], taken_back: &[Message]) -> Option<String> {
     copies.iter()
-        .filter(|(_, old)| same_database_branch(old, messages))
+        .filter(|(_, old)| same_database_branch(old, messages) && !rewound_copy_branch(old, messages, taken_back))
         .map(|(session, old)| (old.len().min(messages.len()), session.id.clone()))
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
         .map(|(_, id)| id)
+}
+
+/// Whether the same event has exactly the same words. Streaming growth is one way only.
+fn same_database_event_exact(old: &Message, now: &Message) -> bool {
+    same_database_event(old, now) && same_database_event(now, old)
+}
+
+/// A shorter reading is only a part of its branch until it says anything new. When the missing tail
+/// is explicitly taken back, new words after it are a sibling branch, not a rewrite of the copy.
+fn rewound_copy_branch(stored: &[Message], reading: &[Message], taken_back: &[Message]) -> bool {
+    if stored.len() <= reading.len() || taken_back.is_empty() {
+        return false;
+    }
+    let new_words = stored.iter().zip(reading).any(|(old, now)| !same_database_event_exact(old, now));
+    new_words
+        && stored[reading.len()..].iter().any(|old| {
+            taken_back.iter().any(|back| same_database_event(old, back) || same_database_event(back, old))
+        })
 }
 
 /// A deterministic id for one branch under one owner. Content decides which existing copy goes on.
@@ -2861,9 +2879,9 @@ fn new_database_copy_id(store_id: &str, owner: &str, original: &str, source: &So
     stable_id("session-database-copy", &[store_id, owner, original, &generation, &source.checkpoint.digest])
 }
 
-fn database_copy_for(tx: &Transaction<'_>, key: &str, store_id: &str, owner: &str, original: &str, messages: &[Message], source: &SourceProvenance) -> Result<String> {
+fn database_copy_for(tx: &Transaction<'_>, key: &str, store_id: &str, owner: &str, original: &str, messages: &[Message], taken_back: &[Message], source: &SourceProvenance) -> Result<String> {
     let copies = database_copy_children(tx, key, owner)?;
-    Ok(matching_database_copy(&copies, messages).unwrap_or_else(|| new_database_copy_id(store_id, owner, original, source)))
+    Ok(matching_database_copy(&copies, messages, taken_back).unwrap_or_else(|| new_database_copy_id(store_id, owner, original, source)))
 }
 
 /// Makes documents of their own out of the divergent sessions of a shared database, with the turns taken back in them.
@@ -2901,7 +2919,10 @@ fn as_database_copies(tx: &Transaction<'_>, batch: &ImportBatch, branches: &BTre
         let Some(owner) = taken_back.get(&original).map_or(Some(&original), |parent| renamed.get(parent)).cloned() else {
             return Ok((batch, BTreeSet::new(), HashMap::new()));
         };
-        let copy_id = database_copy_for(tx, &key, &store_id, &owner, &original, &n.messages, &batch.source)?;
+        let taken_back_messages = batch.sessions.iter()
+            .find(|other| taken_back.get(&other.session.id).is_some_and(|parent| *parent == original))
+            .map_or(&[][..], |other| &other.messages);
+        let copy_id = database_copy_for(tx, &key, &store_id, &owner, &original, &n.messages, taken_back_messages, &batch.source)?;
         if !claimed.insert(copy_id.clone()) {
             return Ok((batch, BTreeSet::new(), HashMap::new()));
         }
