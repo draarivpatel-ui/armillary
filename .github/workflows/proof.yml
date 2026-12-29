@@ -1,0 +1,29 @@
+name: Database reader regressions
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+env: { CARGO_PROFILE_DEV_DEBUG: 0 }
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: All six should fail before the merge
+        run: |
+          rm .github/workflows/proof.yml
+          git checkout -q 786bf17 -- crates/archive/src crates/adapters/src crates/model/src app/src-tauri/src/importer.rs
+          bash proof/lane/prepare.sh
+          cd proof/lane
+          cargo test --test shrunk_database readers:: > red.log 2>&1 && exit 1
+          tail -75 red.log
+          grep '0 passed; 6 failed' red.log
+          test "$(grep -c 'Not updated, conflicting messages' red.log)" = 6
+      - name: Run the joined readers and 250 orders per agent
+        if: always()
+        run: |
+          set -o pipefail
+          git checkout -q HEAD -- crates/archive/src crates/adapters/src crates/model/src app/src-tauri/src/importer.rs
+          bash proof/lane/prepare.sh
+          cd proof/lane
+          ARMILLARY_SEEDS=1-250 cargo test --test shrunk_database 2>&1 | tail -100
