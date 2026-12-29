@@ -1,0 +1,39 @@
+name: Shared database measurements
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+jobs:
+  shared:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Build release importers
+        run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          rustc -V; lscpu | head -25
+          for v in old=v0.1.8 main=b42bad6 new=HEAD; do
+            w=$RUNNER_TEMP/w-${v%=*}
+            git worktree add -q --detach "$w" "${v#*=}"
+            mkdir -p "$w/proof"; cp -R proof/lane "$w/proof/"
+            (cd "$w"; cp app/src-tauri/Cargo.lock proof/lane/
+             { sed '/^mod tests {/,$d' app/src-tauri/src/importer.rs; echo 'mod cut {}'; } > proof/lane/src/importer.rs
+             sed -i '/^\[\[test\]\]/,$d' proof/lane/Cargo.toml
+             cd proof/lane
+             if [ "${v%=*}" = old ]; then cargo build 2>&1 | tail -20; cp target/debug/lane "$RUNNER_TEMP/lane-old"
+             else cargo build --release 2>&1 | tail -20; cp target/release/lane "$RUNNER_TEMP/lane-${v%=*}"; fi)
+          done
+      - name: One chat conflicts and another upgrades
+        run: |
+          L=$RUNNER_TEMP/lane
+          python3 proof/partial.py $L-old new=$L-new
+      - name: Compare first, repeated and conflicting imports
+        if: always()
+        run: |
+          L=$RUNNER_TEMP/lane
+          for i in 1 2 3; do
+            echo Round $i
+            if [ $i = 2 ]; then python3 proof/speed.py new=$L-new main=$L-main
+            else python3 proof/speed.py main=$L-main new=$L-new; fi
+          done
