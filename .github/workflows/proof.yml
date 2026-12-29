@@ -1,0 +1,39 @@
+name: Archive measurements
+on: { push: { branches: ['proof/**'] } }
+permissions: { contents: read }
+jobs:
+  timings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Compile release benchmarks
+        run: |
+          rm .github/workflows/proof.yml
+          set -o pipefail
+          rustc -V; lscpu | head -25; free -m
+          for v in main=b42bad6 joined=HEAD; do
+            git checkout -q "${v#*=}" -- crates/adapters/src crates/archive/src crates/model/src
+            touch crates/{adapters,archive,model}/src/lib.rs
+            cargo build --release -p orrery-archive --example bench 2>&1 | tail -20
+            cp target/release/examples/bench "$RUNNER_TEMP/${v%=*}"
+          done
+      - name: Three paired rounds
+        run: |
+          set -o pipefail
+          for v in main joined joined main main joined; do
+            echo "Measuring $v"
+            "$RUNNER_TEMP/$v" "$RUNNER_TEMP/data" --runs 1 --seed 42 | tee -a "$v.jsonl"
+            rm -rf "$RUNNER_TEMP/data"
+          done
+          python3 - <<'PY'
+          from statistics import median
+          import json
+          for version in ['main','joined']:
+              values = [json.loads(line)['results'] for line in open(version+'.jsonl')]
+              assert len(values)==3
+              for rows in zip(*values):
+                  a = [r['median_ms'] for r in rows]
+                  print(version, rows[0]['name'], median(a), 'ms', a)
+          PY
