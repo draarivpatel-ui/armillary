@@ -1,6 +1,6 @@
 # Armillary privacy
 
-Version 0.1.9. Every statement below names where it comes from. Where something was not verified, it says so.
+Version 0.1.10. Every statement below names where it comes from. Where something was not verified, it says so.
 
 The short version: Armillary reads the history your AI agents already keep on your Mac, copies it into one archive file on your Mac, and shows it to you. The app itself makes no network requests and has no telemetry or analytics. Nothing is read until you say yes on the first-run screen.
 
@@ -46,7 +46,7 @@ How it reads, from SPEC.md section 5 and the adapter tests:
 - A small consent file, `firstrun.json`, in the same folder (mode 0600, written atomically): whether you consented, when, whether the first run finished.
 - When the archive does not open and the reason is not clear, Armillary tests whether the disk is full: it writes a 4 MB file, `.space-check-<number>`, into the same folder and removes it right away (`archive_api.rs`, `disk_is_full`). The file holds one repeated byte and nothing of yours. Its name is removed before the bytes are written, so normally nothing stays when Armillary is killed in that moment. One that is left over all the same, for example by 0.1.6, is removed when Armillary starts and the file is an hour old, and by Delete archive and reset at any age.
 - Two settings are kept in the app's web storage (local storage), outside that folder: the theme and the Launchpad's recent launches (agent and project folder names).
-- **The archive keeps its copy.** When an agent deletes one of its own transcript files, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). A file that the agent writes again without some of its messages is different: those messages can leave the archive too (see the known limits in RELEASE-NOTES.md). 0.1.9 has no way to delete a single session from the app.
+- **The archive keeps its copy.** When an agent deletes one of its own transcript files, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). A file that the agent writes again without some of its messages is different: those messages can leave the archive too (see the known limits in RELEASE-NOTES.md). 0.1.10 has no way to delete a single session from the app.
 
 ## Removing your data
 

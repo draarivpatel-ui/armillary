@@ -3,7 +3,7 @@ export { formatWaitingDuration as formatElapsed } from './waitingLabel';
 import { ObservatoryPalette } from './colors';
 import { drawAgentGlyph } from './glyphs';
 import { computeLabelLayout, getPlaqueRect } from './collision';
-import { getProjectNameWidth, PROJECT_NAME_FONT, PROJECT_NAME_SPACING } from './projectLabel';
+import { getProjectNameDisplay, getProjectNameFullWidth, getProjectNameWidth, PROJECT_NAME_FONT, PROJECT_NAME_SPACING } from './projectLabel';
 import { SWING_DURATION_MS } from './animation';
 import { ORRERY_FRAME } from './seam';
 import {
@@ -454,7 +454,12 @@ function drawSunName(sun: OrrerySun, rc: RenderContext): void {
   const hovered = hoveredSun?.id === sun.id;
   const plaque = getPlaqueRect(sun);
   const cy = plaque.y + plaque.height / 2;
-  const name = sun.project.name.toUpperCase();
+  const fullName = sun.project.name.toUpperCase();
+  const fittedName = getProjectNameDisplay(sun);
+  const revealFull = hovered && fittedName !== fullName;
+  const name = revealFull ? fullName : fittedName;
+  if (name.length === 0) return;
+  const nameWidth = revealFull ? getProjectNameFullWidth(sun) : getProjectNameWidth(sun);
 
   ctx.save();
   ctx.font = PROJECT_NAME_FONT;
@@ -463,7 +468,7 @@ function drawSunName(sun: OrrerySun, rc: RenderContext): void {
   ctx.textBaseline = 'middle';
   ctx.globalAlpha = 1;
   engravedText(ctx, name, sun.x, cy, hovered ? palette.star : palette.giltText, palette.ink0, 5);
-  const w = Math.min(plaque.width, getProjectNameWidth(sun) + 10);
+  const w = nameWidth + 10;
   setSpacing(ctx, 0);
   ctx.strokeStyle = palette.gilt;
   ctx.lineWidth = 0.75;
@@ -982,7 +987,11 @@ export function renderOrrery(rc: RenderContext): void {
     if (sun) drawTrail(planet, sun, rc);
   }
   for (const sun of layout.suns) drawSun(sun, rc);
-  for (const sun of layout.suns) drawSunName(sun, rc);
+  for (const sun of layout.suns) {
+    if (sun.id !== rc.hoveredSun?.id) drawSunName(sun, rc);
+  }
+  const namedHoverSun = rc.hoveredSun ? layout.suns.find((sun) => sun.id === rc.hoveredSun?.id) : undefined;
+  if (namedHoverSun) drawSunName(namedHoverSun, rc);
 
   const labels = computeLabelLayout(layout.planets, layout.suns, { width, height, measureWaitingText: waitingTextMeasure(ctx) });
   const planetById = new Map(layout.planets.map((p) => [p.id, p] as const));

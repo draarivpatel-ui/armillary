@@ -1,7 +1,7 @@
 import { Project, Session, OrreryLayout, OrrerySun, OrreryPlanet, OrreryMoon } from './types';
 import { createPrng } from './mock';
-import { computeLabelLayout, getPlaqueRect, rectIntersectsCircle } from './collision';
-import { estimateProjectNameWidth } from './projectLabel';
+import { computeLabelLayout, getPlaqueRect, rectIntersectsCircle, rectsOverlap } from './collision';
+import { estimateProjectNameWidth, truncateProjectName } from './projectLabel';
 
 export { computeLabelLayout, getPlaqueRect } from './collision';
 
@@ -10,6 +10,86 @@ export interface LayoutOptions {
   height: number;
   seed?: number | string;
   measureProjectName?: (text: string) => number;
+}
+
+const MIN_COLLISION_PROJECT_NAME_WIDTH = 68;
+const PLAQUE_CENTER_ALLOWANCE = 25;
+
+function fullProjectName(sun: OrrerySun): string {
+  return sun.project.name.toUpperCase();
+}
+
+function effectiveProjectNameWidth(sun: OrrerySun): number {
+  const display = sun.projectNameDisplay ?? fullProjectName(sun);
+  if (display.length === 0) return 0;
+  const raw = Math.round(sun.projectNameWidth ?? 0);
+  return display === fullProjectName(sun) ? Math.max(MIN_COLLISION_PROJECT_NAME_WIDTH, raw) : raw;
+}
+
+function applyProjectNameTarget(sun: OrrerySun, targetWidth: number, measure: (text: string) => number): void {
+  const fit = truncateProjectName(fullProjectName(sun), targetWidth, measure);
+  sun.projectNameDisplay = fit.text;
+  sun.projectNameWidth = fit.width;
+}
+
+function reduceProjectNameWidths(a: number, b: number, amount: number): { a: number; b: number } {
+  let remaining = amount;
+  while (remaining > 0 && (a > MIN_COLLISION_PROJECT_NAME_WIDTH || b > MIN_COLLISION_PROJECT_NAME_WIDTH)) {
+    if (a >= b && a > MIN_COLLISION_PROJECT_NAME_WIDTH) {
+      a -= 1;
+    } else {
+      b -= 1;
+    }
+    remaining -= 1;
+  }
+  return { a, b };
+}
+
+function fartherSunIndex(suns: OrrerySun[], a: number, b: number, width: number, height: number): number {
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const da = (suns[a].x - centerX) ** 2 + (suns[a].y - centerY) ** 2;
+  const db = (suns[b].x - centerX) ** 2 + (suns[b].y - centerY) ** 2;
+  if (da !== db) return da > db ? a : b;
+  return a;
+}
+
+function resolveProjectNameCrowding(
+  suns: OrrerySun[],
+  width: number,
+  height: number,
+  measure: (text: string) => number,
+): void {
+  for (let pass = 0; pass < 160; pass++) {
+    let pair: [number, number] | null = null;
+    for (let a = 0; a < suns.length && !pair; a++) {
+      for (let b = a + 1; b < suns.length; b++) {
+        if (rectsOverlap(getPlaqueRect(suns[a]), getPlaqueRect(suns[b]))) {
+          pair = [a, b];
+          break;
+        }
+      }
+    }
+    if (!pair) return;
+
+    const [a, b] = pair;
+    const widthA = effectiveProjectNameWidth(suns[a]);
+    const widthB = effectiveProjectNameWidth(suns[b]);
+    const distance = Math.abs(suns[a].x - suns[b].x);
+    const excess = (widthA + widthB) / 2 + PLAQUE_CENTER_ALLOWANCE - distance;
+    const needed = Math.max(1, Math.ceil(2 * excess + 2));
+    if (widthA > MIN_COLLISION_PROJECT_NAME_WIDTH || widthB > MIN_COLLISION_PROJECT_NAME_WIDTH) {
+      const reduced = reduceProjectNameWidths(widthA, widthB, needed);
+      if (reduced.a < widthA) applyProjectNameTarget(suns[a], reduced.a - 0.01, measure);
+      if (reduced.b < widthB) applyProjectNameTarget(suns[b], reduced.b - 0.01, measure);
+      continue;
+    }
+
+    const victim = suns[fartherSunIndex(suns, a, b, width, height)];
+    const before = effectiveProjectNameWidth(victim);
+    applyProjectNameTarget(victim, before - needed - 0.01, measure);
+    if (effectiveProjectNameWidth(victim) >= before) applyProjectNameTarget(victim, 0, measure);
+  }
 }
 
 export function computeLayout(
@@ -132,8 +212,13 @@ export function computeLayout(
 
   const measureName = options.measureProjectName ?? estimateProjectNameWidth;
   for (const sun of suns) {
-    sun.projectNameWidth = measureName(sun.project.name.toUpperCase());
+    const fullName = fullProjectName(sun);
+    const fullWidth = measureName(fullName);
+    sun.projectNameFullWidth = fullWidth;
+    sun.projectNameDisplay = fullName;
+    sun.projectNameWidth = fullWidth;
   }
+  resolveProjectNameCrowding(suns, width, height, measureName);
 
   // Pre-calculate minimum distance to nearest neighbouring sun for each sun
   // to scale orbit sizes so neighbouring systems never overlap
