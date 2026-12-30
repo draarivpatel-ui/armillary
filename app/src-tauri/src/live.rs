@@ -231,14 +231,13 @@ fn claude_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
             return Some(ResumeTarget::Any);
         }
         if text == "--resume" || text == "-r" {
-            let target = args.get(index + 1).and_then(|arg| {
+            return args.get(index + 1).and_then(|arg| {
                 let value = arg.to_string_lossy();
                 (!value.starts_with('-')).then_some(value.into_owned())
-            });
-            return Some(target.map(|value| resume_target(&value)).unwrap_or(ResumeTarget::Any));
+            }).map(|value| resume_target(&value));
         }
         if let Some(value) = text.strip_prefix("--resume=") {
-            return Some(if value.is_empty() { ResumeTarget::Any } else { resume_target(value) });
+            return (!value.is_empty()).then(|| resume_target(value));
         }
         index += 1;
     }
@@ -305,7 +304,11 @@ fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
         if text == "--" {
             break;
         }
-        if matches!(&*text, "--last" | "--all" | "--include-non-interactive") {
+        if matches!(&*text, "--all" | "--include-non-interactive") {
+            index += 1;
+            continue;
+        }
+        if text == "--last" {
             automatic_choice = true;
             index += 1;
             continue;
@@ -316,7 +319,7 @@ fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
         }
         return Some(if automatic_choice { ResumeTarget::Any } else { resume_target(&text) });
     }
-    Some(ResumeTarget::Any)
+    automatic_choice.then_some(ResumeTarget::Any)
 }
 
 fn resume_intent_for_command(known_lower: &str, cmd: &[OsString], agent_args_start: usize) -> Option<ResumeTarget> {
@@ -3160,14 +3163,18 @@ mod tests {
         let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
         assert_eq!(claude_resume_target(&cmd(&["--continue"])), Some(ResumeTarget::Any));
         assert_eq!(claude_resume_target(&cmd(&["-c"])), Some(ResumeTarget::Any));
-        assert_eq!(claude_resume_target(&cmd(&["--resume"])), Some(ResumeTarget::Any));
+        assert_eq!(claude_resume_target(&cmd(&["--resume"])), None);
+        assert_eq!(claude_resume_target(&cmd(&["-r"])), None);
+        assert_eq!(claude_resume_target(&cmd(&["--resume="])), None);
         assert_eq!(claude_resume_target(&cmd(&["-r", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(claude_resume_target(&cmd(&["--resume=abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(
             claude_resume_target(&cmd(&["--resume", "/tmp/session.jsonl"])),
             Some(ResumeTarget::TranscriptPath("/tmp/session.jsonl".to_string())),
         );
-        assert_eq!(codex_resume_target(&cmd(&["resume"])), Some(ResumeTarget::Any));
+        assert_eq!(codex_resume_target(&cmd(&["resume"])), None);
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--all"])), None);
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--include-non-interactive"])), None);
         assert_eq!(codex_resume_target(&cmd(&["resume", "--last"])), Some(ResumeTarget::Any));
         assert_eq!(codex_resume_target(&cmd(&["resume", "--last", "go on"])), Some(ResumeTarget::Any));
         assert_eq!(codex_resume_target(&cmd(&["resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
