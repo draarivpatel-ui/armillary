@@ -199,7 +199,10 @@ fn a_misread_session_with_a_picture_is_taken_over() {
         m.id = stable_message_id(&m.session_id, m.native_id.as_deref().unwrap());
     }
     a.import_batch(&before).unwrap();
+    let earlier = before.sessions[0].session.id.clone();
+    a.pin_session(&earlier).unwrap();
     let mut now = reading(picture(None), 2);
+    let id = now.sessions[0].session.id.clone();
     now.source.generation = 1;
     now.source.file_identity = before.source.file_identity.clone();
     now.source.checkpoint.revision = 2;
@@ -207,4 +210,5 @@ fn a_misread_session_with_a_picture_is_taken_over() {
     assert!(a.import_batch(&now).unwrap().applied);
     let stats = a.stats().unwrap();
     assert_eq!((stats.sessions, stats.messages, hits(&a)), (1, 3, 0));
+    assert_eq!(a.pinned_sessions(&[&earlier, &id]).unwrap(), [id].into(), "the pin goes with the messages");
 }

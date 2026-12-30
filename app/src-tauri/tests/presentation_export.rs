@@ -310,7 +310,7 @@ fn export_is_deterministic_complete_and_leaves_the_input_untouched() {
     let totals = snap["message_totals"].as_object().expect("message_totals map");
     for s in sessions {
         let id = s["id"].as_str().unwrap();
-        for key in ["display_title", "title_source", "first_activity_at", "last_activity_at"] {
+        for key in ["display_title", "title_source", "first_activity_at", "last_activity_at", "pinned"] {
             assert!(s.get(key).is_some(), "session {id}: missing derived field {key}");
         }
         match s["title_source"].as_str() {

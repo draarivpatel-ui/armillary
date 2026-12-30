@@ -31,6 +31,7 @@ export type SessionRow = Session & {
   title_source: TitleSource | null;
   first_activity_at: number | null;
   last_activity_at: number | null;
+  pinned: boolean;
 };
 
 /** One page of results (sessions_query, messages_page). */
@@ -52,6 +53,7 @@ export interface SessionFilter {
   /** 1 to 200 (the core rejects anything else). */
   limit?: number;
   offset?: number;
+  pinned?: boolean;
 }
 
 /** search input filter (the query string is passed separately). */
@@ -87,6 +89,7 @@ export interface SearchHit {
   /** The native title, else one derived from the session's first prompt; null when neither exists. */
   session_display_title?: string | null;
   session_started_at: number | null;
+  pinned: boolean;
 }
 
 export interface SearchPage {

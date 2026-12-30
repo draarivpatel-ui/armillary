@@ -111,6 +111,46 @@ describe("Almanac view", () => {
     }, 60_000);
   });
 
+  describe("pins", () => {
+    it("pins a row, then shows pinned sessions alone and removes one when it is unpinned", async () => {
+      useFixture(fixture().slice(0, 2));
+      const user = userEvent.setup();
+      render(<AlmanacView />);
+      await loaded();
+
+      const pin = screen.getByRole("button", { name: "Pin Fix the login redirect" });
+      expect(pin).toHaveAttribute("aria-pressed", "false");
+      await user.click(pin);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Unpin Fix the login redirect" })).toHaveAttribute("aria-pressed", "true"));
+
+      await user.click(screen.getByRole("button", { name: "Pinned" }));
+      await waitFor(() => expect(screen.getAllByTestId("almanac-session-item")).toHaveLength(1));
+      expect(screen.getByText("Fix the login redirect")).toBeInTheDocument();
+      expect(screen.queryByText("Tidy the stylesheet")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Unpin Fix the login redirect" }));
+      await waitFor(() => expect(screen.queryByText("Fix the login redirect")).not.toBeInTheDocument());
+    });
+
+    it("moves the focus to the next row when a pin is taken off with the keyboard", async () => {
+      const client = createMockArchiveClient(fixture().slice(0, 2));
+      await client.session_pin_set("s1", true);
+      await client.session_pin_set("s2", true);
+      setArchiveClient(client);
+      const user = userEvent.setup();
+      render(<AlmanacView />);
+      await loaded();
+      await user.click(screen.getByRole("button", { name: "Pinned" }));
+      await waitFor(() => expect(screen.getAllByTestId("almanac-session-item")).toHaveLength(2));
+
+      const [first, second] = screen.getAllByTestId("almanac-session-item");
+      (first.parentElement!.querySelector("[data-testid=almanac-pin]") as HTMLElement).focus();
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      expect(second).toHaveFocus();
+    });
+  });
+
   describe("filters", () => {
     it("offers Agent, Project and Model as small selects with hidden labels and 'All ...' first options", async () => {
       useFixture();

@@ -42,6 +42,7 @@ describe("export loading scale measurement", () => {
       projects_list: async () => [],
       search: async () => ({ items: [], limit: 50, offset: 0, has_more: false }),
       session_get: async () => null,
+      session_pin_set: async () => {},
       messages_page: async (_id: string, limit = 200, offset = 0): Promise<Page<Message>> => {
         const items = Array.from({ length: Math.max(0, Math.min(limit, 60_000 - offset)) }, (_, index) => scaleMessage(offset + index + 1));
         return { items, total: 60_000, limit, offset };

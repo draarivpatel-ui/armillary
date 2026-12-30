@@ -6,16 +6,19 @@ import {
   FigureGroup,
   FilterChip,
   Mark,
+  PinIcon,
   SegmentedControl,
   Select,
   type AgentFamily as GlyphFamily,
 } from "@orrery/design";
 import {
   sessionsQueryAll,
+  sessionPinSet,
   formatTime,
   activitySpanLabel,
   sessionLabel,
   type Session,
+  type SessionRow as ArchiveSessionRow,
   type SessionFilter,
 } from "../../api/archive";
 import { agents_list, type Agent } from "../../api/agents";
@@ -99,21 +102,37 @@ function startText(session: Session): string {
   return session.started_at ? formatTime(session.started_at) : "time unknown";
 }
 
+type AlmanacSession = ArchiveSessionRow;
+
 interface SessionRowProps {
-  session: Session;
+  session: AlmanacSession;
   family: GlyphFamily;
   tabbable: boolean;
   onOpen: (id: string) => void;
   onMove: (id: string, key: string) => void;
+  onTogglePin: (id: string, pinned: boolean) => Promise<void>;
 }
 
-const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen, onMove }: SessionRowProps) {
+const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen, onMove, onTogglePin }: SessionRowProps) {
   const group = statusGroupOf(session.status);
   const mark = markForGroup(group);
   const files = touchedFilesOf(session);
   const shown = files.slice(0, MAX_FILES);
   const more = files.length - shown.length;
   const turns = session.turns === 1 ? "1 turn" : `${session.turns} turns`;
+  const pinned = session.pinned === true;
+  const [pinBusy, setPinBusy] = useState(false);
+  const moveKeys = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      onMove(session.id, e.key);
+    }
+  };
+  const togglePin = () => {
+    if (pinBusy) return;
+    setPinBusy(true);
+    void onTogglePin(session.id, !pinned).finally(() => setPinBusy(false));
+  };
 
   return (
     <li className="almanac-row-item" style={{ height: rowHeight(session) }}>
@@ -127,12 +146,7 @@ const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen,
         data-status-group={group.key}
         tabIndex={tabbable ? 0 : -1}
         onClick={() => onOpen(session.id)}
-        onKeyDown={(e) => {
-          if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
-            e.preventDefault();
-            onMove(session.id, e.key);
-          }
-        }}
+        onKeyDown={moveKeys}
       >
         <span className="almanac-row__glyph" data-testid="agent-glyph" style={{ color: `var(--family-${family})` }}>
           <AgentGlyph family={family} size={16} />
@@ -171,18 +185,32 @@ const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen,
           </Mark>
         </span>
       </button>
+      <button
+        type="button"
+        className="obs-icon-button obs-icon-button--quiet almanac-pin"
+        data-testid="almanac-pin"
+        aria-label={`${pinned ? "Unpin" : "Pin"} ${sessionLabel(session as Session & { display_title?: string | null })}`}
+        aria-pressed={pinned}
+        tabIndex={tabbable ? 0 : -1}
+        aria-disabled={pinBusy || undefined}
+        onClick={togglePin}
+        onKeyDown={moveKeys}
+      >
+        <PinIcon size={15} />
+      </button>
     </li>
   );
 });
 
 interface DaySectionProps {
-  day: DayGroup;
+  day: DayGroup<AlmanacSession>;
   /** Position in the list, or null when the day was mounted by scrolling (no delay). */
   staggerIndex: number | null;
   agents: Agent[];
   tabbableId: string | null;
   onOpen: (id: string) => void;
   onMove: (id: string, key: string) => void;
+  onTogglePin: (id: string, pinned: boolean) => Promise<void>;
 }
 
 function dayHeading(day: DayGroup) {
@@ -205,6 +233,7 @@ const DaySection = memo(function DaySection({
   tabbableId,
   onOpen,
   onMove,
+  onTogglePin,
 }: DaySectionProps) {
   const displayPath = useDisplayPath();
   // The delay is fixed when the section mounts: a day that scrolls into view later must not wait.
@@ -256,6 +285,7 @@ const DaySection = memo(function DaySection({
                   tabbable={session.id === tabbableId}
                   onOpen={onOpen}
                   onMove={onMove}
+                  onTogglePin={onTogglePin}
                 />
               ))}
             </ul>
@@ -268,7 +298,7 @@ const DaySection = memo(function DaySection({
 
 export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = false }) => {
   /** What the server returned for the server-side filters (before the status group is applied). */
-  const [fetched, setFetched] = useState<Session[]>([]);
+  const [fetched, setFetched] = useState<AlmanacSession[]>([]);
   /** How many sessions the archive matches for the server-side filters, loaded or not. */
   const [archiveTotal, setArchiveTotal] = useState<number>(0);
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -289,6 +319,8 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [fromDate, setFromDate] = useState<string>("");
   const [toDate, setToDate] = useState<string>("");
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
 
   const [activeId, setActiveId] = useState<string | null>(null);
 
@@ -354,8 +386,9 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     if (toDate) {
       filter.to = localMidnight(toDate, 1) - 1;
     }
+    if (pinnedOnly) filter.pinned = true;
 
-    const show = (res: { items: Session[]; total: number }) => {
+    const show = (res: { items: AlmanacSession[]; total: number }) => {
       setFetched(res.items);
       setArchiveTotal(res.total);
       setLoading(false);
@@ -374,7 +407,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     // The newest sessions show at once and the older ones follow below them, where the reader may be by then.
     // Not with a status group, which is applied here: the first page alone could look as if nothing matched.
     let begun = false;
-    const showFirst = (first: { items: Session[]; total: number }) => {
+    const showFirst = (first: { items: AlmanacSession[]; total: number }) => {
       if (!active || selectedStatus) return;
       begun = true;
       show(first);
@@ -414,7 +447,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     return () => {
       active = false;
     };
-  }, [selectedAgent, selectedProject, selectedStatus, serverStatus, selectedModel, fromDate, toDate, syncFromElement]);
+  }, [selectedAgent, selectedProject, selectedStatus, serverStatus, selectedModel, fromDate, toDate, pinnedOnly, syncFromElement]);
 
   // The sessions the view shows: the fetched ones in the selected status group
   const sessions = useMemo(
@@ -480,7 +513,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
   }, [visibleDays, activeId]);
 
   const filtersActive = Boolean(
-    selectedAgent || selectedProject || selectedStatus || selectedModel || fromDate || toDate,
+    selectedAgent || selectedProject || selectedStatus || selectedModel || fromDate || toDate || pinnedOnly,
   );
 
   // When nothing matches, the empty state carries the Clear filters button instead of the bar.
@@ -493,6 +526,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     setSelectedModel("");
     setFromDate("");
     setToDate("");
+    setPinnedOnly(false);
   };
 
   const handleOpen = useCallback(
@@ -512,6 +546,32 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     }
     return null;
   }, []);
+
+  const handleTogglePin = useCallback(
+    async (id: string, next: boolean) => {
+      setPinError(null);
+      try {
+        await sessionPinSet(id, next);
+        if (pinnedOnly && !next) {
+          // The row goes away. If it has the focus, the next one gets it, or the one before the last.
+          const rows = Array.from(containerRef.current?.querySelectorAll<HTMLElement>("[data-session-id]") ?? []);
+          const at = rows.findIndex((row) => row.dataset.sessionId === id);
+          const neighbor = (rows[at + 1] ?? rows[at - 1])?.dataset.sessionId;
+          if (neighbor && rows[at]?.parentElement?.contains(document.activeElement)) {
+            setActiveId(neighbor);
+            pendingFocusRef.current = neighbor;
+          }
+          setFetched((rows) => rows.filter((s) => s.id !== id));
+          setArchiveTotal((total) => Math.max(0, total - 1));
+        } else {
+          setFetched((rows) => rows.map((s) => (s.id === id ? { ...s, pinned: next } : s)));
+        }
+      } catch (err) {
+        setPinError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [pinnedOnly],
+  );
 
   const handleMove = useCallback(
     (fromId: string, key: string) => {
@@ -639,6 +699,14 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
           />
         </div>
 
+        <FilterChip
+          label="Pinned"
+          icon={<PinIcon size={13} />}
+          selected={pinnedOnly}
+          onToggle={setPinnedOnly}
+          className="almanac-pinned"
+        />
+
         {statusOptionList.length > 0 &&
           (statusOptionList.length <= SEGMENTED_MAX ? (
             <SegmentedControl
@@ -695,6 +763,12 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
           </p>
         )}
 
+        {pinError && (
+          <p className="almanac-note almanac-note--error" role="alert">
+            Could not change the pin. {pinError}
+          </p>
+        )}
+
         {showEmpty && (
           <div className="almanac-empty">
             <p className="almanac-empty__line">
@@ -720,6 +794,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
                 tabbableId={tabbableId}
                 onOpen={handleOpen}
                 onMove={handleMove}
+                onTogglePin={handleTogglePin}
               />
             ))}
             <div style={{ height: range ? range.bottomSpacerHeight : 0 }} aria-hidden="true" />

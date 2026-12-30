@@ -31,6 +31,7 @@ function hit(n: number, over: Partial<SearchHit> = {}): SearchHit {
     project_root: "/work/alpha",
     session_title: n < 6 ? "Lantern session" : "Second session",
     session_started_at: 1_700_000_000_000,
+    pinned: false,
     ...over,
   };
 }
@@ -44,6 +45,7 @@ function fakeClient(count = 12) {
     sessions_query: (f) => base.sessions_query(f),
     projects_list: () => base.projects_list(),
     session_get: (id) => base.session_get(id),
+    session_pin_set: async () => {},
     messages_page: (id, l, o) => base.messages_page(id, l, o),
     async search(query, filter) {
       calls.push({ query, filter });
@@ -64,6 +66,21 @@ describe("Search View (SPEC 2.7)", () => {
   afterEach(() => {
     delete (window as unknown as { __ARMILLARY_NOW__?: number }).__ARMILLARY_NOW__;
     resetArchiveClient();
+  });
+
+  it("pins and unpins a session from its result group", async () => {
+    const { client } = fakeClient(3);
+    setArchiveClient(client);
+    const user = userEvent.setup();
+    render(<SearchView initialQuery="lantern" />);
+    await waitFor(() => expect(screen.getAllByTestId("search-hit-item").length).toBeGreaterThan(0));
+
+    const pin = screen.getByRole("button", { name: "Pin Lantern session" });
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+    await user.click(pin);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Unpin Lantern session" })).toHaveAttribute("aria-pressed", "true"));
+    await user.click(screen.getByRole("button", { name: "Unpin Lantern session" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pin Lantern session" })).toHaveAttribute("aria-pressed", "false"));
   });
 
   it("has the head, one box and quiet filters, with no unverified claims", async () => {

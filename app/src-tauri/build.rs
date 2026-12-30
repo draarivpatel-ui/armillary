@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "sessions_query",
     "projects_list",
     "session_get",
+    "session_pin_set",
     "messages_page",
     "import_diagnostics",
     "search",

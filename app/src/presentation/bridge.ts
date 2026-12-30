@@ -131,6 +131,7 @@ export function querySessions(sessions: SessionRow[], q: Args) {
   const project = str(q.project);
   const status = str(q.status);
   const model = str(q.model);
+  const pinned = typeof q.pinned === "boolean" ? q.pinned : undefined;
   const matching = sessions.filter(
     (s) =>
       (agent === undefined || s.agent_id === agent) &&
@@ -138,7 +139,8 @@ export function querySessions(sessions: SessionRow[], q: Args) {
       (status === undefined || s.status === status) &&
       (model === undefined || s.model === model) &&
       (from === undefined || (s.started_at != null && s.started_at >= from)) &&
-      (to === undefined || (s.started_at != null && s.started_at <= to)),
+      (to === undefined || (s.started_at != null && s.started_at <= to)) &&
+      (pinned === undefined || (s.pinned === true) === pinned),
   );
   // ORDER BY started_at DESC, id (SQLite sorts NULL lowest, so unknown start times come last)
   matching.sort((a, b) => {
@@ -181,7 +183,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
     throw new Error(`unsupported presentation snapshot format: ${String(snapshot.format)}`);
   }
   const w = window as unknown as Record<string, unknown>;
-  const sessionsById = new Map(snapshot.sessions.map((s) => [s.id, s]));
+  const sessions = snapshot.sessions.map((s) => ({ ...s, pinned: s.pinned === true }));
+  const sessionsById = new Map(sessions.map((s) => [s.id, s]));
   const events = [...(snapshot.import?.events ?? []), ...(snapshot.firstrun?.events ?? [])];
   const cursor = new Map<string, number>();
   let liveStep = 0;
@@ -207,13 +210,20 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
       case "live_list":
         return liveLists[liveStep] ?? [];
       case "sessions_query":
-        return querySessions(snapshot.sessions, (args.query as Args) ?? {});
+        return querySessions(sessions, (args.query as Args) ?? {});
       case "projects_list":
-        return countProjects(snapshot.sessions);
+        return countProjects(sessions);
       case "session_get": {
         const id = String(args.id ?? "");
         if (!/^[0-9a-fA-F]+$/.test(id)) fail("invalid_input", "session id must be hexadecimal");
         return sessionsById.get(id) ?? fail("not_found", `session not found: ${id}`);
+      }
+      case "session_pin_set": {
+        const id = String(args.id ?? "");
+        if (!/^[0-9a-fA-F]+$/.test(id)) fail("invalid_input", "session id must be hexadecimal");
+        const session = sessionsById.get(id) ?? fail("not_found", `session not found: ${id}`);
+        session.pinned = args.pinned === true;
+        return null;
       }
       case "messages_page": {
         const id = String(args.id ?? "");
@@ -234,7 +244,9 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         if (entry.error) fail(entry.error.code, entry.error.message);
         const page = entry.page as SearchPage;
         const offset = num(input.offset) ?? 0;
-        const items = filterHits(page.items, input, sessionsById).slice(offset);
+        const items = filterHits(page.items, input, sessionsById)
+          .slice(offset)
+          .map((hit) => ({ ...hit, pinned: sessionsById.get(hit.session_id)?.pinned === true }));
         return { items, limit: page.limit, offset, has_more: offset === 0 ? page.has_more : false };
       }
       case "import_now":

@@ -6,12 +6,14 @@ import {
   CloseIcon,
   IconButton,
   Kbd,
+  PinIcon,
   SearchIcon,
   Select,
   type AgentFamily,
 } from "@orrery/design";
 import {
   searchPage,
+  sessionPinSet,
   getProjectBasename,
   type SearchResult,
   type SearchFilter,
@@ -74,6 +76,7 @@ interface Group {
   title: string;
   projectRoot: string | null;
   startedAt: number | null;
+  pinned: boolean;
   hits: Array<{ hit: SearchResult; index: number }>;
 }
 
@@ -90,6 +93,7 @@ function groupHits(hits: SearchResult[]): Group[] {
         title: hit.session_title || hit.session_display_title || "Untitled session",
         projectRoot: hit.project_root,
         startedAt: hit.session_started_at ?? hit.at,
+        pinned: hit.pinned,
         hits: [],
       };
       byId.set(hit.session_id, group);
@@ -117,6 +121,8 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [resultSet, setResultSet] = useState<number>(0);
   const [selectedHitIndex, setSelectedHitIndex] = useState<number>(0);
   const [focused, setFocused] = useState<boolean>(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState<string | null>(null);
 
   const [selectedAgent, setSelectedAgent] = useState<string>("");
   const [selectedProject, setSelectedProject] = useState<string>("");
@@ -259,6 +265,20 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     }
   };
 
+  const togglePin = async (sessionId: string, next: boolean) => {
+    if (pinBusy) return;
+    setPinError(null);
+    setPinBusy(sessionId);
+    try {
+      await sessionPinSet(sessionId, next);
+      setHits((rows) => rows.map((hit) => (hit.session_id === sessionId ? { ...hit, pinned: next } : hit)));
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPinBusy(null);
+    }
+  };
+
   const open = (hit: SearchResult, index: number) => {
     setSelectedHitIndex(index);
     onOpenFolio?.(hit.session_id, { message_id: hit.message_id, seq: hit.seq, block_index: hit.block_index });
@@ -373,6 +393,12 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
               : ""}
         </p>
 
+        {pinError && (
+          <p className="search-status search-status--error" role="alert">
+            Could not change the pin. {pinError}
+          </p>
+        )}
+
         {!hasQuery && (
           <div className="search-empty search-empty--initial">
             <span className="search-empty__icon" aria-hidden="true">
@@ -412,6 +438,17 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
                   <span className="search-group__count" data-testid="group-count">
                     {plural(group.hits.length, "hit", "hits")}
                   </span>
+                  <button
+                    type="button"
+                    className="obs-icon-button obs-icon-button--quiet search-group__pin"
+                    data-testid="search-group-pin"
+                    aria-label={`${group.pinned ? "Unpin" : "Pin"} ${group.title}`}
+                    aria-pressed={group.pinned}
+                    disabled={pinBusy === group.sessionId}
+                    onClick={() => void togglePin(group.sessionId, !group.pinned)}
+                  >
+                    <PinIcon size={15} />
+                  </button>
                 </header>
                 <ul className="search-hits">
                   {group.hits.map(({ hit, index }) => (

@@ -65,6 +65,7 @@ function fixture(): PresentationSnapshot {
     title_source: s.title ? "native" : null,
     first_activity_at: s.started_at != null ? s.started_at + 1 : null,
     last_activity_at: s.started_at != null ? s.started_at + 1000 * (i + 1) : null,
+    pinned: false,
   });
   const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(n)).map(toRow);
   sessions.push(toRow(session(7, { started_at: null }), 6));
@@ -108,6 +109,7 @@ function fixture(): PresentationSnapshot {
                 project_root: "/Users/fictional-dev/projects/skyline-weather",
                 session_title: "Session 1",
                 session_started_at: 1,
+                pinned: false,
               },
               {
                 session_id: hex(2),
@@ -123,6 +125,7 @@ function fixture(): PresentationSnapshot {
                 project_root: "/Users/fictional-dev/projects/skyline-weather",
                 session_title: "Session 2",
                 session_started_at: 2,
+                pinned: false,
               },
             ],
             limit: 50,
@@ -196,6 +199,18 @@ describe("presentation bridge", () => {
     expect(page.items.map((s) => s.title)).toEqual(["Session 1", "Session 7"]);
     await expect(sessionsQuery({ limit: 500 })).rejects.toMatchObject({ code: "invalid_input" });
     expect(querySessions(fixture().sessions, { project: "/Users/fictional-dev/projects/nexus-gateway" }).total).toBe(2);
+  });
+
+  it("keeps pin changes in the sample archive and its search answers", async () => {
+    await call("session_pin_set", { id: hex(1), pinned: true });
+    const pinned = await sessionsQuery({ pinned: true, limit: 200 });
+    expect(pinned.items.map((s) => s.id)).toEqual([hex(1)]);
+    await expect(call("session_get", { id: hex(1) })).resolves.toMatchObject({ pinned: true });
+    const hits = await searchPage("radar", { limit: 50 });
+    expect(hits.items.find((h) => h.session_id === hex(1))?.pinned).toBe(true);
+    expect(hits.items.find((h) => h.session_id === hex(2))?.pinned).toBe(false);
+    await call("session_pin_set", { id: hex(1), pinned: false });
+    expect((await sessionsQuery({ pinned: true, limit: 200 })).total).toBe(0);
   });
 
   it("serves the recorded display title and activity span unchanged", async () => {

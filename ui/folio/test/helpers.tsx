@@ -23,6 +23,8 @@ export interface RenderOptions {
   overscan?: number;
   defaultViewportHeight?: number;
   exportEnabled?: boolean;
+  pinned?: boolean;
+  onTogglePin?: () => void | Promise<void>;
   onExport?: (result: ExportResult) => ExportSaveAnswer | Promise<ExportSaveAnswer>;
   exportSource?: () => Promise<NormalizedSession>;
 }
@@ -42,6 +44,8 @@ export function renderFolio(session: NormalizedSession, options: RenderOptions =
       overscan={options.overscan ?? 5}
       defaultViewportHeight={options.defaultViewportHeight ?? 800}
       exportEnabled={options.exportEnabled}
+      pinned={options.pinned}
+      onTogglePin={options.onTogglePin}
       onExport={options.onExport}
       exportSource={options.exportSource}
     />,

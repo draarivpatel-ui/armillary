@@ -19,6 +19,7 @@
     "allow-sessions-query",
     "allow-projects-list",
     "allow-session-get",
+    "allow-session-pin-set",
     "allow-messages-page",
     "allow-import-diagnostics",
     "allow-search",

@@ -60,6 +60,26 @@ describe("mock sessions carry the derived fields like the core", () => {
   });
 });
 
+
+describe("mock session pins", () => {
+  it("pins, filters pinned sessions alone and unpins", async () => {
+    const client = new MockArchiveClient([session("s1", "One"), session("s2", "Two")], []);
+    expect((await client.session_get("s1"))?.pinned).toBe(false);
+
+    await client.session_pin_set("s1", true);
+
+    expect((await client.session_get("s1"))?.pinned).toBe(true);
+    const pinned = await client.sessions_query({ pinned: true });
+    expect(pinned.total).toBe(1);
+    expect(pinned.items.map((s) => s.id)).toEqual(["s1"]);
+    const unpinned = await client.sessions_query({ pinned: false });
+    expect(unpinned.items.map((s) => s.id)).toEqual(["s2"]);
+
+    await client.session_pin_set("s1", false);
+    expect((await client.session_get("s1"))?.pinned).toBe(false);
+  });
+});
+
 describe("deriveDisplayTitle", () => {
   it("picks the shorter of the first sentence and the first line", () => {
     expect(deriveDisplayTitle("Fix the bug. Then deploy it.")).toBe("Fix the bug.");

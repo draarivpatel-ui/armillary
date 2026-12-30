@@ -6,11 +6,11 @@ use crate::{
 };
 pub use armillary_model::stable_session_id;
 use armillary_model::{CopiesShown, COPIES_SHOWN};
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     cell::OnceCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
@@ -53,6 +53,7 @@ pub struct SessionFilter {
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    pub pinned: Option<bool>,
 }
 #[derive(Debug, Clone, Default)]
 pub struct SearchFilter {
@@ -240,6 +241,9 @@ impl Archive {
             }
             tx.commit()?;
         }
+        // If the disk is full or another copy of the app writes, the archive opens without pins and the next write
+        // makes the table.
+        let _ = conn.execute_batch(schema::SESSION_PINS);
         // The list of sessions, and the first and last time of each, without reading records and messages. Made once
         // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
         // copy of the app writes, a later start tries again: without them the list is only slower.
@@ -290,10 +294,37 @@ impl Archive {
             .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
+    pub fn pin_session(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(schema::SESSION_PINS)?;
+        conn.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![session_id])?;
+        Ok(())
+    }
+    pub fn unpin_session(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if has_pins(&conn)? {
+            conn.execute("DELETE FROM session_pins WHERE session_id=?1", params![session_id])?;
+        }
+        Ok(())
+    }
+    pub fn pinned_sessions<S: AsRef<str>>(&self, session_ids: &[S]) -> Result<HashSet<String>> {
+        if session_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        if !has_pins(&conn)? {
+            return Ok(HashSet::new());
+        }
+        let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut stmt = conn.prepare(&format!("SELECT session_id FROM session_pins WHERE session_id IN ({marks})"))?;
+        let rows = stmt.query_map(params_from_iter(session_ids.iter().map(|id| id.as_ref())), |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
+        tx.execute_batch(schema::SESSION_PINS)?;
         // An older version can write while this archive is open. Act on its notes
         // before this batch replaces the checkpoint and removes the note.
         if older_writer_seen(&tx)? {
@@ -563,6 +594,16 @@ impl Archive {
         } else {
             (batch, replay)
         };
+        let pin_copies: HashMap<String, String> = if went_another_way {
+            shared
+                .sessions
+                .iter()
+                .zip(batch.sessions.iter())
+                .map(|(before, copy)| (copy.session.id.clone(), before.session.id.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // Sessions whose replaced file still holds every message accepted from the file before it.
         let mut carried_on = BTreeSet::new();
         if !replay && matches!(batch.mode, ImportMode::Snapshot) {
@@ -792,6 +833,9 @@ impl Archive {
                 replaced = Some(all);
             }
             write_session(tx, &session)?;
+            if let Some(original) = pin_copies.get(&session.id) {
+                copy_session_pin(tx, original, &session.id)?;
+            }
             tx.run(
                 "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                 params![key, session.id],
@@ -1222,14 +1266,21 @@ impl Archive {
         let offset = f.offset.unwrap_or(0);
         let conn = self.conn.lock().unwrap();
         const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
+        let pin = match f.pinned {
+            None => "",
+            Some(wanted) if !has_pins(&conn)? => if wanted { " AND 0" } else { "" },
+            Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
+            Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
+        };
+        let filter = format!("{WHERE}{pin}");
         let total: u64 = conn.query_row(
-            &format!("SELECT count(*) FROM sessions {WHERE}"),
+            &format!("SELECT count(*) FROM sessions {filter}"),
             params![f.agent, f.project, f.from, f.to, f.status, f.model],
             |r| r.get::<_, i64>(0),
         )? as u64;
         // Pick the rows first. A record holds the usage of every message, so sorting whole records is slow.
         let mut s = conn.prepare(&format!(
-            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {WHERE} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8) ORDER BY started_at DESC,id"
+            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8) ORDER BY started_at DESC,id"
         ))?;
         Ok(Page {
             items: decode_rows(
@@ -1889,6 +1940,7 @@ fn drop_misread_sessions(
             continue;
         }
         taken_over.insert(same.session.id.clone(), EarlierUsage::missing_from(&dropped, &same.session));
+        copy_session_pin(tx, id, &same.session.id)?;
         drop_session(tx, id)?;
     }
     Ok(taken_over)
@@ -2301,6 +2353,7 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
         let fewer_tokens = now.session.usage.input_tokens < old.usage.input_tokens
             || now.session.usage.output_tokens < old.usage.output_tokens;
         if !fewer_tokens && holds_messages(&now.messages, &load_messages(tx, &id)?) {
+            copy_session_pin(tx, &id, &now.session.id)?;
             drop_session(tx, &id)?;
         }
     }
@@ -2340,6 +2393,7 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
         tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
         let left = load_messages(tx, &id)?;
         let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
+            copy_session_pin(tx, &id, &now.session.id)?;
             drop_session(tx, &id)?;
             continue;
         };
@@ -2373,6 +2427,7 @@ fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
+    tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
     Ok(())
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -2760,6 +2815,17 @@ fn against_other_file(
 fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
+fn has_pins(conn: &Connection) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])?)
+}
+/// The pin follows the messages of a session that is kept under another id.
+fn copy_session_pin(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
+    if from != to && tx.prepare_cached("SELECT 1 FROM session_pins WHERE session_id=?1")?.exists(params![from])? {
+        tx.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![to])?;
+    }
+    Ok(())
+}
+
 fn copy_id(session: &Session) -> String {
     normalized_session_id(&session.provenance.store.id, None, &session.provenance.source_path)
 }
@@ -2926,6 +2992,7 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
     let original = copy.id.clone();
     name_saved_copy(&mut copy);
     write_session(tx, &copy)?;
+    copy_session_pin(tx, &original, &copy.id)?;
     tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
         params![copy.id, key, original])?;
     tx.run("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
@@ -3151,6 +3218,7 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
     if !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
         return Ok(false);
     }
+    copy_session_pin(tx, &copy.id, &id)?;
     drop_session(tx, &copy.id)?;
     Ok(true)
 }

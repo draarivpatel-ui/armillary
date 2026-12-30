@@ -528,6 +528,7 @@ pub struct SessionQuery {
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -610,6 +611,7 @@ pub struct SessionRow {
     pub title_source: Option<TitleSource>,
     pub first_activity_at: Option<i64>,
     pub last_activity_at: Option<i64>,
+    pub pinned: bool,
 }
 
 impl std::ops::Deref for SessionRow {
@@ -685,18 +687,21 @@ fn display_titles<'a>(
 fn enrich(archive: &Archive, sessions: Vec<Session>) -> Result<Vec<SessionRow>, ApiError> {
     let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     let activity = archive.session_activity(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let pinned = archive.pinned_sessions(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
     let mut titles = display_titles(archive, sessions.iter().map(|s| (s.id.as_str(), s.title.as_deref())))?;
     Ok(sessions
         .into_iter()
         .map(|session| {
             let (display_title, title_source) = titles.remove(&session.id).unzip();
             let span = activity.get(&session.id).copied().unwrap_or_default();
+            let pinned = pinned.contains(&session.id);
             SessionRow {
                 session,
                 display_title,
                 title_source,
                 first_activity_at: span.first_at,
                 last_activity_at: span.last_at,
+                pinned,
             }
         })
         .collect())
@@ -722,6 +727,7 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         model: query.model.clone(),
         limit: query.limit,
         offset: query.offset,
+        pinned: query.pinned,
     };
     let mut page = archive.sessions_query(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))?;
     // One entry for every message with a token count, which can be megabytes. A list needs the totals only.
@@ -745,6 +751,23 @@ fn validate_hex_id(id: &str) -> Result<(), ApiError> {
         return Err(ApiError::invalid("session id must be hexadecimal"));
     }
     Ok(())
+}
+
+pub fn session_pin_set_core(archive: &Archive, id: &str, pinned: bool) -> Result<(), ApiError> {
+    validate_hex_id(id)?;
+    if pinned {
+        if archive
+            .get_session(id)
+            .map_err(|e| ApiError::archive_failed(e.to_string()))?
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!("session not found: {id}")));
+        }
+        archive.pin_session(id)
+    } else {
+        archive.unpin_session(id)
+    }
+    .map_err(|e| ApiError::archive_failed(e.to_string()))
 }
 
 pub fn messages_page_core(
@@ -844,6 +867,7 @@ pub struct SearchHit {
     /// The native title, else one derived from the session's first prompt (see SessionRow).
     pub session_display_title: Option<String>,
     pub session_started_at: Option<i64>,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -891,12 +915,14 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
     let ids: BTreeSet<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
     let ids: Vec<&str> = ids.into_iter().collect();
     let sessions = archive.session_heads(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let pinned = archive.pinned_sessions(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
     let titles = display_titles(archive, sessions.iter().map(|(id, s)| (id.as_str(), s.title.as_deref())))?;
     let mut messages: HashMap<String, Option<Message>> = HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let session = sessions.get(&row.session_id);
         let title = titles.get(&row.session_id).map(|(title, _)| title.clone());
+        let pinned = pinned.contains(&row.session_id);
         let (text, highlights) = match tool_hit_text(archive, &mut messages, &row)? {
             Some(rendered) => window_hit(&rendered, trimmed, &row.snippet),
             None => split_snippet(&row.snippet),
@@ -916,6 +942,7 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
             session_title: session.and_then(|s| s.title.clone()),
             session_display_title: title,
             session_started_at: session.and_then(|s| s.started_at),
+            pinned,
         });
     }
     Ok(SearchPage { items, limit, offset, has_more, newest_first: found.newest_first })
@@ -1246,6 +1273,13 @@ pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>,
 pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
     let result = session_get_core(&state.archive, &id);
     trace_result("session_get", &result, |_| "items=1".to_string());
+    result
+}
+
+#[tauri::command]
+pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: bool) -> Result<(), ApiError> {
+    let result = session_pin_set_core(&state.archive, &id, pinned);
+    trace_result("session_pin_set", &result, |_| "items=1".to_string());
     result
 }
 
@@ -2388,9 +2422,9 @@ mod tests {
         for key in ["id", "agent_id", "provenance", "started_at", "status", "turns", "usage"] {
             assert!(json.get(key).is_some(), "missing contract key {key}");
         }
-        // Take the four extra fields away and what remains is exactly the contract Session.
+        // Take the extra fields away and what remains is exactly the contract Session.
         let mut contract = json;
-        for key in ["display_title", "title_source", "first_activity_at", "last_activity_at"] {
+        for key in ["display_title", "title_source", "first_activity_at", "last_activity_at", "pinned"] {
             contract.as_object_mut().unwrap().remove(key);
         }
         let back: Session = serde_json::from_value(contract).expect("the rest is a contract Session");
@@ -2486,6 +2520,31 @@ mod tests {
         // Characters, not bytes: non-BMP text is not split in the middle.
         let emoji = derive_display_title(&"\u{1F600} ".repeat(60)).unwrap();
         assert!(emoji.chars().count() <= 70 && emoji.ends_with("..."), "{emoji}");
+    }
+
+    #[test]
+    fn pin_state_round_trips_through_rows_detail_hits_and_filters() {
+        let (archive, batch) = synth(&["pin needle"]);
+        let id = batch.sessions[0].session.id.clone();
+        let all = sessions_query_core(&archive, &SessionQuery::default()).unwrap();
+        assert!(!all.items[0].pinned);
+
+        session_pin_set_core(&archive, &id, true).unwrap();
+
+        let row = session_get_core(&archive, &id).unwrap();
+        assert!(row.pinned);
+        let pinned = sessions_query_core(&archive, &SessionQuery { pinned: Some(true), ..Default::default() }).unwrap();
+        assert_eq!((pinned.total, pinned.items[0].id.as_str()), (1, id.as_str()));
+        let unpinned = sessions_query_core(&archive, &SessionQuery { pinned: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(unpinned.total, 0);
+        let hits = search_core(&archive, &search_input("needle", None, None)).unwrap();
+        assert_eq!(hits.items.len(), 1);
+        assert!(hits.items[0].pinned);
+
+        session_pin_set_core(&archive, &id, false).unwrap();
+        assert!(!session_get_core(&archive, &id).unwrap().pinned);
+        assert!(session_pin_set_core(&archive, "not-a-session-id", true).unwrap_err().code == "invalid_input");
+        assert!(session_pin_set_core(&archive, &"0".repeat(64), true).unwrap_err().code == "not_found");
     }
 
     // ---------- readable tool hits ----------

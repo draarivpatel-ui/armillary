@@ -112,6 +112,25 @@ describe("Folio blocks", () => {
     expect(footer).toHaveTextContent("7 turns");
   });
 
+
+  it("offers an accessible pin toggle in the tool row", async () => {
+    const calls: boolean[] = [];
+    const view = renderFolio(refactor, {
+      pinned: false,
+      onTogglePin: () => {
+        calls.push(true);
+      },
+    });
+    const pin = screen.getByRole("button", { name: "Pin session" });
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+    await user.click(pin);
+    expect(calls).toEqual([true]);
+    view.unmount();
+
+    renderFolio(refactor, { pinned: true, onTogglePin: () => {} });
+    expect(screen.getByRole("button", { name: "Unpin session" })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("keeps the parchment page on the ink background per theme", () => {
     const dark = renderFolio(refactor, { theme: "dark" });
     expect(dark.page().dataset.surface).toBe("parchment");
