@@ -9,7 +9,7 @@ Every AI agent you use, in one observatory.
 
 Armillary is a Mac app that finds the AI coding agents on your computer, gathers the session history each one already keeps into one private archive on that Mac, and shows it back to you: what is running now, what happened on any day, any past session read as a document, and one search across all of them.
 
-Armillary is a working name. This is an early release (version 0.1.10): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
+Armillary is a working name. This is an early release (version 0.1.11): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
 
 ![The Orrery: projects as suns, live sessions as planets, two sessions that need you](docs/screenshots/orrery-dark.png)
 
@@ -23,13 +23,13 @@ Seven views, named like the parts of an observatory:
 
 | View | What it is |
 |---|---|
-| **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter opens one. |
-| **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model. |
-| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.10). |
+| **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter selects one. |
+| **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model, or pin the sessions that matter and show only those. |
+| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export a session to Markdown or HTML through the macOS save panel, with Redact on unless you turn it off. One chat can also be removed from Armillary's archive after a confirmation. |
 | **Field Guide** | An illustrated entry for each of the **81 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
-| **Search** | One box across every imported session (SQLite full-text search): prompts, replies, tool names and file paths, filtered by agent, project and date. A hit opens in the Folio. |
+| **Search** | One box across every imported session (SQLite full-text search): prompts, replies, tool names and file paths, filtered by agent, project and date. Quotes make a phrase, and Chinese, Japanese and other scripts written without spaces are indexed by character. A hit opens in the Folio. |
 
 There are two themes (night, and a light "Day almanac") and a **first run**: an opening of about half a minute in which an armillary sphere assembles ring by ring, a plaque asks your permission, each agent it finds ignites as a star as its history imports, the stars form constellations named for your projects, and the view hands over to the Orrery. It is driven by the real detection and import, not a timer. You can replay it from the rail, skip it with Escape, and it has a reduced-motion version.
 
@@ -49,7 +49,7 @@ Armillary keeps everything local. There is no cloud component.
 - **Nothing is read until you say yes.** The first screen is a consent plaque that lists what Armillary reads and what it never does. If you choose "Not now", the core refuses every command that would read your agent folders, and on a fresh install the app stays empty. Declining later, or choosing Delete archive and reset, stops the background watcher, the live detector and any import: a file already being read finishes and nothing new is read. Sessions already imported stay in the archive until you use Delete archive and reset.
 - **What it reads:** the session histories your agents already keep, their settings, rules and MCP config files, which agents are installed (it looks for their apps and commands, and does not launch them), and the list of running agent processes for the live view. It looks only in the folders each agent keeps on your Mac.
 - **What it never does:** open credential files, keys or tokens (also when a link points at one); follow a link out of an agent's folder or project; change your agents' files; send anything off your Mac.
-- **Where your data goes:** into one SQLite archive file in the app's own data folder, readable only by your user account. It is a plain, unencrypted copy of what was imported, so treat it like the originals. The archive keeps its copy of a transcript after an agent deletes its own file, until you delete the archive.
+- **Where your data goes:** into one SQLite archive file in the app's own data folder, readable only by your user account. It is a plain, unencrypted copy of what was imported, so treat it like the originals. The archive keeps its copy of a transcript after an agent deletes its own file, until you remove that session from the archive or delete the archive.
 - **No network, no telemetry.** The app makes no network requests of its own, has no analytics and no update check, and its content security policy blocks connections other than to itself. The two things that can touch the network are links you click (the Field Guide's Docs links) and agents you launch yourself from the Launchpad, which run under their own rules.
 - **Size limit:** each history file is read whole and skipped if it is over 64 MiB or holds more than 250,000 records (for T3 Code, which keeps everything in one database, this counts for each thread); the Field Guide shows "Skipped, too large" with the file's name.
 
@@ -57,6 +57,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ### Removing your data
 
+- **One chat:** open it in the Folio and choose **Remove from archive**. After you confirm, Armillary removes the session, its messages, title, search entries, statistics, pin and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, and Armillary does not read that chat in again. Copies of the archive moved aside earlier can still have it.
 - **In the app:** **Delete archive and reset** in the rail. After you confirm, it stops background reading, deletes the archive (`armillary-archive.sqlite3` with its `-wal` and `-shm` files, and any `.bak-<time>` copies that "Move it aside" kept), the first-run choice and leftover import snapshots, clears the app's local storage and shows the first-run screen again. Your agents' own files are not touched.
 - **By hand:** quit the app and delete `~/Library/Application Support/com.armillary.app` (the bundle identifier is `com.armillary.app`). macOS may also keep web storage and caches under `~/Library/WebKit/com.armillary.app` and `~/Library/Caches/com.armillary.app`.
 
@@ -67,7 +68,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ## Install
 
-Download `Armillary-0.1.10.dmg` or `Armillary-0.1.10.app.zip` from the [v0.1.10 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.10) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
+Download `Armillary-0.1.11.dmg` or `Armillary-0.1.11.app.zip` from the [v0.1.11 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.11) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
 
 Either way the app is **unsigned**: not signed with an Apple Developer ID and not notarized, so macOS will refuse to open it on the first try. These are the standard macOS steps for an unsigned app you downloaded or built and trust:
 
@@ -117,7 +118,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.10, macOS only, unsigned builds, no export yet, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. Version 0.1.11, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 
