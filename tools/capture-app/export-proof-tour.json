@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "name": "export buttons in both themes",
+  "window": { "width": 1440, "height": 900 },
+  "theme": "dark",
+  "timeoutMs": 240000,
+  "steps": [
+    { "op": "waitFor", "selector": ".rail__nav", "timeoutMs": 60000 },
+    { "op": "navigate", "view": "folio" },
+    { "op": "waitFor", "selector": "[data-folio-state='ready'] .folio-actions button[aria-label='Export Markdown']", "timeoutMs": 180000 },
+    { "op": "waitFrames", "frames": 10 },
+    { "op": "snapshot", "name": "export-buttons-dark" },
+    { "op": "theme", "theme": "light" },
+    { "op": "waitFrames", "frames": 10 },
+    { "op": "snapshot", "name": "export-buttons-light" },
+    { "op": "quit" }
+  ]
+}

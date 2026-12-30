@@ -6,7 +6,7 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
-Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version.
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for the session export change: three runtime crates were added, rfd, tauri-plugin-dialog and tauri-plugin-fs, for the native save panel. No shipped package was removed or moved to another version.
 
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
@@ -14,7 +14,7 @@ Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crat
 
 Where a package offers a choice of licences (for example "MIT OR Apache-2.0"), Armillary takes it under the first one it offers in this order of preference, MIT, Apache-2.0, Zlib, BSD-3-Clause, BSD-2-Clause, 0BSD, Unlicense, CC0-1.0, MIT-0. Where a package requires several licences together ("AND"), all of them are listed and honoured.
 
-In total there are 240 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 215, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
+In total there are 243 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 218, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
 
 The Rust standard library is also compiled into the app. It is part of the Rust project and is offered under MIT OR Apache-2.0, and Armillary uses it under MIT (see the MIT text at the end). Copyright is held by the Rust project developers.
 
@@ -1276,6 +1276,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014 The Rust Project Developers
 
+### rfd 0.17.2 (Rust crate)
+
+- Declared licence: `MIT`
+- Used under: MIT
+- Source: https://github.com/PolyMeilex/rfd
+- Copyright notices from its licence files:
+  - Copyright (c) 2022 Bartłomiej Maryńczak
+
 ### rusqlite 0.43.0 (Rust crate)
 
 - Declared licence: `MIT`
@@ -1600,6 +1608,22 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
 - Source: https://github.com/tauri-apps/tauri
+- Copyright notices from its licence files:
+  - Copyright (c) 2017 - Present Tauri Apps Contributors
+
+### tauri-plugin-dialog 2.8.4 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/tauri-apps/plugins-workspace
+- Copyright notices from its licence files:
+  - Copyright (c) 2017 - Present Tauri Apps Contributors
+
+### tauri-plugin-fs 2.7.1 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/tauri-apps/plugins-workspace
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 

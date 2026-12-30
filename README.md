@@ -25,7 +25,7 @@ Seven views, named like the parts of an observatory:
 |---|---|
 | **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter opens one. |
 | **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model. |
-| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.9). |
+| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is built in, with a Redact pass on by default. |
 | **Field Guide** | An illustrated entry for each of the **81 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
@@ -117,7 +117,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.9, macOS only, unsigned builds, no export yet, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. Version 0.1.9, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 

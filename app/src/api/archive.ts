@@ -860,6 +860,23 @@ export async function sessionGet(id: string): Promise<SessionRow | null> {
   return getArchiveClient().session_get(id);
 }
 
+export interface SessionExportSaveRequest {
+  defaultName: string;
+  format: "markdown" | "html";
+  contents: string;
+  redacted: boolean;
+}
+
+export interface SessionExportSaveAnswer {
+  status: "written" | "cancelled";
+  name?: string;
+}
+
+/** Ask the core's native save dialog to write one export. The page never supplies the path. */
+export async function saveSessionExport(request: SessionExportSaveRequest): Promise<SessionExportSaveAnswer> {
+  return call<SessionExportSaveAnswer>("export_save", { ...request });
+}
+
 export async function messagesPage(id: string, limit = 100, offset = 0): Promise<Page<Message>> {
   return getArchiveClient().messages_page(id, limit, offset);
 }

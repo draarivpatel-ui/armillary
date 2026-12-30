@@ -28,6 +28,7 @@ export {
   type ExportFormat,
   type ExportOptions,
   type ExportResult,
+  type ExportSaveAnswer,
 } from "./export";
 export { fromContract, anchorSeqFor } from "./contract";
 export { useVirtualList } from "./virtual/useVirtualList";

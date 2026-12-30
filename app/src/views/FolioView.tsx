@@ -3,7 +3,7 @@ import { ArmillaryMark, Mark } from "@orrery/design";
 import "./folio-view.css";
 import { Folio, anchorSeqFor, fromContract } from "@orrery/folio";
 import type { Message, Session } from "@armillary/model";
-import { loadSessionMessages, sessionGet, sessionsQuery } from "../api/archive";
+import { loadSessionMessages, saveSessionExport, sessionGet, sessionsQuery } from "../api/archive";
 import { dataMode } from "../api/client";
 import { useNavigation } from "../navigation";
 
@@ -147,6 +147,22 @@ export const FolioView: React.FC = () => {
           anchorPart={folio.anchorPart}
           expectedBlocks={anchorSeq == null ? undefined : expectedBlocks}
           eyebrow="Folio"
+          exportSource={async () => {
+            if (load.status !== "ready") throw new Error("session is not open");
+            const complete = await loadSessionMessages(load.session.id);
+            const out = fromContract(load.session, complete.messages);
+            const display = (load.session as Session & { display_title?: string | null }).display_title;
+            if (!out.session.title && display) out.session.title = display;
+            return { session: out.session, messages: out.messages, toolCalls: out.toolCalls };
+          }}
+          onExport={(result) =>
+            saveSessionExport({
+              defaultName: result.name,
+              format: result.format,
+              contents: result.contents,
+              redacted: result.redacted,
+            })
+          }
         />
       )}
       {load.status === "ready" && partial && (

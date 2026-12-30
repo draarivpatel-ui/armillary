@@ -3,6 +3,7 @@
 mod agents;
 pub mod archive_api;
 mod config_scan;
+mod export;
 mod firstrun;
 pub mod importer;
 pub mod launch;
@@ -15,6 +16,7 @@ mod snapshot;
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(pty::PtyState::default())
         .setup(|app| {
             use tauri::Manager;
@@ -58,6 +60,7 @@ fn main() {
             archive_api::session_get,
             archive_api::messages_page,
             archive_api::search,
+            export::export_save,
             firstrun::firstrun_status,
             firstrun::firstrun_plan,
             firstrun::firstrun_consent,

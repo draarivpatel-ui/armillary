@@ -4,6 +4,8 @@
 
 /// Every command the main window may call, in the order they appear in `main.rs`.
 const COMMANDS: &[&str] = &[
+    // Folio export through the native save panel
+    "export_save",
     // agents, config and live detection
     "agents_list",
     "config_list",

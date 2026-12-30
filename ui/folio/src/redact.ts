@@ -28,7 +28,7 @@ export const REDACTION_PATTERNS: RedactionPattern[] = [
   { label: "key", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { label: "email", pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { label: "path", pattern: /(?:[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\?)+)/g },
-  { label: "path", pattern: /(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;:)]+)/g },
+  { label: "path", pattern: /(^|[\s"'`([{<])(\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+)/g },
   { label: "path", pattern: /(?:~\/[^\s"'`,;:)]+)/g },
 ];
 
@@ -37,13 +37,21 @@ const MATCHER = new RegExp(
   "gi",
 );
 
-function labelFor(text: string): RedactionLabel {
+function splitUnixPathPrefix(text: string): [string, string] {
+  if (text.length > 1 && text[0] !== "/" && text[0] !== "~" && text[1] === "/" && /^\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+/.test(text.slice(1))) {
+    return [text[0], text.slice(1)];
+  }
+  return ["", text];
+}
+
+function labelFor(input: string): RedactionLabel {
+  const [, text] = splitUnixPathPrefix(input);
   if (/@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(text) && !text.startsWith("/")) {
     const atIndex = text.lastIndexOf("@");
     const local = text.slice(0, atIndex);
     if (/^[A-Za-z0-9._%+-]+$/.test(local)) return "email";
   }
-  if (/^(?:[A-Za-z]:\\|\/(?:Users|home|var|opt|private|mnt|Volumes)\/|~\/)/.test(text)) return "path";
+  if (/^(?:[A-Za-z]:\\|\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+|~\/)/.test(text)) return "path";
   if (/^Bearer\b/i.test(text)) return "token";
   if (/\b(api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\b/i.test(text)) return "key";
   return "key";
@@ -52,14 +60,15 @@ function labelFor(text: string): RedactionLabel {
 /** Mask every path, email, token and key found in the text. */
 export function redact(text: string): string {
   if (!text) return text;
-  return text.replace(MATCHER, (matched) => {
+  return text.replace(MATCHER, (found) => {
+    const [pathPrefix, matched] = splitUnixPathPrefix(found);
     const label = labelFor(matched);
     if (label === "key") {
       const pair = /^(\s*(?:[A-Za-z0-9_-]+\s*[:=]\s*))(.*)$/s.exec(matched);
       if (pair) return `${pair[1]}${REDACTED.key}`;
     }
     if (label === "token") return REDACTED.token;
-    return REDACTED[label];
+    return `${pathPrefix}${REDACTED[label]}`;
   });
 }
 

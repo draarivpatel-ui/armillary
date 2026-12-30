@@ -16,6 +16,11 @@ export interface ExportResult {
   redacted: boolean;
 }
 
+export interface ExportSaveAnswer {
+  status: "written" | "cancelled";
+  name?: string;
+}
+
 export interface ExportOptions {
   /** Paths, emails, tokens and keys are masked unless the reader turns this off. */
   redact?: boolean;
@@ -61,8 +66,10 @@ function redactMessage(message: Message): Message {
 function redactToolCall(call: ToolCall): ToolCall {
   return {
     ...call,
+    name: redact(call.name),
     input_summary: redact(call.input_summary),
     result_summary: redact(call.result_summary),
+    resultMarkdown: call.resultMarkdown ? redact(call.resultMarkdown) : call.resultMarkdown,
     files: call.files.map(redact),
     error: call.error ? redact(call.error) : call.error,
     text: call.text ? redact(call.text) : call.text,
@@ -82,6 +89,8 @@ function redactedSession(session: NormalizedSession): NormalizedSession {
     session: {
       ...session.session,
       title: session.session.title === null ? null : redact(session.session.title),
+      agent_id: redact(session.session.agent_id),
+      model: session.session.model === null ? null : redact(session.session.model),
       project_root: session.session.project_root === null ? null : redact(session.session.project_root),
     },
     messages: session.messages.map(redactMessage),
@@ -178,8 +187,14 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
   parts.push(`---\n\n${usageLine(source.session)}`);
 
   if (redaction) {
-    const joined = [session.session.title ?? "", ...session.messages.map((m) => m.text), ...session.toolCalls.map(summaryOf)]
-      .join("\n");
+    const joined = [
+      session.session.title ?? "",
+      session.session.agent_id,
+      session.session.model ?? "",
+      session.session.project_root ?? "",
+      ...session.messages.map((m) => m.text),
+      ...session.toolCalls.map(summaryOf),
+    ].join("\n");
     const { counts } = redactionSummary(joined);
     parts.push(summaryLine(["path", "email", "key", "token"], counts));
   }
@@ -188,7 +203,17 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
 }
 
 function summaryOf(call: ToolCall): string {
-  return [call.input_summary, call.result_summary, call.error ?? "", call.files.join(" ")].join(" ");
+  return [
+    call.name,
+    call.input_summary,
+    call.result_summary,
+    call.resultMarkdown ?? "",
+    call.error ?? "",
+    call.text ?? "",
+    call.files.join(" "),
+    ...(call.items ?? []).map((item) => item.text),
+    ...(call.edits ?? []).map((edit) => [edit.path, edit.diff ?? "", edit.before ?? "", edit.after ?? ""].join(" ")),
+  ].join(" ");
 }
 
 function escapeHtml(text: string): string {

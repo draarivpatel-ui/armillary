@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { exportHtml, exportMarkdown, formatDuration } from "../src/export";
+import { exportHtml, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
 import { screen, renderFolio, user } from "./helpers";
 
@@ -218,6 +218,11 @@ describe("redaction pass", () => {
     expect(redact("mailto: somebody@example.org")).toBe("mailto: [masked email]");
     expect(redact("C:\\Users\\harper\\work\\ledger")).toBe("[masked path]");
     expect(redact("~/work/ledger/src/payments.ts")).toBe("[masked path]");
+    expect(redact("/tmp/redaction-check/ledger.sqlite")).toBe("[masked path]");
+    expect(redact("cat /Library/secret/ledger.sqlite")).toBe("cat [masked path]");
+    expect(redact("see https://example.com/tmp/redaction-check and 2026/12/30")).toBe("see https://example.com/tmp/redaction-check and 2026/12/30");
+    expect(redact("diff --git /dev/null b/src/new.ts")).toBe("diff --git /dev/null b/src/new.ts");
+    expect(redact("/tmp/dev/null-check/file")).toBe("[masked path]");
     expect(redact("nothing sensitive here")).toBe("nothing sensitive here");
   });
 
@@ -288,12 +293,12 @@ describe("redaction pass", () => {
       ],
       toolCalls: [],
     };
-    const onExport = vi.fn(async () => ({ status: "written" as const, name: "complete.md" }));
+    const onExport = vi.fn(async (_result: ExportResult) => ({ status: "written" as const, name: "complete.md" }));
     renderFolio(refactor, { onExport, exportSource: async () => complete });
 
     await user.click(screen.getByRole("button", { name: /export markdown/i }));
     await waitFor(() => expect(onExport).toHaveBeenCalled());
-    const result = onExport.mock.calls[0][0] as { contents: string };
+    const result = onExport.mock.calls[0][0];
     expect(result.contents).toContain("complete-export-needle");
     expect(result.contents).not.toContain("I will do this in three steps.");
   });

@@ -1,6 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import type { NormalizedSession } from "../src/types";
+import type { ExportResult, ExportSaveAnswer } from "../src/export";
 import { Folio } from "../src/index";
 import { user } from "./user";
 
@@ -22,7 +23,7 @@ export interface RenderOptions {
   overscan?: number;
   defaultViewportHeight?: number;
   exportEnabled?: boolean;
-  onExport?: (result: unknown) => unknown;
+  onExport?: (result: ExportResult) => ExportSaveAnswer | Promise<ExportSaveAnswer>;
   exportSource?: () => Promise<NormalizedSession>;
 }
 
@@ -41,8 +42,8 @@ export function renderFolio(session: NormalizedSession, options: RenderOptions =
       overscan={options.overscan ?? 5}
       defaultViewportHeight={options.defaultViewportHeight ?? 800}
       exportEnabled={options.exportEnabled}
-      onExport={options.onExport as never}
-      {...((options.exportSource ? { exportSource: options.exportSource } : {}) as object)}
+      onExport={options.onExport}
+      exportSource={options.exportSource}
     />,
   );
   return {
