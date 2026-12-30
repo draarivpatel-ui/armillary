@@ -100,10 +100,9 @@ function redactToolCall(call: ToolCall, redactText: Redactor): ToolCall {
 }
 
 function exactProjectRootRedactor(projectRoot: string | null): Redactor {
-  return (text) => {
-    const exact = projectRoot ? text.split(projectRoot).join(REDACTED.path) : text;
-    return redact(exact);
-  };
+  // A session can also run in "/" or "/tmp". Those say nothing, and masking them would spoil the text.
+  const root = projectRoot && /[^/\\][/\\]+[^/\\]/.test(projectRoot) ? projectRoot : null;
+  return (text) => redact(root ? text.split(root).join(REDACTED.path) : text);
 }
 
 function redactedSession(session: NormalizedSession): NormalizedSession {

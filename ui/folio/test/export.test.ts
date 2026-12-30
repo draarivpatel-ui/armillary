@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
 import { exportHtml, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
+import { redact } from "../src/redact";
 import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
@@ -363,5 +364,28 @@ describe("redaction pass", () => {
     expect(toggle).toBeChecked();
     await user.click(toggle);
     expect(toggle).not.toBeChecked();
+  });
+});
+
+describe("redaction of awkward sessions", () => {
+  it("a session that ran in / or /tmp keeps its slashes", () => {
+    for (const project_root of ["/", "/tmp"]) {
+      const session = {
+        ...mockSessions.refactor,
+        session: { ...mockSessions.refactor.session, project_root },
+        messages: [
+          { session_id: mockSessions.refactor.session.id, seq: 1, role: "assistant" as const, text: "either/or, see /tmp now", at: null },
+        ],
+        toolCalls: [],
+      };
+      expect(exportMarkdown(session, { redact: true })).toContain("either/or, see /tmp now");
+    }
+  });
+
+  it("one very long pasted line does not hold up the export", () => {
+    const pasted = "A1b2".repeat(250_000);
+    const started = Date.now();
+    expect(redact(`${pasted} anna@example.com`)).toBe(`${pasted} [masked email]`);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
