@@ -864,7 +864,6 @@ export interface SessionExportSaveRequest {
   defaultName: string;
   format: "markdown" | "html";
   contents: string;
-  redacted: boolean;
 }
 
 export interface SessionExportSaveAnswer {
@@ -900,7 +899,8 @@ export async function loadSessionMessages(
     options.onPage?.([...messages], total);
     if (page.items.length === 0 || messages.length >= total || messages.length >= max) break;
   }
-  return { messages: messages.slice(0, max), total, truncated: total > max };
+  const limited = messages.length > max ? messages.slice(0, max) : messages;
+  return { messages: limited, total, truncated: total > max };
 }
 
 export async function searchPage(query: string, filter?: SearchFilter): Promise<SearchPage> {

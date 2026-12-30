@@ -45,9 +45,9 @@ const scaleIt = process.env.EXPORT_SCALE === "1" ? it : it.skip;
 describe("export scale measurement", () => {
   scaleIt("measures Markdown and HTML generation for 60,000 messages", () => {
     const source = scaleSession(60_000);
-    const markdown = measure(() => exportMarkdown(source, { redact: false }));
+    const markdown = measure(() => exportMarkdown(source, { redact: true }));
     expect(markdown.value).toContain("scale message 60000");
-    const html = measure(() => exportHtml(source, { redact: false }));
+    const html = measure(() => exportHtml(source, { redact: true }));
     expect(html.value).toContain("scale message 60000");
     const report = {
       messages: 60_000,

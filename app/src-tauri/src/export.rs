@@ -129,9 +129,7 @@ pub async fn export_save(
     default_name: String,
     format: String,
     contents: String,
-    redacted: bool,
 ) -> Result<ExportSaveResponse, ExportError> {
-    let _ = redacted;
     validate_export_request(&default_name, &format)?;
     let (filter_name, extension) = if format == "markdown" { ("Markdown", "md") } else { ("HTML", "html") };
     let suggested = default_name.clone();

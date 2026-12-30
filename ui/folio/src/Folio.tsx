@@ -9,6 +9,7 @@ import { layoutSidenotes, NARROW_QUERY, SidenoteLayoutContext } from "./componen
 import { useVirtualList } from "./virtual/useVirtualList";
 import { buildFind } from "./find";
 import {
+  exportFileName,
   exportHtml,
   exportMarkdown,
   formatDuration,
@@ -91,7 +92,8 @@ export function Folio(props: FolioProps) {
   const [currentBlock, setCurrentBlock] = useState(0);
   const [exportNote, setExportNote] = useState("nothing exported yet");
   const [redactExport, setRedactExport] = useState(true);
-  const exportRun = useRef(0);
+  const exportBusy = useRef(false);
+  const [exporting, setExporting] = useState(false);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
   // Decided once: later pages must not switch the mode under the reader, unless the guess was far too low.
@@ -199,8 +201,10 @@ export function Folio(props: FolioProps) {
 
   const normalized = { session, messages, toolCalls };
   const doExport = (format: ExportFormat) => {
-    const run = exportRun.current + 1;
-    exportRun.current = run;
+    if (exportBusy.current) return;
+    exportBusy.current = true;
+    setExporting(true);
+    setExportNote("Loading export...");
     void (async () => {
       try {
         if (!props.onExport) throw new Error("no saver is connected");
@@ -209,16 +213,20 @@ export function Folio(props: FolioProps) {
           format === "markdown"
             ? exportMarkdown(complete, { redact: redactExport })
             : exportHtml(complete, { redact: redactExport, theme });
-        const name = `${complete.session.id}.${format === "markdown" ? "md" : "html"}`;
-        const answer = await props.onExport({ format, name, contents, redacted: redactExport });
-        if (run !== exportRun.current || answer?.status === "cancelled") return;
+        const name = exportFileName(complete.session, format);
+        const answer = await props.onExport({ format, name, contents });
+        if (answer?.status === "cancelled") {
+          setExportNote("nothing exported yet");
+          return;
+        }
         const written = answer?.name ?? name;
         setExportNote(`${written} written as ${format}, ${redactExport ? "redacted" : "unredacted"}`);
       } catch (error) {
-        if (run === exportRun.current) {
-          const message = error instanceof Error ? error.message : String(error);
-          setExportNote(`Export failed: ${message}`);
-        }
+        const message = error instanceof Error ? error.message : String(error);
+        setExportNote(`Export failed: ${message}`);
+      } finally {
+        exportBusy.current = false;
+        setExporting(false);
       }
     })();
   };
@@ -339,11 +347,11 @@ export function Folio(props: FolioProps) {
         <div className="folio-tools">
           <div className="folio-actions" role="group" aria-label="Export">
             <span className="folio-actions__label" aria-hidden="true">Export</span>
-            <button type="button" className="folio-button" aria-label="Export Markdown" onClick={() => doExport("markdown")}>
+            <button type="button" className="folio-button" aria-label="Export Markdown" disabled={exporting} onClick={() => doExport("markdown")}>
               <ExportGlyph />
               Markdown
             </button>
-            <button type="button" className="folio-button" aria-label="Export HTML" onClick={() => doExport("html")}>
+            <button type="button" className="folio-button" aria-label="Export HTML" disabled={exporting} onClick={() => doExport("html")}>
               <ExportGlyph />
               HTML
             </button>

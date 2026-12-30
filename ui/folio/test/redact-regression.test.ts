@@ -112,7 +112,7 @@ describe("the original embedded path rule", () => {
           session_id: mockSessions.refactor.session.id,
           seq: 1,
           role: "assistant" as const,
-          text: `Read ${root}/src/index.ts and then ${root} itself.`,
+          text: `Read ${root}/x and then ${root} itself.`,
           at: null,
         },
       ],
@@ -130,6 +130,7 @@ describe("the original embedded path rule", () => {
     for (const out of [exportMarkdown(session, { redact: true }), exportHtml(session, { redact: true })]) {
       expect(out).not.toContain(root);
       expect(out).not.toContain("My Project");
+      expect(out).not.toContain(" Project");
       expect(out).not.toContain("Project/x");
     }
   });

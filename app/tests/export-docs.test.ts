@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 function repositoryFile(name: string): string {
-  return readFileSync(new URL(`../../${name}`, import.meta.url), "utf8");
+  return readFileSync(resolve(process.cwd(), "..", name), "utf8");
 }
 
 describe("export release wording", () => {
@@ -11,6 +12,7 @@ describe("export release wording", () => {
     const status = readme.slice(readme.indexOf("## Status"));
     if (status.includes("Version 0.1.9")) {
       expect(status).toContain("no export yet");
+      expect(readme).toContain("Export to Markdown or HTML is planned (not in 0.1.9)");
     }
   });
 
@@ -19,6 +21,7 @@ describe("export release wording", () => {
     if (notes.startsWith("# Armillary 0.1.9")) {
       expect(notes).toContain("No export yet");
       expect(notes).not.toContain("20,000 messages in an export");
+      expect(notes).not.toContain("the Folio shows and exports");
     }
   });
 });

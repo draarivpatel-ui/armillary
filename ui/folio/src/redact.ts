@@ -28,7 +28,8 @@ export const REDACTION_PATTERNS: RedactionPattern[] = [
   { label: "key", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { label: "email", pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { label: "path", pattern: /(?:[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\?)+)/g },
-  { label: "path", pattern: /(^|[\s"'`([{<])(\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+)/g },
+  { label: "path", pattern: /(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;)]+)/g },
+  { label: "path", pattern: /(^|[\s"'`([{<])(\/(?!(?:dev|Users|home|var|opt|private|mnt|Volumes)\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+)/g },
   { label: "path", pattern: /(?:~\/[^\s"'`,;:)]+)/g },
 ];
 

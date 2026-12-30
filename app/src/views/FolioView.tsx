@@ -149,7 +149,7 @@ export const FolioView: React.FC = () => {
           eyebrow="Folio"
           exportSource={async () => {
             if (load.status !== "ready") throw new Error("session is not open");
-            const complete = await loadSessionMessages(load.session.id);
+            const complete = await loadSessionMessages(load.session.id, { max: Number.MAX_SAFE_INTEGER });
             const out = fromContract(load.session, complete.messages);
             const display = (load.session as Session & { display_title?: string | null }).display_title;
             if (!out.session.title && display) out.session.title = display;
@@ -160,7 +160,6 @@ export const FolioView: React.FC = () => {
               defaultName: result.name,
               format: result.format,
               contents: result.contents,
-              redacted: result.redacted,
             })
           }
         />
