@@ -22,6 +22,8 @@ export interface RenderOptions {
   overscan?: number;
   defaultViewportHeight?: number;
   exportEnabled?: boolean;
+  onExport?: (result: unknown) => unknown;
+  exportSource?: () => Promise<NormalizedSession>;
 }
 
 export function renderFolio(session: NormalizedSession, options: RenderOptions = {}) {
@@ -39,6 +41,8 @@ export function renderFolio(session: NormalizedSession, options: RenderOptions =
       overscan={options.overscan ?? 5}
       defaultViewportHeight={options.defaultViewportHeight ?? 800}
       exportEnabled={options.exportEnabled}
+      onExport={options.onExport as never}
+      {...((options.exportSource ? { exportSource: options.exportSource } : {}) as object)}
     />,
   );
   return {

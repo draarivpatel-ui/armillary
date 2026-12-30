@@ -43,17 +43,17 @@ describe("Folio presentation (DS)", () => {
     expect(FOLIO_CSS).not.toMatch(/\.folio-note--error \{[^}]*[\s;{]color: var\(--vermilion-page\)/);
   });
 
-  it("ships 0.1.0 with no Export or Redact controls (R2-REV-2: export wrote no file)", () => {
+  it("shows the Export and Redact controls without a build flag", () => {
     renderFolio(mockSessions.refactor);
-    expect(screen.queryByRole("group", { name: "Export" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Export/i })).toBeNull();
-    expect(screen.queryByRole("checkbox", { name: /redact/i })).toBeNull();
+    expect(screen.getByRole("group", { name: "Export" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Export Markdown/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Export HTML/i })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /redact/i })).toBeInTheDocument();
     expect(screen.queryByText(/written as/i)).toBeNull();
   });
 
   it("styles the toolbar controls (export, redact, find) without native chrome", () => {
-    // The export code stays behind the build flag (off for 0.1.0); the prop turns it on here.
-    renderFolio(mockSessions.refactor, { exportEnabled: true });
+    renderFolio(mockSessions.refactor);
     expect(screen.getByRole("group", { name: "Export" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: /redact/i })).toHaveClass("folio-check__box");
     expect(FOLIO_CSS).toMatch(/\.folio-check__box \{[\s\S]*?appearance: none;/);
