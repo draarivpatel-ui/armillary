@@ -32,19 +32,17 @@ function applyProjectNameTarget(sun: OrrerySun, targetWidth: number, measure: (t
   sun.projectNameWidth = fit.width;
 }
 
-function reduceProjectNameWidths(a: number, b: number, amount: number): { a: number; b: number; remaining: number } {
+function reduceProjectNameWidths(a: number, b: number, amount: number): { a: number; b: number } {
   let remaining = amount;
   while (remaining > 0 && (a > MIN_COLLISION_PROJECT_NAME_WIDTH || b > MIN_COLLISION_PROJECT_NAME_WIDTH)) {
     if (a >= b && a > MIN_COLLISION_PROJECT_NAME_WIDTH) {
       a -= 1;
-    } else if (b > MIN_COLLISION_PROJECT_NAME_WIDTH) {
-      b -= 1;
     } else {
-      a -= 1;
+      b -= 1;
     }
     remaining -= 1;
   }
-  return { a, b, remaining };
+  return { a, b };
 }
 
 function fartherSunIndex(suns: OrrerySun[], a: number, b: number, width: number, height: number): number {

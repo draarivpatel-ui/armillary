@@ -148,6 +148,15 @@ describe('crowded project names', () => {
     expect(hit?.sun?.id).toBe(sun.id);
   });
 
+  it('finds the sun itself before a neighbouring name that lies over it', () => {
+    const project = (id: string) => ({ id, name: 'a-rather-long-name', root: `/${id}` });
+    const named: OrrerySun = { id: 'named', project: project('a'), x: 300, y: 240, radius: 22 };
+    const plaque = getPlaqueRect(named);
+    const edge = { x: plaque.x + plaque.width - 4, y: plaque.y + plaque.height / 2 };
+    const covered: OrrerySun = { id: 'covered', project: project('b'), x: edge.x, y: edge.y, radius: 22 };
+    expect(hitTest(edge.x, edge.y, { suns: [named, covered], planets: [] })?.sun?.id).toBe('covered');
+  });
+
   it('draws the fitted name and reveals the full name only while hovered', () => {
     const full = '日本語プロジェクト観測ダッシュボード超長長長';
     const display = '日本語プロジェクト...';
