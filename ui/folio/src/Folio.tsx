@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { buildBlocks, type MarginalNote, type TocEntry } from "./blockify";
 import type { AnchorPart } from "./contract";
 import { ContentsRail } from "./ContentsRail";
@@ -72,6 +72,8 @@ export interface FolioProps {
   exportEnabled?: boolean;
   pinned?: boolean;
   onTogglePin?: () => void | Promise<void>;
+  /** App-specific session actions beside the built-in Pin action. */
+  actions?: ReactNode;
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
   anchorPart?: AnchorPart;
@@ -370,22 +372,25 @@ export function Folio(props: FolioProps) {
         />
       </header>
 
-      {((props.exportEnabled ?? true) || props.onTogglePin) ? (
+      {((props.exportEnabled ?? true) || props.onTogglePin || props.actions) ? (
         <div className="folio-tools">
           <div className="folio-tools__groups">
-            {props.onTogglePin && (
+            {(props.onTogglePin || props.actions) && (
               <div className="folio-actions" role="group" aria-label="Session">
-                <button
-                  type="button"
-                  className="folio-button"
-                  aria-label={pinned ? "Unpin session" : "Pin session"}
-                  aria-pressed={pinned}
-                  disabled={pinning}
-                  onClick={togglePin}
-                >
-                  <PinGlyph />
-                  {pinned ? "Pinned" : "Pin"}
-                </button>
+                {props.onTogglePin && (
+                  <button
+                    type="button"
+                    className="folio-button"
+                    aria-label={pinned ? "Unpin session" : "Pin session"}
+                    aria-pressed={pinned}
+                    disabled={pinning}
+                    onClick={togglePin}
+                  >
+                    <PinGlyph />
+                    {pinned ? "Pinned" : "Pin"}
+                  </button>
+                )}
+                {props.actions}
               </div>
             )}
             {(props.exportEnabled ?? true) && (

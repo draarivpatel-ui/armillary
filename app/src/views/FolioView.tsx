@@ -1,16 +1,18 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArmillaryMark, Mark } from "@orrery/design";
 import "./folio-view.css";
 import { Folio, anchorSeqFor, fromContract } from "@orrery/folio";
 import type { Message, Session } from "@armillary/model";
-import { loadSessionMessages, saveSessionExport, sessionGet, sessionPinSet, sessionsQuery, type SessionRow } from "../api/archive";
+import { loadSessionMessages, saveSessionExport, sessionGet, sessionPinSet, sessionRemove, sessionsQuery, type SessionRow } from "../api/archive";
 import { dataMode } from "../api/client";
 import { useNavigation } from "../navigation";
+import { RemoveSessionDialog } from "./RemoveSessionDialog";
 
 type Load =
   | { status: "loading" }
   | { status: "empty" }
   | { status: "missing" }
+  | { status: "removed"; asideCopies: number }
   | { status: "error"; message: string }
   | { status: "ready"; session: SessionRow; messages: Message[]; total: number; finished: boolean };
 
@@ -39,11 +41,17 @@ export const FolioView: React.FC = () => {
   const theme = useDocumentTheme();
   const [load, setLoad] = useState<Load>({ status: "loading" });
   const [pinUpdates, setPinUpdates] = useState<Record<string, boolean>>({});
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const removeTrigger = useRef<HTMLButtonElement | null>(null);
+  const loadVersion = useRef(0);
   const mode = dataMode();
 
   useEffect(() => {
     let active = true;
+    const version = ++loadVersion.current;
+    const current = () => active && loadVersion.current === version;
     setLoad({ status: "loading" });
+    setConfirmRemove(false);
     (async () => {
       let session: SessionRow | null = null;
       if (folioTarget) {
@@ -51,7 +59,7 @@ export const FolioView: React.FC = () => {
       } else {
         session = (await sessionsQuery({ limit: 1 })).items[0] ?? null;
       }
-      if (!active) return;
+      if (!current()) return;
       if (!session) {
         setLoad({ status: folioTarget ? "missing" : "empty" });
         return;
@@ -69,14 +77,14 @@ export const FolioView: React.FC = () => {
           if (shown > 0 && soFar.length < Math.min(shown * 2, total) && !hasAnchor) return;
           shown = soFar.length;
           if (hasAnchor) anchorShown = true;
-          if (active) setLoad({ status: "ready", session: opened, messages: soFar, total, finished: soFar.length >= total });
+          if (current()) setLoad({ status: "ready", session: opened, messages: soFar, total, finished: soFar.length >= total });
         },
       });
-      if (active) {
+      if (current()) {
         setLoad({ status: "ready", session: opened, messages: result.messages, total: result.total, finished: true });
       }
     })().catch((err: unknown) => {
-      if (active) setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) });
+      if (current()) setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) });
     });
     return () => {
       active = false;
@@ -136,6 +144,14 @@ export const FolioView: React.FC = () => {
           body="It appears here once its agent's history has been imported."
         />
       )}
+      {load.status === "removed" && (
+        <FolioNote
+          title="This session was removed from the archive."
+          body={load.asideCopies > 0
+            ? "An older copy of the archive that was moved aside may still have this session, and Delete archive and reset removes those copies, too."
+            : undefined}
+        />
+      )}
       {load.status === "error" && <FolioNote title="This session could not be opened." body={load.message} alert />}
       {load.status === "ready" && folio && showFolio && (
         <Folio
@@ -147,7 +163,6 @@ export const FolioView: React.FC = () => {
           anchorSeq={missingAnchor ? null : anchorSeq}
           anchorPart={folio.anchorPart}
           expectedBlocks={anchorSeq == null ? undefined : expectedBlocks}
-          eyebrow="Folio"
           pinned={pinUpdates[load.session.id] ?? load.session.pinned}
           onTogglePin={async () => {
             if (load.status !== "ready") return;
@@ -171,6 +186,29 @@ export const FolioView: React.FC = () => {
               contents: result.contents,
             })
           }
+          actions={mode === "core" ? (
+            <button
+              ref={removeTrigger}
+              type="button"
+              className="folio-button"
+              aria-label="Remove from archive"
+              onClick={() => setConfirmRemove(true)}
+            >
+              Remove from archive
+            </button>
+          ) : undefined}
+        />
+      )}
+      {confirmRemove && load.status === "ready" && (
+        <RemoveSessionDialog
+          trigger={removeTrigger}
+          onCancel={() => setConfirmRemove(false)}
+          onConfirm={async () => {
+            const removal = await sessionRemove(load.session.id);
+            loadVersion.current += 1;
+            setConfirmRemove(false);
+            setLoad({ status: "removed", asideCopies: removal.aside_copies });
+          }}
         />
       )}
       {load.status === "ready" && partial && (

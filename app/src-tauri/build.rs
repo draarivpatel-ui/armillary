@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "projects_list",
     "session_get",
     "session_pin_set",
+    "session_remove",
     "messages_page",
     "import_diagnostics",
     "search",

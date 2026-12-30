@@ -225,6 +225,20 @@ impl Archive {
             }
             tx.commit()?;
         }
+        // Removal markers are additive and deliberately leave user_version unchanged. The table is
+        // checked again under the writer lock, so two copies can open together. FTS5 secure-delete is
+        // not enabled here: it is removal work, and an ordinary open stays read-only.
+        let has_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
+        if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
+            let tx = writing(&mut conn)?;
+            if !tx.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(schema::REMOVED_SESSIONS)?;
+            }
+            tx.commit()?;
+        }
+        // If a released build (which cannot know the additive marker) was used in between and read the
+        // agent's file again, upgrading must not make the removed conversation visible once more.
+        purge_removed_sessions(&mut conn)?;
         if older_writer_seen(&conn)? {
             let tx = writing(&mut conn)?;
             queue_copies_of_older_writes(&tx)?;
@@ -263,6 +277,17 @@ impl Archive {
             .lock()
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
+    /// it moves aside; the archive crate only reports where the live file is.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .lock()
+            .unwrap()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
     }
     pub fn register_agent(&self, agent: &Agent) -> Result<()> {
         if agent.id.is_empty() {
@@ -407,6 +432,15 @@ impl Archive {
                 reason: Some("incomplete".into()),
                 ..Default::default()
             });
+        }
+        // A removed conversation is treated as absent from every later reading, while the source
+        // checkpoint still advances. Keeping the complete list in `pass` preserves the ownership rules
+        // for the conversations that remain in the batch.
+        let removed = removed_in_batch(tx, batch)?;
+        if !removed.is_empty() {
+            let filtered = without_removed(batch, &removed);
+            let listed = pass.listed.unwrap_or(&batch.sessions);
+            return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
         }
         validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
@@ -1129,6 +1163,53 @@ impl Archive {
             },
         )?;
         tx.commit()?;
+        Ok(())
+    }
+    /// Remove one conversation and what was taken back in it from the archive, and remember only the
+    /// content-free stable ids that must never be imported again. The write is one immediate transaction:
+    /// a concurrent import goes wholly before or after it, and a crash or full disk cannot leave half rows.
+    pub fn remove_session(&self, id: &str) -> Result<bool> {
+        if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return invalid("session id must be 64 lowercase hexadecimal characters");
+        }
+        let mut conn = self.conn.lock().unwrap();
+        // Another window can be inside its short import write. Wait for that writer instead of
+        // making the person retry, then put the connection's timeout back exactly as it was.
+        let previous_busy: u32 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        conn.pragma_update(None, "secure_delete", true)?;
+        if let Err(e) = conn.busy_timeout(Duration::from_secs(5)) {
+            let _ = conn.pragma_update(None, "secure_delete", false);
+            return Err(e.into());
+        }
+        let outcome = remove_session_write(&mut conn, id);
+        let busy_restore = conn.busy_timeout(Duration::from_millis(previous_busy as u64));
+        let secure_restore = conn.pragma_update(None, "secure_delete", false);
+        busy_restore?;
+        secure_restore?;
+        if !outcome? {
+            return Ok(false);
+        }
+        drop(conn);
+        self.truncate_removed_log()?;
+        Ok(true)
+    }
+    /// Take the removed bytes out of the write-ahead log. A reader can keep it busy for a while: try
+    /// again for two seconds, without the lock while waiting, so that the page can go on reading. The
+    /// next open tries once more.
+    fn truncate_removed_log(&self) -> Result<()> {
+        for _ in 0..80 {
+            {
+                let conn = self.conn.lock().unwrap();
+                if conn.path().is_none_or(|p| p.is_empty()) {
+                    return Ok(());
+                }
+                let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                if !busy {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
@@ -2492,12 +2573,162 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
     }
     Ok(())
 }
+/// Remove rows that a downgrade or another writer put back after they were marked. Opening first
+/// reads whether one is really back: when nothing came back there is no writer step, no scan of
+/// moved-aside copies and no waiting checkpoint loop.
+fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
+    if removed_ids(conn)?.is_empty() {
+        return Ok(());
+    }
+    if restored_removed_ids(conn)?.is_empty() {
+        // A removal can have committed while a reader kept its WAL busy. If that WAL still has
+        // bytes, offer SQLite one cheap checkpoint retry now; the next open tries once again.
+        if removed_log_has_bytes(conn) {
+            checkpoint_removed_log_once(conn)?;
+        }
+        return Ok(());
+    }
+    conn.pragma_update(None, "secure_delete", true)?;
+    let outcome = purge_removed_write(conn);
+    let secure_restore = conn.pragma_update(None, "secure_delete", false);
+    secure_restore?;
+    if outcome? {
+        checkpoint_removed_log_once(conn)?;
+    }
+    Ok(())
+}
+
+/// The removal write, with FTS5 secure-delete on only around the rows it deletes. The pair stays in
+/// the transaction: a rollback cannot leave the costlier mode on for ordinary index updates.
+fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
+    let tx = writing(conn)?;
+    let Some(session) = stored_session(&tx, id)? else {
+        return Ok(false);
+    };
+    let mut ids = BTreeSet::from([id.to_owned()]);
+    if let Some(native) = session.native_id.as_deref() {
+        ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+    }
+    let mut sessions = Vec::new();
+    for id in &ids {
+        if let Some(session) = stored_session(&tx, id)? {
+            sessions.push(session);
+        }
+    }
+    for id in &ids {
+        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    remove_diagnostic_mentions(&tx, &sessions)?;
+    for id in &ids {
+        drop_session(&tx, id)?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The downgrade purge. Returns whether rows really had to be removed, so the caller checkpoints
+/// only after work. Like removal, the FTS5 mode is on only inside this transaction.
+fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
+    let tx = writing(conn)?;
+    let ids = restored_removed_ids(&tx)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut sessions = Vec::new();
+    for id in &ids {
+        if let Some(session) = stored_session(&tx, id)? {
+            sessions.push(session);
+        }
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    remove_diagnostic_mentions(&tx, &sessions)?;
+    for id in &ids {
+        drop_session(&tx, id)?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Marked ids that currently have a session row. This is the cheap read that keeps an ordinary
+/// open away from the writer path when no downgrade brought anything back.
+fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
+    )?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+fn removed_log_has_bytes(conn: &Connection) -> bool {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return false };
+    let mut wal = std::ffi::OsString::from(path);
+    wal.push("-wal");
+    std::fs::metadata(std::path::PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
+}
+
+/// One nonwaiting checkpoint attempt. A busy reader is normal and only means that the next open
+/// can retry; it must not make the archive fail to open.
+fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
+    if conn.path().is_none_or(|p| p.is_empty()) {
+        return Ok(());
+    }
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare_cached("SELECT session_id FROM removed_sessions")?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+/// The conflict notice quotes a title or native id, including in a file that never owned the session.
+/// Scan every diagnostic, but only the two conflict codes that can carry those names.
+fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let mut needles = BTreeSet::new();
+    for session in sessions {
+        needles.insert(session.id.clone());
+        let name = session.title.as_deref().or(session.native_id.as_deref()).unwrap_or(&session.id);
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        needles.insert(format!("\"{name}\""));
+    }
+    let rows = {
+        let mut stmt = tx.prepare_cached("SELECT id,payload FROM import_diagnostics")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (row, payload) in rows {
+        let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
+            .ok()
+            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
+                && needles.iter().any(|n| d.message.contains(n)));
+        if mentions {
+            tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
+        }
+    }
+    Ok(())
+}
+
 fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     clear_index(tx, id)?;
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
-    tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
+    // The pins table is additive and lazy: an archive last written before pins can still lack it.
+    if tx.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])? {
+        tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
+    }
     Ok(())
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -2564,6 +2795,24 @@ struct Pass<'a> {
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
 }
+/// Sessions in this reading whose content-free ids are remembered as removed.
+fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
+    let mut removed = BTreeSet::new();
+    let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    for n in &batch.sessions {
+        if stmt.exists(params![n.session.id.as_str()])? {
+            removed.insert(n.session.id.clone());
+        }
+    }
+    Ok(removed)
+}
+
+/// The same reading without removed sessions and their live updates. The adapter's diagnostics stay
+/// apart from `copies_shown`, just as when a conflict splits a reading.
+fn without_removed(batch: &ImportBatch, removed: &BTreeSet<String>) -> ImportBatch {
+    only(batch, |n| !removed.contains(&n.session.id))
+}
+
 fn only(batch: &ImportBatch, keep: impl Fn(&NormalizedSession) -> bool) -> ImportBatch {
     let sessions: Vec<_> = batch.sessions.iter().filter(|n| keep(n)).cloned().collect();
     let kept = |id: &String| sessions.iter().any(|n| n.session.id == *id);
@@ -3042,6 +3291,10 @@ fn removed_turns(
 fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<()> {
     let native = taken_back_id(s.native_id.as_deref().unwrap());
     let id = stable_session_id(&s.provenance.store.id, &native);
+    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0 {
+        // The person removed this session alone and kept the conversation. It stays away.
+        return Ok(());
+    }
     let key = s.provenance.key();
     let mut back = stored_session(tx, &id)?.unwrap_or_else(|| Session {
         id: id.clone(), native_id: Some(native), parent_id: Some(s.id.clone()), native_parent_id: s.native_id.clone(),
