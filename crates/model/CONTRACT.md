@@ -189,7 +189,8 @@ In Goose and Crush a complete reading of the same database generation can omit m
 the agent deleted. The archive keeps those native IDs in the taken back session, in order.
 When Hermes takes a turn back in a backup, that session also keeps the messages of the old
 conversation missing from both parts of the backup. The reader's own rows keep their places
-and the extra rows follow. Counts stay with the conversation. In these three databases a
+and the extra rows follow. Rows the archive keeps itself carry generation 0 and stay when a file is replaced.
+Counts stay with the conversation. In these three databases a
 returning message leaves the taken back session when the same file shows it in the conversation
 with all the stored words, and at the stored time when it has one. If it returns at another time
 than the stored one, or with shorter or other words, the stored wording stays

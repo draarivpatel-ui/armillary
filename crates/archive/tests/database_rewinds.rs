@@ -382,6 +382,110 @@ fn an_undo_in_a_backup_leaves_rows_from_before_the_replacement_in_place() {
     assert_eq!(ids(&back_id(&next)), ["1"]);
 }
 
+
+fn companion_rows(archive: &std::path::Path, id: &str) -> Vec<(String, u32, i64)> {
+    let conn = rusqlite::Connection::open(archive).unwrap();
+    let mut rows = conn.prepare(
+        "SELECT json_extract(payload,'$.native_id'),seq,source_generation FROM messages WHERE session_id=?1 ORDER BY seq,id",
+    ).unwrap();
+    rows.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn renumbered_companion_history(archive_rows: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let archive_path = scratch.path().join("archive.db");
+    let db = rusqlite::Connection::open(home.path().join("state.db")).unwrap();
+    db.execute_batch("
+        CREATE TABLE sessions(id TEXT PRIMARY KEY);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, active INTEGER, timestamp REAL);
+        INSERT INTO sessions VALUES ('a');
+        INSERT INTO messages VALUES
+            (1,'a','user','back one',0,1700000001),
+            (2,'a','assistant','back two',0,1700000002),
+            (4,'a','user','start',1,1700000004);
+    ").unwrap();
+    let a = Archive::open(&archive_path).unwrap();
+    a.register_agent(&agent("hermes-agent-cli")).unwrap();
+    let first = read(home.path(), "hermes-agent-cli", 1, 1);
+    let live = stable_session_id(&first.source.store.id, "a");
+    let apart = back_id(&first);
+    assert!(a.import_batch(&first).unwrap().applied);
+    assert_eq!(companion_rows(&archive_path, &apart).into_iter().map(|(id, ..)| id).collect::<Vec<_>>(), ["1", "2"]);
+
+    db.execute_batch("
+        INSERT INTO messages VALUES
+            (3,'a','user','archive extra',0,1700000003),
+            (5,'a','assistant','backup continuation',1,1700000005);
+    ").unwrap();
+    let second = read(home.path(), "hermes-agent-cli", 2, 1);
+    let out = a.import_batch(&second).unwrap();
+    assert!(out.applied && out.refused.is_empty(), "backup: {out:?}");
+
+    db.execute_batch("DELETE FROM messages WHERE id=3").unwrap();
+    let deleted = read(home.path(), "hermes-agent-cli", 2, 2);
+    let out = a.import_batch(&deleted).unwrap();
+    assert!(out.applied && out.refused.is_empty(), "deleted extra: {out:?}");
+    if archive_rows {
+        let rows = companion_rows(&archive_path, &apart);
+        assert_eq!(rows.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert_eq!(rows.iter().map(|(_, _, generation)| *generation).collect::<Vec<_>>(), [1, 1, 0]);
+    }
+
+    db.execute_batch("
+        DELETE FROM messages WHERE id IN (1,2);
+        INSERT INTO messages VALUES
+            (7,'a','assistant','back two',0,1700000002),
+            (8,'a','user','back one',0,1700000001),
+            (9,'a','user','after compaction',1,1700000009);
+    ").unwrap();
+    let third = read(home.path(), "hermes-agent-cli", 2, 3);
+    let out = a.import_batch(&third).unwrap();
+    assert!(out.applied && out.refused.is_empty(), "renumbered: {out:?}");
+
+    if archive_rows {
+        assert_eq!(a.session_messages(&live).unwrap().into_iter().map(|m| m.native_id.unwrap()).collect::<Vec<_>>(), ["4", "5", "9"]);
+        let rows = companion_rows(&archive_path, &apart);
+        assert_eq!(rows.iter().map(|(id, seq, generation)| (id.as_str(), *seq, *generation)).collect::<Vec<_>>(), [
+            ("7", 1, 2), ("8", 2, 2), ("3", 3, 0),
+        ]);
+        let hits = a.search("archive extra", &Default::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, apart);
+
+        db.execute_batch("
+            DELETE FROM messages WHERE id IN (7,8);
+            INSERT INTO messages VALUES
+                (10,'a','assistant','second scan continuation',1,1700000010),
+                (11,'a','assistant','back two',0,1700000002),
+                (12,'a','user','back one',0,1700000001),
+                (13,'a','user','newly taken',0,1700000013)
+        ").unwrap();
+        let fourth = read(home.path(), "hermes-agent-cli", 2, 4);
+        let out = a.import_batch(&fourth).unwrap();
+        assert!(out.applied && out.refused.is_empty(), "second scan: {out:?}");
+        assert_eq!(a.session_messages(&live).unwrap().into_iter().map(|m| m.native_id.unwrap()).collect::<Vec<_>>(), ["4", "5", "9", "10"]);
+        assert_eq!(companion_rows(&archive_path, &apart).iter().map(|(id, seq, generation)| (id.as_str(), *seq, *generation)).collect::<Vec<_>>(), [
+            ("11", 1, 2), ("12", 2, 2), ("13", 3, 2), ("3", 4, 0),
+        ]);
+        assert_eq!(a.import_batch(&fourth).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(companion_rows(&archive_path, &apart).iter().map(|(id, seq, generation)| (id.as_str(), *seq, *generation)).collect::<Vec<_>>(), [
+            ("11", 1, 2), ("12", 2, 2), ("13", 3, 2), ("3", 4, 0),
+        ]);
+    }
+}
+
+#[test]
+fn a_renumbered_hermes_companion_after_a_backup_is_not_refused() {
+    renumbered_companion_history(false);
+}
+
+#[test]
+fn archive_rows_stay_behind_a_renumbered_hermes_companion() {
+    renumbered_companion_history(true);
+}
+
 fn back_id(b: &ImportBatch) -> String {
     stable_session_id(&b.source.store.id, &taken_back_id("a"))
 }
