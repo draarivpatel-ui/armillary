@@ -821,7 +821,7 @@ impl LiveDetector {
                             });
                         }
                         sessions.push((session, Some(p)));
-                    } else if candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
+                    } else {
                         if allow_resume {
                             safety_blocked.push((depth, session, candidates));
                         } else {
@@ -3096,6 +3096,26 @@ mod tests {
         let mut detector = claim_detector(dir.path(), vec![process]);
         let list = detector.scan(ms(now) + 1000);
         assert!(list.is_empty(), "a new non-resume process must not wake the finished chat: {list:?}");
+    }
+
+    #[test]
+    fn finished_chat_stays_done_beside_a_resumed_chat_in_the_same_folder() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let quiet = write_claude_session(dir.path(), "quiet.jsonl", "quiet", "/proj", false,
+                                         now - Duration::from_secs(1200));
+        let finished = write_claude_session(dir.path(), "finished.jsonl", "finished", "/proj", false,
+                                            now - Duration::from_secs(300));
+        let process = process_with_resume(29, "/proj", now, Some(ResumeTarget::Session("quiet".to_string())));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert_eq!(list.len(), 2, "{list:?}");
+        let quiet_id = expected_session_id(&detector, &quiet, "quiet");
+        let finished_id = expected_session_id(&detector, &finished, "finished");
+        assert_eq!(list.iter().find(|live| live.session_id == quiet_id).and_then(|live| live.process.as_ref()).map(|p| p.pid), Some(29));
+        let done = list.iter().find(|live| live.session_id == finished_id).unwrap();
+        assert_eq!(done.state, LiveState::Done);
+        assert!(done.process.is_none(), "{list:?}");
     }
 
     #[test]
