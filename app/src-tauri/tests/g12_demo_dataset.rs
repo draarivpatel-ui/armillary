@@ -513,6 +513,7 @@ fn procs_from(home: &Path) -> Vec<ProcessInfo> {
             binary: r["binary"].as_str().unwrap().to_string(),
             cwd: Some(PathBuf::from(r["cwd"].as_str().unwrap())),
             started_at: r["started_at"].as_i64(),
+            resume: None,
         })
         .collect()
 }

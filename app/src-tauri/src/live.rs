@@ -1,9 +1,11 @@
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
@@ -13,11 +15,22 @@ pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/b
 pub use orrery_adapters::{Confidence, Evidence, Live, LiveState, ProcessIdentity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTarget {
+    /// A resume command that does not name one transcript in its arguments.
+    Any,
+    /// A resume command naming a session id exactly as the transcript records it.
+    Session(String),
+    /// A resume command naming the transcript file path.
+    TranscriptPath(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub binary: String,
     pub cwd: Option<PathBuf>,
     pub started_at: Option<i64>,
+    pub resume: Option<ResumeTarget>,
 }
 
 pub trait ProcessScanner: Send + Sync {
@@ -79,12 +92,269 @@ impl SysinfoProcessScanner {
     }
 }
 
+fn live_process_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The working
+    // folder and command line are read every time: either can be wrong for a process first
+    // seen between fork and exec, and a process can change its folder while it runs.
+    sysinfo::ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .with_disk_usage()
+        .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_tasks()
+        .with_user(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_cwd(sysinfo::UpdateKind::Always)
+        .with_cmd(sysinfo::UpdateKind::Always)
+}
+
+#[cfg(unix)]
+fn process_belongs_to_current_user(process: &sysinfo::Process) -> bool {
+    let expected = unsafe { libc::geteuid() };
+    process.user_id().is_some_and(|uid| **uid == expected)
+}
+
+#[cfg(not(unix))]
+fn process_belongs_to_current_user(_process: &sysinfo::Process) -> bool {
+    true
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+fn is_python_interpreter_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let name = strip_exe_suffix(&lower);
+    if name == "python" || name == "pythonw" {
+        return true;
+    }
+    name.strip_prefix("python")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn is_interpreter_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let name = strip_exe_suffix(&lower);
+    matches!(name, "node" | "nodejs" | "bun" | "deno") || is_python_interpreter_name(name)
+}
+
+fn path_tail_lower(arg: &OsStr) -> String {
+    let text = arg.to_string_lossy().replace('\\', "/");
+    text.rsplit('/').next().unwrap_or(&text).to_lowercase()
+}
+
+fn path_tail_matches_agent(arg: &OsStr, known_lower: &str) -> bool {
+    let tail = path_tail_lower(arg);
+    tail == known_lower || tail == format!("{known_lower}.exe")
+}
+
+fn option_is_eval_or_module(text: &str) -> bool {
+    matches!(text, "-c" | "-m" | "-e" | "-p" | "--eval" | "--print")
+        || text.starts_with("--eval=")
+        || text.starts_with("--print=")
+        || (text.starts_with("-e") && text.len() > 2)
+        || (text.starts_with("-p") && text.len() > 2)
+}
+
+fn option_takes_separate_value(text: &str) -> bool {
+    matches!(
+        text,
+        "-r"
+            | "-C"
+            | "-W"
+            | "-X"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--inspect-port"
+            | "--cpu-prof-name"
+            | "--cpu-prof-dir"
+            | "--heapsnapshot-name"
+            | "--heapsnapshot-dir"
+            | "--check-hash-based-pycs"
+    )
+}
+
+/// The script argument index of a supported interpreter. Later positional arguments belong to
+/// the script and are never evidence. Eval and module forms have no script path.
+fn interpreter_script_index(cmd: &[OsString]) -> Option<usize> {
+    let mut index = 1;
+    while index < cmd.len() {
+        let text = cmd[index].to_string_lossy();
+        if text == "--" {
+            index += 1;
+            return cmd.get(index).and_then(|arg| {
+                let script = arg.to_string_lossy();
+                (!script.starts_with('-')).then_some(index)
+            });
+        }
+        if !text.starts_with('-') {
+            return Some(index);
+        }
+        if text == "-" || option_is_eval_or_module(&text) {
+            return None;
+        }
+        index += if option_takes_separate_value(&text) { 2 } else { 1 };
+    }
+    None
+}
+
+fn interpreter_script(cmd: &[OsString]) -> Option<&OsStr> {
+    interpreter_script_index(cmd).map(|index| cmd[index].as_os_str())
+}
+
+fn resume_target(text: &str) -> ResumeTarget {
+    let lower = text.to_lowercase();
+    let path_like = text.starts_with('/')
+        || text.starts_with("~/")
+        || (text.len() > 2 && text.as_bytes()[1] == b':' && matches!(text.as_bytes()[2], b'/' | b'\\'))
+        || text.contains(['/', '\\']);
+    if path_like && lower.ends_with(".jsonl") {
+        ResumeTarget::TranscriptPath(text.to_string())
+    } else {
+        ResumeTarget::Session(text.to_string())
+    }
+}
+
+fn claude_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
+    let mut index = 0;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if text == "--" {
+            return None;
+        }
+        if text == "--continue" || text == "-c" {
+            return Some(ResumeTarget::Any);
+        }
+        if text == "--resume" || text == "-r" {
+            return args
+                .get(index + 1)
+                .and_then(|arg| {
+                    let value = arg.to_string_lossy();
+                    (!value.starts_with('-')).then_some(value.into_owned())
+                })
+                .map(|value| resume_target(&value));
+        }
+        if let Some(value) = text.strip_prefix("--resume=") {
+            return (!value.is_empty()).then(|| resume_target(value));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn codex_option_takes_value(text: &str) -> bool {
+    if text.contains('=') {
+        return false;
+    }
+    matches!(
+        text,
+        "-c" | "--config"
+            | "-m" | "--model"
+            | "-p" | "--profile"
+            | "-s" | "--sandbox"
+            | "-a" | "--ask-for-approval"
+            | "--approval-policy"
+            | "-C" | "--cd" | "--cwd"
+            | "-i" | "--image"
+            | "--add-dir"
+            | "--output-file"
+    )
+}
+
+fn codex_positionals(args: &[OsString]) -> Vec<usize> {
+    let mut positional = Vec::new();
+    let mut index = 0;
+    let mut after_double_dash = false;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if after_double_dash {
+            positional.push(index);
+        } else if text == "--" {
+            after_double_dash = true;
+        } else if text.starts_with('-') {
+            if codex_option_takes_value(&text) {
+                index += 1;
+            }
+        } else {
+            positional.push(index);
+        }
+        index += 1;
+    }
+    positional
+}
+
+fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
+    let positional = codex_positionals(args);
+    let resume_at = if positional.first().is_some_and(|index| args[*index].to_string_lossy() == "resume") {
+        positional.first().copied()
+    } else if positional.len() >= 2
+        && matches!(&*args[positional[0]].to_string_lossy(), "exec" | "e")
+        && args[positional[1]].to_string_lossy() == "resume"
+    {
+        Some(positional[1])
+    } else {
+        None
+    }?;
+    let mut index = resume_at + 1;
+    let mut automatic_choice = false;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if matches!(&*text, "--all" | "--include-non-interactive") {
+            index += 1;
+            continue;
+        }
+        if text == "--last" {
+            automatic_choice = true;
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') {
+            index += if codex_option_takes_value(&text) { 2 } else { 1 };
+            continue;
+        }
+        return Some(if automatic_choice { ResumeTarget::Any } else { resume_target(&text) });
+    }
+    automatic_choice.then_some(ResumeTarget::Any)
+}
+
+fn resume_intent_for_command(known_lower: &str, cmd: &[OsString], agent_args_start: usize) -> Option<ResumeTarget> {
+    let args = cmd.get(agent_args_start..).unwrap_or(&[]);
+    match strip_exe_suffix(known_lower) {
+        "claude" => claude_resume_target(args),
+        "codex" => codex_resume_target(args),
+        _ => None,
+    }
+}
+
+fn inside_app_bundle(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(".app")
+        })
+    })
+}
+
 impl ProcessScanner for SysinfoProcessScanner {
     fn scan(&self, known_binaries: &[&str]) -> Vec<ProcessInfo> {
         let mut sys = self.system.lock().unwrap_or_else(|e| e.into_inner());
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            live_process_refresh_kind(),
+        );
 
-        let mut matching = Vec::new();
+        let mut candidates = Vec::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -92,6 +362,10 @@ impl ProcessScanner for SysinfoProcessScanner {
                 .and_then(|p| p.file_name())
                 .map(|f| f.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
+            let interpreter = is_interpreter_name(&proc_name) || is_interpreter_name(&exe_name);
+            if (inside_app_bundle(process.exe()) && !interpreter) || !process_belongs_to_current_user(process) {
+                continue;
+            }
 
             for &known in known_binaries {
                 let known_lower = known.to_lowercase();
@@ -99,15 +373,25 @@ impl ProcessScanner for SysinfoProcessScanner {
                     || proc_name.starts_with(&format!("{}.", known_lower));
                 let matches_exe = exe_name == known_lower
                     || exe_name.starts_with(&format!("{}.", known_lower));
-                let matches_cmd = process.cmd().iter().any(|arg| {
-                    let a = arg.to_string_lossy().to_lowercase();
-                    a == known_lower
-                        || a.ends_with(&format!("/{}", known_lower))
-                        || a.ends_with(&format!("\\{}", known_lower))
-                });
+                let matches_argv0 = process
+                    .cmd()
+                    .first()
+                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower));
+                // Only an interpreter may use its script path as evidence, and only the script
+                // itself counts. Later positional arguments can be ordinary data.
+                let matches_script = interpreter
+                    && interpreter_script(process.cmd())
+                        .is_some_and(|script| path_tail_matches_agent(script, &known_lower));
 
-                if matches_name || matches_exe || matches_cmd {
+                if matches_name || matches_exe || matches_argv0 || matches_script {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
+                    let script_index = interpreter.then(|| interpreter_script_index(process.cmd())).flatten();
+                    let agent_args_start = if interpreter {
+                        script_index.map(|index| index + 1).unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     let started_at = {
                         let st = process.start_time();
                         if st > 0 {
@@ -116,17 +400,45 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
-                    matching.push(ProcessInfo {
-                        pid: pid.as_u32(),
-                        binary: known.to_string(),
-                        cwd,
-                        started_at,
-                    });
+                    candidates.push((
+                        ProcessInfo {
+                            pid: pid.as_u32(),
+                            binary: known.to_string(),
+                            cwd,
+                            started_at,
+                            resume,
+                        },
+                        process.parent().map(|p| p.as_u32()),
+                    ));
                     break;
                 }
             }
         }
-        matching
+
+        // A helper or wrapper child of the same agent in the same folder is evidence only
+        // through its parent. In another folder it can be a real second chat and counts on its own.
+        let candidates_by_pid: HashMap<u32, (String, Option<PathBuf>)> = candidates
+            .iter()
+            .map(|(info, _)| (info.pid, (info.binary.clone(), info.cwd.clone())))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|(info, parent)| {
+                parent.is_none_or(|parent| {
+                    candidates_by_pid.get(&parent).is_none_or(|(parent_binary, parent_cwd)| {
+                        parent_binary != &info.binary
+                            || match (&info.cwd, parent_cwd) {
+                                (Some(child), Some(parent)) => !same_path_text(
+                                    &child.to_string_lossy(),
+                                    &parent.to_string_lossy(),
+                                ),
+                                _ => true,
+                            }
+                    })
+                })
+            })
+            .map(|(info, _)| info)
+            .collect()
     }
 }
 
@@ -162,6 +474,140 @@ struct PreviousClaim {
     newest_write: i64,
 }
 
+struct SessionFile {
+    index: usize,
+    file_path: PathBuf,
+    mtime_ms: i64,
+    native_id: String,
+    session_id: String,
+    elapsed_secs: i64,
+    project_root: Option<String>,
+}
+
+type CanonicalResolver = fn(&str) -> Option<String>;
+
+#[derive(Debug, Clone)]
+enum CachedCanonicalPath {
+    Ready {
+        resolved: Option<String>,
+        checked_at_ms: i64,
+    },
+    Pending,
+}
+
+struct CanonicalPathCache {
+    entries: HashMap<String, CachedCanonicalPath>,
+    attempts: usize,
+    request_tx: mpsc::Sender<(String, String)>,
+    answer_rx: mpsc::Receiver<(String, Option<String>)>,
+    // Dropping this handle detaches the worker. Dropping the cache closes both channels, so
+    // the worker leaves after its current filesystem call without the drop ever joining it.
+    _worker: std::thread::JoinHandle<()>,
+}
+
+impl CanonicalPathCache {
+    fn with_resolver(resolver: CanonicalResolver) -> Self {
+        let (request_tx, request_rx) = mpsc::channel::<(String, String)>();
+        let (answer_tx, answer_rx) = mpsc::channel::<(String, Option<String>)>();
+        let worker = std::thread::spawn(move || {
+            while let Ok((key, path)) = request_rx.recv() {
+                let resolved = resolver(&path);
+                if answer_tx.send((key, resolved)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            entries: HashMap::new(),
+            attempts: 0,
+            request_tx,
+            answer_rx,
+            _worker: worker,
+        }
+    }
+
+    fn drain_answers(&mut self, now_ms: i64) {
+        while let Ok((key, resolved)) = self.answer_rx.try_recv() {
+            self.entries.insert(
+                key,
+                CachedCanonicalPath::Ready {
+                    resolved,
+                    checked_at_ms: now_ms,
+                },
+            );
+        }
+    }
+
+    fn wait_for_answer(&mut self, key: &str, now_ms: i64) -> Option<String> {
+        let timeout = Duration::from_millis(250);
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return None;
+            }
+            let Ok((answer_key, resolved)) = self.answer_rx.recv_timeout(timeout - elapsed) else {
+                return None;
+            };
+            let answered_key = answer_key.as_str() == key;
+            self.entries.insert(
+                answer_key,
+                CachedCanonicalPath::Ready {
+                    resolved: resolved.clone(),
+                    checked_at_ms: now_ms,
+                },
+            );
+            if answered_key {
+                return resolved;
+            }
+        }
+    }
+
+    fn resolve(&mut self, path: &str, now_ms: i64) -> Option<String> {
+        let key = normalize_path_str(path);
+        self.drain_answers(now_ms);
+        if let Some(entry) = self.entries.get(&key) {
+            match entry {
+                CachedCanonicalPath::Ready {
+                    resolved,
+                    checked_at_ms,
+                } if resolved.is_some() || now_ms.saturating_sub(*checked_at_ms) < 60_000 => {
+                    return resolved.clone();
+                }
+                CachedCanonicalPath::Pending => return None,
+                _ => {}
+            }
+        }
+
+        let resolver_busy = self
+            .entries
+            .values()
+            .any(|entry| matches!(entry, CachedCanonicalPath::Pending));
+        self.attempts += 1;
+        self.entries.insert(key.clone(), CachedCanonicalPath::Pending);
+        if self.request_tx.send((key.clone(), path.to_string())).is_err() {
+            self.entries.insert(
+                key,
+                CachedCanonicalPath::Ready {
+                    resolved: None,
+                    checked_at_ms: now_ms,
+                },
+            );
+            return None;
+        }
+        if resolver_busy {
+            return None;
+        }
+        self.wait_for_answer(&key, now_ms)
+    }
+}
+
+impl Default for CanonicalPathCache {
+    fn default() -> Self {
+        Self::with_resolver(canonical_path_text)
+    }
+}
+
 pub struct LiveDetector {
     previous_claims: HashMap<u32, PreviousClaim>,
     pub config: LiveDetectorConfig,
@@ -171,6 +617,7 @@ pub struct LiveDetector {
     pub rate_limiter: RateLimiter,
     /// False when process scanning is switched off: nobody looked at processes.
     pub process_scan: bool,
+    path_cache: RefCell<CanonicalPathCache>,
 }
 
 impl LiveDetector {
@@ -184,6 +631,7 @@ impl LiveDetector {
             known_agents: Vec::new(),
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
+            path_cache: RefCell::new(CanonicalPathCache::default()),
         };
         detector.load_builtins();
         detector
@@ -253,6 +701,7 @@ impl LiveDetector {
             let mut sessions = Vec::new();
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
+            let mut exact_owner_pids = HashSet::new();
             for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return None;
@@ -279,9 +728,23 @@ impl LiveDetector {
                 }
                 seen_sessions.insert(session_id.clone(), ());
 
-                let candidates = matching_processes(agent, project_root.as_deref(), &running_processes);
+                let candidates = matching_processes_cached(
+                    agent,
+                    project_root.as_deref(),
+                    &running_processes,
+                    now_ms,
+                    &self.path_cache,
+                );
                 let elapsed_secs = (now_ms - mtime_ms).max(0) / 1000;
-                let session = (index, file_path, mtime_ms, session_id, elapsed_secs);
+                let session = SessionFile {
+                    index,
+                    file_path,
+                    mtime_ms,
+                    native_id,
+                    session_id,
+                    elapsed_secs,
+                    project_root: project_root.clone(),
+                };
                 if candidates.is_empty() {
                     if elapsed_secs <= self.config.active_window_secs as i64 {
                         sessions.push((session, None));
@@ -293,6 +756,9 @@ impl LiveDetector {
                     // write is fresh evidence for assigning this process.
                     for p in &candidates {
                         newest_write.entry(p.pid).or_insert(mtime_ms);
+                        if process_exactly_in_root(p, project_root.as_deref(), now_ms, &self.path_cache) {
+                            exact_owner_pids.insert(p.pid);
+                        }
                     }
                     claims.push((std::cmp::Reverse(depth), session, candidates));
                 }
@@ -301,27 +767,46 @@ impl LiveDetector {
             // Most specific project first, newest transcript first within a project.
             // Keep the original file order for the resulting live list.
             claims.sort_by_key(|(depth, _, _)| *depth);
-            // First match writes that could belong to each process. A resumed session may
-            // have no such write yet, so offer unclaimed processes to those sessions next.
+            // First match writes that could belong to each process. A process younger than
+            // that write is accepted in the second pass only when its command line really
+            // resumes the chat.
+            let mut safety_blocked = Vec::new();
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
                 for (depth, session, candidates) in claims {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let (_, _, mtime_ms, ref session_id, _) = session;
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
+                        .filter(|p| {
+                            !exact_owner_pids.contains(&p.pid)
+                                || process_exactly_in_root(
+                                    p,
+                                    session.project_root.as_deref(),
+                                    now_ms,
+                                    &self.path_cache,
+                                )
+                        })
                         // Process starts have whole seconds. A two-second filesystem clock
                         // can round a write down to the second before that start.
-                        .filter(|p| allow_resume || p.started_at.is_none_or(|start| {
-                            start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1
-                                // If the parent process exits, its unchanged transcript
-                                // must not take the process we saw resume in the child.
-                                || self.previous_claims.get(&p.pid).is_some_and(|old|
-                                    old.started_at == start && old.session_id == *session_id
-                                        && old.newest_write == newest_write[&p.pid])
-                        }))
+                        .filter(|p| {
+                            let has_write_evidence = p.started_at.is_none_or(|start| {
+                                start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
+                                    // If the parent process exits, its unchanged transcript
+                                    // must not take the process we saw resume in the child.
+                                    || self.previous_claims.get(&p.pid).is_some_and(|old|
+                                        old.started_at == start && old.session_id == session.session_id
+                                            && old.newest_write == newest_write[&p.pid])
+                            });
+                            has_write_evidence || (allow_resume && resume_target_matches_session(
+                                p.resume.as_ref(),
+                                &session.native_id,
+                                &session.file_path,
+                                now_ms,
+                                &self.path_cache,
+                            ))
+                        })
                         .min_by_key(|p| (
                             p.cwd.as_ref().map(|cwd| cwd.components().count()),
                             std::cmp::Reverse(p.started_at),
@@ -331,20 +816,36 @@ impl LiveDetector {
                         if let Some(started_at) = p.started_at {
                             next_claims.insert(p.pid, PreviousClaim {
                                 started_at,
-                                session_id: session_id.clone(),
+                                session_id: session.session_id.clone(),
                                 newest_write: newest_write[&p.pid],
                             });
                         }
                         sessions.push((session, Some(p)));
-                    } else if !allow_resume && candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
-                        deferred.push((depth, session, candidates));
+                    } else if candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
+                        if allow_resume {
+                            safety_blocked.push((depth, session, candidates));
+                        } else {
+                            deferred.push((depth, session, candidates));
+                        }
                     }
                 }
                 claims = deferred;
             }
+            for (_, session, _) in safety_blocked {
+                if session.elapsed_secs <= self.config.active_window_secs as i64 {
+                    sessions.push((session, None));
+                }
+            }
 
-            sessions.sort_unstable_by_key(|((index, ..), _)| *index);
-            for ((_, file_path, mtime_ms, session_id, elapsed_secs), matching_process) in sessions {
+            sessions.sort_unstable_by_key(|(session, _)| session.index);
+            for (session, matching_process) in sessions {
+                let SessionFile {
+                    file_path,
+                    mtime_ms,
+                    session_id,
+                    elapsed_secs,
+                    ..
+                } = session;
                 if stop.load(Ordering::SeqCst) {
                     return None;
                 }
@@ -690,18 +1191,140 @@ fn find_matching_process<'a>(
     project_root: Option<&str>,
     processes: &'a [ProcessInfo],
 ) -> Option<&'a ProcessInfo> {
-    matching_processes(agent, project_root, processes).into_iter().next()
+    let cache = RefCell::new(CanonicalPathCache::default());
+    matching_processes_cached(agent, project_root, processes, 0, &cache).into_iter().next()
+}
+
+fn canonical_path_text(path: &str) -> Option<String> {
+    fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn same_path_text(a: &str, b: &str) -> bool {
+    let a = normalize_path_str(a);
+    let b = normalize_path_str(b);
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(&b)
+}
+
+fn canonical_path_cached(cache: &RefCell<CanonicalPathCache>, path: &str, now_ms: i64) -> Option<String> {
+    cache.borrow_mut().resolve(path, now_ms)
+}
+
+fn same_path_text_or_real_cached(
+    a: &str,
+    b: &str,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    if same_path_text(a, b) {
+        return true;
+    }
+    let Some(real_a) = canonical_path_cached(cache, a, now_ms) else {
+        return false;
+    };
+    let real_b = canonical_path_cached(cache, b, now_ms).unwrap_or_else(|| b.to_string());
+    same_path_text(&real_a, &real_b)
+}
+
+// The runner probe found sysinfo's process cwd already canonical on macOS and Linux: a sleeper
+// started through a symlink was reported at the real target on both. Only the spelling recorded
+// in a chat therefore needs resolution here; resolving the process folder would be repeated work.
+fn same_project_path_text_or_real_cached(
+    root: &str,
+    cwd: &str,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    if same_path_text(root, cwd) {
+        return true;
+    }
+    let Some(real_root) = canonical_path_cached(cache, root, now_ms) else {
+        return false;
+    };
+    same_path_text(&real_root, cwd)
+}
+
+fn path_is_within_text_or_real_cached(
+    root: &str,
+    cwd: &str,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    if path_is_within(root, cwd) {
+        return true;
+    }
+    let Some(real_root) = canonical_path_cached(cache, root, now_ms) else {
+        return false;
+    };
+    path_is_within(&real_root, cwd)
+}
+
+/// The project-root containment rule, narrowed at the person's home folder. Home itself is a
+/// valid project folder, but it is not a container for every folder beneath it: that would let
+/// an unrelated agent in another project wake a finished home-folder chat.
+fn project_path_matches_cached(
+    root: &str,
+    cwd: &str,
+    home: Option<&str>,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    if home.is_some_and(|home| same_path_text(root, home)) {
+        same_project_path_text_or_real_cached(root, cwd, now_ms, cache)
+    } else {
+        path_is_within_text_or_real_cached(root, cwd, now_ms, cache)
+    }
+}
+
+fn process_exactly_in_root(
+    process: &ProcessInfo,
+    project_root: Option<&str>,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    let Some(root) = project_root else {
+        return false;
+    };
+    process.cwd.as_ref().is_some_and(|cwd| {
+        same_project_path_text_or_real_cached(root, &cwd.to_string_lossy(), now_ms, cache)
+    })
+}
+
+fn resume_target_matches_session(
+    target: Option<&ResumeTarget>,
+    native_id: &str,
+    file_path: &Path,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    match target {
+        Some(ResumeTarget::Any) => true,
+        Some(ResumeTarget::Session(id)) => id == native_id,
+        Some(ResumeTarget::TranscriptPath(path)) => same_path_text_or_real_cached(
+            path,
+            &file_path.to_string_lossy(),
+            now_ms,
+            cache,
+        ),
+        None => false,
+    }
 }
 
 /// Every process that fits the binary and cwd-under-root rule, in scanner order.
-fn matching_processes<'a>(
+fn matching_processes_cached<'a>(
     agent: &KnownAgentConfig,
     project_root: Option<&str>,
     processes: &'a [ProcessInfo],
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
 ) -> Vec<&'a ProcessInfo> {
     let Some(root) = project_root else {
         return Vec::new();
     };
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
     processes.iter().filter(|proc| {
         let matches_binary = agent
             .binaries
@@ -711,8 +1334,20 @@ fn matching_processes<'a>(
             && proc
                 .cwd
                 .as_ref()
-                .is_some_and(|cwd| path_is_within(root, &cwd.to_string_lossy()))
+                .is_some_and(|cwd| project_path_matches_cached(
+                    root,
+                    &cwd.to_string_lossy(),
+                    home.as_deref(),
+                    now_ms,
+                    cache,
+                ))
     }).collect()
+}
+
+#[cfg(test)]
+fn project_path_matches(root: &str, cwd: &str, home: Option<&str>) -> bool {
+    let cache = RefCell::new(CanonicalPathCache::default());
+    project_path_matches_cached(root, cwd, home, 0, &cache)
 }
 
 /// Session id as the frozen contract (crates/model/CONTRACT.md, armillary.cf.v1) defines it, so a
@@ -1170,6 +1805,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 60_000),
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -1211,6 +1847,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -1470,6 +2107,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -1515,24 +2153,28 @@ mod tests {
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/frontend")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 2002,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/backend")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 2003,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/cli-tool")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 2004,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/docs-site")),
                 started_at: None,
+                resume: None
             },
             // /workspace/finished-project has no process running
         ];
@@ -1603,24 +2245,28 @@ mod tests {
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/engine")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 3002,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/parser")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 3003,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/db-migrator")),
                 started_at: None,
+                resume: None
             },
             ProcessInfo {
                 pid: 3004,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/indexer")),
                 started_at: None,
+                resume: None
             },
             // /projects/old-task has no process running
         ];
@@ -1705,6 +2351,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: None,
             started_at: None,
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -1729,6 +2376,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: cwd.map(PathBuf::from),
             started_at: None,
+            resume: None
         }
     }
 
@@ -1982,6 +2630,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -2071,6 +2720,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 20_000),
+            resume: None
         }]));
 
         let mut detector = LiveDetector::new(config.clone(), scanner);
@@ -2154,6 +2804,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
+            resume: None
         }]));
         let mut detector = LiveDetector::new(config, scanner);
 
@@ -2211,6 +2862,7 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from(cwd)),
             started_at: None,
+            resume: None
         }
     }
 
@@ -2301,6 +2953,7 @@ mod tests {
             binary: "codex".to_string(),
             cwd: Some(PathBuf::from("/proj")),
             started_at: None,
+            resume: None
         };
         let mut detector = claim_detector(dir.path(), vec![codex]);
         let list = detector.scan(ms(now));
@@ -2427,6 +3080,223 @@ mod tests {
         }
     }
 
+    fn process_with_resume(pid: u32, cwd: &str, start: SystemTime, resume: Option<ResumeTarget>) -> ProcessInfo {
+        let mut process = started_process(pid, cwd, start);
+        process.resume = resume;
+        process
+    }
+
+    #[test]
+    fn finished_chat_waits_for_first_write_when_process_is_new() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                             now - Duration::from_secs(3600));
+        let process = process_with_resume(21, "/proj", now, None);
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert!(list.is_empty(), "a new non-resume process must not wake the finished chat: {list:?}");
+    }
+
+    #[test]
+    fn quiet_prompt_process_stays_after_days() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                             now - Duration::from_secs(2 * 24 * 3600));
+        let process = process_with_resume(22, "/proj", now - Duration::from_secs(3 * 24 * 3600), None);
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].state, LiveState::Idle);
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(22));
+    }
+
+    #[test]
+    fn exact_child_folder_blocks_the_finished_parent_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let parent = write_claude_session(dir.path(), "parent.jsonl", "parent", "/proj", false,
+                                          now - Duration::from_secs(60));
+        write_claude_session(dir.path(), "child.jsonl", "child", "/proj/sub", false,
+                             now - Duration::from_secs(3600));
+        let process = process_with_resume(23, "/proj/sub", now - Duration::from_secs(120), None);
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let parent_id = expected_session_id(&detector, &parent, "parent");
+        assert!(
+            list.iter().all(|live| live.process.as_ref().map(|p| p.pid) != Some(23)),
+            "the parent must not take the exact child folder process: {list:?}"
+        );
+        assert!(
+            list.iter().find(|live| live.session_id == parent_id)
+                .is_none_or(|live| live.state == LiveState::Done),
+            "the recent parent may be shown Done but never running: {list:?}"
+        );
+    }
+
+    #[test]
+    fn parent_folder_can_take_the_process_when_no_child_chat_exists() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let parent = write_claude_session(dir.path(), "parent.jsonl", "parent", "/proj", false,
+                                          now - Duration::from_secs(60));
+        let process = process_with_resume(24, "/proj/sub", now - Duration::from_secs(120), None);
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &parent, "parent"));
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(24));
+    }
+
+    #[test]
+    fn generic_resume_can_claim_a_finished_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                             now - Duration::from_secs(3600));
+        let process = process_with_resume(25, "/proj", now, Some(ResumeTarget::Any));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(25));
+    }
+
+    #[test]
+    fn resume_session_id_selects_only_that_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let target = write_claude_session(dir.path(), "target.jsonl", "target-id", "/proj", false,
+                                          now - Duration::from_secs(7200));
+        write_claude_session(dir.path(), "decoy.jsonl", "decoy-id", "/proj", false,
+                             now - Duration::from_secs(3600));
+        let process = process_with_resume(
+            26,
+            "/proj",
+            now,
+            Some(ResumeTarget::Session("target-id".to_string())),
+        );
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &target, "target-id"));
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(26));
+
+        let wrong = process_with_resume(
+            27,
+            "/proj",
+            now,
+            Some(ResumeTarget::Session("somebody-else".to_string())),
+        );
+        let mut detector = claim_detector(dir.path(), vec![wrong]);
+        assert!(detector.scan(ms(now) + 1000).is_empty());
+    }
+
+    #[test]
+    fn resume_transcript_path_selects_only_that_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let target = write_claude_session(dir.path(), "target.jsonl", "target-id", "/proj", false,
+                                          now - Duration::from_secs(7200));
+        write_claude_session(dir.path(), "decoy.jsonl", "decoy-id", "/proj", false,
+                             now - Duration::from_secs(3600));
+        let process = process_with_resume(
+            28,
+            "/proj",
+            now,
+            Some(ResumeTarget::TranscriptPath(target.to_string_lossy().into_owned())),
+        );
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &target, "target-id"));
+    }
+
+    fn write_codex_session(
+        dir: &Path,
+        file_name: &str,
+        session_id: &str,
+        cwd: &str,
+        mtime: SystemTime,
+    ) -> PathBuf {
+        let path = dir.join(file_name);
+        fs::write(
+            &path,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session_id}\",\"cwd\":\"{cwd}\"}}}}\n"),
+        ).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(mtime).unwrap();
+        path
+    }
+
+    fn codex_claim_detector(dir: &Path, procs: Vec<ProcessInfo>) -> LiveDetector {
+        let mut roots = HashMap::new();
+        roots.insert("codex-cli".to_string(), dir.to_path_buf());
+        let config = LiveDetectorConfig {
+            history_roots: roots,
+            active_window_secs: 600,
+            idle_threshold_secs: 120,
+            min_emit_interval: Duration::from_millis(250),
+        };
+        LiveDetector::new(config, Box::new(FakeProcessScanner::new(procs)))
+    }
+
+    fn expected_codex_session_id(detector: &LiveDetector, path: &Path, native_id: &str) -> String {
+        let agent = detector
+            .known_agents
+            .iter()
+            .find(|a| a.agent_id == "codex-cli")
+            .unwrap()
+            .clone();
+        contract_session_id(&agent, path, native_id, Some(&detector.config.history_roots), &mut Default::default())
+    }
+
+    #[test]
+    fn codex_resume_session_id_selects_only_that_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let target = write_codex_session(dir.path(), "target.jsonl", "codex-target", "/proj",
+                                         now - Duration::from_secs(7200));
+        write_codex_session(dir.path(), "decoy.jsonl", "codex-decoy", "/proj",
+                            now - Duration::from_secs(3600));
+        let mut process = started_process(29, "/proj", now);
+        process.binary = "codex".to_string();
+        process.resume = Some(ResumeTarget::Session("codex-target".to_string()));
+        let mut detector = codex_claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now) + 1000);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_codex_session_id(&detector, &target, "codex-target"));
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(29));
+    }
+
+    #[test]
+    fn documented_resume_forms_are_understood() {
+        let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
+        assert_eq!(claude_resume_target(&cmd(&["--continue"])), Some(ResumeTarget::Any));
+        assert_eq!(claude_resume_target(&cmd(&["-c"])), Some(ResumeTarget::Any));
+        assert_eq!(claude_resume_target(&cmd(&["--resume"])), None);
+        assert_eq!(claude_resume_target(&cmd(&["-r"])), None);
+        assert_eq!(claude_resume_target(&cmd(&["--resume="])), None);
+        assert_eq!(claude_resume_target(&cmd(&["-r", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(claude_resume_target(&cmd(&["--resume=abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(
+            claude_resume_target(&cmd(&["--resume", "/tmp/session.jsonl"])),
+            Some(ResumeTarget::TranscriptPath("/tmp/session.jsonl".to_string())),
+        );
+        assert_eq!(codex_resume_target(&cmd(&["resume"])), None);
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--all"])), None);
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--include-non-interactive"])), None);
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--last"])), Some(ResumeTarget::Any));
+        assert_eq!(codex_resume_target(&cmd(&["resume", "--last", "go on"])), Some(ResumeTarget::Any));
+        assert_eq!(codex_resume_target(&cmd(&["resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(codex_resume_target(&cmd(&["exec", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(codex_resume_target(&cmd(&["e", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(
+            codex_resume_target(&cmd(&["-c", "model=x", "resume", "abc"])),
+            Some(ResumeTarget::Session("abc".to_string())),
+        );
+    }
+
     fn started_process(pid: u32, cwd: &str, start: SystemTime) -> ProcessInfo {
         let mut process = claude_proc(pid, cwd);
         process.started_at = Some(ms(start) / 1000 * 1000);
@@ -2462,7 +3332,8 @@ mod tests {
         let now = SystemTime::now();
         let path = write_claude_session(dir.path(), "a.jsonl", "resumed", "/proj", false,
                                         now - Duration::from_secs(86_400));
-        let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj", now)]);
+        let process = process_with_resume(11, "/proj", now, Some(ResumeTarget::Any));
+        let mut detector = claim_detector(dir.path(), vec![process]);
         let list = detector.scan(ms(now));
         assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(list[0].session_id, expected_session_id(&detector, &path, "resumed"));
@@ -2478,7 +3349,7 @@ mod tests {
         let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
                                          now - Duration::from_secs(2000));
         let mut detector = claim_detector(dir.path(), vec![
-            started_process(11, "/proj/sub", now),
+            process_with_resume(11, "/proj/sub", now, Some(ResumeTarget::Any)),
             started_process(12, "/proj", now - Duration::from_secs(60)),
         ]);
         let list = detector.scan(ms(now));
@@ -2495,7 +3366,7 @@ mod tests {
         let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
         let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
                                          now - Duration::from_secs(2000));
-        let inner = started_process(11, "/proj/sub", now - Duration::from_secs(5));
+        let inner = process_with_resume(11, "/proj/sub", now - Duration::from_secs(5), Some(ResumeTarget::Any));
         let parent = started_process(12, "/proj", now - Duration::from_secs(60));
         let mut detector = claim_detector(dir.path(), vec![inner.clone(), parent]);
         let id = expected_session_id(&detector, &child, "inner");
@@ -2514,26 +3385,29 @@ mod tests {
             assert_eq!(list[0].since, first[1].since);
         }
 
-        // A different process can reuse a PID. The stale child has no claim on it.
+        // A different process can reuse a PID. With no resume sign it belongs to neither chat.
         let replacement = started_process(11, "/proj/sub", now - Duration::from_secs(1));
         detector.scanner = Box::new(FakeProcessScanner::new(vec![replacement]));
         let list = detector.scan(ms(now) + 6000);
+        assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+        assert!(list[0].process.is_none(), "{list:?}");
     }
 
     #[test]
-    fn a_new_parent_write_supersedes_a_guessed_resume() {
+    fn a_new_parent_write_does_not_take_a_child_folder_process() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
                              now - Duration::from_secs(2000));
         let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj/sub", now)]);
-        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        assert!(detector.scan(ms(now)).is_empty());
         let next = now + Duration::from_secs(2);
         let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, next);
         let list = detector.scan(ms(next));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+        assert!(list[0].process.is_none(), "{list:?}");
     }
 
     #[test]
@@ -2581,7 +3455,7 @@ mod tests {
     }
 
     #[test]
-    fn old_nested_transcript_cannot_take_a_later_process() {
+    fn exact_nested_chat_blocks_the_parent_from_taking_a_later_process() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
@@ -2592,7 +3466,8 @@ mod tests {
         let list = detector.scan(ms(now));
         assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
-        assert_eq!(list[0].state, LiveState::Working);
+        assert_eq!(list[0].state, LiveState::Done);
+        assert!(list[0].process.is_none(), "{list:?}");
     }
 
     #[test]
@@ -2613,4 +3488,896 @@ mod tests {
                 && l.process.as_ref().map(|p| p.pid) == Some(11)), "{list:?}");
         }
     }
+
+    // ---- real process scanner proof ---------------------------------------------------------
+
+    #[cfg(unix)]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(unix)]
+    impl ChildGuard {
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn end(mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn copy_first_binary(dir: &Path, name: &str, candidates: &[&str]) -> PathBuf {
+        let source = candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("none of these system binaries exists: {candidates:?}"));
+        let target = dir.join(name);
+        fs::copy(&source, &target).unwrap();
+        target
+    }
+
+    #[cfg(unix)]
+    fn scan_for_pid(scanner: &SysinfoProcessScanner, binary: &str, pid: u32) -> Option<ProcessInfo> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = scanner.scan(&[binary]).into_iter().find(|p| p.pid == pid) {
+                return Some(found);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_copied_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
+        let binary = copy_first_binary(dir, binary_name, &["/bin/sleep", "/usr/bin/sleep"]);
+        let child = std::process::Command::new(binary)
+            .arg("30")
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        ChildGuard(child)
+    }
+
+
+    #[cfg(unix)]
+    fn compile_sleep_program(dir: &Path, binary_name: &str) -> PathBuf {
+        let source = dir.join(format!("{binary_name}.rs"));
+        let binary = dir.join(binary_name);
+        fs::write(
+            &source,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "test sleeper did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        binary
+    }
+
+    #[cfg(unix)]
+    fn print_real_process_shape(label: &str, pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                live_process_refresh_kind(),
+            );
+            if let Some(process) = sys.process(sysinfo::Pid::from_u32(pid)) {
+                eprintln!(
+                    "{label}: name={:?} exe={:?} cmd={:?}",
+                    process.name(),
+                    process.exe(),
+                    process.cmd()
+                );
+                return;
+            }
+            assert!(Instant::now() < deadline, "process {pid} did not appear for shape proof");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn python3_program() -> PathBuf {
+        let versions = Path::new("/Library/Frameworks/Python.framework/Versions");
+        if let Ok(entries) = fs::read_dir(versions) {
+            let mut dirs = entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect::<Vec<_>>();
+            dirs.sort();
+            dirs.reverse();
+            for dir in dirs {
+                let app_python = dir.join("Resources/Python.app/Contents/MacOS/Python");
+                if app_python.is_file() {
+                    return app_python;
+                }
+            }
+        }
+        ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("python3"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_the_working_folder_of_a_real_process() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let child = spawn_copied_sleep(dir.path(), "claude", &project);
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the copied agent process must appear in the scan");
+        let cwd = found.cwd.expect("the scanner must read the process working folder");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap_or(cwd.clone()),
+            fs::canonicalize(&project).unwrap()
+        );
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_a_real_command_line_for_node_wrapped_agents() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let entry = entry_dir.join("claude");
+        fs::write(&entry, b"").unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg(&entry)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-positive", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("a node process whose script path names claude must match");
+        assert!(found.cwd.is_some(), "the matching process must carry its working folder");
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_real_resume_arguments() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+
+        let claude = compile_sleep_program(dir.path(), "claude");
+        let child = std::process::Command::new(claude)
+            .arg("--resume")
+            .arg("target-id")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("claude-resume", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the real claude-shaped resume process must be found");
+        assert_eq!(found.resume, Some(ResumeTarget::Session("target-id".to_string())));
+        child.end();
+
+        let entry = entry_dir.join("claude");
+        fs::write(&entry, b"").unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg(&entry)
+            .arg("--continue")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-claude-continue", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the node wrapped claude continue process must be found");
+        assert_eq!(found.resume, Some(ResumeTarget::Any));
+        child.end();
+
+        let codex = compile_sleep_program(dir.path(), "codex");
+        let child = std::process::Command::new(codex)
+            .arg("resume")
+            .arg("codex-target")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("codex-resume", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "codex", child.id())
+            .expect("the real codex resume process must be found");
+        assert_eq!(found.resume, Some(ResumeTarget::Session("codex-target".to_string())));
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_uses_argv0_for_an_installer_versioned_binary() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&versions).unwrap();
+        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink(&versioned, &link).unwrap();
+        let child = std::process::Command::new(&link)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("installer-link", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the claude link shape must identify the versioned executable");
+        assert!(found.cwd.is_some());
+        child.end();
+
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new(&versioned)
+            .arg0("claude")
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("installer-arg0", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("argv[0] alone must identify the versioned executable");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_uses_a_python_script_but_not_its_later_arguments() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let positive = entry_dir.join("claude");
+        fs::write(&positive, b"import time\ntime.sleep(30)\n").unwrap();
+        let python = python3_program();
+        let child = std::process::Command::new(&python)
+            .arg(&positive)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("python-positive", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("a Python interpreter running a script named claude must match");
+        assert!(found.cwd.is_some());
+        child.end();
+
+        let server = entry_dir.join("server.py");
+        fs::write(&server, b"import time\ntime.sleep(30)\n").unwrap();
+        let child = std::process::Command::new(&python)
+            .arg(&server)
+            .arg(&positive)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("python-negative", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a path ending in claude later in Python's arguments is not the script"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_does_not_use_a_later_node_argument_as_the_script() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let server = entry_dir.join("server.js");
+        let decoy = entry_dir.join("claude");
+        fs::write(&server, b"").unwrap();
+        fs::write(&decoy, b"").unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg(&server)
+            .arg(&decoy)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-negative", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a path ending in claude later in node's arguments is not the script"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_does_not_use_a_data_path_in_a_non_node_command() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let entry = entry_dir.join("claude");
+        fs::write(&entry, b"").unwrap();
+        let tailcopy = compile_sleep_program(dir.path(), "tailcopy");
+        let child = std::process::Command::new(tailcopy)
+            .arg("-f")
+            .arg(&entry)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a file named claude in another command's arguments is not the agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysinfo_scanner_never_counts_a_desktop_app_bundle_as_the_cli() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let bundle_bin = dir.path().join("Claude.app/Contents/MacOS");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&bundle_bin).unwrap();
+        let source = [PathBuf::from("/bin/sleep"), PathBuf::from("/usr/bin/sleep")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap();
+        fs::copy(source, bundle_bin.join("Claude")).unwrap();
+        let child = std::process::Command::new(bundle_bin.join("Claude"))
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a desktop app bundle is not the command line agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysinfo_scanner_never_counts_a_process_of_another_user() {
+        let scanner = SysinfoProcessScanner::new();
+        assert!(
+            scanner.scan(&["launchd"]).into_iter().all(|p| p.pid != 1),
+            "launchd belongs to root and must not be evidence for this person's agent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_transcript_stays_live_while_its_real_process_runs_and_leaves_with_it() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("history");
+        let project = dir.path().join("project");
+        fs::create_dir(&history).unwrap();
+        fs::create_dir(&project).unwrap();
+        let project_real = fs::canonicalize(&project).unwrap();
+        let project_text = project_real.to_string_lossy().into_owned();
+        let cwd_json = serde_json::to_string(&project_text).unwrap();
+        let session_file = history.join("session.jsonl");
+        fs::write(
+            &session_file,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"real-live\",\"cwd\":{cwd_json},\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{{\"type\":\"assistant\",\"sessionId\":\"real-live\",\"cwd\":{cwd_json},\"timestamp\":\"2026-10-12T15:00:05Z\"}}\n"
+            ),
+        ).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(20 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&session_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let claude = compile_sleep_program(dir.path(), "claude");
+        let child = std::process::Command::new(claude)
+            .arg("--continue")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let mut roots = HashMap::new();
+        roots.insert("claude-code".to_string(), history.clone());
+        let config = LiveDetectorConfig {
+            history_roots: roots,
+            active_window_secs: 900,
+            idle_threshold_secs: 120,
+            min_emit_interval: Duration::from_millis(250),
+        };
+        let mut detector = LiveDetector::new(config, Box::new(SysinfoProcessScanner::new()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while Instant::now() < deadline {
+            let list = detector.scan(now_unix_ms());
+            if list.iter().any(|l| l.process.as_ref().map(|p| p.pid) == Some(child.id())) {
+                found = Some(list);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let list = found.expect("the old transcript must stay live while its real process runs");
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].state, LiveState::Idle);
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(child.id()));
+
+        child.end();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = detector.scan(now_unix_ms());
+            if list.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the finished process must not keep the old chat live: {list:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_root_matches_the_real_process_folder() {
+        let dir = tempdir().unwrap();
+        let real_project = dir.path().join("real-project");
+        let real_src = real_project.join("src");
+        fs::create_dir_all(&real_src).unwrap();
+        let link_project = dir.path().join("linked-project");
+        std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
+
+        let real_cwd = fs::canonicalize(&real_src).unwrap().to_string_lossy().into_owned();
+        let linked_cwd = link_project.join("src").to_string_lossy().into_owned();
+        let linked_root = link_project.to_string_lossy().into_owned();
+        let real_root = real_project.to_string_lossy().into_owned();
+
+        let procs = vec![proc_at(19, Some(&real_cwd))];
+        let cache = RefCell::new(CanonicalPathCache::default());
+        let mut found = None;
+        for _ in 0..30 {
+            found = matching_processes_cached(&claude_agent(), Some(&linked_root), &procs, 0, &cache)
+                .into_iter()
+                .next()
+                .map(|p| p.pid);
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(found, Some(19));
+
+        let procs = vec![proc_at(20, Some(&linked_cwd))];
+        let found = find_matching_process(&claude_agent(), Some(&real_root), &procs);
+        assert_eq!(
+            found.map(|p| p.pid),
+            None,
+            "a real scan already reports the target folder, so a linked process spelling is not resolved"
+        );
+    }
+
+    #[test]
+    fn filesystem_root_never_contains_every_process() {
+        let procs = vec![proc_at(21, Some("/Users/example/project"))];
+        assert!(find_matching_process(&claude_agent(), Some("/"), &procs).is_none());
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_treats_a_same_name_child_as_a_helper() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let parent_dir = dir.path().join("parent");
+        let child_dir = dir.path().join("child");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&parent_dir).unwrap();
+        fs::create_dir(&child_dir).unwrap();
+        let child_bin = copy_first_binary(&child_dir, "claude", &["/bin/sleep", "/usr/bin/sleep"]);
+        let parent_bin = parent_dir.join("claude");
+        let parent_source = dir.path().join("parent.rs");
+        let pid_file = dir.path().join("helper.pid");
+        fs::write(
+            &parent_source,
+            r#"use std::process::Command;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let child = args.next().expect("child path");
+    let pid_file = args.next().expect("pid file");
+    let mut command = Command::new(child);
+    command.arg("300");
+    if let Some(cwd) = args.next() {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().expect("spawn child");
+    std::fs::write(pid_file, child.id().to_string()).expect("write pid");
+    let _ = child.wait();
+}
+"#,
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&parent_bin)
+            .arg(&parent_source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "helper parent did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let parent = std::process::Command::new(&parent_bin)
+            .arg(&child_bin)
+            .arg(&pid_file)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = ChildGuard(parent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let helper_pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "the helper parent never wrote its child pid");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", parent.id())
+            .expect("the parent agent process must appear in the scan");
+        assert!(found.cwd.is_some());
+        assert!(
+            scanner.scan(&["claude"]).into_iter().all(|p| p.pid != helper_pid as u32),
+            "a same-name child must not become independent evidence for another chat"
+        );
+
+        unsafe {
+            libc::kill(helper_pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        parent.end();
+
+        let other_project = dir.path().join("other-project");
+        fs::create_dir(&other_project).unwrap();
+        let parent = std::process::Command::new(&parent_bin)
+            .arg(&child_bin)
+            .arg(&pid_file)
+            .arg(&other_project)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = ChildGuard(parent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let other_pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    if pid != helper_pid {
+                        break pid;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "the second helper parent never wrote its child pid");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let scanner = SysinfoProcessScanner::new();
+        assert!(
+            scan_for_pid(&scanner, "claude", parent.id()).is_some(),
+            "the parent in its own folder must count"
+        );
+        assert!(
+            scan_for_pid(&scanner, "claude", other_pid as u32).is_some(),
+            "a same-name child in another folder is a separate possible chat and must count"
+        );
+        unsafe {
+            libc::kill(other_pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        parent.end();
+    }
+
+    #[test]
+    fn interpreter_script_uses_only_the_script_position() {
+        let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"])),
+            Some(OsStr::new("server.js")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"])),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"])), None);
+        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"])), None);
+        assert!(is_interpreter_name("node"));
+        assert!(is_interpreter_name("bun"));
+        assert!(is_interpreter_name("deno"));
+        assert!(is_interpreter_name("python3.12"));
+        assert!(is_interpreter_name("Python"));
+        assert!(is_interpreter_name("Python3.12"));
+    }
+
+    #[test]
+    fn canonical_cache_remembers_results_and_retries_failures_after_a_minute() {
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("project");
+        fs::create_dir(&existing).unwrap();
+        let missing = dir.path().join("missing");
+        let cache = RefCell::new(CanonicalPathCache::default());
+        let existing_text = existing.to_string_lossy().into_owned();
+        let missing_text = missing.to_string_lossy().into_owned();
+
+        assert!(canonical_path_cached(&cache, &existing_text, 10_000).is_some());
+        assert!(canonical_path_cached(&cache, &existing_text, 20_000).is_some());
+        assert_eq!(cache.borrow().attempts, 1);
+
+        assert!(canonical_path_cached(&cache, &missing_text, 20_000).is_none());
+        assert!(canonical_path_cached(&cache, &missing_text, 30_000).is_none());
+        assert_eq!(cache.borrow().attempts, 2);
+        assert!(canonical_path_cached(&cache, &missing_text, 81_000).is_none());
+        assert_eq!(cache.borrow().attempts, 3, "a failure may be tried again after one minute");
+    }
+
+    fn hanging_scan_resolver(path: &str) -> Option<String> {
+        if normalize_path_str(path) == "/slow-linked-project" {
+            std::thread::sleep(Duration::from_millis(1_200));
+            Some("/real-slow-project".to_string())
+        } else {
+            Some(normalize_path_str(path))
+        }
+    }
+
+    #[test]
+    fn one_hanging_folder_does_not_freeze_a_scan_of_200_chats() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "text.jsonl", "text", "/proj-text", false, now);
+        write_claude_session(dir.path(), "000-slow.jsonl", "slow", "/slow-linked-project", false, now);
+        for index in 0..198 {
+            write_claude_session(
+                dir.path(),
+                &format!("filler-{index:03}.jsonl"),
+                &format!("filler-{index}"),
+                &format!("/missing-project-{index:03}"),
+                false,
+                now,
+            );
+        }
+        let processes = vec![claude_proc(41, "/proj-text"), claude_proc(42, "/real-slow-project")];
+        let mut detector = claim_detector(dir.path(), processes);
+        detector.path_cache = RefCell::new(CanonicalPathCache::with_resolver(hanging_scan_resolver));
+
+        let started = Instant::now();
+        let first = detector.scan(ms(now) + 1_000);
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("hanging_canonical_scan_ms={first_ms:.3}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "one hanging folder froze the scan for {first_ms:.3} ms"
+        );
+        assert!(
+            first.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 41)),
+            "a textual folder match must still be found while another folder hangs: {first:?}"
+        );
+        assert!(
+            first.iter().all(|live| live.process.as_ref().is_none_or(|p| p.pid != 42)),
+            "the slow folder must wait for its real-path answer: {first:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(1_300));
+        let second = detector.scan(ms(now) + 3_000);
+        assert!(
+            second.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 42)),
+            "the next scan must use the completed real-path answer: {second:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn uncached_project_path_match_for_benchmark(root: &str, cwd: &str) -> bool {
+        if path_is_within(root, cwd) {
+            return true;
+        }
+        let Some(real_root) = canonical_path_text(root) else {
+            return false;
+        };
+        let real_cwd = canonical_path_text(cwd).unwrap_or_else(|| cwd.to_string());
+        path_is_within(&real_root, &real_cwd)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalization_measurement_200_chats_and_20_processes() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("linked");
+        fs::create_dir(&real).unwrap();
+        let mut roots = Vec::new();
+        for index in 0..200 {
+            let project = real.join(format!("project-{index}"));
+            fs::create_dir(&project).unwrap();
+            if index < 20 {
+                fs::create_dir(project.join("work")).unwrap();
+            }
+            roots.push(link.join(format!("project-{index}")).to_string_lossy().into_owned());
+        }
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cwds = (0..20)
+            .map(|index| {
+                fs::canonicalize(real.join(format!("project-{index}")).join("work"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+
+        let before_start = Instant::now();
+        let mut before_hits = 0;
+        for root in &roots {
+            for cwd in &cwds {
+                if uncached_project_path_match_for_benchmark(root, cwd) {
+                    before_hits += 1;
+                }
+            }
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+        let cache = RefCell::new(CanonicalPathCache::default());
+        for root in &roots {
+            for cwd in &cwds {
+                let _ = project_path_matches_cached(root, cwd, None, 100_000, &cache);
+            }
+        }
+        let warm_deadline = Instant::now() + Duration::from_secs(5);
+        while cache.borrow().entries.values().any(|entry| matches!(entry, CachedCanonicalPath::Pending)) {
+            assert!(Instant::now() < warm_deadline, "canonical cache answers never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+            cache.borrow_mut().drain_answers(100_000);
+        }
+
+        let after_start = Instant::now();
+        let mut after_hits = 0;
+        for root in &roots {
+            for cwd in &cwds {
+                if project_path_matches_cached(root, cwd, None, 100_000, &cache) {
+                    after_hits += 1;
+                }
+            }
+        }
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+        let attempts = cache.borrow().attempts;
+        eprintln!(
+            "canonicalization_benchmark chats=200 processes=20 before_ms={before_ms:.3} after_ms={after_ms:.3} cached_attempts={attempts} before_hits={before_hits} after_hits={after_hits}"
+        );
+        assert_eq!(before_hits, after_hits);
+        assert!(attempts <= 200, "200 chat folders may each resolve once; process folders are already real");
+    }
+
+    #[test]
+    fn home_project_matches_only_the_home_folder_itself() {
+        let home = "/tmp/armillary-invented-home";
+        assert!(project_path_matches(home, home, Some(home)));
+        assert!(project_path_matches(&format!("{home}/"), home, Some(home)));
+        assert!(!project_path_matches(home, &format!("{home}/other-project"), Some(home)));
+        assert!(project_path_matches(
+            &format!("{home}/project"),
+            &format!("{home}/project/src"),
+            Some(home),
+        ));
+    }
+
 }

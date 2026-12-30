@@ -1,3 +1,7 @@
+# Unreleased
+
+- The Orrery recognizes more running agent processes and keeps their quiet chats visible.
+
 # Armillary 0.1.10: release notes
 
 Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.10, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.10.dmg` and `Armillary-0.1.10.app.zip` from the [v0.1.10 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.10).
