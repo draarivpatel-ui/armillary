@@ -40,7 +40,7 @@ The catalogue has **81** built-in entries (the number of files in `crates/adapte
 - **23 agents have a history importer**: Aider, Amp, Antigravity CLI, Claude Code, Cline, Continue, Crush, Cursor CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Goose, Hermes Agent CLI, iFlow CLI, Kilo Code, Kimi Code CLI, Open Interpreter, OpenAI Codex CLI, OpenCode, Qoder CLI, Qwen Code, Roo Code, T3 Code. T3 Code runs other agents: only the threads of agents that Armillary does not import itself, such as Devin, are read, and they are filed under that agent. If you switched an existing T3 Code provider to another agent, its older threads can be taken for the new one (see [demo/dataset/README.md](demo/dataset/README.md)).
 - The rest are detected (found installed, with their data folder shown) but their history is not imported.
 - The importers were built and tested against synthetic data laid out as each agent's files are laid out. That establishes how the parsers behave, not that they match the current release of each agent. Claude Code and Codex CLI are the two reference importers. Known gaps are listed in [demo/dataset/README.md](demo/dataset/README.md) ("Adapter limits found while building this").
-- The "needs you" state appears only when an agent writes a native waiting signal (for example a permission prompt); a quiet process is shown as unknown, never guessed.
+- The "needs you" state appears only when an agent writes a native waiting signal (for example a permission prompt). Otherwise a live session is working, idle or unknown from process and file evidence, never guessed as waiting.
 
 ## Privacy
 
