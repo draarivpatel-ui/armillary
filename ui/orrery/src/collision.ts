@@ -22,8 +22,9 @@ export interface Rect {
  * Computes bounding rectangle for a sun's name plaque.
  */
 export function getPlaqueRect(sun: OrrerySun): Rect {
-  const textWidth = Math.max(68, Math.round(getProjectNameWidth(sun)));
-  const plateW = Math.max(90, Math.round(textWidth + 22));
+  const hidden = sun.projectNameDisplay === '';
+  const textWidth = hidden ? 0 : Math.max(68, Math.round(getProjectNameWidth(sun)));
+  const plateW = hidden ? 0 : Math.max(90, Math.round(textWidth + 22));
   const plateH = 20;
   const plateX = Math.round(sun.x - plateW / 2);
   const plateY = Math.round(sun.y - sun.radius - 12 - plateH);
@@ -34,6 +35,7 @@ export function getPlaqueRect(sun: OrrerySun): Rect {
  * Checks whether two rectangles overlap with an optional clearance padding.
  */
 export function rectsOverlap(r1: Rect, r2: Rect, padding = 3): boolean {
+  if (r1.width <= 0 || r1.height <= 0 || r2.width <= 0 || r2.height <= 0) return false;
   return !(
     r1.x + r1.width + padding <= r2.x ||
     r2.x + r2.width + padding <= r1.x ||
