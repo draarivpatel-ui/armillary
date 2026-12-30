@@ -235,7 +235,7 @@ describe("redaction pass", () => {
     expect(screen.getAllByText(/read_file/).length).toBeGreaterThan(0);
   });
 
-  it("reports a written file only after the saver answers", async () => {
+  it("reports a written file only after the saver answers and uses a readable date name", async () => {
     let answer: (value: { status: "written"; name: string }) => void = () => {};
     const pending = new Promise<{ status: "written"; name: string }>((resolve) => {
       answer = resolve;
@@ -244,10 +244,17 @@ describe("redaction pass", () => {
     renderFolio(refactor, { onExport });
 
     await user.click(screen.getByRole("button", { name: /export markdown/i }));
-    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("nothing exported yet");
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    const started = new Date(refactor.session.started_at ?? Date.now());
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const expectedName = `claude-code-${started.getFullYear()}-${pad(started.getMonth() + 1)}-${pad(started.getDate())}.md`;
     expect(onExport).toHaveBeenCalledWith(
-      expect.objectContaining({ format: "markdown", redacted: true, name: `${refactor.session.id}.md` }),
+      expect.objectContaining({ format: "markdown", name: expectedName }),
     );
+    const result = onExport.mock.calls[0][0] as Record<string, unknown>;
+    expect(result.name).not.toContain(refactor.session.id);
+    expect(result.name).not.toContain("Split");
+    expect(result).not.toHaveProperty("redacted");
 
     answer({ status: "written", name: "chosen.md" });
     await waitFor(() => {
@@ -256,15 +263,62 @@ describe("redaction pass", () => {
   });
 
   it("says nothing when the saver reports a cancelled dialog", async () => {
-    const onExport = vi.fn(async () => ({ status: "cancelled" as const }));
+    let answer: (value: { status: "cancelled" }) => void = () => {};
+    const pending = new Promise<{ status: "cancelled" }>((resolve) => {
+      answer = resolve;
+    });
+    const onExport = vi.fn((_result: unknown) => pending);
     renderFolio(refactor, { onExport });
 
     await user.click(screen.getByRole("button", { name: /export markdown/i }));
     await waitFor(() => expect(onExport).toHaveBeenCalled());
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    answer({ status: "cancelled" });
     await waitFor(() => {
       expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("nothing exported yet");
     });
     expect(screen.getByRole("status", { name: /export/i })).not.toHaveTextContent(/cancel|written/i);
+  });
+
+  it("does not start a second export while one is reading or saving", async () => {
+    let releaseSource: (value: typeof refactor) => void = () => {};
+    let releaseSave: (value: { status: "written"; name: string }) => void = () => {};
+    const sourceHeld = new Promise<typeof refactor>((resolve) => {
+      releaseSource = resolve;
+    });
+    const saveHeld = new Promise<{ status: "written"; name: string }>((resolve) => {
+      releaseSave = resolve;
+    });
+    const exportSource = vi.fn(() => sourceHeld);
+    const onExport = vi.fn((_result: unknown) => saveHeld);
+    renderFolio(refactor, { onExport, exportSource });
+
+    const markdown = screen.getByRole("button", { name: /export markdown/i });
+    const html = screen.getByRole("button", { name: /export html/i });
+    await user.click(markdown);
+    await waitFor(() => expect(exportSource).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    expect(markdown).toBeDisabled();
+    expect(html).toBeDisabled();
+    await user.click(html);
+    expect(exportSource).toHaveBeenCalledTimes(1);
+
+    releaseSource(refactor);
+    await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+    expect(markdown).toBeDisabled();
+    expect(html).toBeDisabled();
+    await user.click(markdown);
+    await user.click(html);
+    expect(onExport).toHaveBeenCalledTimes(1);
+
+    releaseSave({ status: "written", name: "once.md" });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("once.md written as markdown, redacted");
+    });
+    expect(onExport).toHaveBeenCalledTimes(1);
+    expect(exportSource).toHaveBeenCalledTimes(1);
+    expect(markdown).not.toBeDisabled();
+    expect(html).not.toBeDisabled();
   });
 
   it("shows a write failure in the window", async () => {

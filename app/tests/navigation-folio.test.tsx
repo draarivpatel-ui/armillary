@@ -282,12 +282,12 @@ describe("FolioView on the contract", () => {
     expect(document.querySelector<HTMLElement>(".folio-row[data-current='true']")?.dataset.seq).toBe("1000");
   });
 
-  it("exports all 20,000 messages in order when the reader opened a short page", async () => {
+  it("exports messages beyond the reader cap in order when the reader opened a short page", async () => {
     const firstPageOnly = Array.from({ length: 6 }, (_, i): Message => ({
       id: `${SID}-first-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
       blocks: [{ type: "text", text: `Opening ${i + 1}` }],
     }));
-    const full = Array.from({ length: 20000 }, (_, i): Message => ({
+    const full = Array.from({ length: 20001 }, (_, i): Message => ({
       id: `${SID}-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
       blocks: [{ type: "text", text: `Message ${i + 1}` }],
     }));
@@ -319,11 +319,14 @@ describe("FolioView on the contract", () => {
 
     await userEvent.click(screen.getByRole("button", { name: /Export Markdown/i }));
     await waitFor(() => expect(saved).toHaveLength(1), { timeout: 30_000 });
-    expect(messagePages).toBe(101);
-    expect(saved[0]).toMatchObject({ format: "markdown", redacted: true, defaultName: `${SID}.md` });
+    expect(messagePages).toBe(102);
+    expect(saved[0]).toMatchObject({ format: "markdown" });
+    expect(saved[0]).not.toHaveProperty("redacted");
+    expect(saved[0].defaultName).toEqual(expect.stringMatching(/^claude-code-\d{4}-\d{2}-\d{2}\.md$/));
+    expect(String(saved[0].defaultName)).not.toContain(SID);
     const contents = String(saved[0].contents);
-    expect(contents.match(/^Message \d+$/gm)).toHaveLength(20000);
-    const positions = [1, 2, 19999, 20000].map((n) => contents.indexOf(`Message ${n}\n`));
+    expect(contents.match(/^Message \d+$/gm)).toHaveLength(20001);
+    const positions = [1, 2, 20000, 20001].map((n) => contents.indexOf(`Message ${n}\n`));
     expect(positions.every((at) => at >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
   }, 60_000);

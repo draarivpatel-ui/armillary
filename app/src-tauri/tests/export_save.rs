@@ -79,3 +79,12 @@ fn a_write_error_changes_no_file_and_leaves_no_temporary_file() {
     assert!(!tmp.path().join("missing").exists());
     assert_eq!(entries_in(tmp.path()), vec!["a-folder"]);
 }
+
+#[test]
+fn the_export_save_command_contract_has_no_redacted_argument() {
+    let source = include_str!("../src/export.rs");
+    let start = source.find("pub async fn export_save").unwrap();
+    let rest = &source[start..];
+    let end = rest.find(") -> Result<ExportSaveResponse, ExportError>").unwrap();
+    assert!(!rest[..end].contains("redacted"), "the page's redaction switch is not part of the save command");
+}
