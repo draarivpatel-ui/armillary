@@ -26,8 +26,8 @@ export const REDACTION_PATTERNS: RedactionPattern[] = [
   { label: "key", pattern: /\b(AKIA|ASIA|SA)[0-9A-Z]{16,}\b/g },
   { label: "key", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
   { label: "key", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  // Not more than 64, as in a real address: without the limit one long pasted line takes minutes.
-  { label: "email", pattern: /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
+  // The limit is far above that of a real address. Without one, a long pasted line takes minutes.
+  { label: "email", pattern: /[A-Za-z0-9._%+-]{1,320}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
   { label: "path", pattern: /(?:[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\?)+)/g },
   { label: "path", pattern: /(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;)]+)/g },
   { label: "path", pattern: /(^|[\s"'`([{<])(\/(?!(?:dev|Users|home|var|opt|private|mnt|Volumes)\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+)/g },

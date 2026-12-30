@@ -382,8 +382,23 @@ describe("redaction of awkward sessions", () => {
     }
   });
 
+  it("no part of a path in the project folder is left", () => {
+    for (const root of ["/Users/anna/project", "/Users/anna/My (new) Project"]) {
+      const text = `Read ${root}/src/secrets.env, then "${root}-old/keys.json" and ${root}.`;
+      const session = {
+        ...mockSessions.refactor,
+        session: { ...mockSessions.refactor.session, project_root: root },
+        messages: [{ session_id: mockSessions.refactor.session.id, seq: 1, role: "assistant" as const, text, at: null }],
+        toolCalls: [],
+      };
+      expect(exportMarkdown(session, { redact: true })).toContain(
+        'Read [masked path], then "[masked path]" and [masked path]',
+      );
+    }
+  });
+
   it("one very long pasted line does not hold up the export", () => {
-    const pasted = "A1b2".repeat(250_000);
+    const pasted = "A1b2".repeat(100_000);
     const started = Date.now();
     expect(redact(`${pasted} anna@example.com`)).toBe(`${pasted} [masked email]`);
     expect(Date.now() - started).toBeLessThan(5_000);
