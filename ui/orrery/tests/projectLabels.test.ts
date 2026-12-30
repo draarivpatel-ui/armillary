@@ -119,6 +119,26 @@ describe('crowded project names', () => {
     );
   });
 
+  it('shortens neighbours before shortening a squeezed name past them', () => {
+    const { suns } = computeLayout(crowdedProjects(), [], { width: 700, height: 480, seed: 42 });
+    const overlapping: Array<[string, string]> = [];
+    for (let a = 0; a < suns.length; a++) {
+      for (let b = a + 1; b < suns.length; b++) {
+        if (rectsOverlap(getPlaqueRect(suns[a]), getPlaqueRect(suns[b]))) {
+          overlapping.push([suns[a].project.name, suns[b].project.name]);
+        }
+      }
+    }
+    expect(overlapping).toEqual([]);
+    const squeezed = suns[6];
+    expect(squeezed.project.name).toBe('skyline-weather');
+    expect(squeezed.projectNameDisplay).toBeTruthy();
+    expect(squeezed.projectNameDisplay?.endsWith('...')).toBe(true);
+    const neighbour = suns[4];
+    expect(neighbour.projectNameDisplay).toBeTruthy();
+    expect(neighbour.projectNameDisplay).not.toBe(neighbour.project.name.toUpperCase());
+  });
+
   it('finds a sun under its project name', () => {
     const layout = computeLayout(crowdedProjects(), [], { width: 1000, height: 600, seed: 42 });
     const sun = layout.suns[0];

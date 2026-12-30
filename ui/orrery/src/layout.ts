@@ -20,8 +20,10 @@ function fullProjectName(sun: OrrerySun): string {
 }
 
 function effectiveProjectNameWidth(sun: OrrerySun): number {
-  if ((sun.projectNameDisplay ?? fullProjectName(sun)).length === 0) return 0;
-  return Math.max(MIN_COLLISION_PROJECT_NAME_WIDTH, Math.round(sun.projectNameWidth ?? 0));
+  const display = sun.projectNameDisplay ?? fullProjectName(sun);
+  if (display.length === 0) return 0;
+  const raw = Math.round(sun.projectNameWidth ?? 0);
+  return display === fullProjectName(sun) ? Math.max(MIN_COLLISION_PROJECT_NAME_WIDTH, raw) : raw;
 }
 
 function applyProjectNameTarget(sun: OrrerySun, targetWidth: number, measure: (text: string) => number): void {
@@ -78,14 +80,17 @@ function resolveProjectNameCrowding(
     const distance = Math.abs(suns[a].x - suns[b].x);
     const excess = (widthA + widthB) / 2 + PLAQUE_CENTER_ALLOWANCE - distance;
     const needed = Math.max(1, Math.ceil(2 * excess + 2));
-    const reduced = reduceProjectNameWidths(widthA, widthB, needed);
-
-    if (reduced.remaining > 0) {
-      applyProjectNameTarget(suns[fartherSunIndex(suns, a, b, width, height)], 0, measure);
+    if (widthA > MIN_COLLISION_PROJECT_NAME_WIDTH || widthB > MIN_COLLISION_PROJECT_NAME_WIDTH) {
+      const reduced = reduceProjectNameWidths(widthA, widthB, needed);
+      if (reduced.a < widthA) applyProjectNameTarget(suns[a], reduced.a - 0.01, measure);
+      if (reduced.b < widthB) applyProjectNameTarget(suns[b], reduced.b - 0.01, measure);
       continue;
     }
-    if (reduced.a < widthA) applyProjectNameTarget(suns[a], reduced.a - 0.01, measure);
-    if (reduced.b < widthB) applyProjectNameTarget(suns[b], reduced.b - 0.01, measure);
+
+    const victim = suns[fartherSunIndex(suns, a, b, width, height)];
+    const before = effectiveProjectNameWidth(victim);
+    applyProjectNameTarget(victim, before - needed - 0.01, measure);
+    if (effectiveProjectNameWidth(victim) >= before) applyProjectNameTarget(victim, 0, measure);
   }
 }
 

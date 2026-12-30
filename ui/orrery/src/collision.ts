@@ -22,9 +22,11 @@ export interface Rect {
  * Computes bounding rectangle for a sun's name plaque.
  */
 export function getPlaqueRect(sun: OrrerySun): Rect {
-  const hidden = sun.projectNameDisplay === '';
-  const textWidth = hidden ? 0 : Math.max(68, Math.round(getProjectNameWidth(sun)));
-  const plateW = hidden ? 0 : Math.max(90, Math.round(textWidth + 22));
+  const display = sun.projectNameDisplay;
+  const hidden = display === '';
+  const shortened = !hidden && display !== undefined && display !== sun.project.name.toUpperCase();
+  const width = hidden ? 0 : Math.round(getProjectNameWidth(sun));
+  const plateW = hidden ? 0 : shortened ? width + 22 : Math.max(90, width + 22);
   const plateH = 20;
   const plateX = Math.round(sun.x - plateW / 2);
   const plateY = Math.round(sun.y - sun.radius - 12 - plateH);
