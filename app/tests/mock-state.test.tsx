@@ -55,9 +55,8 @@ describe("Mock State & Core Absence Guarding (Finding 21)", () => {
     it("labels the mock document as demo data in the Folio", async () => {
       render(<FolioView />);
       expect(await screen.findByText("Demo data")).toBeInTheDocument();
-      // R2-REV-2: no Export buttons in 0.1.0 (the feature is planned).
-      expect(screen.queryByRole("button", { name: /Export Markdown/i })).toBeNull();
-      expect(screen.queryByRole("button", { name: /Redact & Share/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /Export Markdown/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Export HTML/i })).toBeInTheDocument();
     });
   });
 });

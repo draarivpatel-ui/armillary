@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { Message, Session } from "@armillary/model";
 import { installIpcShim, type IpcShim } from "../src/presentation/ipcShim";
 import { resetClientState } from "../src/api/client";
@@ -280,6 +281,55 @@ describe("FolioView on the contract", () => {
     await waitFor(() => expect(document.querySelector("[data-folio-scroll]")?.getAttribute("data-total-blocks")).toBe("2000"));
     expect(document.querySelector<HTMLElement>(".folio-row[data-current='true']")?.dataset.seq).toBe("1000");
   });
+
+  it("exports messages beyond the reader cap in order when the reader opened a short page", async () => {
+    const firstPageOnly = Array.from({ length: 6 }, (_, i): Message => ({
+      id: `${SID}-first-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
+      blocks: [{ type: "text", text: `Opening ${i + 1}` }],
+    }));
+    const full = Array.from({ length: 20001 }, (_, i): Message => ({
+      id: `${SID}-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
+      blocks: [{ type: "text", text: `Message ${i + 1}` }],
+    }));
+    let messagePages = 0;
+    const saved: Array<Record<string, unknown>> = [];
+    shim = installIpcShim((command, args) => {
+      if (command === "session_get") return session(SID, "Export me");
+      if (command === "messages_page") {
+        messagePages += 1;
+        const all = messagePages === 1 ? firstPageOnly : full;
+        const limit = Number(args.limit);
+        const offset = Number(args.offset);
+        return { items: all.slice(offset, offset + limit), total: all.length, limit, offset };
+      }
+      if (command === "export_save") {
+        saved.push(args);
+        return { status: "written", name: "chosen.md" };
+      }
+      return null;
+    });
+    render(
+      <StandaloneNavigation initialView="search">
+        <Opener id={SID} />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: /open a/ }).click());
+    await screen.findByRole("heading", { name: "Export me" });
+
+    await userEvent.click(screen.getByRole("button", { name: /Export Markdown/i }));
+    await waitFor(() => expect(saved).toHaveLength(1), { timeout: 30_000 });
+    expect(messagePages).toBe(102);
+    expect(saved[0]).toMatchObject({ format: "markdown" });
+    expect(saved[0]).not.toHaveProperty("redacted");
+    expect(saved[0].defaultName).toEqual(expect.stringMatching(/^claude-code-\d{4}-\d{2}-\d{2}\.md$/));
+    expect(String(saved[0].defaultName)).not.toContain(SID);
+    const contents = String(saved[0].contents);
+    expect(contents.match(/^Message \d+$/gm)).toHaveLength(20001);
+    const positions = [1, 2, 20000, 20001].map((n) => contents.indexOf(`Message ${n}\n`));
+    expect(positions.every((at) => at >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  }, 60_000);
 
   it("warns when a search hit is beyond the reader limit and keeps the partial session readable", async () => {
     const messages = Array.from({ length: 20001 }, (_, i): Message => ({

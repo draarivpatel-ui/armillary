@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { exportHtml, exportMarkdown, formatDuration } from "../src/export";
+import { describe, expect, it, vi } from "vitest";
+import { waitFor } from "@testing-library/react";
+import { exportHtml, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
+import { redact } from "../src/redact";
 import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
@@ -168,6 +170,47 @@ describe("redaction pass", () => {
     expect(out).toContain("/Users/harper/.local/state/beacon/collector.log");
   });
 
+  it("masks sensitive text in every field the export writes", () => {
+    const path = "/Users/harper";
+    const key = "sk-live-9fd2c7a41b7e4a0c";
+    const session = {
+      ...debugging,
+      session: {
+        ...debugging.session,
+        title: `Log in ${path}`,
+        agent_id: `agent ${path}`,
+        model: `model ${key}`,
+        project_root: `${path}/project`,
+      },
+      toolCalls: [
+        {
+          session_id: debugging.session.id,
+          seq: 2,
+          name: `tool ${path}`,
+          input_summary: `input ${path}`,
+          result_summary: `result ${key}`,
+          resultMarkdown: `full result ${path} ${key}`,
+          files: [`${path}/notes.txt`],
+          status: "error" as const,
+          error: `error ${path}`,
+          items: [{ text: `plan ${path}`, done: false }],
+          edits: [
+            {
+              path: `${path}/src/a.ts`,
+              diff: `--- a/x\n+++ b/x\n@@\n-old ${path}\n+new ${key}`,
+            },
+          ],
+        },
+      ],
+    };
+    for (const out of [exportMarkdown(session, { redact: true }), exportHtml(session, { redact: true })]) {
+      expect(out).not.toContain(path);
+      expect(out).not.toContain(key);
+      expect(out).toContain("[masked path]");
+      expect(out).toContain("[masked key]");
+    }
+  });
+
   it("masks bearer tokens, AWS keys and api_key pairs", async () => {
     const { redact } = await import("../src/redact");
     expect(redact("Authorization: Bearer abcdef123456")).toBe("Authorization: [masked token]");
@@ -176,6 +219,11 @@ describe("redaction pass", () => {
     expect(redact("mailto: somebody@example.org")).toBe("mailto: [masked email]");
     expect(redact("C:\\Users\\harper\\work\\ledger")).toBe("[masked path]");
     expect(redact("~/work/ledger/src/payments.ts")).toBe("[masked path]");
+    expect(redact("/tmp/redaction-check/ledger.sqlite")).toBe("[masked path]");
+    expect(redact("cat /Library/secret/ledger.sqlite")).toBe("cat [masked path]");
+    expect(redact("see https://example.com/tmp/redaction-check and 2026/12/30")).toBe("see https://example.com/tmp/redaction-check and 2026/12/30");
+    expect(redact("diff --git /dev/null b/src/new.ts")).toBe("diff --git /dev/null b/src/new.ts");
+    expect(redact("/tmp/dev/null-check/file")).toBe("[masked path]");
     expect(redact("nothing sensitive here")).toBe("nothing sensitive here");
   });
 
@@ -188,15 +236,171 @@ describe("redaction pass", () => {
     expect(screen.getAllByText(/read_file/).length).toBeGreaterThan(0);
   });
 
-  it("offers a redacted export from the toolbar when the export build flag is on", async () => {
-    renderFolio(refactor, { exportEnabled: true });
+  it("reports a written file only after the saver answers and uses a readable date name", async () => {
+    let answer: (value: { status: "written"; name: string }) => void = () => {};
+    const pending = new Promise<{ status: "written"; name: string }>((resolve) => {
+      answer = resolve;
+    });
+    const onExport = vi.fn((_result: unknown) => pending);
+    renderFolio(refactor, { onExport });
+
     await user.click(screen.getByRole("button", { name: /export markdown/i }));
-    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent(/markdown/i);
-    await user.click(screen.getByRole("button", { name: /export html/i }));
-    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent(/html/i);
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    const started = new Date(refactor.session.started_at ?? Date.now());
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const expectedName = `claude-code-${started.getFullYear()}-${pad(started.getMonth() + 1)}-${pad(started.getDate())}.md`;
+    expect(onExport).toHaveBeenCalledWith(
+      expect.objectContaining({ format: "markdown", name: expectedName }),
+    );
+    const result = onExport.mock.calls[0][0] as Record<string, unknown>;
+    expect(result.name).not.toContain(refactor.session.id);
+    expect(result.name).not.toContain("Split");
+    expect(result).not.toHaveProperty("redacted");
+
+    answer({ status: "written", name: "chosen.md" });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("chosen.md written as markdown, redacted");
+    });
+  });
+
+  it("says nothing when the saver reports a cancelled dialog", async () => {
+    let answer: (value: { status: "cancelled" }) => void = () => {};
+    const pending = new Promise<{ status: "cancelled" }>((resolve) => {
+      answer = resolve;
+    });
+    const onExport = vi.fn((_result: unknown) => pending);
+    renderFolio(refactor, { onExport });
+
+    await user.click(screen.getByRole("button", { name: /export markdown/i }));
+    await waitFor(() => expect(onExport).toHaveBeenCalled());
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    answer({ status: "cancelled" });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("nothing exported yet");
+    });
+    expect(screen.getByRole("status", { name: /export/i })).not.toHaveTextContent(/cancel|written/i);
+  });
+
+  it("does not start a second export while one is reading or saving", async () => {
+    let releaseSource: (value: typeof refactor) => void = () => {};
+    let releaseSave: (value: { status: "written"; name: string }) => void = () => {};
+    const sourceHeld = new Promise<typeof refactor>((resolve) => {
+      releaseSource = resolve;
+    });
+    const saveHeld = new Promise<{ status: "written"; name: string }>((resolve) => {
+      releaseSave = resolve;
+    });
+    const exportSource = vi.fn(() => sourceHeld);
+    const onExport = vi.fn((_result: unknown) => saveHeld);
+    renderFolio(refactor, { onExport, exportSource });
+
+    const markdown = screen.getByRole("button", { name: /export markdown/i });
+    const html = screen.getByRole("button", { name: /export html/i });
+    await user.click(markdown);
+    await waitFor(() => expect(exportSource).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Loading export...");
+    expect(markdown).toBeDisabled();
+    expect(html).toBeDisabled();
+    await user.click(html);
+    expect(exportSource).toHaveBeenCalledTimes(1);
+
+    releaseSource(refactor);
+    await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+    expect(markdown).toBeDisabled();
+    expect(html).toBeDisabled();
+    await user.click(markdown);
+    await user.click(html);
+    expect(onExport).toHaveBeenCalledTimes(1);
+
+    releaseSave({ status: "written", name: "once.md" });
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("once.md written as markdown, redacted");
+    });
+    expect(onExport).toHaveBeenCalledTimes(1);
+    expect(exportSource).toHaveBeenCalledTimes(1);
+    expect(markdown).not.toBeDisabled();
+    expect(html).not.toBeDisabled();
+  });
+
+  it("shows a write failure in the window", async () => {
+    const onExport = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    renderFolio(refactor, { onExport });
+
+    await user.click(screen.getByRole("button", { name: /export markdown/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /export/i })).toHaveTextContent("Export failed: disk full");
+    });
+  });
+
+  it("exports the complete source the app supplies, not the part on screen", async () => {
+    const complete = {
+      ...refactor,
+      messages: [
+        {
+          session_id: refactor.session.id,
+          seq: 1,
+          role: "assistant" as const,
+          text: "complete-export-needle",
+          at: null,
+        },
+      ],
+      toolCalls: [],
+    };
+    const onExport = vi.fn(async (_result: ExportResult) => ({ status: "written" as const, name: "complete.md" }));
+    renderFolio(refactor, { onExport, exportSource: async () => complete });
+
+    await user.click(screen.getByRole("button", { name: /export markdown/i }));
+    await waitFor(() => expect(onExport).toHaveBeenCalled());
+    const result = onExport.mock.calls[0][0];
+    expect(result.contents).toContain("complete-export-needle");
+    expect(result.contents).not.toContain("I will do this in three steps.");
+  });
+
+  it("keeps Redact on unless the reader turns it off", async () => {
+    renderFolio(refactor, { onExport: async () => ({ status: "cancelled" as const }) });
     const toggle = screen.getByRole("checkbox", { name: /redact/i });
     expect(toggle).toBeChecked();
     await user.click(toggle);
     expect(toggle).not.toBeChecked();
+  });
+});
+
+describe("redaction of awkward sessions", () => {
+  it("a session that ran in / or /tmp keeps its slashes", () => {
+    for (const project_root of ["/", "/tmp"]) {
+      const session = {
+        ...mockSessions.refactor,
+        session: { ...mockSessions.refactor.session, project_root },
+        messages: [
+          { session_id: mockSessions.refactor.session.id, seq: 1, role: "assistant" as const, text: "either/or, see /tmp now", at: null },
+        ],
+        toolCalls: [],
+      };
+      expect(exportMarkdown(session, { redact: true })).toContain("either/or, see /tmp now");
+    }
+  });
+
+  it("no part of a path in the project folder is left", () => {
+    for (const root of ["/Users/anna/project", "/Users/anna/My (new) Project"]) {
+      const text = `Read ${root}/src/secrets.env, then "${root}-old/keys.json" and ${root}.`;
+      const session = {
+        ...mockSessions.refactor,
+        session: { ...mockSessions.refactor.session, project_root: root },
+        messages: [{ session_id: mockSessions.refactor.session.id, seq: 1, role: "assistant" as const, text, at: null }],
+        toolCalls: [],
+      };
+      expect(exportMarkdown(session, { redact: true })).toContain(
+        'Read [masked path], then "[masked path]" and [masked path]',
+      );
+    }
+  });
+
+  it("one very long pasted line does not hold up the export", () => {
+    const pasted = "A1b2".repeat(100_000);
+    const started = Date.now();
+    expect(redact(`${pasted} anna@example.com`)).toBe(`${pasted} [masked email]`);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });

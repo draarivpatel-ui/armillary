@@ -3,7 +3,7 @@ import { buildBlocks, type FolioBlock, type MarginalNote } from "./blockify";
 import { Row } from "./components/Row";
 import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
-import { redact, redactionSummary, type RedactionLabel } from "./redact";
+import { REDACTED, redact, redactionSummary, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
 import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
 
@@ -13,13 +13,31 @@ export interface ExportResult {
   format: ExportFormat;
   name: string;
   contents: string;
-  redacted: boolean;
+}
+
+export interface ExportSaveAnswer {
+  status: "written" | "cancelled";
+  name?: string;
 }
 
 export interface ExportOptions {
   /** Paths, emails, tokens and keys are masked unless the reader turns this off. */
   redact?: boolean;
   theme?: Theme;
+}
+
+function fileSafeAgent(agentId: string): string {
+  const safe = agentId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return safe || "agent";
+}
+
+/** A readable default file name: the agent and the session day, never the title or internal id. */
+export function exportFileName(session: Pick<Session, "agent_id" | "started_at" | "ended_at">, format: ExportFormat): string {
+  const at = session.started_at ?? session.ended_at ?? Date.now();
+  const day = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const extension = format === "markdown" ? "md" : "html";
+  return `${fileSafeAgent(session.agent_id)}-${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}.${extension}`;
 }
 
 /** A missing end alone does not tell us whether the session is still running. */
@@ -54,38 +72,53 @@ export function tokensLabel(session: Pick<Session, "tokens_in" | "tokens_out">):
   return `${session.tokens_in.toLocaleString("en-US")} in / ${session.tokens_out.toLocaleString("en-US")} out`;
 }
 
-function redactMessage(message: Message): Message {
-  return { ...message, text: redact(message.text) };
+type Redactor = (text: string) => string;
+
+function redactMessage(message: Message, redactText: Redactor): Message {
+  return { ...message, text: redactText(message.text) };
 }
 
-function redactToolCall(call: ToolCall): ToolCall {
+function redactToolCall(call: ToolCall, redactText: Redactor): ToolCall {
   return {
     ...call,
-    input_summary: redact(call.input_summary),
-    result_summary: redact(call.result_summary),
-    files: call.files.map(redact),
-    error: call.error ? redact(call.error) : call.error,
-    text: call.text ? redact(call.text) : call.text,
-    items: call.items?.map((item) => ({ ...item, text: redact(item.text) })),
+    name: redactText(call.name),
+    input_summary: redactText(call.input_summary),
+    result_summary: redactText(call.result_summary),
+    resultMarkdown: call.resultMarkdown ? redactText(call.resultMarkdown) : call.resultMarkdown,
+    files: call.files.map(redactText),
+    error: call.error ? redactText(call.error) : call.error,
+    text: call.text ? redactText(call.text) : call.text,
+    items: call.items?.map((item) => ({ ...item, text: redactText(item.text) })),
     edits: call.edits?.map((edit) => ({
       ...edit,
-      path: redact(edit.path),
-      diff: edit.diff ? redact(edit.diff) : edit.diff,
-      before: edit.before ? redact(edit.before) : edit.before,
-      after: edit.after ? redact(edit.after) : edit.after,
+      path: redactText(edit.path),
+      diff: edit.diff ? redactText(edit.diff) : edit.diff,
+      before: edit.before ? redactText(edit.before) : edit.before,
+      after: edit.after ? redactText(edit.after) : edit.after,
     })),
   };
 }
 
+function exactProjectRootRedactor(projectRoot: string | null): Redactor {
+  // A session can also run in "/" or "/tmp". Those say nothing, and masking them would spoil the text.
+  if (!projectRoot || !/[^/\\][/\\]+[^/\\]/.test(projectRoot)) return redact;
+  // With what follows it, so that no part of a longer path is left standing.
+  const root = new RegExp(`${projectRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s"'\`,;)]*`, "g");
+  return (text) => redact(text.replace(root, REDACTED.path));
+}
+
 function redactedSession(session: NormalizedSession): NormalizedSession {
+  const redactText = exactProjectRootRedactor(session.session.project_root);
   return {
     session: {
       ...session.session,
-      title: session.session.title === null ? null : redact(session.session.title),
-      project_root: session.session.project_root === null ? null : redact(session.session.project_root),
+      title: session.session.title === null ? null : redactText(session.session.title),
+      agent_id: redactText(session.session.agent_id),
+      model: session.session.model === null ? null : redactText(session.session.model),
+      project_root: session.session.project_root === null ? null : redactText(session.session.project_root),
     },
-    messages: session.messages.map(redactMessage),
-    toolCalls: session.toolCalls.map(redactToolCall),
+    messages: session.messages.map((message) => redactMessage(message, redactText)),
+    toolCalls: session.toolCalls.map((call) => redactToolCall(call, redactText)),
   };
 }
 
@@ -178,8 +211,14 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
   parts.push(`---\n\n${usageLine(source.session)}`);
 
   if (redaction) {
-    const joined = [session.session.title ?? "", ...session.messages.map((m) => m.text), ...session.toolCalls.map(summaryOf)]
-      .join("\n");
+    const joined = [
+      session.session.title ?? "",
+      session.session.agent_id,
+      session.session.model ?? "",
+      session.session.project_root ?? "",
+      ...session.messages.map((m) => m.text),
+      ...session.toolCalls.map(summaryOf),
+    ].join("\n");
     const { counts } = redactionSummary(joined);
     parts.push(summaryLine(["path", "email", "key", "token"], counts));
   }
@@ -188,7 +227,17 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
 }
 
 function summaryOf(call: ToolCall): string {
-  return [call.input_summary, call.result_summary, call.error ?? "", call.files.join(" ")].join(" ");
+  return [
+    call.name,
+    call.input_summary,
+    call.result_summary,
+    call.resultMarkdown ?? "",
+    call.error ?? "",
+    call.text ?? "",
+    call.files.join(" "),
+    ...(call.items ?? []).map((item) => item.text),
+    ...(call.edits ?? []).map((edit) => [edit.path, edit.diff ?? "", edit.before ?? "", edit.after ?? ""].join(" ")),
+  ].join(" ");
 }
 
 function escapeHtml(text: string): string {

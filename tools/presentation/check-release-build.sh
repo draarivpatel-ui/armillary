@@ -3,7 +3,7 @@
 #  1. a normal frontend build contains no sample snapshot (and no presentation bridge chunk);
 #  2. a presentation build (VITE_ARMILLARY_PRESENTATION=1) does contain them;
 #  3. the exporter is a cargo example: `cargo build --release` produces no export-presentation binary;
-#  4. the normal build has the export, presentation and capture flags off (tools/check-release-flags.sh).
+#  4. the normal build has the presentation and capture flags off (tools/check-release-flags.sh).
 # Usage: tools/presentation/check-release-build.sh   (leaves app/dist as a NORMAL build)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

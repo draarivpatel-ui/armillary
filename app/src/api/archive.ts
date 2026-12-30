@@ -860,6 +860,22 @@ export async function sessionGet(id: string): Promise<SessionRow | null> {
   return getArchiveClient().session_get(id);
 }
 
+export interface SessionExportSaveRequest {
+  defaultName: string;
+  format: "markdown" | "html";
+  contents: string;
+}
+
+export interface SessionExportSaveAnswer {
+  status: "written" | "cancelled";
+  name?: string;
+}
+
+/** Ask the core's native save dialog to write one export. The page never supplies the path. */
+export async function saveSessionExport(request: SessionExportSaveRequest): Promise<SessionExportSaveAnswer> {
+  return call<SessionExportSaveAnswer>("export_save", { ...request });
+}
+
 export async function messagesPage(id: string, limit = 100, offset = 0): Promise<Page<Message>> {
   return getArchiveClient().messages_page(id, limit, offset);
 }
@@ -883,7 +899,8 @@ export async function loadSessionMessages(
     options.onPage?.([...messages], total);
     if (page.items.length === 0 || messages.length >= total || messages.length >= max) break;
   }
-  return { messages: messages.slice(0, max), total, truncated: total > max };
+  const limited = messages.length > max ? messages.slice(0, max) : messages;
+  return { messages: limited, total, truncated: total > max };
 }
 
 export async function searchPage(query: string, filter?: SearchFilter): Promise<SearchPage> {

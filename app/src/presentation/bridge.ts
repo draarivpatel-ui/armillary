@@ -241,6 +241,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         return snapshot.import.summary;
       case "import_diagnostics":
         return snapshot.diagnostics ?? [];
+      case "export_save":
+        return fail("unavailable_in_presentation", "a browser presentation cannot write files");
       case "services_start":
       case "ui_trace":
         return null;

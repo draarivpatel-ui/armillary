@@ -9,6 +9,7 @@ import { layoutSidenotes, NARROW_QUERY, SidenoteLayoutContext } from "./componen
 import { useVirtualList } from "./virtual/useVirtualList";
 import { buildFind } from "./find";
 import {
+  exportFileName,
   exportHtml,
   exportMarkdown,
   formatDuration,
@@ -17,9 +18,10 @@ import {
   tokensLabel,
   type ExportFormat,
   type ExportResult,
+  type ExportSaveAnswer,
 } from "./export";
 import { injectFolioCss } from "./styles/stylesheet";
-import type { Message, Session, Theme, ToolCall } from "./types";
+import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
 
 /** A small engraved leaf with a down stroke: export. */
 function ExportGlyph() {
@@ -30,14 +32,6 @@ function ExportGlyph() {
     </svg>
   );
 }
-
-/**
- * Export (Markdown or HTML, with the Redact pass) is off in 0.1.0: the app has no save path yet, so
- * the buttons wrote no file (R2-REV-2). The code stays; a build with VITE_ARMILLARY_EXPORT=1 turns it
- * back on once saving is wired up.
- */
-const EXPORT_BUILD_FLAG =
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_ARMILLARY_EXPORT === "1";
 
 /** Layout passes a jump may take. It needs a few; the limit only keeps it from going on for ever. */
 const MAX_JUMP_PASSES = 20;
@@ -61,8 +55,11 @@ export interface FolioProps {
   autoThreshold?: number;
   /** About how many blocks a paged session will have. The first value decides whether it windows itself. */
   expectedBlocks?: number;
-  onExport?: (result: ExportResult) => void;
-  /** Show the Export controls. Defaults to the build flag, which is off for 0.1.0. */
+  /** Saves one rendered export and answers whether the native dialog wrote it. */
+  onExport?: (result: ExportResult) => ExportSaveAnswer | Promise<ExportSaveAnswer>;
+  /** Reads the complete session when the reader itself has only the first pages. */
+  exportSource?: () => Promise<NormalizedSession>;
+  /** Show the Export controls. */
   exportEnabled?: boolean;
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
@@ -95,6 +92,8 @@ export function Folio(props: FolioProps) {
   const [currentBlock, setCurrentBlock] = useState(0);
   const [exportNote, setExportNote] = useState("nothing exported yet");
   const [redactExport, setRedactExport] = useState(true);
+  const exportBusy = useRef(false);
+  const [exporting, setExporting] = useState(false);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
   // Decided once: later pages must not switch the mode under the reader, unless the guess was far too low.
@@ -202,13 +201,34 @@ export function Folio(props: FolioProps) {
 
   const normalized = { session, messages, toolCalls };
   const doExport = (format: ExportFormat) => {
-    const contents =
-      format === "markdown"
-        ? exportMarkdown(normalized, { redact: redactExport })
-        : exportHtml(normalized, { redact: redactExport, theme });
-    const name = `${session.id}.${format === "markdown" ? "md" : "html"}`;
-    setExportNote(`${name} written as ${format}, ${redactExport ? "redacted" : "unredacted"}`);
-    props.onExport?.({ format, name, contents, redacted: redactExport });
+    if (exportBusy.current) return;
+    exportBusy.current = true;
+    setExporting(true);
+    setExportNote("Loading export...");
+    void (async () => {
+      try {
+        if (!props.onExport) throw new Error("no saver is connected");
+        const complete = props.exportSource ? await props.exportSource() : normalized;
+        const contents =
+          format === "markdown"
+            ? exportMarkdown(complete, { redact: redactExport })
+            : exportHtml(complete, { redact: redactExport, theme });
+        const name = exportFileName(complete.session, format);
+        const answer = await props.onExport({ format, name, contents });
+        if (answer?.status === "cancelled") {
+          setExportNote("nothing exported yet");
+          return;
+        }
+        const written = answer?.name ?? name;
+        setExportNote(`${written} written as ${format}, ${redactExport ? "redacted" : "unredacted"}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setExportNote(`Export failed: ${message}`);
+      } finally {
+        exportBusy.current = false;
+        setExporting(false);
+      }
+    })();
   };
 
   const total = find.matches.length;
@@ -323,15 +343,15 @@ export function Folio(props: FolioProps) {
         />
       </header>
 
-      {(props.exportEnabled ?? EXPORT_BUILD_FLAG) ? (
+      {(props.exportEnabled ?? true) ? (
         <div className="folio-tools">
           <div className="folio-actions" role="group" aria-label="Export">
             <span className="folio-actions__label" aria-hidden="true">Export</span>
-            <button type="button" className="folio-button" aria-label="Export Markdown" onClick={() => doExport("markdown")}>
+            <button type="button" className="folio-button" aria-label="Export Markdown" disabled={exporting} onClick={() => doExport("markdown")}>
               <ExportGlyph />
               Markdown
             </button>
-            <button type="button" className="folio-button" aria-label="Export HTML" onClick={() => doExport("html")}>
+            <button type="button" className="folio-button" aria-label="Export HTML" disabled={exporting} onClick={() => doExport("html")}>
               <ExportGlyph />
               HTML
             </button>

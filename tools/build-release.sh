@@ -24,7 +24,7 @@ fi
 OFFLINE_FLAG=""
 if [ "${ARMILLARY_OFFLINE:-0}" = 1 ]; then export CARGO_NET_OFFLINE=true; OFFLINE_FLAG="--offline"; fi
 # V-REG-7: a release never carries the dev-only build flags, whatever the calling shell has set.
-unset VITE_ARMILLARY_EXPORT VITE_ARMILLARY_PRESENTATION VITE_ARMILLARY_CAPTURE
+unset VITE_ARMILLARY_PRESENTATION VITE_ARMILLARY_CAPTURE
 cd "$ROOT/app"
 # Vite also reads .env files: refuse one that sets a flag instead of shipping it.
 if grep -qs "VITE_ARMILLARY_" .env .env.local .env.production .env.production.local; then

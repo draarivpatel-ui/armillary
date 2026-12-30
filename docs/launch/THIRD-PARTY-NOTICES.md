@@ -6,7 +6,7 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
-Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version.
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version. Checked again on 2026-12-30 for the joined Tauri and session export change: Tauri and its runtime moved to the 2.13 line, the dialog and filesystem plugins were added for the native save panel, and their dependency versions moved with them. The save panel also brought rfd. Eight further crate versions were added: newer block-buffer, cpufeatures, crypto-common, digest and sha2 copies beside their older ones, plus const-oid, hybrid-array and objc2-uniform-type-identifiers. The old bitflags 1.3.2 and png 0.17.16 copies no longer ship. The licence files of the replacement versions are the same as before, apart from copyright years and added RustCrypto attribution lines in the new digest and sha2 copies.
 
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
@@ -14,7 +14,7 @@ Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crat
 
 Where a package offers a choice of licences (for example "MIT OR Apache-2.0"), Armillary takes it under the first one it offers in this order of preference, MIT, Apache-2.0, Zlib, BSD-3-Clause, BSD-2-Clause, 0BSD, Unlicense, CC0-1.0, MIT-0. Where a package requires several licences together ("AND"), all of them are listed and honoured.
 
-In total there are 240 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 215, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
+In total there are 249 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 224, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
 
 The Rust standard library is also compiled into the app. It is part of the Rust project and is offered under MIT OR Apache-2.0, and Armillary uses it under MIT (see the MIT text at the end). Copyright is held by the Rust project developers.
 
@@ -109,7 +109,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2025 Alice Maz, Marshall Pierce
 
-### bit-set 0.8.0 (Rust crate)
+### bit-set 0.11.1 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -117,21 +117,13 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2023 The Rust Project Developers
 
-### bit-vec 0.8.0 (Rust crate)
+### bit-vec 0.10.2 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
 - Source: https://github.com/contain-rs/bit-vec
 - Copyright notices from its licence files:
   - Copyright (c) 2023 The Rust Project Developers
-
-### bitflags 1.3.2 (Rust crate)
-
-- Declared licence: `MIT/Apache-2.0`
-- Used under: MIT
-- Source: https://github.com/bitflags/bitflags
-- Copyright notices from its licence files:
-  - Copyright (c) 2014 The Rust Project Developers
 
 ### bitflags 2.13.2 (Rust crate)
 
@@ -148,6 +140,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/RustCrypto/utils
 - Copyright notices from its licence files:
   - Copyright (c) 2018-2019 The RustCrypto Project Developers
+
+### block-buffer 0.12.3 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/utils
+- Copyright notices from its licence files:
+  - Copyright (c) 2018-2025 The RustCrypto Project Developers
 
 ### block2 0.6.2 (Rust crate)
 
@@ -199,14 +199,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/camino-rs/camino
 - No copyright line in its licence files. The package lists its authors as Without Boats, Ashley Williams, Steve Klabnik, Rain.
 
-### cargo-platform 0.1.9 (Rust crate)
+### cargo-platform 0.3.5 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
 - Source: https://github.com/rust-lang/cargo
 - No copyright line in its licence files and no authors listed.
 
-### cargo_metadata 0.19.2 (Rust crate)
+### cargo_metadata 0.23.1 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -247,6 +247,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright 2014 Alex Chricton
   - Copyright (c) 2017 Sergio Benitez
   - Copyright (c) 2014 Alex Crichton
+
+### const-oid 0.10.3 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/formats
+- Copyright notices from its licence files:
+  - Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 ### core-foundation 0.10.1 (Rust crate)
 
@@ -289,6 +297,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2020-2025 The RustCrypto Project Developers
 
+### cpufeatures 0.3.2 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/utils
+- Copyright notices from its licence files:
+  - Copyright (c) 2020-2026 The RustCrypto Project Developers
+
 ### crc32fast 1.5.2 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
@@ -322,7 +338,15 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2021 RustCrypto Developers
 
-### cssparser 0.37.0 (Rust crate)
+### crypto-common 0.2.2 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/traits
+- Copyright notices from its licence files:
+  - Copyright (c) 2021-2026 RustCrypto Developers
+
+### cssparser 0.38.0 (Rust crate)
 
 - Declared licence: `MPL-2.0`
 - Used under: MPL-2.0
@@ -402,6 +426,15 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 Artyom Pavlov
 
+### digest 0.11.3 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/traits
+- Copyright notices from its licence files:
+  - Copyright (c) 2017-2025 RustCrypto Developers
+  - Copyright (c) 2017 Artyom Pavlov
+
 ### dirs 7.0.0 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
@@ -432,7 +465,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/yaahc/displaydoc
 - No copyright line in its licence files. The package lists its authors as Jane Lusby.
 
-### dom_query 0.28.0 (Rust crate)
+### dom_query 0.30.1 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -688,7 +721,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2015 The Rust Project Developers
 
-### html5ever 0.39.0 (Rust crate)
+### html5ever 0.40.1 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -705,6 +738,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright 2017 http-rs authors
   - Copyright (c) 2017 http-rs authors
 
+### hybrid-array 0.4.16 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/hybrid-array
+- Copyright notices from its licence files:
+  - Copyright (c) 2022-2026 The RustCrypto Project Developers
+
 ### iana-time-zone 0.1.65 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
@@ -714,7 +755,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright 2020 Andrew Straw
   - Copyright (c) 2020 Andrew D. Straw
 
-### ico 0.5.0 (Rust crate)
+### ico 0.6.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -839,7 +880,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/dtolnay/itoa
 - No copyright line in its licence files. The package lists its authors as David Tolnay.
 
-### json-patch 4.2.0 (Rust crate)
+### json-patch 5.0.0 (Rust crate)
 
 - Declared licence: `MIT/Apache-2.0`
 - Used under: MIT
@@ -847,7 +888,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 Ivan Dubrov
 
-### jsonptr 0.7.1 (Rust crate)
+### jsonptr 0.8.2 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -905,7 +946,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014 The Rust Project Developers
 
-### markup5ever 0.39.0 (Rust crate)
+### markup5ever 0.40.0 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -956,7 +997,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright (c) 2020 Frommi
 - It also ships licence text beyond the standard one, reproduced in full at [text eac3911cc3d4](#text-eac3911cc3d4)
 
-### muda 0.20.0 (Rust crate)
+### muda 0.22.3 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1077,6 +1118,13 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/madsmtm/objc2
 - No copyright line in its licence files and no authors listed.
 
+### objc2-uniform-type-identifiers 0.3.2 (Rust crate)
+
+- Declared licence: `Zlib OR Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/madsmtm/objc2
+- No copyright line in its licence files and no authors listed.
+
 ### objc2-web-kit 0.3.2 (Rust crate)
 
 - Declared licence: `Zlib OR Apache-2.0 OR MIT`
@@ -1123,7 +1171,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2013-2025 The rust-url developers
 
-### phf 0.13.1 (Rust crate)
+### phf 0.14.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1131,7 +1179,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
 
-### phf_generator 0.13.1 (Rust crate)
+### phf_generator 0.14.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1139,7 +1187,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
 
-### phf_macros 0.13.1 (Rust crate)
+### phf_macros 0.14.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1147,7 +1195,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
 
-### phf_shared 0.13.1 (Rust crate)
+### phf_shared 0.14.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1169,14 +1217,6 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/ebarnard/rust-plist/
 - Copyright notices from its licence files:
   - Copyright (c) 2015 Edward Barnard
-
-### png 0.17.16 (Rust crate)
-
-- Declared licence: `MIT OR Apache-2.0`
-- Used under: MIT
-- Source: https://github.com/image-rs/image-png
-- Copyright notices from its licence files:
-  - Copyright (c) 2015 nwin
 
 ### png 0.18.1 (Rust crate)
 
@@ -1276,6 +1316,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014 The Rust Project Developers
 
+### rfd 0.18.0 (Rust crate)
+
+- Declared licence: `MIT`
+- Used under: MIT
+- Source: https://github.com/PolyMeilex/rfd
+- Copyright notices from its licence files:
+  - Copyright (c) 2022 Bartłomiej Maryńczak
+
 ### rusqlite 0.43.0 (Rust crate)
 
 - Declared licence: `MIT`
@@ -1332,7 +1380,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
 
-### selectors 0.38.0 (Rust crate)
+### selectors 0.41.0 (Rust crate)
 
 - Declared licence: `MPL-2.0`
 - Used under: MPL-2.0
@@ -1455,7 +1503,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2021 Chip Reed
 
-### servo_arc 0.4.3 (Rust crate)
+### servo_arc 0.5.0 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -1471,6 +1519,17 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright (c) 2006-2009 Graydon Hoare
   - Copyright (c) 2009-2013 Mozilla Foundation
   - Copyright (c) 2016 Artyom Pavlov
+
+### sha2 0.11.3 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/hashes
+- Copyright notices from its licence files:
+  - Copyright (c) 2016-2026 The RustCrypto Project Developers
+  - Copyright (c) 2016 Artyom Pavlov
+  - Copyright (c) 2009-2013 Mozilla Foundation
+  - Copyright (c) 2006-2009 Graydon Hoare
 
 ### shell-words 1.1.1 (Rust crate)
 
@@ -1514,7 +1573,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 Robert Grosse
 
-### string_cache 0.9.0 (Rust crate)
+### string_cache 0.11.0 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -1571,7 +1630,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2015 Guillaume Gomez
 
-### tao 0.37.1 (Rust crate)
+### tao 0.38.0 (Rust crate)
 
 - Declared licence: `Apache-2.0`
 - Used under: Apache-2.0
@@ -1579,7 +1638,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - No copyright line in its licence files. The package lists its authors as Tauri Programme within The Commons Conservancy, The winit contributors.
 - It also ships licence text beyond the standard one, reproduced in full at [text 28694f36acab](#text-28694f36acab)
 
-### tauri 2.12.3 (Rust crate)
+### tauri 2.13.0 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1587,7 +1646,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-### tauri-codegen 2.7.2 (Rust crate)
+### tauri-codegen 2.8.1 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1595,7 +1654,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-### tauri-macros 2.7.2 (Rust crate)
+### tauri-macros 2.8.1 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1603,7 +1662,23 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-### tauri-runtime 2.12.1 (Rust crate)
+### tauri-plugin-dialog 2.9.0 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/tauri-apps/plugins-workspace
+- Copyright notices from its licence files:
+  - Copyright (c) 2017 - Present Tauri Apps Contributors
+
+### tauri-plugin-fs 2.8.0 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/tauri-apps/plugins-workspace
+- Copyright notices from its licence files:
+  - Copyright (c) 2017 - Present Tauri Apps Contributors
+
+### tauri-runtime 2.13.1 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1611,7 +1686,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-### tauri-runtime-wry 2.12.1 (Rust crate)
+### tauri-runtime-wry 2.13.0 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1619,7 +1694,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-### tauri-utils 2.10.1 (Rust crate)
+### tauri-utils 2.11.1 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1858,7 +1933,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright 2023 dAxpeDDa
   - Copyright (c) 2023 dAxpeDDa
 
-### web_atoms 0.2.6 (Rust crate)
+### web_atoms 0.3.0 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -1898,7 +1973,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright © 2020-2024 Unicode, Inc.
 - Full licence text: [text cde87abe221f](#text-cde87abe221f)
 
-### wry 0.57.0 (Rust crate)
+### wry 0.58.2 (Rust crate)
 
 - Declared licence: `Apache-2.0 OR MIT`
 - Used under: MIT

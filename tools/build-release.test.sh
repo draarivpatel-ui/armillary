@@ -12,7 +12,7 @@ printf '[package]\nname = "orrery-app"\nversion = "0.0.0"\nedition = "2021"\n[de
 # file!() in a crate outside the app's own folder is a full path, which is what the flags must rewrite.
 printf 'pub fn source() -> &'"'"'static str { file!() }\n' > "$REPO/tauri/src/lib.rs"
 printf 'fn main() { println!("{} {}", tauri::source(), cfg!(caller_flag)); }\n' > "$REPO/app/src-tauri/src/main.rs"
-printf '#!/bin/sh\nmkdir -p dist/assets && echo VITE_ARMILLARY_EXPORT > dist/assets/index.js\n' > "$BIN/npm"
+printf '#!/bin/sh\nmkdir -p dist/assets && echo armillary-release > dist/assets/index.js\n' > "$BIN/npm"
 printf '#!/bin/sh\nm=src-tauri/target/release/bundle/macos/Armillary.app/Contents/MacOS\nmkdir -p "$m" && cp src-tauri/target/release/orrery-app "$m/"\n' > "$BIN/npx"
 chmod +x "$BIN/npm" "$BIN/npx"
 
