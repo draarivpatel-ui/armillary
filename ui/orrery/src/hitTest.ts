@@ -1,4 +1,5 @@
 import { HitTestResult, OrreryLayout } from './types';
+import { getPlaqueRect } from './collision';
 
 /**
  * Performs hit testing against all planets, moons, and suns in the layout.
@@ -48,6 +49,20 @@ export function hitTest(
     const distSq = dx * dx + dy * dy;
     const hitRadius = sun.radius + hitPadding;
     if (distSq <= hitRadius * hitRadius) {
+      return { type: 'sun', sun };
+    }
+  }
+
+  // 4. Check project names, after every sun so that a name never covers a neighbouring sun
+  for (const sun of layout.suns) {
+    const plaque = getPlaqueRect(sun);
+    if (
+      plaque.width > 0 &&
+      x >= plaque.x &&
+      x <= plaque.x + plaque.width &&
+      y >= plaque.y &&
+      y <= plaque.y + plaque.height
+    ) {
       return { type: 'sun', sun };
     }
   }
