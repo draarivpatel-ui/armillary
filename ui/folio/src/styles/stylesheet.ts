@@ -130,6 +130,7 @@ const RULES = `
   opacity: 0.9;
 }
 
+.folio-tools__groups { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .folio-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .folio-actions__label {
   font-size: 12px;
@@ -183,6 +184,7 @@ const RULES = `
 .folio-button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--gilt); }
 .folio-button:disabled { opacity: 0.4; cursor: default; }
 .folio-button[aria-pressed="true"] { border-color: var(--gilt); color: var(--gilt-text); }
+.folio-button[aria-pressed="true"] .folio-pin__body { fill: currentColor; fill-opacity: 0.14; }
 .folio-button--icon { width: 30px; padding: 0; }
 
 .folio-status {

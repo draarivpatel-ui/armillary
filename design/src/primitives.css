@@ -130,6 +130,24 @@
   cursor: not-allowed;
 }
 
+.obs-icon-button--quiet {
+  width: 28px;
+  height: 28px;
+  background-color: transparent;
+  border-color: transparent;
+}
+
+.obs-icon-button[aria-pressed="true"] {
+  color: var(--color-gilt-text);
+  background-color: var(--color-ink-2);
+  border-color: var(--color-gilt);
+}
+
+.obs-icon-button[aria-pressed="true"] .obs-pin__body {
+  fill: currentColor;
+  fill-opacity: 0.14;
+}
+
 /* --- Panel --- */
 .obs-panel {
   background-color: var(--color-ink-1);

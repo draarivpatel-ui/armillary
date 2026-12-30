@@ -199,6 +199,13 @@ export const ReplayIcon: React.FC<IconProps> = (p) => (
   </Svg>
 );
 
+export const PinIcon: React.FC<IconProps> = (p) => (
+  <Svg name="pin" {...p}>
+    <path className="obs-pin__body" d="M12 21.25s-6.25-5.35-6.25-10.5a6.25 6.25 0 1 1 12.5 0c0 5.15-6.25 10.5-6.25 10.5Z" />
+    <circle cx="12" cy="10.75" r="1.7" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
 export const ChevronDownIcon: React.FC<IconProps> = (p) => (
   <Svg name="chevron-down" {...p}>
     <path d="M7 10l5 5 5-5" />

@@ -112,6 +112,10 @@
   display: none;
 }
 
+.search-status--error {
+  color: var(--color-vermilion-text);
+}
+
 .search-group {
   display: flex;
   flex-direction: column;
@@ -155,6 +159,11 @@
 
 .search-group__count {
   margin-left: auto;
+}
+
+.search-group__pin {
+  flex: none;
+  align-self: center;
 }
 
 .search-hits {

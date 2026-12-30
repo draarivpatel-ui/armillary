@@ -33,6 +33,15 @@ function ExportGlyph() {
   );
 }
 
+function PinGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path className="folio-pin__body" d="M12 21.25s-6.25-5.35-6.25-10.5a6.25 6.25 0 1 1 12.5 0c0 5.15-6.25 10.5-6.25 10.5Z" />
+      <circle cx="12" cy="10.75" r="1.7" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 /** Layout passes a jump may take. It needs a few; the limit only keeps it from going on for ever. */
 const MAX_JUMP_PASSES = 20;
 
@@ -61,6 +70,8 @@ export interface FolioProps {
   exportSource?: () => Promise<NormalizedSession>;
   /** Show the Export controls. */
   exportEnabled?: boolean;
+  pinned?: boolean;
+  onTogglePin?: () => void | Promise<void>;
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
   anchorPart?: AnchorPart;
@@ -94,6 +105,8 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const exportBusy = useRef(false);
   const [exporting, setExporting] = useState(false);
+  const [pinning, setPinning] = useState(false);
+  const [pinNote, setPinNote] = useState<string | null>(null);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
   // Decided once: later pages must not switch the mode under the reader, unless the guess was far too low.
@@ -177,6 +190,20 @@ export function Folio(props: FolioProps) {
     latest.current.list.scrollToIndex(row);
     setJump({ row, passes: 0, top: null });
   }, [enabled]);
+
+  const pinned = props.pinned === true;
+  const togglePin = () => {
+    if (!props.onTogglePin || pinning) return;
+    setPinning(true);
+    setPinNote(null);
+    void Promise.resolve()
+      .then(() => props.onTogglePin?.())
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        setPinNote(`Pin failed: ${message}`);
+      })
+      .finally(() => setPinning(false));
+  };
 
   const jumpToMatch = (index: number) => {
     const total = find.matches.length;
@@ -343,30 +370,49 @@ export function Folio(props: FolioProps) {
         />
       </header>
 
-      {(props.exportEnabled ?? true) ? (
+      {((props.exportEnabled ?? true) || props.onTogglePin) ? (
         <div className="folio-tools">
-          <div className="folio-actions" role="group" aria-label="Export">
-            <span className="folio-actions__label" aria-hidden="true">Export</span>
-            <button type="button" className="folio-button" aria-label="Export Markdown" disabled={exporting} onClick={() => doExport("markdown")}>
-              <ExportGlyph />
-              Markdown
-            </button>
-            <button type="button" className="folio-button" aria-label="Export HTML" disabled={exporting} onClick={() => doExport("html")}>
-              <ExportGlyph />
-              HTML
-            </button>
-            <label className="folio-check" title="Masks paths, emails, tokens and keys in the exported file">
-              <input
-                type="checkbox"
-                className="folio-check__box"
-                checked={redactExport}
-                onChange={(event) => setRedactExport(event.target.checked)}
-              />
-              <span>Redact private details</span>
-            </label>
+          <div className="folio-tools__groups">
+            {props.onTogglePin && (
+              <div className="folio-actions" role="group" aria-label="Session">
+                <button
+                  type="button"
+                  className="folio-button"
+                  aria-label={pinned ? "Unpin session" : "Pin session"}
+                  aria-pressed={pinned}
+                  disabled={pinning}
+                  onClick={togglePin}
+                >
+                  <PinGlyph />
+                  {pinned ? "Pinned" : "Pin"}
+                </button>
+              </div>
+            )}
+            {(props.exportEnabled ?? true) && (
+              <div className="folio-actions" role="group" aria-label="Export">
+                <span className="folio-actions__label" aria-hidden="true">Export</span>
+                <button type="button" className="folio-button" aria-label="Export Markdown" disabled={exporting} onClick={() => doExport("markdown")}>
+                  <ExportGlyph />
+                  Markdown
+                </button>
+                <button type="button" className="folio-button" aria-label="Export HTML" disabled={exporting} onClick={() => doExport("html")}>
+                  <ExportGlyph />
+                  HTML
+                </button>
+                <label className="folio-check" title="Masks paths, emails, tokens and keys in the exported file">
+                  <input
+                    type="checkbox"
+                    className="folio-check__box"
+                    checked={redactExport}
+                    onChange={(event) => setRedactExport(event.target.checked)}
+                  />
+                  <span>Redact private details</span>
+                </label>
+              </div>
+            )}
           </div>
-          <output className="folio-status" role="status" aria-label="Export">
-            {exportNote}
+          <output className="folio-status" role="status" aria-label={pinNote ? "Pin" : "Export"}>
+            {pinNote ?? ((props.exportEnabled ?? true) ? exportNote : "")}
           </output>
         </div>
       ) : null}

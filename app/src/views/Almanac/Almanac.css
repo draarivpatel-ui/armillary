@@ -229,6 +229,7 @@
 }
 
 .almanac-row-item {
+  position: relative;
   box-sizing: border-box;
 }
 
@@ -242,7 +243,7 @@
   height: 100%;
   box-sizing: border-box;
   margin: 0;
-  padding: 9px 12px;
+  padding: 9px 44px 9px 12px;
   border: 0;
   border-radius: 3px;
   background: transparent;
@@ -261,6 +262,12 @@
 .almanac-row:focus-visible {
   background-color: var(--color-ink-1);
   box-shadow: var(--focus-ring);
+}
+
+.almanac-pin {
+  position: absolute;
+  top: 7px;
+  right: 8px;
 }
 
 .almanac-row__glyph {

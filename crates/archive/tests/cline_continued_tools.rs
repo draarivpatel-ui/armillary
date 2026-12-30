@@ -902,6 +902,36 @@ fn two_saved_copies_of_one_task_are_joined_or_kept_without_loss() {
 }
 
 #[test]
+fn a_pin_moves_from_a_saved_copy_to_the_session_that_joins_it() {
+    let c = convs().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &c, Some((10, 5)));
+    doubled(&db, &root);
+
+    let a = Archive::open(&db).unwrap();
+    let copies = a
+        .sessions_query(&Default::default())
+        .unwrap()
+        .items
+        .iter()
+        .filter(|s| s.native_id.is_none())
+        .map(|s| s.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1);
+    a.pin_session(&copies[0]).unwrap();
+
+    a.refresh_search(|| false).unwrap();
+
+    let page = a.sessions_query(&Default::default()).unwrap();
+    assert_eq!(page.total, 1);
+    let id = page.items[0].id.clone();
+    assert!(a.pinned_sessions(&[id.clone()]).unwrap().contains(&id));
+    assert!(a.pinned_sessions(&[copies[0].clone()]).unwrap().is_empty());
+}
+
+#[test]
 fn task_times_and_running_totals_survive_in_either_order() {
     let c = convs().remove(0);
     for counts in [None, Some((10, 5)), Some((200, 60))] {

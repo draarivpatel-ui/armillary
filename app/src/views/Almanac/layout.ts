@@ -21,30 +21,30 @@ export const DAY_MIN_HEIGHT = 132;
 /** Most files named on a row before "+N more". */
 export const MAX_FILES = 3;
 
-export interface ProjectGroup {
+export interface ProjectGroup<T extends Session = Session> {
   key: string;
   /** Folder name, or "Unknown project" when the session has no root. */
   name: string;
   /** Full project root, or null when unknown. */
   root: string | null;
-  sessions: Session[];
+  sessions: T[];
   height: number;
 }
 
-export interface DayGroup {
+export interface DayGroup<T extends Session = Session> {
   /** YYYY-MM-DD in local time, or "undated". */
   key: string;
   dated: boolean;
   /** Local midnight of the day (0 when undated). */
   dayStartMs: number;
   sessionCount: number;
-  projects: ProjectGroup[];
+  projects: ProjectGroup<T>[];
   top: number;
   height: number;
 }
 
-export interface DayLayout {
-  days: DayGroup[];
+export interface DayLayout<T extends Session = Session> {
+  days: DayGroup<T>[];
   totalHeight: number;
   /** Every session in display order. */
   order: string[];
@@ -99,8 +99,8 @@ export function middleTruncate(text: string, max = 48): string {
   return `${text.slice(0, head)}...${text.slice(text.length - tail)}`;
 }
 
-export function buildDayLayout(sessions: readonly Session[]): DayLayout {
-  const dayMap = new Map<string, { dated: boolean; dayStartMs: number; sessions: Session[] }>();
+export function buildDayLayout<T extends Session>(sessions: readonly T[]): DayLayout<T> {
+  const dayMap = new Map<string, { dated: boolean; dayStartMs: number; sessions: T[] }>();
   for (const session of sessions) {
     const dated = Boolean(session.started_at);
     const key = dated ? dayKeyOf(session.started_at as number) : "undated";
@@ -122,7 +122,7 @@ export function buildDayLayout(sessions: readonly Session[]): DayLayout {
     return b.dayStartMs - a.dayStartMs;
   });
 
-  const days: DayGroup[] = [];
+  const days: DayGroup<T>[] = [];
   const order: string[] = [];
   const sessionTop = new Map<string, number>();
   const roots = new Set<string>();
@@ -132,7 +132,7 @@ export function buildDayLayout(sessions: readonly Session[]): DayLayout {
   for (const [key, entry] of ordered) {
     if (entry.dated) datedDayCount += 1;
 
-    const projectMap = new Map<string, Session[]>();
+    const projectMap = new Map<string, T[]>();
     for (const s of entry.sessions) {
       const projectKey = s.project_root || "";
       const list = projectMap.get(projectKey);
@@ -142,7 +142,7 @@ export function buildDayLayout(sessions: readonly Session[]): DayLayout {
     }
 
     let cursor = top + DAY_PAD_TOP;
-    const projects: ProjectGroup[] = [];
+    const projects: ProjectGroup<T>[] = [];
     for (const [root, list] of projectMap) {
       cursor += PROJECT_HEAD_HEIGHT;
       let rows = 0;

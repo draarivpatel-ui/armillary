@@ -83,6 +83,7 @@ export interface ArchiveClient {
   projects_list(): Promise<ProjectCount[]>;
   search(query: string, filter?: SearchFilter): Promise<SearchPage>;
   session_get(id: string): Promise<SessionRow | null>;
+  session_pin_set(id: string, pinned: boolean): Promise<void>;
   messages_page(id: string, limit?: number, offset?: number): Promise<Page<Message>>;
 }
 
@@ -619,6 +620,7 @@ export function syntheticMessagesFor(sessionId: string, records = INITIAL_SYNTHE
 export class MockArchiveClient implements ArchiveClient {
   private sessions: Session[];
   private messages: SyntheticMessageRecord[];
+  private pins = new Set<string>();
 
   constructor(sessions: Session[] = INITIAL_SYNTHETIC_SESSIONS, messages = INITIAL_SYNTHETIC_MESSAGES) {
     this.sessions = [...sessions];
@@ -652,12 +654,19 @@ export class MockArchiveClient implements ArchiveClient {
       title_source,
       first_activity_at: times.length ? Math.min(...times) : null,
       last_activity_at: times.length ? Math.max(...times) : null,
+      pinned: this.pins.has(session.id),
     };
   }
 
   async session_get(id: string): Promise<SessionRow | null> {
     const session = this.sessions.find((s) => s.id === id);
     return session ? this.row(session) : null;
+  }
+
+  async session_pin_set(id: string, pinned: boolean): Promise<void> {
+    if (pinned && !this.sessions.some((s) => s.id === id)) throw new Error(`session not found: ${id}`);
+    if (pinned) this.pins.add(id);
+    else this.pins.delete(id);
   }
 
   async messages_page(id: string, limit = 100, offset = 0): Promise<Page<Message>> {
@@ -688,6 +697,9 @@ export class MockArchiveClient implements ArchiveClient {
     }
     if (filter?.to !== undefined) {
       filtered = filtered.filter((s) => s.started_at != null && s.started_at <= filter.to!);
+    }
+    if (filter?.pinned !== undefined) {
+      filtered = filtered.filter((s) => this.pins.has(s.id) === filter.pinned);
     }
 
     // Newest first: started_at DESC (unknown last), id ASC
@@ -736,6 +748,7 @@ export class MockArchiveClient implements ArchiveClient {
         project_root: session.project_root ?? null,
         session_title: session.title ?? null,
         session_started_at: session.started_at ?? null,
+        pinned: this.pins.has(session.id),
       });
     }
     hits.sort((a, b) => b.score - a.score || (b.at ?? 0) - (a.at ?? 0));
@@ -768,6 +781,10 @@ export class CoreArchiveClient implements ArchiveClient {
       if ((err as { code?: string }).code === "not_found") return null;
       throw err;
     }
+  }
+
+  async session_pin_set(id: string, pinned: boolean): Promise<void> {
+    return call<void>("session_pin_set", { id, pinned });
   }
 
   async messages_page(id: string, limit = 100, offset = 0): Promise<Page<Message>> {
@@ -858,6 +875,10 @@ export async function projectsList(): Promise<ProjectCount[]> {
 
 export async function sessionGet(id: string): Promise<SessionRow | null> {
   return getArchiveClient().session_get(id);
+}
+
+export async function sessionPinSet(id: string, pinned: boolean): Promise<void> {
+  return getArchiveClient().session_pin_set(id, pinned);
 }
 
 export interface SessionExportSaveRequest {

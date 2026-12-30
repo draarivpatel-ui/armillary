@@ -234,6 +234,10 @@ WHERE s.tombstoned=0
   AND s.source_path<>json_extract(session.payload,'$.provenance.source_path');
 "#;
 
+pub const SESSION_PINS: &str = "
+CREATE TABLE IF NOT EXISTS session_pins (session_id TEXT PRIMARY KEY);
+";
+
 pub const HAS_LIST_INDEXES: &str =
     "SELECT count(*)=2 FROM sqlite_master WHERE type='index' AND name IN ('idx_sessions_list','idx_messages_time')";
 /// The first holds every column that the list filters and sorts by, so that only the records of one page are read.

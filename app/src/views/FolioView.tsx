@@ -3,7 +3,7 @@ import { ArmillaryMark, Mark } from "@orrery/design";
 import "./folio-view.css";
 import { Folio, anchorSeqFor, fromContract } from "@orrery/folio";
 import type { Message, Session } from "@armillary/model";
-import { loadSessionMessages, saveSessionExport, sessionGet, sessionsQuery } from "../api/archive";
+import { loadSessionMessages, saveSessionExport, sessionGet, sessionPinSet, sessionsQuery, type SessionRow } from "../api/archive";
 import { dataMode } from "../api/client";
 import { useNavigation } from "../navigation";
 
@@ -12,7 +12,7 @@ type Load =
   | { status: "empty" }
   | { status: "missing" }
   | { status: "error"; message: string }
-  | { status: "ready"; session: Session; messages: Message[]; total: number; finished: boolean };
+  | { status: "ready"; session: SessionRow; messages: Message[]; total: number; finished: boolean };
 
 function useDocumentTheme(): "dark" | "light" {
   const read = () =>
@@ -38,13 +38,14 @@ export const FolioView: React.FC = () => {
   const { folioTarget } = useNavigation();
   const theme = useDocumentTheme();
   const [load, setLoad] = useState<Load>({ status: "loading" });
+  const [pinUpdates, setPinUpdates] = useState<Record<string, boolean>>({});
   const mode = dataMode();
 
   useEffect(() => {
     let active = true;
     setLoad({ status: "loading" });
     (async () => {
-      let session: Session | null = null;
+      let session: SessionRow | null = null;
       if (folioTarget) {
         session = await sessionGet(folioTarget.sessionId);
       } else {
@@ -147,6 +148,14 @@ export const FolioView: React.FC = () => {
           anchorPart={folio.anchorPart}
           expectedBlocks={anchorSeq == null ? undefined : expectedBlocks}
           eyebrow="Folio"
+          pinned={pinUpdates[load.session.id] ?? load.session.pinned}
+          onTogglePin={async () => {
+            if (load.status !== "ready") return;
+            const current = pinUpdates[load.session.id] ?? load.session.pinned;
+            const next = !current;
+            await sessionPinSet(load.session.id, next);
+            setPinUpdates((pins) => ({ ...pins, [load.session.id]: next }));
+          }}
           exportSource={async () => {
             if (load.status !== "ready") throw new Error("session is not open");
             const complete = await loadSessionMessages(load.session.id, { max: Number.MAX_SAFE_INTEGER });
