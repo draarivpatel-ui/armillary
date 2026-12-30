@@ -15,7 +15,7 @@ import type {
   Session,
 } from "@armillary/model";
 import { call, isCoreAvailable, subscribe, type Unsubscribe } from "./client";
-import { sessionGet } from "./archive";
+import { sessionGet, sessionLabel } from "./archive";
 import { agentsList } from "./agents";
 
 export type {
@@ -221,7 +221,7 @@ export function buildLiveModel(
       agent_id: agentId,
       family: orreryFamily(families.get(agentId)),
       project_root: root,
-      title: s?.title ?? "Untitled session",
+      title: s ? sessionLabel(s) : "Untitled session",
       turns: s?.turns ?? 0,
       archived: Boolean(s),
       activity: ACTIVITY[live.state] ?? 0,
