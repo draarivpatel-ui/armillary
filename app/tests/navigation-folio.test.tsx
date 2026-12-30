@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Message, Session } from "@armillary/model";
 import { installIpcShim, type IpcShim } from "../src/presentation/ipcShim";
@@ -358,6 +358,75 @@ describe("FolioView on the contract", () => {
     );
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Newest session"));
     expect(fake.calls[0]).toEqual({ command: "sessions_query", args: { query: { limit: 1 } } });
+  });
+
+  it("removes the open session after one clear confirmation", async () => {
+    const opened = session(SID, "Private sorting");
+    const messages = conversation(SID, 6);
+    let removed = false;
+    shim = installIpcShim((command, args) => {
+      if (command === "session_get") {
+        return removed ? Promise.reject({ code: "not_found", message: "session not found" }) : opened;
+      }
+      if (command === "sessions_query") {
+        return { items: [opened], total: 1, limit: 1, offset: 0 };
+      }
+      if (command === "messages_page") {
+        const limit = Number(args.limit);
+        const offset = Number(args.offset);
+        return { items: messages.slice(offset, offset + limit), total: messages.length, limit, offset };
+      }
+      if (command === "session_remove") {
+        expect(args.id).toBe(SID);
+        removed = true;
+        return { aside_copies: 1 };
+      }
+      return null;
+    });
+    render(
+      <StandaloneNavigation initialView="search">
+        <Opener id={SID} />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: /open a/ }).click());
+    await screen.findByRole("heading", { name: "Private sorting" });
+
+    act(() => screen.getByRole("button", { name: "Remove from archive" }).click());
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("the agent's own file stays, but Armillary does not read it in again.");
+    expect(dialog.textContent).toContain("This cannot be undone.");
+    act(() => within(dialog).getByRole("button", { name: "Remove from archive" }).click());
+
+    await waitFor(() => expect(removed).toBe(true));
+    await screen.findByText("This session was removed from the archive.");
+    await screen.findByText("An older copy of the archive that was moved aside may still have this session, and Delete archive and reset removes those copies, too.");
+    expect(screen.queryByText(/Prompt number/)).toBeNull();
+  });
+
+  it("says nothing about moved-aside copies when none still name the session", async () => {
+    const opened = session(SID, "Private sorting");
+    const messages = conversation(SID, 3);
+    shim = installIpcShim((command, args) => {
+      if (command === "sessions_query") return { items: [opened], total: 1, limit: 1, offset: 0 };
+      if (command === "messages_page") return { items: messages, total: messages.length, limit: messages.length, offset: 0 };
+      if (command === "session_remove") {
+        expect(args.id).toBe(SID);
+        return { aside_copies: 0 };
+      }
+      return null;
+    });
+    render(
+      <StandaloneNavigation initialView="folio">
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    await screen.findByRole("heading", { name: "Private sorting" });
+    act(() => screen.getByRole("button", { name: "Remove from archive" }).click());
+    const dialog = await screen.findByRole("alertdialog");
+    act(() => within(dialog).getByRole("button", { name: "Remove from archive" }).click());
+    await screen.findByText("This session was removed from the archive.");
+    expect(screen.queryByText(/older copy of the archive/)).toBeNull();
   });
 
   it("shows a typed error instead of mock data when the core fails", async () => {

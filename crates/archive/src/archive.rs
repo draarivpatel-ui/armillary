@@ -225,6 +225,20 @@ impl Archive {
             }
             tx.commit()?;
         }
+        // Removal markers are additive and deliberately leave user_version unchanged. The table is
+        // checked again under the writer lock, so two copies can open together. FTS5 secure-delete is
+        // not enabled here: it is removal work, and an ordinary open stays read-only.
+        let has_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
+        if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
+            let tx = writing(&mut conn)?;
+            if !tx.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(schema::REMOVED_SESSIONS)?;
+            }
+            tx.commit()?;
+        }
+        // If a released build (which cannot know the additive marker) was used in between and read the
+        // agent's file again, upgrading must not make the removed conversation visible once more.
+        purge_removed_sessions(&mut conn)?;
         if older_writer_seen(&conn)? {
             let tx = writing(&mut conn)?;
             queue_copies_of_older_writes(&tx)?;
@@ -263,6 +277,17 @@ impl Archive {
             .lock()
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
+    /// it moves aside; the archive crate only reports where the live file is.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .lock()
+            .unwrap()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
     }
     pub fn register_agent(&self, agent: &Agent) -> Result<()> {
         if agent.id.is_empty() {
@@ -407,6 +432,15 @@ impl Archive {
                 reason: Some("incomplete".into()),
                 ..Default::default()
             });
+        }
+        // A removed conversation is treated as absent from every later reading, while the source
+        // checkpoint still advances. Keeping the complete list in `pass` preserves the ownership rules
+        // for the conversations that remain in the batch.
+        let removed = removed_in_batch(tx, batch)?;
+        if !removed.is_empty() {
+            let filtered = without_removed(batch, &removed);
+            let listed = pass.listed.unwrap_or(&batch.sessions);
+            return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
         }
         validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
@@ -697,6 +731,7 @@ impl Archive {
             // The first message that says something else is refused below.
         }
         // Only now, because a refused batch must not take anything away.
+        let mut removed = if went_another_way || replay || !matches!(batch.mode, ImportMode::Snapshot) || !matches!(batch.source.adapter_id.as_str(), "goose" | "crush" | "hermes-agent-cli") { HashMap::new() } else { removed_turns(tx, batch, &set_apart, &carried_on)? };
         let mut taken_over = HashMap::new();
         if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
             taken_over = drop_misread_sessions(tx, &key, batch, pass.listed.unwrap_or(&batch.sessions))?;
@@ -780,7 +815,7 @@ impl Archive {
                         // The recovered messages go too. A third file can still have them.
                         read_others_again(tx, &key, &session.id)?;
                     }
-                    tx.run("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
+                    tx.run("DELETE FROM messages WHERE session_id=?1 AND source_generation>0", params![session.id])?;
                     let start = session.started_at;
                     keep_earlier(previous, &mut session);
                     if session.transcript_priority() == 2 {
@@ -848,7 +883,21 @@ impl Archive {
                 read_others_again(tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
-                if only_got_shorter(tx, &key, batch.source.generation, normalized)? {
+                if deletes_turns(&session) {
+                    // Replace by id as part of the usual deletion. Only the missing rows remain
+                    // to be read, even when an edit left the number of messages unchanged.
+                    let ids: Vec<_> = normalized.messages.iter().map(|m| &m.id).collect();
+                    tx.run("DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3
+                            AND id IN (SELECT value FROM json_each(?4))",
+                        params![key, session.id, batch.source.generation as i64, serde_json::to_string(&ids)?])?;
+                    let mut rest = tx.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND session_id=?2
+                        AND source_generation=?3 AND restored=0 ORDER BY seq")?;
+                    let gone: Vec<Message> = decode_rows(&mut rest, params![key, session.id, batch.source.generation as i64])?;
+                    if !gone.is_empty() {
+                        removed.insert(session.id.clone(), gone);
+                        read_others_again(tx, &key, &session.id)?;
+                    }
+                } else if only_got_shorter(tx, &key, batch.source.generation, normalized)? {
                     // Another live file can still have the messages that go now.
                     read_others_again(tx, &key, &session.id)?;
                 }
@@ -862,7 +911,7 @@ impl Archive {
             if carried_on.contains(&session.id) {
                 // The same messages come back below, with the ids they have in the new file.
                 tx.run(
-                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2",
+                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation>0",
                     params![key, session.id],
                 )?;
             }
@@ -878,15 +927,26 @@ impl Archive {
                     remove.execute(params![session.id, m.seq, m.id])?;
                 }
             }
+            if session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
+                let end = normalized.messages.iter().map(|m| m.seq).max().unwrap_or(0);
+                put_archive_rows_behind(tx, &session.id, end)?;
+            }
             for message in &normalized.messages {
-                let prior: Option<String> = tx
+                let mut prior: Option<(String, i64)> = tx
                     .one(
-                        "SELECT payload FROM messages WHERE id=?1",
+                        "SELECT payload,source_generation FROM messages WHERE id=?1",
                         params![message.id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                if let Some(prior) = prior {
+                if let Some((payload, 0)) = &prior {
+                    let old: Message = serde_json::from_str(payload)?;
+                    if says_no_less(&old, message) {
+                        tx.run("DELETE FROM messages WHERE id=?1", params![message.id])?;
+                        prior = None;
+                    }
+                }
+                if let Some((prior, _)) = prior {
                     let old: Message = serde_json::from_str(&prior)?;
                     if old == *message {
                         continue;
@@ -915,6 +975,9 @@ impl Archive {
         }
         if !replay && !went_another_way && matches!(batch.mode, ImportMode::Snapshot) {
             for n in &batch.sessions {
+                if let Some(gone) = removed.remove(&n.session.id) {
+                    keep_apart(tx, &n.session, gone)?;
+                }
                 join_copy_of_task(tx, &n.session)?;
             }
         }
@@ -1100,6 +1163,53 @@ impl Archive {
             },
         )?;
         tx.commit()?;
+        Ok(())
+    }
+    /// Remove one conversation and what was taken back in it from the archive, and remember only the
+    /// content-free stable ids that must never be imported again. The write is one immediate transaction:
+    /// a concurrent import goes wholly before or after it, and a crash or full disk cannot leave half rows.
+    pub fn remove_session(&self, id: &str) -> Result<bool> {
+        if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return invalid("session id must be 64 lowercase hexadecimal characters");
+        }
+        let mut conn = self.conn.lock().unwrap();
+        // Another window can be inside its short import write. Wait for that writer instead of
+        // making the person retry, then put the connection's timeout back exactly as it was.
+        let previous_busy: u32 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        conn.pragma_update(None, "secure_delete", true)?;
+        if let Err(e) = conn.busy_timeout(Duration::from_secs(5)) {
+            let _ = conn.pragma_update(None, "secure_delete", false);
+            return Err(e.into());
+        }
+        let outcome = remove_session_write(&mut conn, id);
+        let busy_restore = conn.busy_timeout(Duration::from_millis(previous_busy as u64));
+        let secure_restore = conn.pragma_update(None, "secure_delete", false);
+        busy_restore?;
+        secure_restore?;
+        if !outcome? {
+            return Ok(false);
+        }
+        drop(conn);
+        self.truncate_removed_log()?;
+        Ok(true)
+    }
+    /// Take the removed bytes out of the write-ahead log. A reader can keep it busy for a while: try
+    /// again for two seconds, without the lock while waiting, so that the page can go on reading. The
+    /// next open tries once more.
+    fn truncate_removed_log(&self) -> Result<()> {
+        for _ in 0..80 {
+            {
+                let conn = self.conn.lock().unwrap();
+                if conn.path().is_none_or(|p| p.is_empty()) {
+                    return Ok(());
+                }
+                let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                if !busy {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
@@ -1472,7 +1582,35 @@ fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normali
     let holds = |a: &Message, b: &Message| Accepted::new(a).is(|a| same_message(a, b) || (a.at == b.at && still_says(a, b, true)));
     Ok(accepted.iter().zip(&normalized.messages).find_map(|(a, b)| (!holds(a, b)).then_some(a.seq)))
 }
+fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result<()> {
+    let stored_end: u32 = tx.one(
+        "SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1 AND source_generation>0",
+        params![id], |r| r.get(0),
+    )?;
+    let end = stored_end.max(after);
+    let mut rows = tx.prepare_cached(
+        "SELECT id,payload FROM messages WHERE session_id=?1 AND source_generation=0 AND restored=0 ORDER BY seq,at,id",
+    )?;
+    let kept: Vec<(String, String)> = rows.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (at, (id, _)) in kept.iter().enumerate() {
+        let temporary = -((at + 1) as i64);
+        tx.run("UPDATE messages SET seq=?2 WHERE id=?1", params![id, temporary])?;
+    }
+    for (at, (id, payload)) in kept.into_iter().enumerate() {
+        let wanted = end + at as u32 + 1;
+        let mut message: Message = serde_json::from_str(&payload)?;
+        message.seq = wanted;
+        tx.run("UPDATE messages SET seq=?2,payload=?3 WHERE id=?1",
+            params![id, wanted, serde_json::to_string(&message)?])?;
+    }
+    Ok(())
+}
+
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
+    if session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
+        put_archive_rows_behind(tx, &session.id, 0)?;
+    }
     let messages = load_messages(tx, &session.id)?;
     session.turns = messages
         .iter()
@@ -1483,6 +1621,17 @@ fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
                 })
         })
         .count() as u32;
+    if deletes_turns(session) && session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
+        let asked = messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.blocks).find_map(|b| match b {
+            ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
+            _ => None,
+        });
+        session.title = Some(match asked {
+            Some(line) if line.chars().count() > 60 => format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end()),
+            Some(line) => format!("Taken back: {line}"),
+            None => "Taken back turns".into(),
+        });
+    }
     write_session(tx, session)?;
     index_session(tx, session, &messages)
 }
@@ -1877,23 +2026,25 @@ fn renumbered_only(
     normalized: &NormalizedSession,
 ) -> Result<bool> {
     let mut accepted = tx.prepare_cached(
-        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3 AND restored=0",
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3 AND source_generation>0 AND restored=0",
     )?;
     let accepted: Vec<Message> =
         decode_rows(&mut accepted, params![normalized.session.id, key, generation as i64])?;
     let new: HashMap<u32, &Message> = normalized.messages.iter().map(|m| (m.seq, m)).collect();
-    let mut renumbered = false;
+    // When this file still has all of them, its next edit can also remove a row
+    // first seen in the earlier file. Give those rows the current generation.
+    let mut replace = !accepted.is_empty() && deletes_turns(&normalized.session);
     for mut old in accepted {
         let Some(now) = new.get(&old.seq) else {
             return Ok(false);
         };
-        renumbered |= old.id != now.id;
+        replace |= old.id != now.id;
         old.id.clone_from(&now.id);
         if !Accepted::new(&old).is(|old| old == *now || adds_answers(old, now)) {
             return Ok(false);
         }
     }
-    Ok(renumbered)
+    Ok(replace)
 }
 /// A newer importer reads a file again. A session that the older one found in the same bytes, and that is
 /// not in them now, was never there: a part of another one was taken for it. One that the agent deleted
@@ -2422,12 +2573,162 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
     }
     Ok(())
 }
+/// Remove rows that a downgrade or another writer put back after they were marked. Opening first
+/// reads whether one is really back: when nothing came back there is no writer step, no scan of
+/// moved-aside copies and no waiting checkpoint loop.
+fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
+    if removed_ids(conn)?.is_empty() {
+        return Ok(());
+    }
+    if restored_removed_ids(conn)?.is_empty() {
+        // A removal can have committed while a reader kept its WAL busy. If that WAL still has
+        // bytes, offer SQLite one cheap checkpoint retry now; the next open tries once again.
+        if removed_log_has_bytes(conn) {
+            checkpoint_removed_log_once(conn)?;
+        }
+        return Ok(());
+    }
+    conn.pragma_update(None, "secure_delete", true)?;
+    let outcome = purge_removed_write(conn);
+    let secure_restore = conn.pragma_update(None, "secure_delete", false);
+    secure_restore?;
+    if outcome? {
+        checkpoint_removed_log_once(conn)?;
+    }
+    Ok(())
+}
+
+/// The removal write, with FTS5 secure-delete on only around the rows it deletes. The pair stays in
+/// the transaction: a rollback cannot leave the costlier mode on for ordinary index updates.
+fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
+    let tx = writing(conn)?;
+    let Some(session) = stored_session(&tx, id)? else {
+        return Ok(false);
+    };
+    let mut ids = BTreeSet::from([id.to_owned()]);
+    if let Some(native) = session.native_id.as_deref() {
+        ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+    }
+    let mut sessions = Vec::new();
+    for id in &ids {
+        if let Some(session) = stored_session(&tx, id)? {
+            sessions.push(session);
+        }
+    }
+    for id in &ids {
+        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    remove_diagnostic_mentions(&tx, &sessions)?;
+    for id in &ids {
+        drop_session(&tx, id)?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The downgrade purge. Returns whether rows really had to be removed, so the caller checkpoints
+/// only after work. Like removal, the FTS5 mode is on only inside this transaction.
+fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
+    let tx = writing(conn)?;
+    let ids = restored_removed_ids(&tx)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut sessions = Vec::new();
+    for id in &ids {
+        if let Some(session) = stored_session(&tx, id)? {
+            sessions.push(session);
+        }
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    remove_diagnostic_mentions(&tx, &sessions)?;
+    for id in &ids {
+        drop_session(&tx, id)?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Marked ids that currently have a session row. This is the cheap read that keeps an ordinary
+/// open away from the writer path when no downgrade brought anything back.
+fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
+    )?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+fn removed_log_has_bytes(conn: &Connection) -> bool {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return false };
+    let mut wal = std::ffi::OsString::from(path);
+    wal.push("-wal");
+    std::fs::metadata(std::path::PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
+}
+
+/// One nonwaiting checkpoint attempt. A busy reader is normal and only means that the next open
+/// can retry; it must not make the archive fail to open.
+fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
+    if conn.path().is_none_or(|p| p.is_empty()) {
+        return Ok(());
+    }
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare_cached("SELECT session_id FROM removed_sessions")?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+/// The conflict notice quotes a title or native id, including in a file that never owned the session.
+/// Scan every diagnostic, but only the two conflict codes that can carry those names.
+fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let mut needles = BTreeSet::new();
+    for session in sessions {
+        needles.insert(session.id.clone());
+        let name = session.title.as_deref().or(session.native_id.as_deref()).unwrap_or(&session.id);
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        needles.insert(format!("\"{name}\""));
+    }
+    let rows = {
+        let mut stmt = tx.prepare_cached("SELECT id,payload FROM import_diagnostics")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (row, payload) in rows {
+        let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
+            .ok()
+            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
+                && needles.iter().any(|n| d.message.contains(n)));
+        if mentions {
+            tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
+        }
+    }
+    Ok(())
+}
+
 fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     clear_index(tx, id)?;
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
-    tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
+    // The pins table is additive and lazy: an archive last written before pins can still lack it.
+    if tx.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])? {
+        tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
+    }
     Ok(())
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -2494,6 +2795,24 @@ struct Pass<'a> {
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
 }
+/// Sessions in this reading whose content-free ids are remembered as removed.
+fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
+    let mut removed = BTreeSet::new();
+    let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    for n in &batch.sessions {
+        if stmt.exists(params![n.session.id.as_str()])? {
+            removed.insert(n.session.id.clone());
+        }
+    }
+    Ok(removed)
+}
+
+/// The same reading without removed sessions and their live updates. The adapter's diagnostics stay
+/// apart from `copies_shown`, just as when a conflict splits a reading.
+fn without_removed(batch: &ImportBatch, removed: &BTreeSet<String>) -> ImportBatch {
+    only(batch, |n| !removed.contains(&n.session.id))
+}
+
 fn only(batch: &ImportBatch, keep: impl Fn(&NormalizedSession) -> bool) -> ImportBatch {
     let sessions: Vec<_> = batch.sessions.iter().filter(|n| keep(n)).cloned().collect();
     let kept = |id: &String| sessions.iter().any(|n| n.session.id == *id);
@@ -2561,7 +2880,8 @@ impl Beside {
     fn load(tx: &Transaction<'_>, key: &str, new: &NormalizedSession, replaced: Option<u64>) -> Result<Self> {
         let mut stmt = tx.prepare_cached(
             "SELECT id,seq,source_key=?2 FROM messages
-             WHERE session_id=?1 AND restored=0 AND NOT (source_key=?2 AND source_generation IS ?3)",
+             WHERE session_id=?1 AND restored=0 AND source_generation>0
+               AND NOT (source_key=?2 AND source_generation IS ?3)",
         )?;
         let rows: Vec<(String, u32, bool)> = stmt
             .query_map(params![new.session.id, key, replaced.map(|g| g as i64)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -2610,7 +2930,7 @@ fn accounts_for(
     batch: &ImportBatch,
     copies: &CopiesShown,
 ) -> Result<bool> {
-    let mut stmt = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+    let mut stmt = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation>0 ORDER BY seq")?;
     let stored: Vec<Message> = decode_rows(&mut stmt, params![new.session.id, key])?;
     let by_id = |messages: &'_ [Message]| -> HashMap<String, usize> {
         messages.iter().enumerate().filter_map(|(i, m)| Some((m.native_id.clone()?, i))).collect()
@@ -2887,6 +3207,128 @@ fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
         }),
     }
 }
+fn deletes_turns(s: &Session) -> bool {
+    matches!(s.provenance.adapter_id.as_str(), "goose" | "crush") && s.native_id.is_some()
+}
+/// The reader puts its own taken back rows first. Save any that a Hermes backup no longer
+/// contains behind those, so a replay still finds every row at the number the reader gave it.
+/// A row that returns with all its stored words leaves the other session in this same savepoint.
+fn removed_turns(
+    tx: &Transaction<'_>,
+    batch: &ImportBatch,
+    changed: &BTreeSet<String>,
+    carried_on: &BTreeSet<String>,
+) -> Result<HashMap<String, Vec<Message>>> {
+    let mut removed = HashMap::new();
+    let key = batch.source.key();
+    let copies = copies_shown(batch);
+    let sessions: HashMap<_, _> = batch.sessions.iter().map(|n| (n.session.id.as_str(), n)).collect();
+    for now in &batch.sessions {
+        let s = &now.session;
+        let Some(native) = &s.native_id else { continue };
+        let id = stable_session_id(&s.provenance.store.id, &taken_back_id(native));
+        let reading = sessions.get(id.as_str()).filter(|n| is_taken_back_in(&n.session, s));
+        let stored = stored_session(tx, &id)?;
+        if stored.as_ref().is_some_and(|b| !is_taken_back_in(b, s) || b.provenance.key() != key) {
+            continue;
+        }
+        let mut gone = Vec::new();
+        let hidden = |m: &Message| m.native_id.as_ref().is_some_and(|i| copies.get(native).is_some_and(|c| c.contains_key(i)));
+        if let Some(mut back) = stored {
+            let live = by_native_id(&now.messages);
+            let ids: Vec<_> = live.keys().map(|mid| stable_message_id(&id, mid)).collect();
+            let told = reading.filter(|_| batch.source.generation > 1 && !carried_on.contains(&id))
+                .map(|n| n.messages.iter().map(|m| &m.id).collect::<Vec<_>>());
+            let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
+                AND restored=0 AND (id IN (SELECT value FROM json_each(?3))
+                    OR (?4 IS NOT NULL AND id NOT IN (SELECT value FROM json_each(?4)))) ORDER BY seq")?;
+            let mut returned = false;
+            let told = told.map(|ids| serde_json::to_string(&ids)).transpose()?;
+            for m in decode_rows::<Message, _>(&mut rows, params![id, key, serde_json::to_string(&ids)?, told])? {
+                let Some(mid) = m.native_id.as_deref() else { continue };
+                let same = live.get(mid).is_some_and(|new| says_no_less(&m, new));
+                let other = live.contains_key(mid) && !same;
+                let renumbered = reading.is_some_and(|n| n.messages.iter().any(|new| {
+                    m.at.is_some() && m.at == new.at && still_says(&m, new, false)
+                }));
+                returned |= same;
+                if same || !live.contains_key(mid) || (other && reading.is_some()) {
+                    tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
+                    if !renumbered && (!same || other) && !hidden(&m) { gone.push(m); }
+                }
+            }
+            if returned && reading.is_none() {
+                if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1")?.exists(params![id])? {
+                    finish_session(tx, &mut back)?;
+                } else {
+                    drop_session(tx, &id)?;
+                }
+            }
+        }
+        // An undo in the replacement file accounts only for rows written in this same generation.
+        if batch.source.generation > 1 && changed.contains(&s.id)
+            && stored_session(tx, &s.id)?.is_some_and(|old| old.provenance.key() == key
+                && old.provenance.adapter_version == batch.source.adapter_version)
+        {
+            let ids: Vec<_> = now.messages.iter().map(|m| &m.id).collect();
+            let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
+                AND restored=0 AND source_generation=?4 AND id NOT IN (SELECT value FROM json_each(?3)) ORDER BY seq")?;
+            for m in decode_rows::<Message, _>(&mut rows, params![s.id, key, serde_json::to_string(&ids)?, batch.source.generation as i64])? {
+                if m.native_id.is_some() && !hidden(&m) {
+                    tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
+                    gone.push(m);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            removed.insert(s.id.clone(), gone);
+        }
+    }
+    Ok(removed)
+}
+
+/// All three databases count tokens per conversation, without a count for the removed part.
+fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<()> {
+    let native = taken_back_id(s.native_id.as_deref().unwrap());
+    let id = stable_session_id(&s.provenance.store.id, &native);
+    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0 {
+        // The person removed this session alone and kept the conversation. It stays away.
+        return Ok(());
+    }
+    let key = s.provenance.key();
+    let mut back = stored_session(tx, &id)?.unwrap_or_else(|| Session {
+        id: id.clone(), native_id: Some(native), parent_id: Some(s.id.clone()), native_parent_id: s.native_id.clone(),
+        title: None, usage: Usage::default(), ..s.clone()
+    });
+    if !is_taken_back_in(&back, s) || back.provenance.key() != key {
+        // Another live file owns the session for these rows. Without it this import
+        // behaves as it did before taken back rows were kept apart.
+        return Ok(());
+    }
+    write_session(tx, &back)?;
+    tx.run("INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)", params![key, id])?;
+    let mut seq: u32 = tx.one("SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?;
+    for mut m in gone {
+        let Some(mid) = m.native_id.as_deref() else { continue };
+        m.session_id.clone_from(&id);
+        m.id = stable_message_id(&id, mid);
+        if let Some(prior) = tx.one("SELECT payload FROM messages WHERE id=?1", params![m.id], |r| r.get::<_, String>(0)).optional()? {
+            let old: Message = serde_json::from_str(&prior)?;
+            let size = |m: &Message| m.blocks.iter().map(|b| b.search_text().len()).sum::<usize>();
+            if !still_says(&old, &m, true) || size(&m) <= size(&old) { continue; }
+            m.seq = old.seq;
+            tx.run("UPDATE messages SET source_generation=?2,at=?3,payload=?4 WHERE id=?1",
+                params![m.id, 0, m.at, serde_json::to_string(&m)?])?;
+            continue;
+        }
+        seq += 1;
+        m.seq = seq;
+        tx.run("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![m.id, id, key, 0, seq, m.at, serde_json::to_string(&m)?])?;
+    }
+    finish_session(tx, &mut back)
+}
+
 /// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
 /// They come back below in the session for them. When another file has the conversation, only if nothing else
 /// differs. Gives the conversations that changed, and those that stay as they are, because a message there has the ID
@@ -2974,10 +3416,12 @@ fn has_only_what_was_taken_back(
     if sessions.iter().any(|n| is_taken_back_in(&n.session, session)) {
         return Ok(false);
     }
-    let back = load_messages(tx, &stable_session_id(&session.provenance.store.id, &taken_back_id(native_id)))?;
-    if back.is_empty() || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
+    let id = stable_session_id(&session.provenance.store.id, &taken_back_id(native_id));
+    if !tx.prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?.exists(params![id])?
+        || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
         return Ok(false);
     }
+    let back = load_messages(tx, &id)?;
     let taken_back = is_in(&back);
     let left: Vec<_> = copy.messages.iter().filter(|m| !taken_back(m)).cloned().collect();
     let accepted = load_messages(tx, &session.id)?;

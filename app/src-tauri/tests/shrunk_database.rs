@@ -476,7 +476,19 @@ fn a_chat_deleted_in_crush_makes_the_file_smaller() {
         assert_eq!(size(), whole);
         if import_between {
             assert_eq!(lab.import(), [""; 0]);
-            lab.holds_all_of_the_file(&first, "an undo alone");
+            let after = sessions(&lab.archive);
+            assert_eq!(after["two"].1, first["two"].1[..3]);
+            let (back, removed) = &after["two#taken-back"];
+            let hit = archive_api::search_core(&lab.archive, &archive_api::SearchInput {
+                query: "bravoend".into(), agent: Some("crush".into()), ..Default::default()
+            }).unwrap();
+            assert_eq!(hit.items.len(), 1);
+            assert_eq!(hit.items[0].session_id, back.id);
+            assert_eq!(hit.items[0].session_title.as_deref(), Some("Taken back: bravoend"));
+            assert_eq!(removed.len(), 2);
+            for (saved, old) in removed.iter().zip(&first["two"].1[3..]) {
+                assert_eq!((&saved.native_id, &saved.blocks), (&old.native_id, &old.blocks));
+            }
         }
         let before = sessions(&lab.archive);
         world.chats.retain(|c| c.id != "big");

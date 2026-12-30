@@ -238,6 +238,13 @@ pub const SESSION_PINS: &str = "
 CREATE TABLE IF NOT EXISTS session_pins (session_id TEXT PRIMARY KEY);
 ";
 
+/// Sessions the person removed from the archive. The id is the contract's content-free stable hash;
+/// no title, message text, path or time is remembered. The schema version stays unchanged on purpose:
+/// released builds ignore this additive table and can still open the archive.
+pub const REMOVED_SESSIONS: &str = "
+CREATE TABLE IF NOT EXISTS removed_sessions (session_id TEXT PRIMARY KEY);
+";
+
 pub const HAS_LIST_INDEXES: &str =
     "SELECT count(*)=2 FROM sqlite_master WHERE type='index' AND name IN ('idx_sessions_list','idx_messages_time')";
 /// The first holds every column that the list filters and sorts by, so that only the records of one page are read.

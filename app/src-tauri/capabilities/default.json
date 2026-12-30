@@ -20,6 +20,7 @@
     "allow-projects-list",
     "allow-session-get",
     "allow-session-pin-set",
+    "allow-session-remove",
     "allow-messages-page",
     "allow-import-diagnostics",
     "allow-search",
