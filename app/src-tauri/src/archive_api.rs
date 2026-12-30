@@ -1015,13 +1015,18 @@ fn fold_char(c: char) -> char {
     }
 }
 
-/// Keep a short term from locating a different, longer word before the real hit.
+fn bounded(c: char) -> bool {
+    c.is_alphanumeric() && !orrery_archive::archive::wordless_script(c)
+}
+
+/// Keep a short Latin term from locating a different, longer word before the real hit.
+/// Scripts written without spaces are allowed to match inside a run, as the index does.
 /// Test the neighbours in the full text, even at a cut edge of the displayed window.
 fn tool_match_at(text: &[char], term: &[char], i: usize) -> bool {
     let end = i + term.len();
     text[i..].starts_with(term)
-        && !(i > 0 && text[i - 1].is_alphanumeric() && term[0].is_alphanumeric())
-        && !(end < text.len() && text[end].is_alphanumeric() && term[term.len() - 1].is_alphanumeric())
+        && !(i > 0 && bounded(text[i - 1]) && bounded(term[0]))
+        && !(end < text.len() && bounded(text[end]) && bounded(term[term.len() - 1]))
 }
 
 /// Return the matching character ranges in the visible window, relative to its start.
@@ -2565,6 +2570,14 @@ mod tests {
     }
 
     #[test]
+    fn tool_hit_highlights_cjk_inside_a_run_with_utf16_offsets() {
+        let hit = one_hit(tool_result(serde_json::json!("😀 今天的休斯顿天气非常潮湿")), "天气");
+        let marked: String = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+        assert!(marked.contains("天气"), "{marked:?} in {:?}", hit.text);
+        assert!(hit.highlights.iter().all(|r| r[1] as usize <= hit.text.encode_utf16().count()));
+    }
+
+    #[test]
     fn tool_hit_ranges_are_utf16_after_non_bmp_characters() {
         let hit = one_hit(tool_call("Bash", serde_json::json!({"command": "echo \u{1F600}\u{1F600} then marker here"})), "marker");
         assert_eq!(hit.text, "Bash: echo \u{1F600}\u{1F600} then marker here");
@@ -2588,7 +2601,7 @@ mod tests {
     fn tool_hit_shows_the_word_that_matched_instead_of_an_unrelated_prefix() {
         let mut wrong = Vec::new();
         for (query, word) in [("\"quoted\"", "quoted"), ("cafe", "café"), ("x", "x"), ("東京", "東京")] {
-            let filler = "prefix 東京駅 ".repeat(40);
+            let filler = if query == "東京" { "駅駅駅 ".repeat(40) } else { "prefix 東京駅 ".repeat(40) };
             let output = format!("{filler}found 😀 {word} here");
             let hit = one_hit(tool_result(serde_json::json!(output)), query);
             let marked: Vec<_> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();

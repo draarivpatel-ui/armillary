@@ -1,6 +1,6 @@
 //! The search. Finding and scoring hits is fast in the index alone, reading their rows is not: the rows are spread
 //! over the whole archive. So only the hits of the page that is asked for are read.
-use super::{Archive, SearchFilter, SearchResult, HIT_END, HIT_START};
+use super::{segment_wordless, Archive, SearchFilter, SearchResult, HIT_END, HIT_START, SCRIPT_BREAK};
 use crate::{HitKind, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -46,11 +46,7 @@ impl Archive {
     /// `search_hits` with another number of hits to rank, for tests.
     #[doc(hidden)]
     pub fn search_ranking(&self, query: &str, f: &SearchFilter, ranked: u32) -> Result<SearchHits> {
-        let terms = query
-            .split_whitespace()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let terms = fts_query(query);
         if terms.is_empty() {
             return Ok(SearchHits::default());
         }
@@ -140,6 +136,8 @@ fn sessions(conn: &Connection, f: &SearchFilter, mut each: impl FnMut(Rows) -> R
 }
 
 fn hit(r: &rusqlite::Row<'_>, score: f64) -> rusqlite::Result<SearchResult> {
+    let mut snippet: String = r.get(6)?;
+    snippet.retain(|c| c != SCRIPT_BREAK);
     Ok(SearchResult {
         session_id: r.get(0)?,
         message_id: r.get(1)?,
@@ -147,9 +145,59 @@ fn hit(r: &rusqlite::Row<'_>, score: f64) -> rusqlite::Result<SearchResult> {
         block_index: r.get(3)?,
         kind: if r.get::<_, String>(4)? == "tool" { HitKind::Tool } else { HitKind::Message },
         at: r.get(5)?,
-        snippet: r.get(6)?,
+        snippet,
         score,
     })
+}
+
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// The whitespace pieces of a search, with the pieces inside double quotes kept together.
+/// Every piece is quoted for FTS5, so its punctuation and words that look like operators stay literal.
+fn query_pieces(query: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut in_quotes = false;
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            piece.push(c);
+            if in_quotes && chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if c.is_whitespace() && !in_quotes {
+            if !piece.is_empty() {
+                pieces.push(std::mem::take(&mut piece));
+            }
+        } else {
+            piece.push(c);
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
+
+fn fts_query(query: &str) -> String {
+    query_pieces(query)
+        .into_iter()
+        .map(|piece| {
+            let segmented = segment_wordless(&piece);
+            if segmented == piece {
+                quoted(&piece)
+            } else {
+                // An archive can be partly updated. The first form finds rows written before the
+                // background pass, the second finds rows written or refreshed with character tokens.
+                format!("({} OR {})", quoted(&piece), quoted(&segmented))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 fn snippet() -> String {

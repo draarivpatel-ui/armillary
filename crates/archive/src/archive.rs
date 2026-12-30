@@ -1442,8 +1442,9 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
 // Older builds name all three columns on insert. Leave the archive schema version alone:
 // their writes get NULL. Version 1 still escaped string-encoded function arguments.
 // Version 2 could include NULs, which truncate parts of FTS5 snippets. Version 3 wrote numbers in
-// string-encoded function arguments in another way than the agent did.
-const SEARCH_TEXT_VERSION: i64 = 4;
+// string-encoded function arguments in another way than the agent did. Version 4 did not break
+// the scripts that write without spaces into characters.
+const SEARCH_TEXT_VERSION: i64 = 5;
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
@@ -1452,15 +1453,70 @@ fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.run("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
     Ok(())
 }
+/// The zero-width break placed between the letters of scripts that are written without spaces.
+/// FTS5 treats it as a separator, and Search removes it again from every snippet.
+const SCRIPT_BREAK: char = '\u{200b}';
+
+#[doc(hidden)]
+pub fn wordless_script(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(
+            c as u32,
+            0x0e00..=0x0eff
+                | 0x1000..=0x109f
+                | 0x1780..=0x17ff
+                | 0x3040..=0x30ff
+                | 0x31f0..=0x31ff
+                | 0x3400..=0x4dbf
+                | 0x4e00..=0x9fff
+                | 0xaa60..=0xaa7f
+                | 0xf900..=0xfaff
+                | 0xff66..=0xff9d
+                | 0x20000..=0x2a6df
+                | 0x2a700..=0x2b73f
+                | 0x2b740..=0x2b81f
+                | 0x2b820..=0x2ceaf
+                | 0x2ceb0..=0x2ebef
+                | 0x30000..=0x3134f
+                | 0x31350..=0x323af
+        )
+}
+
+fn touching(c: char) -> bool {
+    c != SCRIPT_BREAK && !c.is_whitespace() && !c.is_control()
+}
+
+/// Put a token break at every edge of a letter in a script written without spaces. Unicode61
+/// would otherwise make the whole uninterrupted run one token, so a word inside it could never match.
+/// Latin letters and digits are never split, which keeps their whole-word matching unchanged.
+fn segment_wordless(text: &str) -> String {
+    if !text.chars().any(wordless_script) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut before = None;
+    for c in text.chars() {
+        if let Some(b) = before {
+            if (wordless_script(b) || wordless_script(c)) && touching(b) && touching(c) {
+                out.push(SCRIPT_BREAK);
+            }
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    out
+}
+
 // A NUL separates tokens, but snippet() can drop everything from it to the
 // next highlight or the end. Change only the indexed copy.
 fn index_text(block: &ContentBlock) -> String {
     let text = block.search_text();
-    if text.contains('\0') {
+    let text = if text.contains('\0') {
         text.replace('\0', " ")
     } else {
         text
-    }
+    };
+    segment_wordless(&text)
 }
 
 fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Result<()> {

@@ -748,7 +748,7 @@ fn search_upgrade_marks_version_two_without_rewriting_clean_hits() {
     ).unwrap();
     a.refresh_search(|| false).unwrap();
     let marked: i64 = db.query_row(
-        "SELECT count(*) FROM search_rows WHERE text_version=4", [], |r| r.get(0)
+        "SELECT count(*) FROM search_rows WHERE text_version=5", [], |r| r.get(0)
     ).unwrap();
     assert_eq!(marked, 4);
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nestedword")), (1, 1));
@@ -1040,7 +1040,7 @@ fn search_upgrade_stops_inside_one_session_and_resumes_only_unfinished_rows() {
     assert!((1..48).contains(&done), "stopped after {done} of 48 rows");
     assert_eq!(count("oldword"), 48 - done);
     assert_eq!(count("shared"), 48);
-    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
+    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=5
                       BEGIN SELECT RAISE(ABORT,'already done'); END;
                       CREATE TRIGGER keep_row BEFORE DELETE ON search_rows
                       BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;").unwrap();
@@ -1080,7 +1080,7 @@ fn search_upgrade_stops_and_resumes_between_sessions() {
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=5
                       BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
     let reopened = Archive::open(&path).unwrap();
     reopened.refresh_search(|| false).unwrap();
@@ -1126,7 +1126,7 @@ fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_impo
         BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(hits(&a, "zebraflag"), 1);
-    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=4",
+    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=5",
                                [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }
 
