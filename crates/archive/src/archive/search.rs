@@ -154,17 +154,46 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
+/// The whitespace pieces of a search, with the pieces inside double quotes kept together.
+/// Every piece is quoted for FTS5, so its punctuation and words that look like operators stay literal.
+fn query_pieces(query: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut in_quotes = false;
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            piece.push(c);
+            if in_quotes && chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if c.is_whitespace() && !in_quotes {
+            if !piece.is_empty() {
+                pieces.push(std::mem::take(&mut piece));
+            }
+        } else {
+            piece.push(c);
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
+
 fn fts_query(query: &str) -> String {
-    query
-        .split_whitespace()
+    query_pieces(query)
+        .into_iter()
         .map(|piece| {
-            let segmented = segment_wordless(piece);
+            let segmented = segment_wordless(&piece);
             if segmented == piece {
-                quoted(piece)
+                quoted(&piece)
             } else {
                 // An archive can be partly updated. The first form finds rows written before the
                 // background pass, the second finds rows written or refreshed with character tokens.
-                format!("({} OR {})", quoted(piece), quoted(&segmented))
+                format!("({} OR {})", quoted(&piece), quoted(&segmented))
             }
         })
         .collect::<Vec<_>>()
