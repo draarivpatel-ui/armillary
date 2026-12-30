@@ -35,7 +35,7 @@ Packages that ship no licence file in their published package (their declared li
 - objc2-open-directory 0.3.2 has no licence file in the crate.
 - objc2-quartz-core 0.3.2 has no licence file in the crate.
 - objc2-web-kit 0.3.2 has no licence file in the crate.
-- selectors 0.38.0 has no licence file in the crate.
+- selectors 0.41.0 has no licence file in the crate.
 
 Packages used under MIT or Apache-2.0 alone have their copyright lines listed with the package, and the licence text itself once at the end (the texts are standard). Packages under any other licence point to the full text of their own licence file, also at the end.
 
