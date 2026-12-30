@@ -182,10 +182,20 @@ A removal in the meantime is not known any more, so the older live state can com
 A message from an earlier file that moves into the session for what was taken back is matched
 by its native ID, and must have the same time, a matching role and all accepted words. If not,
 both sessions are rejected. A source other than the one a conversation is kept from moves turns
-out of it only when its reading has every stored message of it. A turn that is stored as taken
-back, and that a reading that comes in shows in the conversation, is stored there too and is
-then in both sessions. Another source that has nothing beyond the conversation but such turns,
-and says of none that they were taken back, adds nothing.
+out of it only when its reading has every stored message of it. Another source that has nothing
+beyond the conversation but such turns, and says of none that they were taken back, adds nothing.
+
+In Goose and Crush a complete reading of the same database generation can omit messages
+the agent deleted. The archive keeps those native IDs in the taken back session, in order.
+When Hermes takes a turn back in a backup, that session also keeps the messages of the old
+conversation missing from both parts of the backup. The reader's own rows keep their places
+and the extra rows follow. Counts stay with the conversation. In these three databases a
+returning message leaves the taken back session when the same file shows it in the conversation
+with all the stored words, and at the stored time when it has one. If it returns at another time
+than the stored one, or with shorter or other words, the stored wording stays
+taken back while the returning row enters the conversation, and if that row is later taken back
+too, only a fuller wording that contains the stored one may replace it. For other readers a message can
+remain in both sessions.
 
 When a shared database, other than the one of T3 Code, starts a new generation and no session
 of it is accepted, the importer calls `remember_refused`: the checkpoint moves on, and later
