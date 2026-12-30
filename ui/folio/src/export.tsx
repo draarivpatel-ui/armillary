@@ -27,7 +27,7 @@ export interface ExportOptions {
 }
 
 function fileSafeAgent(agentId: string): string {
-  const safe = agentId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const safe = agentId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   return safe || "agent";
 }
 
