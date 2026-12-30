@@ -1,6 +1,6 @@
 //! Repair saved Cline copies one conversation at a time. Then refresh individual
 //! search hits without holding a writer while reading and decoding their messages.
-use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
+use super::{index_text, segment_wordless, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::sync::{atomic::Ordering, Arc, TryLockError};
@@ -311,8 +311,7 @@ fn prepare_page(
     let mut session = None;
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
-        "SELECT kind,block_index,
-                CASE WHEN (kind='tool' AND ?4<4) OR instr(text,char(0))>0 THEN text END
+        "SELECT kind,block_index,text
          FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
@@ -342,7 +341,7 @@ fn prepare_page(
             }
         }
         let old = hit
-            .query_row(params![id, sid, mid, version], |r| {
+            .query_row(params![id, sid, mid], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, u32>(1)?,
@@ -371,7 +370,7 @@ fn prepare_page(
                 };
                 index_text(block)
             } else {
-                old.replace('\0', " ")
+                segment_wordless(&old.replace('\0', " "))
             };
             if new != old {
                 // An indivisible large FTS hit gets a transaction to itself.
