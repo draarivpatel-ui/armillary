@@ -881,6 +881,11 @@ export async function sessionPinSet(id: string, pinned: boolean): Promise<void> 
   return getArchiveClient().session_pin_set(id, pinned);
 }
 
+/** Remove one session from the archive after the page's confirmation. Only the core performs the write. */
+export async function sessionRemove(id: string): Promise<void> {
+  await call<void>("session_remove", { id });
+}
+
 export interface SessionExportSaveRequest {
   defaultName: string;
   format: "markdown" | "html";

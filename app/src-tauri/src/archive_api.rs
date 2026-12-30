@@ -746,6 +746,28 @@ pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiEr
     Ok(enrich(archive, vec![session])?.remove(0))
 }
 
+/// Remove one open session from the archive only. The core owns the whole write so the page cannot
+/// delete agent files or partial rows through a sequence of smaller calls.
+pub fn session_remove_core(archive: &Archive, id: &str) -> Result<(), ApiError> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(ApiError::invalid("session id must be 64 lowercase hexadecimal characters"));
+    }
+    let removed = archive.remove_session(id).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    if !removed {
+        return Err(ApiError::not_found(format!("session not found: {id}")));
+    }
+    Ok(())
+}
+
+/// Remove a session and the app's regenerable SQLite snapshot copies. A failed cleanup stops before
+/// the archive write; snapshots a concurrent read makes in the small race are retried once afterwards.
+pub fn session_remove_in(archive: &Archive, id: &str, temp_dir: &Path) -> Result<(), ApiError> {
+    remove_snapshots(temp_dir, std::time::Duration::ZERO)?;
+    session_remove_core(archive, id)?;
+    let _ = remove_snapshots(temp_dir, std::time::Duration::ZERO);
+    Ok(())
+}
+
 fn validate_hex_id(id: &str) -> Result<(), ApiError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ApiError::invalid("session id must be hexadecimal"));
@@ -1280,6 +1302,13 @@ pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<Ses
 pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: bool) -> Result<(), ApiError> {
     let result = session_pin_set_core(&state.archive, &id, pinned);
     trace_result("session_pin_set", &result, |_| "items=1".to_string());
+    result
+}
+
+#[tauri::command]
+pub fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<(), ApiError> {
+    let result = session_remove_in(&state.archive, &id, &std::env::temp_dir());
+    trace_result("session_remove", &result, |_| "removed=1".to_string());
     result
 }
 
@@ -2767,6 +2796,36 @@ mod tests {
         assert_eq!(session.agent_id, expected.agent_id);
         let json = serde_json::to_value(&session).unwrap();
         assert!(json.get("messages").is_none(), "messages come from messages_page");
+    }
+
+    #[test]
+    fn session_remove_removes_once_and_reports_absence() {
+        let (archive, batch) = seven();
+        let id = &batch.sessions[0].session.id;
+        session_remove_core(&archive, id).unwrap();
+        assert!(archive.get_session(id).unwrap().is_none());
+        let err = session_remove_core(&archive, id).unwrap_err();
+        assert_eq!(err.code, "not_found");
+        for bad in ["", "zz not hex", "../etc"] {
+            assert_eq!(session_remove_core(&archive, bad).unwrap_err().code, "invalid_input");
+        }
+    }
+
+    #[test]
+    fn session_remove_takes_away_snapshot_folders_only() {
+        use crate::archive_api::testkit::tmp;
+        let (archive, batch) = seven();
+        let id = &batch.sessions[0].session.id;
+        let temp = tmp();
+        let snapshot = temp.path().join("armillary-sqlite-proof");
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join("snapshot.db"), "synthetic").unwrap();
+        std::fs::write(temp.path().join("unrelated"), "keep").unwrap();
+
+        session_remove_in(&archive, id, temp.path()).unwrap();
+
+        assert!(!snapshot.exists());
+        assert!(temp.path().join("unrelated").exists());
     }
 
     /// R-1 (r2 fix round 2): an Import now that a stop ends says so in plain words.

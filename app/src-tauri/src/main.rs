@@ -59,6 +59,7 @@ fn main() {
             archive_api::projects_list,
             archive_api::session_get,
             archive_api::session_pin_set,
+            archive_api::session_remove,
             archive_api::messages_page,
             archive_api::search,
             export::export_save,
