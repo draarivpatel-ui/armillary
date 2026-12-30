@@ -288,7 +288,7 @@ export const OrreryView: React.FC = () => {
         <p className="orrery-legend" role="note" aria-label="How to read the Orrery">
           <span>Suns are projects, planets are live sessions in their agent's colour. A vermilion halo means it needs you.</span>
           <span className="orrery-legend__keys">
-            <Kbd>{"\u2190"}</Kbd> <Kbd>{"\u2192"}</Kbd> <Kbd>{"\u2191"}</Kbd> <Kbd>{"\u2193"}</Kbd> move between planets, <Kbd>Enter</Kbd> opens one
+            <Kbd>{"\u2190"}</Kbd> <Kbd>{"\u2192"}</Kbd> <Kbd>{"\u2191"}</Kbd> <Kbd>{"\u2193"}</Kbd> move between planets, <Kbd>Enter</Kbd> selects one
           </span>
         </p>
       )}
