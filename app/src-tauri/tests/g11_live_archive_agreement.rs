@@ -97,12 +97,14 @@ fn test_live_and_archive_session_ids_agree_in_temp_home() {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/Users/developer/code/my-web-app")),
             started_at: None,
+            resume: None,
         },
         ProcessInfo {
             pid: 1002,
             binary: "codex".to_string(),
             cwd: Some(PathBuf::from("/home/developer/projects/core-api")),
             started_at: None,
+            resume: None,
         },
     ]));
 
