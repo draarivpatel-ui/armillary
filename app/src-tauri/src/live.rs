@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -105,6 +106,91 @@ fn process_belongs_to_current_user(_process: &sysinfo::Process) -> bool {
     true
 }
 
+fn strip_exe_suffix(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+fn is_python_interpreter_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let name = strip_exe_suffix(&lower);
+    if name == "python" || name == "pythonw" {
+        return true;
+    }
+    name.strip_prefix("python")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn is_interpreter_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let name = strip_exe_suffix(&lower);
+    matches!(name, "node" | "nodejs" | "bun" | "deno") || is_python_interpreter_name(name)
+}
+
+fn path_tail_lower(arg: &OsStr) -> String {
+    let text = arg.to_string_lossy().replace('\\', "/");
+    text.rsplit('/').next().unwrap_or(&text).to_lowercase()
+}
+
+fn path_tail_matches_agent(arg: &OsStr, known_lower: &str) -> bool {
+    let tail = path_tail_lower(arg);
+    tail == known_lower || tail == format!("{known_lower}.exe")
+}
+
+fn option_is_eval_or_module(text: &str) -> bool {
+    matches!(text, "-c" | "-m" | "-e" | "-p" | "--eval" | "--print")
+        || text.starts_with("--eval=")
+        || text.starts_with("--print=")
+        || (text.starts_with("-e") && text.len() > 2)
+        || (text.starts_with("-p") && text.len() > 2)
+}
+
+fn option_takes_separate_value(text: &str) -> bool {
+    matches!(
+        text,
+        "-r"
+            | "-C"
+            | "-W"
+            | "-X"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--inspect-port"
+            | "--cpu-prof-name"
+            | "--cpu-prof-dir"
+            | "--heapsnapshot-name"
+            | "--heapsnapshot-dir"
+            | "--check-hash-based-pycs"
+    )
+}
+
+/// The script argument of a supported interpreter. Later positional arguments belong to the
+/// script and are never evidence. Eval and module forms have no script path.
+fn interpreter_script(cmd: &[OsString]) -> Option<&OsStr> {
+    let mut index = 1;
+    while index < cmd.len() {
+        let text = cmd[index].to_string_lossy();
+        if text == "--" {
+            index += 1;
+            return cmd.get(index).and_then(|arg| {
+                let script = arg.to_string_lossy();
+                (!script.starts_with('-')).then_some(arg.as_os_str())
+            });
+        }
+        if !text.starts_with('-') {
+            return Some(cmd[index].as_os_str());
+        }
+        if text == "-" || option_is_eval_or_module(&text) {
+            return None;
+        }
+        index += if option_takes_separate_value(&text) { 2 } else { 1 };
+    }
+    None
+}
+
 fn inside_app_bundle(path: Option<&Path>) -> bool {
     path.is_some_and(|path| {
         path.components().any(|part| {
@@ -127,15 +213,16 @@ impl ProcessScanner for SysinfoProcessScanner {
 
         let mut candidates = Vec::new();
         for (pid, process) in sys.processes() {
-            if inside_app_bundle(process.exe()) || !process_belongs_to_current_user(process) {
-                continue;
-            }
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
                 .exe()
                 .and_then(|p| p.file_name())
                 .map(|f| f.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
+            let interpreter = is_interpreter_name(&proc_name) || is_interpreter_name(&exe_name);
+            if (inside_app_bundle(process.exe()) && !interpreter) || !process_belongs_to_current_user(process) {
+                continue;
+            }
 
             for &known in known_binaries {
                 let known_lower = known.to_lowercase();
@@ -143,21 +230,17 @@ impl ProcessScanner for SysinfoProcessScanner {
                     || proc_name.starts_with(&format!("{}.", known_lower));
                 let matches_exe = exe_name == known_lower
                     || exe_name.starts_with(&format!("{}.", known_lower));
-                // Command-line evidence is only for a Node wrapper. In any other program a path
-                // ending in the agent's name can be ordinary data, not the agent itself.
-                let node_wrapper = proc_name == "node"
-                    || proc_name == "nodejs"
-                    || exe_name == "node"
-                    || exe_name == "nodejs";
-                let matches_cmd = node_wrapper
-                    && process.cmd().iter().any(|arg| {
-                        let a = arg.to_string_lossy().to_lowercase();
-                        a == known_lower
-                            || a.ends_with(&format!("/{}", known_lower))
-                            || a.ends_with(&format!("\\{}", known_lower))
-                    });
+                let matches_argv0 = process
+                    .cmd()
+                    .first()
+                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower));
+                // Only an interpreter may use its script path as evidence, and only the script
+                // itself counts. Later positional arguments can be ordinary data.
+                let matches_script = interpreter
+                    && interpreter_script(process.cmd())
+                        .is_some_and(|script| path_tail_matches_agent(script, &known_lower));
 
-                if matches_name || matches_exe || matches_cmd {
+                if matches_name || matches_exe || matches_argv0 || matches_script {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
                     let started_at = {
                         let st = process.start_time();
@@ -2798,6 +2881,76 @@ mod tests {
         ChildGuard(child)
     }
 
+
+    #[cfg(unix)]
+    fn compile_sleep_program(dir: &Path, binary_name: &str) -> PathBuf {
+        let source = dir.join(format!("{binary_name}.rs"));
+        let binary = dir.join(binary_name);
+        fs::write(
+            &source,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "test sleeper did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        binary
+    }
+
+    #[cfg(unix)]
+    fn print_real_process_shape(label: &str, pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                live_process_refresh_kind(),
+            );
+            if let Some(process) = sys.process(sysinfo::Pid::from_u32(pid)) {
+                eprintln!(
+                    "{label}: name={:?} exe={:?} cmd={:?}",
+                    process.name(),
+                    process.exe(),
+                    process.cmd()
+                );
+                return;
+            }
+            assert!(Instant::now() < deadline, "process {pid} did not appear for shape proof");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn python3_program() -> PathBuf {
+        let versions = Path::new("/Library/Frameworks/Python.framework/Versions");
+        if let Ok(entries) = fs::read_dir(versions) {
+            let mut dirs = entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect::<Vec<_>>();
+            dirs.sort();
+            dirs.reverse();
+            for dir in dirs {
+                let app_python = dir.join("Resources/Python.app/Contents/MacOS/Python");
+                if app_python.is_file() {
+                    return app_python;
+                }
+            }
+        }
+        ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("python3"))
+    }
+
     #[cfg(unix)]
     #[test]
     fn sysinfo_scanner_reads_the_working_folder_of_a_real_process() {
@@ -2826,9 +2979,8 @@ mod tests {
         fs::create_dir(&entry_dir).unwrap();
         let entry = entry_dir.join("claude");
         fs::write(&entry, b"").unwrap();
-        let node = copy_first_binary(dir.path(), "node", &["/usr/bin/tail", "/bin/tail"]);
+        let node = compile_sleep_program(dir.path(), "node");
         let child = std::process::Command::new(node)
-            .arg("-f")
             .arg(&entry)
             .current_dir(&project)
             .stdin(std::process::Stdio::null())
@@ -2837,10 +2989,145 @@ mod tests {
             .spawn()
             .unwrap();
         let child = ChildGuard(child);
+        print_real_process_shape("node-positive", child.id());
         let scanner = SysinfoProcessScanner::new();
         let found = scan_for_pid(&scanner, "claude", child.id())
-            .expect("a node process whose command line names claude must match");
+            .expect("a node process whose script path names claude must match");
         assert!(found.cwd.is_some(), "the matching process must carry its working folder");
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_uses_argv0_for_an_installer_versioned_binary() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&versions).unwrap();
+        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink(&versioned, &link).unwrap();
+        let child = std::process::Command::new(&link)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("installer-link", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the claude link shape must identify the versioned executable");
+        assert!(found.cwd.is_some());
+        child.end();
+
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new(&versioned)
+            .arg0("claude")
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("installer-arg0", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("argv[0] alone must identify the versioned executable");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_uses_a_python_script_but_not_its_later_arguments() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let positive = entry_dir.join("claude");
+        fs::write(&positive, b"import time\ntime.sleep(30)\n").unwrap();
+        let python = python3_program();
+        let child = std::process::Command::new(&python)
+            .arg(&positive)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("python-positive", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("a Python interpreter running a script named claude must match");
+        assert!(found.cwd.is_some());
+        child.end();
+
+        let server = entry_dir.join("server.py");
+        fs::write(&server, b"import time\ntime.sleep(30)\n").unwrap();
+        let child = std::process::Command::new(&python)
+            .arg(&server)
+            .arg(&positive)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("python-negative", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a path ending in claude later in Python's arguments is not the script"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_does_not_use_a_later_node_argument_as_the_script() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let server = entry_dir.join("server.js");
+        let decoy = entry_dir.join("claude");
+        fs::write(&server, b"").unwrap();
+        fs::write(&decoy, b"").unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg(&server)
+            .arg(&decoy)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-negative", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a path ending in claude later in node's arguments is not the script"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         child.end();
     }
 
@@ -3093,6 +3380,27 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(100));
         parent.end();
+    }
+
+    #[test]
+    fn interpreter_script_uses_only_the_script_position() {
+        let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"])),
+            Some(OsStr::new("server.js")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"])),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"])), None);
+        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"])), None);
+        assert!(is_interpreter_name("node"));
+        assert!(is_interpreter_name("bun"));
+        assert!(is_interpreter_name("deno"));
+        assert!(is_interpreter_name("python3.12"));
+        assert!(is_interpreter_name("Python"));
+        assert!(is_interpreter_name("Python3.12"));
     }
 
     #[test]

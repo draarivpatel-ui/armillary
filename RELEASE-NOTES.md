@@ -1,6 +1,6 @@
 # Unreleased
 
-- **The Orrery keeps a running chat visible after its transcript has been quiet.** Armillary now reads the working folder and command line needed to match real agent processes, even when the agent runs through Node, and it does not mistake the Claude desktop app or a helper child process for another command line session.
+- **The Orrery keeps a running chat visible after its transcript has been quiet.** Armillary now reads the working folder and command line needed to match real agent processes, even when the agent starts through a versioned installer link or a supported script interpreter, and it does not mistake the Claude desktop app or a helper child process for another command line session.
 
 # Armillary 0.1.10: release notes
 
