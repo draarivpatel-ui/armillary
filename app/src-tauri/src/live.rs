@@ -79,13 +79,57 @@ impl SysinfoProcessScanner {
     }
 }
 
+fn live_process_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The working
+    // folder and command line are read every time: either can be wrong for a process first
+    // seen between fork and exec, and a process can change its folder while it runs.
+    sysinfo::ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .with_disk_usage()
+        .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_tasks()
+        .with_user(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_cwd(sysinfo::UpdateKind::Always)
+        .with_cmd(sysinfo::UpdateKind::Always)
+}
+
+#[cfg(unix)]
+fn process_belongs_to_current_user(process: &sysinfo::Process) -> bool {
+    let expected = unsafe { libc::geteuid() };
+    process.user_id().is_some_and(|uid| **uid == expected)
+}
+
+#[cfg(not(unix))]
+fn process_belongs_to_current_user(_process: &sysinfo::Process) -> bool {
+    true
+}
+
+fn inside_app_bundle(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(".app")
+        })
+    })
+}
+
 impl ProcessScanner for SysinfoProcessScanner {
     fn scan(&self, known_binaries: &[&str]) -> Vec<ProcessInfo> {
         let mut sys = self.system.lock().unwrap_or_else(|e| e.into_inner());
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            live_process_refresh_kind(),
+        );
 
-        let mut matching = Vec::new();
+        let mut candidates = Vec::new();
         for (pid, process) in sys.processes() {
+            if inside_app_bundle(process.exe()) || !process_belongs_to_current_user(process) {
+                continue;
+            }
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
                 .exe()
@@ -99,12 +143,19 @@ impl ProcessScanner for SysinfoProcessScanner {
                     || proc_name.starts_with(&format!("{}.", known_lower));
                 let matches_exe = exe_name == known_lower
                     || exe_name.starts_with(&format!("{}.", known_lower));
-                let matches_cmd = process.cmd().iter().any(|arg| {
-                    let a = arg.to_string_lossy().to_lowercase();
-                    a == known_lower
-                        || a.ends_with(&format!("/{}", known_lower))
-                        || a.ends_with(&format!("\\{}", known_lower))
-                });
+                // Command-line evidence is only for a Node wrapper. In any other program a path
+                // ending in the agent's name can be ordinary data, not the agent itself.
+                let node_wrapper = proc_name == "node"
+                    || proc_name == "nodejs"
+                    || exe_name == "node"
+                    || exe_name == "nodejs";
+                let matches_cmd = node_wrapper
+                    && process.cmd().iter().any(|arg| {
+                        let a = arg.to_string_lossy().to_lowercase();
+                        a == known_lower
+                            || a.ends_with(&format!("/{}", known_lower))
+                            || a.ends_with(&format!("\\{}", known_lower))
+                    });
 
                 if matches_name || matches_exe || matches_cmd {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
@@ -116,17 +167,37 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
-                    matching.push(ProcessInfo {
-                        pid: pid.as_u32(),
-                        binary: known.to_string(),
-                        cwd,
-                        started_at,
-                    });
+                    candidates.push((
+                        ProcessInfo {
+                            pid: pid.as_u32(),
+                            binary: known.to_string(),
+                            cwd,
+                            started_at,
+                        },
+                        process.parent().map(|p| p.as_u32()),
+                    ));
                     break;
                 }
             }
         }
-        matching
+
+        // A helper or wrapper child of the same agent is evidence only through its parent. This
+        // keeps one running session from claiming an older finished transcript through its child.
+        let binaries_by_pid: HashMap<u32, String> = candidates
+            .iter()
+            .map(|(info, _)| (info.pid, info.binary.clone()))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|(info, parent)| {
+                parent.is_none_or(|parent| {
+                    binaries_by_pid
+                        .get(&parent)
+                        .is_none_or(|parent_binary| parent_binary != &info.binary)
+                })
+            })
+            .map(|(info, _)| info)
+            .collect()
     }
 }
 
@@ -693,6 +764,51 @@ fn find_matching_process<'a>(
     matching_processes(agent, project_root, processes).into_iter().next()
 }
 
+fn canonical_path_text(path: &str) -> Option<String> {
+    fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn same_path_text(a: &str, b: &str) -> bool {
+    let a = normalize_path_str(a);
+    let b = normalize_path_str(b);
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(&b)
+}
+
+fn same_path_text_or_real(a: &str, b: &str) -> bool {
+    if same_path_text(a, b) {
+        return true;
+    }
+    let Some(real_a) = canonical_path_text(a) else {
+        return false;
+    };
+    let real_b = canonical_path_text(b).unwrap_or_else(|| b.to_string());
+    same_path_text(&real_a, &real_b)
+}
+
+fn path_is_within_text_or_real(root: &str, cwd: &str) -> bool {
+    if path_is_within(root, cwd) {
+        return true;
+    }
+    let Some(real_root) = canonical_path_text(root) else {
+        return false;
+    };
+    let real_cwd = canonical_path_text(cwd).unwrap_or_else(|| cwd.to_string());
+    path_is_within(&real_root, &real_cwd)
+}
+
+/// The project-root containment rule, narrowed at the person's home folder. Home itself is a
+/// valid project folder, but it is not a container for every folder beneath it: that would let
+/// an unrelated agent in another project wake a finished home-folder chat.
+fn project_path_matches(root: &str, cwd: &str, home: Option<&str>) -> bool {
+    if home.is_some_and(|home| same_path_text(root, home)) {
+        same_path_text_or_real(root, cwd)
+    } else {
+        path_is_within_text_or_real(root, cwd)
+    }
+}
+
 /// Every process that fits the binary and cwd-under-root rule, in scanner order.
 fn matching_processes<'a>(
     agent: &KnownAgentConfig,
@@ -702,6 +818,9 @@ fn matching_processes<'a>(
     let Some(root) = project_root else {
         return Vec::new();
     };
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
     processes.iter().filter(|proc| {
         let matches_binary = agent
             .binaries
@@ -711,7 +830,7 @@ fn matching_processes<'a>(
             && proc
                 .cwd
                 .as_ref()
-                .is_some_and(|cwd| path_is_within(root, &cwd.to_string_lossy()))
+                .is_some_and(|cwd| project_path_matches(root, &cwd.to_string_lossy(), home.as_deref()))
     }).collect()
 }
 
@@ -2613,4 +2732,380 @@ mod tests {
                 && l.process.as_ref().map(|p| p.pid) == Some(11)), "{list:?}");
         }
     }
+
+    // ---- real process scanner proof ---------------------------------------------------------
+
+    #[cfg(unix)]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(unix)]
+    impl ChildGuard {
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn end(mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn copy_first_binary(dir: &Path, name: &str, candidates: &[&str]) -> PathBuf {
+        let source = candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("none of these system binaries exists: {candidates:?}"));
+        let target = dir.join(name);
+        fs::copy(&source, &target).unwrap();
+        target
+    }
+
+    #[cfg(unix)]
+    fn scan_for_pid(scanner: &SysinfoProcessScanner, binary: &str, pid: u32) -> Option<ProcessInfo> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = scanner.scan(&[binary]).into_iter().find(|p| p.pid == pid) {
+                return Some(found);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_copied_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
+        let binary = copy_first_binary(dir, binary_name, &["/bin/sleep", "/usr/bin/sleep"]);
+        let child = std::process::Command::new(binary)
+            .arg("30")
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        ChildGuard(child)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_the_working_folder_of_a_real_process() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let child = spawn_copied_sleep(dir.path(), "claude", &project);
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("the copied agent process must appear in the scan");
+        let cwd = found.cwd.expect("the scanner must read the process working folder");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap_or(cwd.clone()),
+            fs::canonicalize(&project).unwrap()
+        );
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_a_real_command_line_for_node_wrapped_agents() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let entry = entry_dir.join("claude");
+        fs::write(&entry, b"").unwrap();
+        let node = copy_first_binary(dir.path(), "node", &["/usr/bin/tail", "/bin/tail"]);
+        let child = std::process::Command::new(node)
+            .arg("-f")
+            .arg(&entry)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", child.id())
+            .expect("a node process whose command line names claude must match");
+        assert!(found.cwd.is_some(), "the matching process must carry its working folder");
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_does_not_use_a_data_path_in_a_non_node_command() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let entry = entry_dir.join("claude");
+        fs::write(&entry, b"").unwrap();
+        let tailcopy = copy_first_binary(dir.path(), "tailcopy", &["/usr/bin/tail", "/bin/tail"]);
+        let child = std::process::Command::new(tailcopy)
+            .arg("-f")
+            .arg(&entry)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a file named claude in another command's arguments is not the agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysinfo_scanner_never_counts_a_desktop_app_bundle_as_the_cli() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let bundle_bin = dir.path().join("Claude.app/Contents/MacOS");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&bundle_bin).unwrap();
+        let source = [PathBuf::from("/bin/sleep"), PathBuf::from("/usr/bin/sleep")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap();
+        fs::copy(source, bundle_bin.join("Claude")).unwrap();
+        let child = std::process::Command::new(bundle_bin.join("Claude"))
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                "a desktop app bundle is not the command line agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysinfo_scanner_never_counts_a_process_of_another_user() {
+        let scanner = SysinfoProcessScanner::new();
+        assert!(
+            scanner.scan(&["launchd"]).into_iter().all(|p| p.pid != 1),
+            "launchd belongs to root and must not be evidence for this person's agent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_transcript_stays_live_while_its_real_process_runs_and_leaves_with_it() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("history");
+        let project = dir.path().join("project");
+        fs::create_dir(&history).unwrap();
+        fs::create_dir(&project).unwrap();
+        let project_real = fs::canonicalize(&project).unwrap();
+        let project_text = project_real.to_string_lossy().into_owned();
+        let cwd_json = serde_json::to_string(&project_text).unwrap();
+        let session_file = history.join("session.jsonl");
+        fs::write(
+            &session_file,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"real-live\",\"cwd\":{cwd_json},\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{{\"type\":\"assistant\",\"sessionId\":\"real-live\",\"cwd\":{cwd_json},\"timestamp\":\"2026-10-12T15:00:05Z\"}}\n"
+            ),
+        ).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(20 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&session_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let child = spawn_copied_sleep(dir.path(), "claude", &project);
+        let mut roots = HashMap::new();
+        roots.insert("claude-code".to_string(), history.clone());
+        let config = LiveDetectorConfig {
+            history_roots: roots,
+            active_window_secs: 900,
+            idle_threshold_secs: 120,
+            min_emit_interval: Duration::from_millis(250),
+        };
+        let mut detector = LiveDetector::new(config, Box::new(SysinfoProcessScanner::new()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while Instant::now() < deadline {
+            let list = detector.scan(now_unix_ms());
+            if list.iter().any(|l| l.process.as_ref().map(|p| p.pid) == Some(child.id())) {
+                found = Some(list);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let list = found.expect("the old transcript must stay live while its real process runs");
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].state, LiveState::Idle);
+        assert_eq!(list[0].process.as_ref().map(|p| p.pid), Some(child.id()));
+
+        child.end();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = detector.scan(now_unix_ms());
+            if list.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the finished process must not keep the old chat live: {list:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_root_and_process_folder_match() {
+        let dir = tempdir().unwrap();
+        let real_project = dir.path().join("real-project");
+        let real_src = real_project.join("src");
+        fs::create_dir_all(&real_src).unwrap();
+        let link_project = dir.path().join("linked-project");
+        std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
+
+        let real_cwd = real_src.to_string_lossy().into_owned();
+        let linked_cwd = link_project.join("src").to_string_lossy().into_owned();
+        let linked_root = link_project.to_string_lossy().into_owned();
+        let real_root = real_project.to_string_lossy().into_owned();
+
+        let procs = vec![proc_at(19, Some(&real_cwd))];
+        let found = find_matching_process(&claude_agent(), Some(&linked_root), &procs);
+        assert_eq!(found.map(|p| p.pid), Some(19));
+
+        let procs = vec![proc_at(20, Some(&linked_cwd))];
+        let found = find_matching_process(&claude_agent(), Some(&real_root), &procs);
+        assert_eq!(found.map(|p| p.pid), Some(20));
+    }
+
+    #[test]
+    fn filesystem_root_never_contains_every_process() {
+        let procs = vec![proc_at(21, Some("/Users/example/project"))];
+        assert!(find_matching_process(&claude_agent(), Some("/"), &procs).is_none());
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_treats_a_same_name_child_as_a_helper() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let parent_dir = dir.path().join("parent");
+        let child_dir = dir.path().join("child");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&parent_dir).unwrap();
+        fs::create_dir(&child_dir).unwrap();
+        let child_bin = copy_first_binary(&child_dir, "claude", &["/bin/sleep", "/usr/bin/sleep"]);
+        let parent_bin = parent_dir.join("claude");
+        let parent_source = dir.path().join("parent.rs");
+        let pid_file = dir.path().join("helper.pid");
+        fs::write(
+            &parent_source,
+            r#"use std::process::Command;
+
+fn main() {
+    let child = std::env::args().nth(1).expect("child path");
+    let pid_file = std::env::args().nth(2).expect("pid file");
+    let mut child = Command::new(child).arg("300").spawn().expect("spawn child");
+    std::fs::write(pid_file, child.id().to_string()).expect("write pid");
+    let _ = child.wait();
+}
+"#,
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&parent_bin)
+            .arg(&parent_source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "helper parent did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let parent = std::process::Command::new(&parent_bin)
+            .arg(&child_bin)
+            .arg(&pid_file)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = ChildGuard(parent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let helper_pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "the helper parent never wrote its child pid");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "claude", parent.id())
+            .expect("the parent agent process must appear in the scan");
+        assert!(found.cwd.is_some());
+        assert!(
+            scanner.scan(&["claude"]).into_iter().all(|p| p.pid != helper_pid as u32),
+            "a same-name child must not become independent evidence for another chat"
+        );
+
+        unsafe {
+            libc::kill(helper_pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        parent.end();
+    }
+
+    #[test]
+    fn home_project_matches_only_the_home_folder_itself() {
+        let home = "/tmp/armillary-invented-home";
+        assert!(project_path_matches(home, home, Some(home)));
+        assert!(project_path_matches(&format!("{home}/"), home, Some(home)));
+        assert!(!project_path_matches(home, &format!("{home}/other-project"), Some(home)));
+        assert!(project_path_matches(
+            &format!("{home}/project"),
+            &format!("{home}/project/src"),
+            Some(home),
+        ));
+    }
+
 }

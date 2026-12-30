@@ -1322,4 +1322,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_members_are_filled_for_a_real_pty_child() {
+        let root = tmp();
+        let pidfile = root.path().join("session-member.pid");
+        let manager = PtySessionManager::with_roots(vec![root.path().to_path_buf()]);
+        let info = manager
+            .open_session("shell", Some(root.path().to_str().unwrap()), Some(80), Some(24), |_| {})
+            .expect("open");
+        let leader = {
+            let sessions = manager.sessions.0.lock().unwrap();
+            sessions[&info.id].child.process_id().expect("shell pid") as i32
+        };
+        manager
+            .write_session(
+                &info.id,
+                &format!("sleep 300 & echo $! > '{}'\n", pidfile.display()),
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let background: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(8), "shell never wrote the pid");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        struct PidGuard(i32);
+        impl Drop for PidGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+        let _background_guard = PidGuard(background);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let members = session_members(leader);
+            if members.contains(&leader) && members.contains(&background) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session ids were not filled for the shell and its child: leader {leader}, child {background}, members {members:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        manager.close_session(&info.id).expect("close");
+    }
+
 }

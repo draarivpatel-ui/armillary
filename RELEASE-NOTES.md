@@ -1,3 +1,7 @@
+# Unreleased
+
+- **The Orrery keeps a running chat visible after its transcript has been quiet.** Armillary now reads the working folder and command line needed to match real agent processes, even when the agent runs through Node, and it does not mistake the Claude desktop app or a helper child process for another command line session.
+
 # Armillary 0.1.10: release notes
 
 Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.10, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.10.dmg` and `Armillary-0.1.10.app.zip` from the [v0.1.10 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.10).
