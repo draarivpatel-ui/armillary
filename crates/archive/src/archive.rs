@@ -241,7 +241,9 @@ impl Archive {
             }
             tx.commit()?;
         }
-        conn.execute_batch(schema::SESSION_PINS)?;
+        // If the disk is full or another copy of the app writes, the archive opens without pins and the next write
+        // makes the table.
+        let _ = conn.execute_batch(schema::SESSION_PINS);
         // The list of sessions, and the first and last time of each, without reading records and messages. Made once
         // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
         // copy of the app writes, a later start tries again: without them the list is only slower.
@@ -293,17 +295,16 @@ impl Archive {
         Ok(out)
     }
     pub fn pin_session(&self, session_id: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![session_id])?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(schema::SESSION_PINS)?;
+        conn.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![session_id])?;
         Ok(())
     }
     pub fn unpin_session(&self, session_id: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM session_pins WHERE session_id=?1", params![session_id])?;
+        let conn = self.conn.lock().unwrap();
+        if has_pins(&conn)? {
+            conn.execute("DELETE FROM session_pins WHERE session_id=?1", params![session_id])?;
+        }
         Ok(())
     }
     pub fn pinned_sessions<S: AsRef<str>>(&self, session_ids: &[S]) -> Result<HashSet<String>> {
@@ -311,6 +312,9 @@ impl Archive {
             return Ok(HashSet::new());
         }
         let conn = self.conn.lock().unwrap();
+        if !has_pins(&conn)? {
+            return Ok(HashSet::new());
+        }
         let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let mut stmt = conn.prepare(&format!("SELECT session_id FROM session_pins WHERE session_id IN ({marks})"))?;
         let rows = stmt.query_map(params_from_iter(session_ids.iter().map(|id| id.as_ref())), |r| r.get::<_, String>(0))?;
@@ -320,6 +324,7 @@ impl Archive {
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
+        tx.execute_batch(schema::SESSION_PINS)?;
         // An older version can write while this archive is open. Act on its notes
         // before this batch replaces the checkpoint and removes the note.
         if older_writer_seen(&tx)? {
@@ -1263,6 +1268,7 @@ impl Archive {
         const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
         let pin = match f.pinned {
             None => "",
+            Some(wanted) if !has_pins(&conn)? => if wanted { " AND 0" } else { "" },
             Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
             Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
         };
@@ -1934,6 +1940,7 @@ fn drop_misread_sessions(
             continue;
         }
         taken_over.insert(same.session.id.clone(), EarlierUsage::missing_from(&dropped, &same.session));
+        copy_session_pin(tx, id, &same.session.id)?;
         drop_session(tx, id)?;
     }
     Ok(taken_over)
@@ -2346,6 +2353,7 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
         let fewer_tokens = now.session.usage.input_tokens < old.usage.input_tokens
             || now.session.usage.output_tokens < old.usage.output_tokens;
         if !fewer_tokens && holds_messages(&now.messages, &load_messages(tx, &id)?) {
+            copy_session_pin(tx, &id, &now.session.id)?;
             drop_session(tx, &id)?;
         }
     }
@@ -2385,6 +2393,7 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
         tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
         let left = load_messages(tx, &id)?;
         let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
+            copy_session_pin(tx, &id, &now.session.id)?;
             drop_session(tx, &id)?;
             continue;
         };
@@ -2418,6 +2427,7 @@ fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
     tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
+    tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
     Ok(())
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -2805,17 +2815,13 @@ fn against_other_file(
 fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
+fn has_pins(conn: &Connection) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])?)
+}
+/// The pin follows the messages of a session that is kept under another id.
 fn copy_session_pin(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
     if from != to && tx.prepare_cached("SELECT 1 FROM session_pins WHERE session_id=?1")?.exists(params![from])? {
         tx.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![to])?;
-    }
-    Ok(())
-}
-
-fn move_session_pin(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
-    if from != to {
-        copy_session_pin(tx, from, to)?;
-        tx.execute("DELETE FROM session_pins WHERE session_id=?1", params![from])?;
     }
     Ok(())
 }
@@ -3212,7 +3218,7 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
     if !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
         return Ok(false);
     }
-    move_session_pin(tx, &copy.id, &id)?;
+    copy_session_pin(tx, &copy.id, &id)?;
     drop_session(tx, &copy.id)?;
     Ok(true)
 }

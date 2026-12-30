@@ -192,7 +192,7 @@ const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen,
         aria-label={`${pinned ? "Unpin" : "Pin"} ${sessionLabel(session as Session & { display_title?: string | null })}`}
         aria-pressed={pinned}
         tabIndex={tabbable ? 0 : -1}
-        disabled={pinBusy}
+        aria-disabled={pinBusy || undefined}
         onClick={togglePin}
         onKeyDown={moveKeys}
       >
@@ -537,12 +537,30 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     [onOpenSession],
   );
 
+  const findRow = useCallback((id: string): HTMLElement | null => {
+    const root = containerRef.current;
+    if (!root) return null;
+    const rows = root.querySelectorAll<HTMLElement>("[data-session-id]");
+    for (const row of Array.from(rows)) {
+      if (row.dataset.sessionId === id) return row;
+    }
+    return null;
+  }, []);
+
   const handleTogglePin = useCallback(
     async (id: string, next: boolean) => {
       setPinError(null);
       try {
         await sessionPinSet(id, next);
         if (pinnedOnly && !next) {
+          // The row goes away. If it has the focus, the next one gets it, or the one before the last.
+          const rows = Array.from(containerRef.current?.querySelectorAll<HTMLElement>("[data-session-id]") ?? []);
+          const at = rows.findIndex((row) => row.dataset.sessionId === id);
+          const neighbor = (rows[at + 1] ?? rows[at - 1])?.dataset.sessionId;
+          if (neighbor && rows[at]?.parentElement?.contains(document.activeElement)) {
+            setActiveId(neighbor);
+            pendingFocusRef.current = neighbor;
+          }
           setFetched((rows) => rows.filter((s) => s.id !== id));
           setArchiveTotal((total) => Math.max(0, total - 1));
         } else {
@@ -554,16 +572,6 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     },
     [pinnedOnly],
   );
-
-  const findRow = useCallback((id: string): HTMLElement | null => {
-    const root = containerRef.current;
-    if (!root) return null;
-    const rows = root.querySelectorAll<HTMLElement>("[data-session-id]");
-    for (const row of Array.from(rows)) {
-      if (row.dataset.sessionId === id) return row;
-    }
-    return null;
-  }, []);
 
   const handleMove = useCallback(
     (fromId: string, key: string) => {

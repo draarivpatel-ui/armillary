@@ -139,3 +139,28 @@ fn a_pin_is_kept_on_a_branch_that_becomes_a_saved_copy() {
     assert_ne!(saved[0].session_id, original_id);
     assert!(a.pinned_sessions(&[saved[0].session_id.clone()]).unwrap().contains(&saved[0].session_id));
 }
+
+#[test]
+fn an_archive_that_cannot_get_the_table_yet_opens_without_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let b = batch(3, 1, "p");
+    let id = b.sessions[0].session.id.clone();
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.import_batch(&b).unwrap();
+    drop(a);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE session_pins; BEGIN IMMEDIATE").unwrap();
+
+    // Another copy of the app writes just then.
+    let a = Archive::open(&path).unwrap();
+    let total = |pinned| a.sessions_query(&SessionFilter { pinned, ..Default::default() }).unwrap().total;
+    assert!(a.pinned_sessions(&[&id]).unwrap().is_empty());
+    assert_eq!((total(None), total(Some(true)), total(Some(false))), (1, 0, 1));
+    a.unpin_session(&id).unwrap();
+
+    db.execute_batch("ROLLBACK").unwrap();
+    a.pin_session(&id).unwrap();
+    assert_eq!((total(None), total(Some(true)), total(Some(false))), (1, 1, 0));
+}
