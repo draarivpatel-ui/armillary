@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
@@ -231,10 +231,13 @@ fn claude_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
             return Some(ResumeTarget::Any);
         }
         if text == "--resume" || text == "-r" {
-            return args.get(index + 1).and_then(|arg| {
-                let value = arg.to_string_lossy();
-                (!value.starts_with('-')).then_some(value.into_owned())
-            }).map(|value| resume_target(&value));
+            return args
+                .get(index + 1)
+                .and_then(|arg| {
+                    let value = arg.to_string_lossy();
+                    (!value.starts_with('-')).then_some(value.into_owned())
+                })
+                .map(|value| resume_target(&value));
         }
         if let Some(value) = text.strip_prefix("--resume=") {
             return (!value.is_empty()).then(|| resume_target(value));
@@ -481,36 +484,127 @@ struct SessionFile {
     project_root: Option<String>,
 }
 
+type CanonicalResolver = fn(&str) -> Option<String>;
+
 #[derive(Debug, Clone)]
-struct CachedCanonicalPath {
-    resolved: Option<String>,
-    checked_at_ms: i64,
+enum CachedCanonicalPath {
+    Ready {
+        resolved: Option<String>,
+        checked_at_ms: i64,
+    },
+    Pending,
 }
 
-#[derive(Debug, Default)]
 struct CanonicalPathCache {
     entries: HashMap<String, CachedCanonicalPath>,
     attempts: usize,
+    request_tx: mpsc::Sender<(String, String)>,
+    answer_rx: mpsc::Receiver<(String, Option<String>)>,
+    // Dropping this handle detaches the worker. Dropping the cache closes both channels, so
+    // the worker leaves after its current filesystem call without the drop ever joining it.
+    _worker: std::thread::JoinHandle<()>,
 }
 
 impl CanonicalPathCache {
-    fn resolve(&mut self, path: &str, now_ms: i64) -> Option<String> {
-        let key = normalize_path_str(path);
-        if let Some(entry) = self.entries.get(&key) {
-            if entry.resolved.is_some() || now_ms.saturating_sub(entry.checked_at_ms) < 60_000 {
-                return entry.resolved.clone();
+    fn with_resolver(resolver: CanonicalResolver) -> Self {
+        let (request_tx, request_rx) = mpsc::channel::<(String, String)>();
+        let (answer_tx, answer_rx) = mpsc::channel::<(String, Option<String>)>();
+        let worker = std::thread::spawn(move || {
+            while let Ok((key, path)) = request_rx.recv() {
+                let resolved = resolver(&path);
+                if answer_tx.send((key, resolved)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            entries: HashMap::new(),
+            attempts: 0,
+            request_tx,
+            answer_rx,
+            _worker: worker,
+        }
+    }
+
+    fn drain_answers(&mut self, now_ms: i64) {
+        while let Ok((key, resolved)) = self.answer_rx.try_recv() {
+            self.entries.insert(
+                key,
+                CachedCanonicalPath::Ready {
+                    resolved,
+                    checked_at_ms: now_ms,
+                },
+            );
+        }
+    }
+
+    fn wait_for_answer(&mut self, key: &str, now_ms: i64) -> Option<String> {
+        let timeout = Duration::from_millis(250);
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return None;
+            }
+            let Ok((answer_key, resolved)) = self.answer_rx.recv_timeout(timeout - elapsed) else {
+                return None;
+            };
+            let answered_key = answer_key.as_str() == key;
+            self.entries.insert(
+                answer_key,
+                CachedCanonicalPath::Ready {
+                    resolved: resolved.clone(),
+                    checked_at_ms: now_ms,
+                },
+            );
+            if answered_key {
+                return resolved;
             }
         }
+    }
+
+    fn resolve(&mut self, path: &str, now_ms: i64) -> Option<String> {
+        let key = normalize_path_str(path);
+        self.drain_answers(now_ms);
+        if let Some(entry) = self.entries.get(&key) {
+            match entry {
+                CachedCanonicalPath::Ready {
+                    resolved,
+                    checked_at_ms,
+                } if resolved.is_some() || now_ms.saturating_sub(*checked_at_ms) < 60_000 => {
+                    return resolved.clone();
+                }
+                CachedCanonicalPath::Pending => return None,
+                _ => {}
+            }
+        }
+
+        let resolver_busy = self
+            .entries
+            .values()
+            .any(|entry| matches!(entry, CachedCanonicalPath::Pending));
         self.attempts += 1;
-        let resolved = canonical_path_text(path);
-        self.entries.insert(
-            key,
-            CachedCanonicalPath {
-                resolved: resolved.clone(),
-                checked_at_ms: now_ms,
-            },
-        );
-        resolved
+        self.entries.insert(key.clone(), CachedCanonicalPath::Pending);
+        if self.request_tx.send((key.clone(), path.to_string())).is_err() {
+            self.entries.insert(
+                key,
+                CachedCanonicalPath::Ready {
+                    resolved: None,
+                    checked_at_ms: now_ms,
+                },
+            );
+            return None;
+        }
+        if resolver_busy {
+            return None;
+        }
+        self.wait_for_answer(&key, now_ms)
+    }
+}
+
+impl Default for CanonicalPathCache {
+    fn default() -> Self {
+        Self::with_resolver(canonical_path_text)
     }
 }
 
@@ -1133,6 +1227,24 @@ fn same_path_text_or_real_cached(
     same_path_text(&real_a, &real_b)
 }
 
+// The runner probe found sysinfo's process cwd already canonical on macOS and Linux: a sleeper
+// started through a symlink was reported at the real target on both. Only the spelling recorded
+// in a chat therefore needs resolution here; resolving the process folder would be repeated work.
+fn same_project_path_text_or_real_cached(
+    root: &str,
+    cwd: &str,
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    if same_path_text(root, cwd) {
+        return true;
+    }
+    let Some(real_root) = canonical_path_cached(cache, root, now_ms) else {
+        return false;
+    };
+    same_path_text(&real_root, cwd)
+}
+
 fn path_is_within_text_or_real_cached(
     root: &str,
     cwd: &str,
@@ -1145,8 +1257,7 @@ fn path_is_within_text_or_real_cached(
     let Some(real_root) = canonical_path_cached(cache, root, now_ms) else {
         return false;
     };
-    let real_cwd = canonical_path_cached(cache, cwd, now_ms).unwrap_or_else(|| cwd.to_string());
-    path_is_within(&real_root, &real_cwd)
+    path_is_within(&real_root, cwd)
 }
 
 /// The project-root containment rule, narrowed at the person's home folder. Home itself is a
@@ -1160,7 +1271,7 @@ fn project_path_matches_cached(
     cache: &RefCell<CanonicalPathCache>,
 ) -> bool {
     if home.is_some_and(|home| same_path_text(root, home)) {
-        same_path_text_or_real_cached(root, cwd, now_ms, cache)
+        same_project_path_text_or_real_cached(root, cwd, now_ms, cache)
     } else {
         path_is_within_text_or_real_cached(root, cwd, now_ms, cache)
     }
@@ -1176,7 +1287,7 @@ fn process_exactly_in_root(
         return false;
     };
     process.cwd.as_ref().is_some_and(|cwd| {
-        same_path_text_or_real_cached(root, &cwd.to_string_lossy(), now_ms, cache)
+        same_project_path_text_or_real_cached(root, &cwd.to_string_lossy(), now_ms, cache)
     })
 }
 
@@ -3912,7 +4023,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_project_root_and_process_folder_match() {
+    fn symlinked_project_root_matches_the_real_process_folder() {
         let dir = tempdir().unwrap();
         let real_project = dir.path().join("real-project");
         let real_src = real_project.join("src");
@@ -3920,18 +4031,33 @@ mod tests {
         let link_project = dir.path().join("linked-project");
         std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
 
-        let real_cwd = real_src.to_string_lossy().into_owned();
+        let real_cwd = fs::canonicalize(&real_src).unwrap().to_string_lossy().into_owned();
         let linked_cwd = link_project.join("src").to_string_lossy().into_owned();
         let linked_root = link_project.to_string_lossy().into_owned();
         let real_root = real_project.to_string_lossy().into_owned();
 
         let procs = vec![proc_at(19, Some(&real_cwd))];
-        let found = find_matching_process(&claude_agent(), Some(&linked_root), &procs);
-        assert_eq!(found.map(|p| p.pid), Some(19));
+        let cache = RefCell::new(CanonicalPathCache::default());
+        let mut found = None;
+        for _ in 0..30 {
+            found = matching_processes_cached(&claude_agent(), Some(&linked_root), &procs, 0, &cache)
+                .into_iter()
+                .next()
+                .map(|p| p.pid);
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(found, Some(19));
 
         let procs = vec![proc_at(20, Some(&linked_cwd))];
         let found = find_matching_process(&claude_agent(), Some(&real_root), &procs);
-        assert_eq!(found.map(|p| p.pid), Some(20));
+        assert_eq!(
+            found.map(|p| p.pid),
+            None,
+            "a real scan already reports the target folder, so a linked process spelling is not resolved"
+        );
     }
 
     #[test]
@@ -4107,6 +4233,60 @@ fn main() {
         assert_eq!(cache.borrow().attempts, 3, "a failure may be tried again after one minute");
     }
 
+    fn hanging_scan_resolver(path: &str) -> Option<String> {
+        if normalize_path_str(path) == "/slow-linked-project" {
+            std::thread::sleep(Duration::from_millis(1_200));
+            Some("/real-slow-project".to_string())
+        } else {
+            Some(normalize_path_str(path))
+        }
+    }
+
+    #[test]
+    fn one_hanging_folder_does_not_freeze_a_scan_of_200_chats() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "text.jsonl", "text", "/proj-text", false, now);
+        write_claude_session(dir.path(), "000-slow.jsonl", "slow", "/slow-linked-project", false, now);
+        for index in 0..198 {
+            write_claude_session(
+                dir.path(),
+                &format!("filler-{index:03}.jsonl"),
+                &format!("filler-{index}"),
+                &format!("/missing-project-{index:03}"),
+                false,
+                now,
+            );
+        }
+        let processes = vec![claude_proc(41, "/proj-text"), claude_proc(42, "/real-slow-project")];
+        let mut detector = claim_detector(dir.path(), processes);
+        detector.path_cache = RefCell::new(CanonicalPathCache::with_resolver(hanging_scan_resolver));
+
+        let started = Instant::now();
+        let first = detector.scan(ms(now) + 1_000);
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("hanging_canonical_scan_ms={first_ms:.3}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "one hanging folder froze the scan for {first_ms:.3} ms"
+        );
+        assert!(
+            first.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 41)),
+            "a textual folder match must still be found while another folder hangs: {first:?}"
+        );
+        assert!(
+            first.iter().all(|live| live.process.as_ref().is_none_or(|p| p.pid != 42)),
+            "the slow folder must wait for its real-path answer: {first:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(1_300));
+        let second = detector.scan(ms(now) + 3_000);
+        assert!(
+            second.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 42)),
+            "the next scan must use the completed real-path answer: {second:?}"
+        );
+    }
+
     #[cfg(unix)]
     fn uncached_project_path_match_for_benchmark(root: &str, cwd: &str) -> bool {
         if path_is_within(root, cwd) {
@@ -4137,7 +4317,12 @@ fn main() {
         }
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let cwds = (0..20)
-            .map(|index| real.join(format!("project-{index}")).join("work").to_string_lossy().into_owned())
+            .map(|index| {
+                fs::canonicalize(real.join(format!("project-{index}")).join("work"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect::<Vec<_>>();
 
         let before_start = Instant::now();
@@ -4152,6 +4337,18 @@ fn main() {
         let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
 
         let cache = RefCell::new(CanonicalPathCache::default());
+        for root in &roots {
+            for cwd in &cwds {
+                let _ = project_path_matches_cached(root, cwd, None, 100_000, &cache);
+            }
+        }
+        let warm_deadline = Instant::now() + Duration::from_secs(5);
+        while cache.borrow().entries.values().any(|entry| matches!(entry, CachedCanonicalPath::Pending)) {
+            assert!(Instant::now() < warm_deadline, "canonical cache answers never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+            cache.borrow_mut().drain_answers(100_000);
+        }
+
         let after_start = Instant::now();
         let mut after_hits = 0;
         for root in &roots {
@@ -4167,7 +4364,7 @@ fn main() {
             "canonicalization_benchmark chats=200 processes=20 before_ms={before_ms:.3} after_ms={after_ms:.3} cached_attempts={attempts} before_hits={before_hits} after_hits={after_hits}"
         );
         assert_eq!(before_hits, after_hits);
-        assert!(attempts <= 220, "200 roots and 20 process folders may each resolve once, not 4000 times");
+        assert!(attempts <= 200, "200 chat folders may each resolve once; process folders are already real");
     }
 
     #[test]
