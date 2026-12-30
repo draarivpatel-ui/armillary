@@ -225,20 +225,14 @@ impl Archive {
             }
             tx.commit()?;
         }
-        // Removal markers are additive and deliberately leave user_version unchanged. In the same
-        // write step, tell FTS5 to discard deleted terms at once instead of keeping delete-keys for a
-        // later merge. Both are checked again under the writer lock, so two copies can open together.
+        // Removal markers are additive and deliberately leave user_version unchanged. The table is
+        // checked again under the writer lock, so two copies can open together. FTS5 secure-delete is
+        // not enabled here: it is removal work, and an ordinary open stays read-only.
         let has_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
-        let secure_index = "SELECT EXISTS(SELECT 1 FROM search_index_config WHERE k='secure-delete' AND v=1)";
-        if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))?
-            || !conn.query_row(secure_index, [], |r| r.get::<_, bool>(0)).unwrap_or(false)
-        {
+        if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
             let tx = writing(&mut conn)?;
             if !tx.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
                 tx.execute_batch(schema::REMOVED_SESSIONS)?;
-            }
-            if !tx.query_row(secure_index, [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
-                tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
             }
             tx.commit()?;
         }
@@ -283,6 +277,17 @@ impl Archive {
             .lock()
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
+    /// it moves aside; the archive crate only reports where the live file is.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .lock()
+            .unwrap()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
     }
     pub fn register_agent(&self, agent: &Agent) -> Result<()> {
         if agent.id.is_empty() {
@@ -1139,37 +1144,23 @@ impl Archive {
             return invalid("session id must be 64 lowercase hexadecimal characters");
         }
         let mut conn = self.conn.lock().unwrap();
-        conn.pragma_update(None, "secure_delete", true)?;
         // Another window can be inside its short import write. Wait for that writer instead of
-        // making the person retry; a longer failure still happens before anything is written.
-        conn.busy_timeout(Duration::from_secs(5))?;
-        let tx = writing(&mut conn)?;
-        let Some(session) = stored_session(&tx, id)? else {
-            drop(tx);
+        // making the person retry, then put the connection's timeout back exactly as it was.
+        let previous_busy: u32 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        conn.pragma_update(None, "secure_delete", true)?;
+        if let Err(e) = conn.busy_timeout(Duration::from_secs(5)) {
             let _ = conn.pragma_update(None, "secure_delete", false);
+            return Err(e.into());
+        }
+        let outcome = remove_session_write(&mut conn, id);
+        let busy_restore = conn.busy_timeout(Duration::from_millis(previous_busy as u64));
+        let secure_restore = conn.pragma_update(None, "secure_delete", false);
+        busy_restore?;
+        secure_restore?;
+        if !outcome? {
             return Ok(false);
-        };
-        let mut ids = BTreeSet::from([id.to_owned()]);
-        if let Some(native) = session.native_id.as_deref() {
-            ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
         }
-        let mut sessions = Vec::new();
-        for id in &ids {
-            if let Some(session) = stored_session(&tx, id)? {
-                sessions.push(session);
-            }
-        }
-        for id in &ids {
-            tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
-        }
-        remove_diagnostic_mentions(&tx, &sessions)?;
-        for id in &ids {
-            drop_session(&tx, id)?;
-        }
-        tx.commit()?;
-        let _ = conn.pragma_update(None, "secure_delete", false);
         truncate_removed_log(&conn)?;
-        remove_aside_copies(&conn, &ids)?;
         Ok(true)
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
@@ -2492,30 +2483,113 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
     }
     Ok(())
 }
-/// Remove rows that a downgrade or another writer put back after they were marked. This runs once at
-/// open, inside one writer transaction, and remembers nothing beyond the ids already in the marker.
+/// Remove rows that a downgrade or another writer put back after they were marked. Opening first
+/// reads whether one is really back: when nothing came back there is no writer step, no scan of
+/// moved-aside copies and no waiting checkpoint loop.
 fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
-    let first = removed_ids(conn)?;
-    if first.is_empty() {
+    if removed_ids(conn)?.is_empty() {
+        return Ok(());
+    }
+    if restored_removed_ids(conn)?.is_empty() {
+        // A removal can have committed while a reader kept its WAL busy. If that WAL still has
+        // bytes, offer SQLite one cheap checkpoint retry now; the next open tries once again.
+        if removed_log_has_bytes(conn) {
+            checkpoint_removed_log_once(conn)?;
+        }
         return Ok(());
     }
     conn.pragma_update(None, "secure_delete", true)?;
+    let outcome = purge_removed_write(conn);
+    let secure_restore = conn.pragma_update(None, "secure_delete", false);
+    secure_restore?;
+    if outcome? {
+        checkpoint_removed_log_once(conn)?;
+    }
+    Ok(())
+}
+
+/// The removal write, with FTS5 secure-delete on only around the rows it deletes. The pair stays in
+/// the transaction: a rollback cannot leave the costlier mode on for ordinary index updates.
+fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     let tx = writing(conn)?;
-    let ids = removed_ids(&tx)?;
+    let Some(session) = stored_session(&tx, id)? else {
+        return Ok(false);
+    };
+    let mut ids = BTreeSet::from([id.to_owned()]);
+    if let Some(native) = session.native_id.as_deref() {
+        ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+    }
     let mut sessions = Vec::new();
     for id in &ids {
         if let Some(session) = stored_session(&tx, id)? {
             sessions.push(session);
         }
     }
+    for id in &ids {
+        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
     }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
     tx.commit()?;
-    let _ = conn.pragma_update(None, "secure_delete", false);
-    truncate_removed_log(conn)?;
-    remove_aside_copies(conn, &ids)
+    Ok(true)
+}
+
+/// The downgrade purge. Returns whether rows really had to be removed, so the caller checkpoints
+/// only after work. Like removal, the FTS5 mode is on only inside this transaction.
+fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
+    let tx = writing(conn)?;
+    let ids = restored_removed_ids(&tx)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut sessions = Vec::new();
+    for id in &ids {
+        if let Some(session) = stored_session(&tx, id)? {
+            sessions.push(session);
+        }
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    remove_diagnostic_mentions(&tx, &sessions)?;
+    for id in &ids {
+        drop_session(&tx, id)?;
+    }
+    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Marked ids that currently have a session row. This is the cheap read that keeps an ordinary
+/// open away from the writer path when no downgrade brought anything back.
+fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
+    )?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+fn removed_log_has_bytes(conn: &Connection) -> bool {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return false };
+    let mut wal = std::ffi::OsString::from(path);
+    wal.push("-wal");
+    std::fs::metadata(std::path::PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
+}
+
+/// One nonwaiting checkpoint attempt. A busy reader is normal and only means that the next open
+/// can retry; it must not make the archive fail to open.
+fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
+    if conn.path().is_none_or(|p| p.is_empty()) {
+        return Ok(());
+    }
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
@@ -2539,42 +2613,6 @@ fn truncate_removed_log(conn: &Connection) -> Result<()> {
         std::thread::sleep(Duration::from_millis(25));
     }
     Ok(())
-}
-
-/// A damaged archive moved aside is a full cached copy. Remove only copies that still name one of
-/// the removed stable ids, including bytes left in their WAL. Other moved aside copies stay.
-fn remove_aside_copies(conn: &Connection, ids: &BTreeSet<String>) -> Result<()> {
-    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(()) };
-    let path = std::path::Path::new(path);
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else { return Ok(()) };
-    let prefix = format!("{}.bak-", file.to_string_lossy());
-    for entry in std::fs::read_dir(dir).map_err(|e| ArchiveError::Invalid(format!("could not list archive copies: {e}")))? {
-        let entry = entry.map_err(|e| ArchiveError::Invalid(format!("could not list archive copies: {e}")))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(&prefix) || name.ends_with("-wal") || name.ends_with("-shm") {
-            continue;
-        }
-        let copy = entry.path();
-        let files = [copy.clone(), copy.with_file_name(format!("{name}-wal")), copy.with_file_name(format!("{name}-shm"))];
-        let hit = files.iter().any(|p| file_names_id(p, ids));
-        if hit {
-            for file in files {
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(ArchiveError::Invalid(format!("could not remove archive copy {}: {e}", file.display()))),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Raw byte search, because a moved aside copy can be damaged enough that SQLite cannot open it.
-/// An unreadable copy counts as a hit: removal then tries to take it away rather than trusting it.
-fn file_names_id(path: &std::path::Path, ids: &BTreeSet<String>) -> bool {
-    let Ok(bytes) = std::fs::read(path) else { return path.exists() };
-    ids.iter().any(|id| bytes.windows(id.len()).any(|part| part == id.as_bytes()))
 }
 
 /// The conflict notice quotes a title or native id, including in a file that never owned the session.

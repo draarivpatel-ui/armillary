@@ -12,7 +12,7 @@ type Load =
   | { status: "loading" }
   | { status: "empty" }
   | { status: "missing" }
-  | { status: "removed" }
+  | { status: "removed"; asideCopies: number }
   | { status: "error"; message: string }
   | { status: "ready"; session: SessionRow; messages: Message[]; total: number; finished: boolean };
 
@@ -144,7 +144,14 @@ export const FolioView: React.FC = () => {
           body="It appears here once its agent's history has been imported."
         />
       )}
-      {load.status === "removed" && <FolioNote title="This session was removed from the archive." />}
+      {load.status === "removed" && (
+        <FolioNote
+          title="This session was removed from the archive."
+          body={load.asideCopies > 0
+            ? "An older copy of the archive that was moved aside may still have this session, and Delete archive and reset removes those copies, too."
+            : undefined}
+        />
+      )}
       {load.status === "error" && <FolioNote title="This session could not be opened." body={load.message} alert />}
       {load.status === "ready" && folio && showFolio && (
         <Folio
@@ -197,10 +204,10 @@ export const FolioView: React.FC = () => {
           trigger={removeTrigger}
           onCancel={() => setConfirmRemove(false)}
           onConfirm={async () => {
-            await sessionRemove(load.session.id);
+            const removal = await sessionRemove(load.session.id);
             loadVersion.current += 1;
             setConfirmRemove(false);
-            setLoad({ status: "removed" });
+            setLoad({ status: "removed", asideCopies: removal.aside_copies });
           }}
         />
       )}

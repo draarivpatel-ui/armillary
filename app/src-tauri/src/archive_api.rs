@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use armillary_model::{ContentBlock, ImportDiagnostic, Message, Session};
+use armillary_model::{stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic, Message, Session};
 use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
 use serde::{Deserialize, Serialize};
 
@@ -746,26 +746,85 @@ pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiEr
     Ok(enrich(archive, vec![session])?.remove(0))
 }
 
+/// What the page may need to explain after one session removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SessionRemoveAnswer {
+    /// Moved-aside archive copies that still, or may still, name the session. They are never deleted.
+    pub aside_copies: u64,
+}
+
 /// Remove one open session from the archive only. The core owns the whole write so the page cannot
 /// delete agent files or partial rows through a sequence of smaller calls.
-pub fn session_remove_core(archive: &Archive, id: &str) -> Result<(), ApiError> {
+pub fn session_remove_core(archive: &Archive, id: &str) -> Result<SessionRemoveAnswer, ApiError> {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(ApiError::invalid("session id must be 64 lowercase hexadecimal characters"));
     }
+    let session = archive
+        .get_session(id)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("session not found: {id}")))?;
+    let mut ids = BTreeSet::from([id.to_owned()]);
+    if let Some(native) = session.native_id.as_deref() {
+        ids.insert(model_stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+    }
+    // Count before the write: the copies are read-only evidence for the message afterwards, and a
+    // folder error must not make a committed removal look as if it had failed.
+    let aside_copies = count_aside_copies(archive.path().as_deref(), &ids)?;
     let removed = archive.remove_session(id).map_err(|e| ApiError::archive_failed(e.to_string()))?;
     if !removed {
         return Err(ApiError::not_found(format!("session not found: {id}")));
     }
-    Ok(())
+    Ok(SessionRemoveAnswer { aside_copies })
+}
+
+/// A damaged archive moved aside can be the only place where other chats still exist, so session
+/// removal never deletes one. Count copies whose bytes still name the session, including their WAL.
+/// An unreadable copy counts because it may still name the id.
+fn count_aside_copies(archive_path: Option<&Path>, ids: &BTreeSet<String>) -> Result<u64, ApiError> {
+    let Some(path) = archive_path else { return Ok(0) };
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else { return Ok(0) };
+    let prefix = format!("{}.bak-", file.to_string_lossy());
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))? {
+        let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&prefix) || name.ends_with("-wal") || name.ends_with("-shm") {
+            continue;
+        }
+        let copy = entry.path();
+        let files = [copy.clone(), copy.with_file_name(format!("{name}-wal")), copy.with_file_name(format!("{name}-shm"))];
+        if copy_may_name_id(&files, ids) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Raw byte search, because a moved-aside copy can be damaged enough that SQLite cannot open it.
+/// Any existing unreadable part makes the whole copy uncertain, and uncertain counts as a possible hit.
+fn copy_may_name_id(files: &[PathBuf], ids: &BTreeSet<String>) -> bool {
+    let mut unreadable = false;
+    for path in files {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if ids.iter().any(|id| bytes.windows(id.len()).any(|part| part == id.as_bytes())) {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unreadable = true,
+        }
+    }
+    unreadable
 }
 
 /// Remove a session and the app's regenerable SQLite snapshot copies. A failed cleanup stops before
 /// the archive write; snapshots a concurrent read makes in the small race are retried once afterwards.
-pub fn session_remove_in(archive: &Archive, id: &str, temp_dir: &Path) -> Result<(), ApiError> {
+pub fn session_remove_in(archive: &Archive, id: &str, temp_dir: &Path) -> Result<SessionRemoveAnswer, ApiError> {
     remove_snapshots(temp_dir, std::time::Duration::ZERO)?;
-    session_remove_core(archive, id)?;
+    let answer = session_remove_core(archive, id)?;
     let _ = remove_snapshots(temp_dir, std::time::Duration::ZERO);
-    Ok(())
+    Ok(answer)
 }
 
 fn validate_hex_id(id: &str) -> Result<(), ApiError> {
@@ -1306,9 +1365,9 @@ pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: b
 }
 
 #[tauri::command]
-pub fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<(), ApiError> {
+pub fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRemoveAnswer, ApiError> {
     let result = session_remove_in(&state.archive, &id, &std::env::temp_dir());
-    trace_result("session_remove", &result, |_| "removed=1".to_string());
+    trace_result("session_remove", &result, |r| format!("removed=1 aside_copies={}", r.aside_copies));
     result
 }
 
@@ -2826,6 +2885,51 @@ mod tests {
 
         assert!(!snapshot.exists());
         assert!(temp.path().join("unrelated").exists());
+    }
+
+    #[test]
+    fn session_remove_counts_aside_copies_but_never_deletes_them() {
+        use crate::archive_api::testkit::tmp;
+        let (_, batch) = seven();
+        let id = &batch.sessions[0].session.id;
+        let data = tmp();
+        let path = data.path().join(ARCHIVE_FILE);
+        let archive = Archive::open(&path).unwrap();
+        archive
+            .register_agent(&Agent {
+                id: "test".into(),
+                name: "test".into(),
+                vendor: "Synthetic".into(),
+                family: "other".into(),
+                kind: "cli".into(),
+            })
+            .unwrap();
+        archive.import_batch(&batch).unwrap();
+        let hit = data.path().join(format!("{ARCHIVE_FILE}.bak-1"));
+        let miss = data.path().join(format!("{ARCHIVE_FILE}.bak-2"));
+        let unreadable = data.path().join(format!("{ARCHIVE_FILE}.bak-3"));
+        std::fs::write(&hit, format!("old copy {id}")).unwrap();
+        std::fs::write(&miss, "old copy without the id").unwrap();
+        std::fs::write(&unreadable, "an unreadable copy may still have it").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let answer = session_remove_core(&archive, id).unwrap();
+
+        assert!(hit.exists(), "a moved-aside copy is never deleted for one chat");
+        assert!(miss.exists());
+        assert!(unreadable.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(answer.aside_copies, 2, "the byte hit and the unreadable copy both count");
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        assert_eq!(answer.aside_copies, 1);
     }
 
     /// R-1 (r2 fix round 2): an Import now that a stop ends says so in plain words.

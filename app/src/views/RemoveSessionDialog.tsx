@@ -50,8 +50,8 @@ export function RemoveSessionDialog({
           Remove this session from the archive?
         </h2>
         <p id="remove-session-body" className="delete-confirm__body">
-          This removes the session, its messages, its title and its search entries from Armillary.
-          Only Armillary's archive changes, never your agent's own files. This cannot be undone.
+          This removes the session, its messages, its title and its search entries.
+          Only Armillary's archive changes; the agent's own file stays, but Armillary does not read it in again. This cannot be undone.
         </p>
         {error ? (
           <p className="delete-confirm__error" role="alert">

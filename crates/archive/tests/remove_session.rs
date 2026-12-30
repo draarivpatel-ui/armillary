@@ -3,9 +3,11 @@ mod common;
 use common::*;
 use orrery_archive::*;
 
+/// Raw content bytes of the archive and its write-ahead log. `-shm` is WAL-index lock state, not
+/// archive content, and can change even for a read-only open.
 fn read_raw(path: &std::path::Path) -> Vec<u8> {
     let mut all = Vec::new();
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in ["", "-wal", "-journal"] {
         let mut name = path.as_os_str().to_os_string();
         name.push(suffix);
         if let Ok(bytes) = std::fs::read(std::path::PathBuf::from(name)) {
@@ -59,6 +61,22 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
         assert!(!has_word(&path, secret), "the raw database, WAL, SHM and journal still hold the removed word");
         before
     };
+
+    let bytes_before_open = read_raw(&path);
+    {
+        let probe = Archive::open(&path).unwrap();
+        assert!(probe.get_session(&target).unwrap().is_none());
+    }
+    assert_eq!(read_raw(&path), bytes_before_open, "an ordinary open with no rows to purge changes no byte");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        use rusqlite::OptionalExtension;
+        let secure: Option<i64> = conn
+            .query_row("SELECT v FROM search_index_config WHERE k='secure-delete'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_ne!(secure, Some(1), "ordinary index updates must not keep paying for secure-delete");
+    }
 
     let a = Archive::open(&path).unwrap();
     assert_eq!(a.schema_version().unwrap(), 5, "the additive marker must not close the archive to 0.1.10");
@@ -213,26 +231,6 @@ fn opening_a_new_version_removes_rows_a_downgrade_put_back() {
 }
 
 #[test]
-fn removal_takes_only_aside_copies_that_still_name_it() {
-    let d = tempfile::Builder::new().prefix("armillary-remove-").tempdir_in("/tmp").unwrap();
-    let path = d.path().join("archive.db");
-    let a = Archive::open(&path).unwrap();
-    a.register_agent(&agent("test")).unwrap();
-    let b = batch(3, 1, "p");
-    let id = b.sessions[0].session.id.clone();
-    a.import_batch(&b).unwrap();
-    let hit = d.path().join("archive.db.bak-1");
-    let miss = d.path().join("archive.db.bak-2");
-    std::fs::write(&hit, format!("old copy {id}")).unwrap();
-    std::fs::write(&miss, "old copy without the id").unwrap();
-
-    assert!(a.remove_session(&id).unwrap());
-
-    assert!(!hit.exists());
-    assert!(miss.exists());
-}
-
-#[test]
 fn removal_and_a_concurrent_import_commit_wholes_in_either_order() {
     let d = tempfile::Builder::new().prefix("armillary-remove-").tempdir_in("/tmp").unwrap();
     let path = d.path().join("archive.db");
@@ -276,4 +274,56 @@ fn removal_deletes_a_pin_when_the_pins_table_is_there() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     let pins: i64 = conn.query_row("SELECT count(*) FROM session_pins", [], |r| r.get(0)).unwrap();
     assert_eq!(pins, 0);
+}
+
+#[test]
+fn children_and_forks_of_a_removed_parent_stay_reachable_as_their_own_documents() {
+    let a = archive();
+    let secret = "parenttext88orion";
+    let child_word = "childword44lyra";
+    let mut parent = batch(3, 1, "parent-profile");
+    parent.sessions[0].session.title = Some("Parent private title".into());
+    parent.sessions[0].messages[0].blocks = vec![ContentBlock::Text { text: format!("{secret} parent only") }];
+    let parent_id = parent.sessions[0].session.id.clone();
+    let parent_native = parent.sessions[0].session.native_id.clone();
+
+    let mut child = batch(3, 1, "child-profile");
+    child.sessions[0].session.parent_id = Some(parent_id.clone());
+    child.sessions[0].session.native_parent_id = parent_native.clone();
+    child.sessions[0].session.title = Some("Child independent title".into());
+    child.sessions[0].messages[0].blocks = vec![ContentBlock::Text { text: format!("{child_word} child only") }];
+    let child_id = child.sessions[0].session.id.clone();
+
+    let mut fork = batch(3, 1, "fork-profile");
+    fork.sessions[0].session.parent_id = Some(parent_id.clone());
+    fork.sessions[0].session.native_parent_id = parent_native;
+    fork.sessions[0].session.title = Some("Fork independent title".into());
+    // A fork can honestly contain words inherited from the parent's prefix. Those words are now
+    // this separate document's own rows, so selective removal must not rewrite or delete the fork.
+    fork.sessions[0].messages[0].blocks = vec![ContentBlock::Text { text: format!("{secret} inherited by the fork") }];
+    let fork_id = fork.sessions[0].session.id.clone();
+
+    a.import_batch(&parent).unwrap();
+    a.import_batch(&child).unwrap();
+    a.import_batch(&fork).unwrap();
+    assert!(a.remove_session(&parent_id).unwrap());
+
+    let child_after = a.get_session(&child_id).unwrap().unwrap();
+    let fork_after = a.get_session(&fork_id).unwrap().unwrap();
+    assert_eq!(child_after.parent_id.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(fork_after.parent_id.as_deref(), Some(parent_id.as_str()));
+    assert!(!child_after.title.as_deref().unwrap_or_default().contains("Parent private title"));
+    assert!(!fork_after.title.as_deref().unwrap_or_default().contains("Parent private title"));
+
+    let page = a.sessions_query(&SessionFilter::default()).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.items.iter().any(|s| s.id == child_id));
+    assert!(page.items.iter().any(|s| s.id == fork_id));
+    assert!(page.items.iter().all(|s| s.id != parent_id));
+
+    let child_hits = a.search(child_word, &SearchFilter::default()).unwrap();
+    assert!(child_hits.iter().any(|h| h.session_id == child_id));
+    let inherited_hits = a.search(secret, &SearchFilter::default()).unwrap();
+    assert!(inherited_hits.iter().any(|h| h.session_id == fork_id), "the fork's own inherited words stay searchable");
+    assert!(inherited_hits.iter().all(|h| h.session_id != parent_id));
 }
