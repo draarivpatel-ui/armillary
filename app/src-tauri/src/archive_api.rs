@@ -805,17 +805,35 @@ fn count_aside_copies(archive_path: Option<&Path>, ids: &BTreeSet<String>) -> Re
 fn copy_may_name_id(files: &[PathBuf], ids: &BTreeSet<String>) -> bool {
     let mut unreadable = false;
     for path in files {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                if ids.iter().any(|id| bytes.windows(id.len()).any(|part| part == id.as_bytes())) {
-                    return true;
-                }
-            }
+        match file_names_id(path, ids) {
+            Ok(true) => return true,
+            Ok(false) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => unreadable = true,
         }
     }
     unreadable
+}
+
+/// Reads the file in pieces: a copy can be as large as the archive was. The end of each piece is kept in
+/// front of the next one, so an id across the border is found.
+fn file_names_id(path: &Path, ids: &BTreeSet<String>) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut piece = vec![0u8; 1 << 20];
+    let mut kept = 0;
+    loop {
+        let read = file.read(&mut piece[kept..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let end = kept + read;
+        if ids.iter().any(|id| piece[..end].windows(id.len()).any(|part| part == id.as_bytes())) {
+            return Ok(true);
+        }
+        kept = end.min(63);
+        piece.copy_within(end - kept..end, 0);
+    }
 }
 
 /// Remove a session and the app's regenerable SQLite snapshot copies. A failed cleanup stops before
@@ -1365,8 +1383,12 @@ pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: b
 }
 
 #[tauri::command]
-pub fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRemoveAnswer, ApiError> {
-    let result = session_remove_in(&state.archive, &id, &std::env::temp_dir());
+pub async fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRemoveAnswer, ApiError> {
+    // Not on the main thread: a large copy of the archive or a busy log can take seconds.
+    let archive = state.archive.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || session_remove_in(&archive, &id, &std::env::temp_dir()))
+        .await
+        .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())));
     trace_result("session_remove", &result, |r| format!("removed=1 aside_copies={}", r.aside_copies));
     result
 }
@@ -2908,7 +2930,8 @@ mod tests {
         let hit = data.path().join(format!("{ARCHIVE_FILE}.bak-1"));
         let miss = data.path().join(format!("{ARCHIVE_FILE}.bak-2"));
         let unreadable = data.path().join(format!("{ARCHIVE_FILE}.bak-3"));
-        std::fs::write(&hit, format!("old copy {id}")).unwrap();
+        // The id lies across the border of two pieces of the reader.
+        std::fs::write(&hit, format!("{}{id} and more", "x".repeat((1 << 20) - 20))).unwrap();
         std::fs::write(&miss, "old copy without the id").unwrap();
         std::fs::write(&unreadable, "an unreadable copy may still have it").unwrap();
         #[cfg(unix)]

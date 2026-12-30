@@ -561,6 +561,11 @@ fn deleting_a_turn_in_goose_keeps_the_stored_turn() {
     for word in ["original", "instead", "second", "healthy", "third", "reply", "more", "revised"] {
         assert_eq!(a.search(word, &Default::default()).unwrap().len(), 1, "{word}");
     }
+    // The person removes only what was taken back. It stays away when the next turn goes.
+    assert!(a.remove_session(&back_id(&first)).unwrap());
+    db.execute_batch("DELETE FROM messages WHERE message_id='msg8'").unwrap();
+    check(&a, &read(home.path(), "goose", 2, 3), &["msg1", "msg9", "msg6"], &[]);
+    assert!(a.get_session(&back_id(&first)).unwrap().is_none());
 }
 
 #[test]

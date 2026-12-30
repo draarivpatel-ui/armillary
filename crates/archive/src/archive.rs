@@ -1189,8 +1189,28 @@ impl Archive {
         if !outcome? {
             return Ok(false);
         }
-        truncate_removed_log(&conn)?;
+        drop(conn);
+        self.truncate_removed_log()?;
         Ok(true)
+    }
+    /// Take the removed bytes out of the write-ahead log. A reader can keep it busy for a while: try
+    /// again for two seconds, without the lock while waiting, so that the page can go on reading. The
+    /// next open tries once more.
+    fn truncate_removed_log(&self) -> Result<()> {
+        for _ in 0..80 {
+            {
+                let conn = self.conn.lock().unwrap();
+                if conn.path().is_none_or(|p| p.is_empty()) {
+                    return Ok(());
+                }
+                let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                if !busy {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
         let conn = self.conn.lock().unwrap();
@@ -2668,23 +2688,6 @@ fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-/// After a removal commit, copy the zeroed pages into the database and cut the WAL. A long-lived
-/// reader can make that impossible for a while: SQLite cannot take away pages of the snapshot it is
-/// reading. The removal is still committed, and opening the archive tries the checkpoint again.
-fn truncate_removed_log(conn: &Connection) -> Result<()> {
-    if conn.path().is_none_or(|p| p.is_empty()) {
-        return Ok(());
-    }
-    for _ in 0..80 {
-        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if !busy {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    Ok(())
-}
-
 /// The conflict notice quotes a title or native id, including in a file that never owned the session.
 /// Scan every diagnostic, but only the two conflict codes that can carry those names.
 fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Result<()> {
@@ -3288,6 +3291,10 @@ fn removed_turns(
 fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<()> {
     let native = taken_back_id(s.native_id.as_deref().unwrap());
     let id = stable_session_id(&s.provenance.store.id, &native);
+    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0 {
+        // The person removed this session alone and kept the conversation. It stays away.
+        return Ok(());
+    }
     let key = s.provenance.key();
     let mut back = stored_session(tx, &id)?.unwrap_or_else(|| Session {
         id: id.clone(), native_id: Some(native), parent_id: Some(s.id.clone()), native_parent_id: s.native_id.clone(),
