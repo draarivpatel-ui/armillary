@@ -265,3 +265,163 @@ fn messages_without_native_ids_compare_role_and_text_in_order() {
     archive.import_batch(&copy).unwrap();
     assert_eq!(archive.stats().unwrap().sessions, 1);
 }
+
+#[test]
+fn the_same_message_id_with_longer_text_is_not_a_copy() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    archive
+        .import_batch(&batch(
+            default.clone(),
+            vec![normalized(&default, "chat", &["one"])],
+        ))
+        .unwrap();
+    let mut copy = batch(
+        moved.clone(),
+        vec![normalized(&moved, "chat", &["one, but longer"])],
+    );
+
+    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 0);
+    archive.import_batch(&copy).unwrap();
+    assert_eq!(archive.stats().unwrap().sessions, 2);
+}
+
+#[test]
+fn changed_message_ids_with_the_same_words_are_still_a_copy() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    archive
+        .import_batch(&batch(
+            default.clone(),
+            vec![normalized(&default, "chat", &["one", "two"])],
+        ))
+        .unwrap();
+    let same_words_new_ids =
+        with_event_names(normalized(&moved, "chat", &["one", "two"]), "copy-event");
+    let mut copy = batch(moved.clone(), vec![same_words_new_ids]);
+
+    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 1);
+    archive.import_batch(&copy).unwrap();
+    assert_eq!(archive.stats().unwrap().sessions, 1);
+}
+
+fn one_tool_message(session: &mut NormalizedSession, name: &str, input: &str) {
+    session.messages[0].role = "assistant".into();
+    session.messages[0].blocks = vec![ContentBlock::ToolCall {
+        call_id: "call-1".into(),
+        native_id: None,
+        name: name.into(),
+        input: serde_json::json!({ "command": input }),
+        files: vec![],
+    }];
+}
+
+#[test]
+fn a_different_tool_call_is_not_a_copy() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    let mut stored = fallback_normalized(&default, "chat", &["unused"]);
+    one_tool_message(&mut stored, "first-tool", "first input");
+    archive
+        .import_batch(&batch(default.clone(), vec![stored]))
+        .unwrap();
+    let mut reading = fallback_normalized(&moved, "chat", &["unused"]);
+    one_tool_message(&mut reading, "second-tool", "second input");
+    let mut copy = batch(moved.clone(), vec![reading]);
+
+    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 0);
+    archive.import_batch(&copy).unwrap();
+    assert_eq!(archive.stats().unwrap().sessions, 2);
+}
+
+#[test]
+fn a_picture_only_message_is_not_lost_as_empty_text() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    let mut stored = fallback_normalized(&default, "chat", &["unused"]);
+    stored.messages[0].blocks = vec![ContentBlock::Attachment {
+        reference: "picture-one".into(),
+        mime_type: Some("image/png".into()),
+        label: None,
+    }];
+    archive
+        .import_batch(&batch(default.clone(), vec![stored]))
+        .unwrap();
+    let mut reading = fallback_normalized(&moved, "chat", &["unused"]);
+    reading.messages[0].blocks = vec![ContentBlock::Attachment {
+        reference: "picture-two".into(),
+        mime_type: Some("image/png".into()),
+        label: None,
+    }];
+    let mut copy = batch(moved.clone(), vec![reading]);
+
+    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 0);
+    archive.import_batch(&copy).unwrap();
+    assert_eq!(archive.stats().unwrap().sessions, 2);
+}
+
+#[test]
+fn a_stored_moved_copy_keeps_updating_after_the_default_is_removed() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    let stored_default = normalized(&default, "chat", &["one"]);
+    let default_id = stored_default.session.id.clone();
+    archive
+        .import_batch(&batch(default.clone(), vec![stored_default]))
+        .unwrap();
+    let mut continued = batch(
+        moved.clone(),
+        vec![normalized(&moved, "chat", &["one", "two"])],
+    );
+    assert_eq!(
+        suppress(&archive, &mut continued, &[default.store.clone()]),
+        0
+    );
+    archive.import_batch(&continued).unwrap();
+    assert!(archive.remove_session(&default_id).unwrap());
+
+    let mut later = batch(
+        moved.clone(),
+        vec![normalized(&moved, "chat", &["one", "two", "three"])],
+    );
+    assert_eq!(suppress(&archive, &mut later, &[default.store.clone()]), 0);
+    archive.import_batch(&later).unwrap();
+    let stats = archive.stats().unwrap();
+    assert_eq!((stats.sessions, stats.messages), (1, 3));
+}
+
+#[test]
+fn a_stored_default_copy_keeps_updating_after_the_moved_one_is_removed() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    let stored_moved = normalized(&moved, "chat", &["one"]);
+    let moved_id = stored_moved.session.id.clone();
+    archive
+        .import_batch(&batch(moved.clone(), vec![stored_moved]))
+        .unwrap();
+    let mut continued = batch(
+        default.clone(),
+        vec![normalized(&default, "chat", &["one", "two"])],
+    );
+    assert_eq!(
+        suppress(&archive, &mut continued, &[moved.store.clone()]),
+        0
+    );
+    archive.import_batch(&continued).unwrap();
+    assert!(archive.remove_session(&moved_id).unwrap());
+
+    let mut later = batch(
+        default.clone(),
+        vec![normalized(&default, "chat", &["one", "two", "three"])],
+    );
+    assert_eq!(suppress(&archive, &mut later, &[moved.store.clone()]), 0);
+    archive.import_batch(&later).unwrap();
+    let stats = archive.stats().unwrap();
+    assert_eq!((stats.sessions, stats.messages), (1, 3));
+}

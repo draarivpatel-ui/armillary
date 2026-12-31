@@ -126,7 +126,10 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
 
         // Also check if any history source base directory exists
         for source in &adapter.history_sources {
-            let patterns = source.paths.get(os_key).or_else(|| source.paths.get("default"));
+            let patterns = source
+                .paths
+                .get(os_key)
+                .or_else(|| source.paths.get("default"));
             if let Some(patterns) = patterns {
                 for pattern in patterns {
                     let prefix = pattern.split(['*', '?', '[']).next().unwrap_or(pattern);
@@ -141,11 +144,18 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
                     if prefix == pattern && orrery_adapters::path_expansion::env_rooted(pattern) {
                         // An exact env-rooted path has no wildcard prefix. If one ever names a file,
                         // its parent is the store root; the file itself must not become a data directory.
-                        if let Ok(expanded_file) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
-                            if orrery_adapters::path_expansion::absolute_any_os(&expanded_file) && fs.is_file(&expanded_file) {
+                        if let Ok(expanded_file) =
+                            orrery_adapters::path_expansion::expand_path(pattern, os, env)
+                        {
+                            if orrery_adapters::path_expansion::absolute_any_os(&expanded_file)
+                                && fs.is_file(&expanded_file)
+                            {
                                 if let Some(parent) = expanded_file.parent() {
                                     let parent = parent.to_path_buf();
-                                    if fs.exists(&parent) && fs.is_dir(&parent) && !data_dirs.contains(&parent) {
+                                    if fs.exists(&parent)
+                                        && fs.is_dir(&parent)
+                                        && !data_dirs.contains(&parent)
+                                    {
                                         data_dirs.push(parent);
                                     }
                                 }
@@ -154,9 +164,12 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
                         continue;
                     }
                     if !base_dir_str.is_empty() {
-                        if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(base_dir_str, os, env) {
-                            let invalid_env_root = orrery_adapters::path_expansion::env_rooted(base_dir_str)
-                                && !orrery_adapters::path_expansion::absolute_any_os(&expanded);
+                        if let Ok(expanded) =
+                            orrery_adapters::path_expansion::expand_path(base_dir_str, os, env)
+                        {
+                            let invalid_env_root =
+                                orrery_adapters::path_expansion::env_rooted(base_dir_str)
+                                    && !orrery_adapters::path_expansion::absolute_any_os(&expanded);
                             if !invalid_env_root && fs.exists(&expanded) && fs.is_dir(&expanded) {
                                 if !data_dirs.contains(&expanded) {
                                     data_dirs.push(expanded);
@@ -273,7 +286,6 @@ fn dedupe_data_dirs(data_dirs: Vec<PathBuf>, os: orrery_adapters::env::TargetOs)
         .collect()
 }
 
-
 impl<'a> Environment for CanonicalHomeEnvironment<'a> {
     fn home_dir(&self) -> Option<PathBuf> {
         self.base.home_dir().map(canonical_or_same)
@@ -281,7 +293,11 @@ impl<'a> Environment for CanonicalHomeEnvironment<'a> {
     fn var(&self, key: &str) -> Option<String> {
         let value = self.base.var(key)?;
         if key == "HOME" || key == "USERPROFILE" {
-            Some(canonical_or_same(PathBuf::from(&value)).to_string_lossy().to_string())
+            Some(
+                canonical_or_same(PathBuf::from(&value))
+                    .to_string_lossy()
+                    .to_string(),
+            )
         } else {
             Some(value)
         }
@@ -344,7 +360,11 @@ fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Optio
             }
             // Check against known path patterns
             for hs in &target.adapter.history_sources {
-                if let Some(patterns) = hs.paths.get(base_env.os().as_str()).or_else(|| hs.paths.get("default")) {
+                if let Some(patterns) = hs
+                    .paths
+                    .get(base_env.os().as_str())
+                    .or_else(|| hs.paths.get("default"))
+                {
                     for pat in patterns {
                         if pat.starts_with("~/") {
                             let rel = &pat[2..];
@@ -386,25 +406,24 @@ fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Optio
 /// This is the shared store identity helper required by G11 so that live sessions
 /// and imported archive sessions agree on store identity.
 pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model::StoreIdentity {
-    let canonical_root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let canonical_root = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
     // The archive is a second directory of the same Codex store. Keep the
     // existing sessions identity across archive, restore and app upgrades.
-    let canonical_root = if keeps_rollouts(&adapter.id) && canonical_root.ends_with("archived_sessions") {
-        canonical_root.with_file_name("sessions")
-    } else {
-        canonical_root
-    };
+    let canonical_root =
+        if keeps_rollouts(&adapter.id) && canonical_root.ends_with("archived_sessions") {
+            canonical_root.with_file_name("sessions")
+        } else {
+            canonical_root
+        };
     let canonical_root_str = canonical_root.to_string_lossy().to_string();
     let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
-    armillary_model::StoreIdentity::new(
-        namespace,
-        &canonical_root_str,
-        "default",
-    )
+    armillary_model::StoreIdentity::new(namespace, &canonical_root_str, "default")
 }
 
-
-fn shell_system_environment() -> orrery_adapters::shell_env::ShellPathEnvironment<orrery_adapters::env::SystemEnvironment> {
+fn shell_system_environment(
+) -> orrery_adapters::shell_env::ShellPathEnvironment<orrery_adapters::env::SystemEnvironment> {
     orrery_adapters::shell_env::ShellPathEnvironment::new(orrery_adapters::env::SystemEnvironment)
 }
 
@@ -447,31 +466,38 @@ impl StoreFinder {
         file_path: &Path,
         custom_roots: Option<&HashMap<String, PathBuf>>,
     ) -> armillary_model::StoreIdentity {
-        let adapter: &AdapterDef = self.adapters.entry(agent_id.to_string()).or_insert_with(|| {
-            orrery_adapters::get_builtin_adapter(agent_id).unwrap_or_else(|| {
-                orrery_adapters::AdapterDef {
-                    id: agent_id.to_string(),
-                    name: agent_id.to_string(),
-                    vendor: "Unknown".into(),
-                    family: "Other".into(),
-                    kind: "cli".into(),
-                    adapter_version: "1.0.0".into(),
-                    store_namespace: None,
-                    homepage: None,
-                    docs_url: None,
-                    coverage: None,
-                    detection: Default::default(),
-                    history_sources: vec![],
-                }
-            })
-        });
+        let adapter: &AdapterDef = self
+            .adapters
+            .entry(agent_id.to_string())
+            .or_insert_with(|| {
+                orrery_adapters::get_builtin_adapter(agent_id).unwrap_or_else(|| {
+                    orrery_adapters::AdapterDef {
+                        id: agent_id.to_string(),
+                        name: agent_id.to_string(),
+                        vendor: "Unknown".into(),
+                        family: "Other".into(),
+                        kind: "cli".into(),
+                        adapter_version: "1.0.0".into(),
+                        store_namespace: None,
+                        homepage: None,
+                        docs_url: None,
+                        coverage: None,
+                        detection: Default::default(),
+                        history_sources: vec![],
+                    }
+                })
+            });
 
-        let canonical_file = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
+        let canonical_file = file_path
+            .canonicalize()
+            .unwrap_or_else(|_| file_path.to_path_buf());
 
         // 1. Check custom roots (e.g. from test config or explicit history roots)
         if let Some(roots) = custom_roots {
             if let Some(custom_root) = roots.get(agent_id) {
-                let can_custom = custom_root.canonicalize().unwrap_or_else(|_| custom_root.clone());
+                let can_custom = custom_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| custom_root.clone());
                 if canonical_file.starts_with(&can_custom) {
                     if agent_id == "claude-code"
                         && can_custom.join("projects").exists()
@@ -491,14 +517,23 @@ impl StoreFinder {
         }
 
         // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
-        let targets = self.targets.entry(infer_home_from_file_path(&canonical_file)).or_insert_with_key(|home| {
-            let sys_env = shell_system_environment();
-            let fs = orrery_adapters::env::SystemFileSystem;
-            match home {
-                Some(home) => discover_targets(&ScopedEnvironment { base: &sys_env, home: home.clone() }, &fs),
-                None => discover_targets(&sys_env, &fs),
-            }
-        });
+        let targets = self
+            .targets
+            .entry(infer_home_from_file_path(&canonical_file))
+            .or_insert_with_key(|home| {
+                let sys_env = shell_system_environment();
+                let fs = orrery_adapters::env::SystemFileSystem;
+                match home {
+                    Some(home) => discover_targets(
+                        &ScopedEnvironment {
+                            base: &sys_env,
+                            home: home.clone(),
+                        },
+                        &fs,
+                    ),
+                    None => discover_targets(&sys_env, &fs),
+                }
+            });
         if let Some(target) = targets.iter().find(|t| t.adapter.id == agent_id) {
             for dir in &target.data_dirs {
                 let can_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
@@ -514,7 +549,8 @@ impl StoreFinder {
             let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if (agent_id == "claude-code" && name == "projects")
                 || (keeps_rollouts(agent_id) && name == "sessions")
-                || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
+                || (agent_id == "antigravity-cli"
+                    && (name == "antigravity-cli" || name == ".gemini"))
             {
                 return store_identity(adapter, parent);
             }
@@ -577,7 +613,10 @@ pub fn redact_home(text: &str, homes: &[String]) -> String {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if let Some(root) = roots.iter().find(|r| rest.starts_with(**r) && before_ok(i) && after_ok(i + r.len())) {
+        if let Some(root) = roots
+            .iter()
+            .find(|r| rest.starts_with(**r) && before_ok(i) && after_ok(i + r.len()))
+        {
             out.push('~');
             i += root.len();
             continue;
@@ -594,7 +633,12 @@ pub fn redact_home(text: &str, homes: &[String]) -> String {
 fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     paths.extend(env.home_dir());
-    paths.extend(["HOME", "USERPROFILE"].iter().filter_map(|k| env.var(k)).map(PathBuf::from));
+    paths.extend(
+        ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(|k| env.var(k))
+            .map(PathBuf::from),
+    );
     let mut out: Vec<String> = Vec::new();
     for p in paths {
         if let Ok(canonical) = p.canonicalize() {
@@ -741,7 +785,6 @@ impl Importer {
         self.cancelled()
     }
 
-
     /// Run (a subset of) the targets and write their batches into the archive.
     /// `agent_filter` limits the run to one adapter id when set.
     pub fn run(
@@ -752,7 +795,10 @@ impl Importer {
     ) -> Result<ImportSummary, String> {
         let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
-            let scoped = ScopedEnvironment { base: &base_env, home };
+            let scoped = ScopedEnvironment {
+                base: &base_env,
+                home,
+            };
             self.run_with_env(targets, agent_filter, &scoped, emit)
         } else {
             self.run_with_env(targets, agent_filter, &base_env, emit)
@@ -784,7 +830,12 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit)
+        self.run_selected(
+            targets,
+            &|id| agent_filter.is_none_or(|f| f == id),
+            env,
+            emit,
+        )
     }
 
     /// `run_reporting` for the agents that `wanted` names. The notices of the other agents stay as they are.
@@ -801,7 +852,12 @@ impl Importer {
 
         // Events can reach the screen and logs; the archive's stored diagnostics keep the full text.
         let homes = home_prefixes(env);
-        let event = |agent_id: &str, phase: &str, imported: u32, known: u32, error: Option<String>, projects: Vec<String>| {
+        let event = |agent_id: &str,
+                     phase: &str,
+                     imported: u32,
+                     known: u32,
+                     error: Option<String>,
+                     projects: Vec<String>| {
             let error = error.map(|e| redact_home(&e, &homes));
             emit(ImportPayload {
                 agent_id: agent_id.to_string(),
@@ -827,7 +883,14 @@ impl Importer {
         for id in ids {
             // A stop ends the whole run: no further agent is read (R-1).
             if self.cancelled() {
-                event("", "finished", summary.sessions, total_known, None, Vec::new());
+                event(
+                    "",
+                    "finished",
+                    summary.sessions,
+                    total_known,
+                    None,
+                    Vec::new(),
+                );
                 return Err(IMPORT_CANCELLED.to_string());
             }
             event(id, "started", 0, 0, None, Vec::new());
@@ -840,11 +903,23 @@ impl Importer {
                     *first_error.borrow_mut() = b.error.clone();
                 }
                 last.set((b.sessions_imported, b.sessions_known));
-                if !progress_due(b.error.is_some(), b.sessions_known, b.sessions_imported, last_emitted.get()) {
+                if !progress_due(
+                    b.error.is_some(),
+                    b.sessions_known,
+                    b.sessions_imported,
+                    last_emitted.get(),
+                ) {
                     return;
                 }
                 last_emitted.set((b.sessions_known, b.sessions_imported));
-                event(id, "progress", b.sessions_imported, b.sessions_known, b.error, Vec::new());
+                event(
+                    id,
+                    "progress",
+                    b.sessions_imported,
+                    b.sessions_known,
+                    b.error,
+                    Vec::new(),
+                );
             };
 
             match self.run_observed_seen(targets, Some(id), env, &|_| {}, &observer, &mut seen) {
@@ -855,14 +930,35 @@ impl Importer {
                     summary.sessions += agent.sessions;
                     summary.messages += agent.messages;
                     total_known += known;
-                    event(id, "finished", agent.sessions, known, first_error.borrow().clone(), projects);
+                    event(
+                        id,
+                        "finished",
+                        agent.sessions,
+                        known,
+                        first_error.borrow().clone(),
+                        projects,
+                    );
                 }
                 Err(e) => {
                     let (imported, known) = last.get();
                     total_known += known;
                     if self.cancelled() {
-                        event(id, "error", imported, known, Some("Import stopped".to_string()), Vec::new());
-                        event("", "finished", summary.sessions, total_known, None, Vec::new());
+                        event(
+                            id,
+                            "error",
+                            imported,
+                            known,
+                            Some("Import stopped".to_string()),
+                            Vec::new(),
+                        );
+                        event(
+                            "",
+                            "finished",
+                            summary.sessions,
+                            total_known,
+                            None,
+                            Vec::new(),
+                        );
                         return Err(IMPORT_CANCELLED.to_string());
                     }
                     every_agent_ran = false;
@@ -876,9 +972,18 @@ impl Importer {
             let seen = seen.into_iter().collect();
             // A notice of an earlier build does not tell its agent, and waits for a run over all of them.
             let all = targets.iter().all(|t| wanted(&t.adapter.id));
-            let _ = self.archive.retain_diagnostics(&NOTICES, &seen, &|agent| agent.map_or(all, wanted));
+            let _ = self
+                .archive
+                .retain_diagnostics(&NOTICES, &seen, &|agent| agent.map_or(all, wanted));
         }
-        event("", "finished", summary.sessions, total_known, None, Vec::new());
+        event(
+            "",
+            "finished",
+            summary.sessions,
+            total_known,
+            None,
+            Vec::new(),
+        );
         Ok(summary)
     }
 
@@ -886,10 +991,16 @@ impl Importer {
     fn agent_projects(&self, agent_id: &str) -> Result<Vec<String>, String> {
         let mut projects: Vec<String> = Vec::new();
         if agent_id == T3_CODE {
-            let roots = self.archive.projects_of_adapter(agent_id).map_err(|e| e.to_string())?;
+            let roots = self
+                .archive
+                .projects_of_adapter(agent_id)
+                .map_err(|e| e.to_string())?;
             projects.extend(roots.iter().map(|r| project_basename(r)));
         }
-        let roots = self.archive.projects_of_agent(agent_id).map_err(|e| e.to_string())?;
+        let roots = self
+            .archive
+            .projects_of_agent(agent_id)
+            .map_err(|e| e.to_string())?;
         projects.extend(roots.iter().map(|r| project_basename(r)));
         projects.sort();
         projects.dedup();
@@ -906,7 +1017,10 @@ impl Importer {
     ) -> Result<ImportSummary, String> {
         let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
-            let scoped = ScopedEnvironment { base: &base_env, home };
+            let scoped = ScopedEnvironment {
+                base: &base_env,
+                home,
+            };
             self.run_reporting(targets, agent_filter, &scoped, emit)
         } else {
             self.run_reporting(targets, agent_filter, &base_env, emit)
@@ -918,7 +1032,15 @@ impl Importer {
         let base_env = shell_system_environment();
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
+            Some(home) => self.run_selected(
+                targets,
+                &wanted,
+                &ScopedEnvironment {
+                    base: &base_env,
+                    home,
+                },
+                emit,
+            ),
             None => self.run_selected(targets, &wanted, &base_env, emit),
         };
     }
@@ -951,7 +1073,10 @@ impl Importer {
         let canonical = CanonicalHomeEnvironment { base: env };
         let env: &dyn Environment = &canonical;
         let targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
-            targets.iter().filter(|t| t.adapter.id == agent_id).collect()
+            targets
+                .iter()
+                .filter(|t| t.adapter.id == agent_id)
+                .collect()
         } else {
             targets.iter().collect()
         };
@@ -975,7 +1100,9 @@ impl Importer {
                 return Err(IMPORT_CANCELLED.to_string());
             }
             // Register adapter catalogue metadata in archive
-            let _ = self.archive.register_agent(&catalogue_agent(&target.adapter));
+            let _ = self
+                .archive
+                .register_agent(&catalogue_agent(&target.adapter));
             // The other agents whose sessions came from this one and that are registered.
             let mut named = std::collections::HashSet::new();
 
@@ -1034,8 +1161,12 @@ impl Importer {
                     if !visited_codex.insert(store.id.clone()) {
                         continue;
                     }
-                    target.data_dirs.iter()
-                        .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
+                    target
+                        .data_dirs
+                        .iter()
+                        .filter(|dir| {
+                            dir.exists() && store_identity(&target.adapter, dir).id == store.id
+                        })
                         .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
                         .collect()
                 } else {
@@ -1055,7 +1186,11 @@ impl Importer {
                 // Visit the declared sources normally, then once more for files
                 // seen earlier in this store that the archive has since noted.
                 for (reread, source) in [false, true].into_iter().flat_map(|reread| {
-                    target.adapter.history_sources.iter().map(move |source| (reread, source))
+                    target
+                        .adapter
+                        .history_sources
+                        .iter()
+                        .map(move |source| (reread, source))
                 }) {
                     if self.cancelled() {
                         return Err(IMPORT_CANCELLED.to_string());
@@ -1066,8 +1201,14 @@ impl Importer {
                             // A failed read and a refused file keep their request for the next
                             // scan. Do not read the store again for them or report the same
                             // error twice in this one, even if a later file changed the case.
-                            if !incomplete.contains(key) && self.archive.needs_reading(key).map_err(|e| e.to_string())? {
-                                if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
+                            if !incomplete.contains(key)
+                                && self.archive.needs_reading(key).map_err(|e| e.to_string())?
+                            {
+                                if let Some(p) = self
+                                    .archive
+                                    .source_checkpoint(key)
+                                    .map_err(|e| e.to_string())?
+                                {
                                     noted.insert(key.clone(), p);
                                 }
                             }
@@ -1075,7 +1216,9 @@ impl Importer {
                         retry = Some(noted);
                     }
                     let source_id = source.id.as_deref().unwrap_or(&source.format);
-                    let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
+                    let files: Vec<PathBuf> = retry
+                        .iter()
+                        .flat_map(|noted| noted.values())
                         .filter(|p| p.store.id == store.id && p.source_id == source_id)
                         .map(|p| canonical_root.join(&p.source_path))
                         .filter(|p| codex || source.module.is_some() || p.is_file())
@@ -1086,7 +1229,11 @@ impl Importer {
                     // What the archive has of a source, so that an adapter need not read it again.
                     let known = |key: &str| {
                         let again = self.archive.needs_reading(key).unwrap_or(true);
-                        self.archive.source_checkpoint(key).ok().flatten().filter(|_| !again)
+                        self.archive
+                            .source_checkpoint(key)
+                            .ok()
+                            .flatten()
+                            .filter(|_| !again)
                     };
                     let mut import = |mut batches: Vec<ImportBatch>| -> Result<(), String> {
                         if reread {
@@ -1096,7 +1243,10 @@ impl Importer {
                             for batch in batches {
                                 let key = batch.source.key();
                                 if retry.as_mut().expect("retry pass").remove(&key).is_some()
-                                    && self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                                    && self
+                                        .archive
+                                        .needs_reading(&key)
+                                        .map_err(|e| e.to_string())?
                                 {
                                     wanted.push(batch);
                                 }
@@ -1107,11 +1257,23 @@ impl Importer {
                             // are compared with it. A rollout that gets a session of its own only now comes first:
                             // its messages can still be in the session of the thread that started it.
                             batches.sort_by_cached_key(|b| {
-                                let known = self.archive.source_checkpoint(&b.source.key()).ok().flatten();
-                                let has = |s: &NormalizedSession| self.archive.get_session(&s.session.id).ok().flatten().is_some();
+                                let known = self
+                                    .archive
+                                    .source_checkpoint(&b.source.key())
+                                    .ok()
+                                    .flatten();
+                                let has = |s: &NormalizedSession| {
+                                    self.archive
+                                        .get_session(&s.session.id)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                };
                                 (
                                     !codex || b.sessions.iter().all(has),
-                                    known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
+                                    known.is_none_or(|old| {
+                                        old.adapter_version == b.source.adapter_version
+                                    }),
                                 )
                             });
                             let before = counted.len();
@@ -1131,14 +1293,18 @@ impl Importer {
                             if batch.read_status != ReadStatus::Complete {
                                 incomplete.insert(key.clone());
                             }
-                            let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
+                            let prior = self
+                                .archive
+                                .source_checkpoint(&key)
+                                .map_err(|e| e.to_string())?;
 
                             let mut unchanged = false;
                             let mut other_file = false;
                             if let Some(old) = prior {
                                 // A newer importer can read the same bytes differently, so its reading replaces the
                                 // accepted one as the next revision; as a replay it would be refused.
-                                let file_unchanged = batch.source.adapter_version == old.adapter_version
+                                let file_unchanged = batch.source.adapter_version
+                                    == old.adapter_version
                                     && batch.source.checkpoint.offset == old.checkpoint.offset
                                     && batch.source.checkpoint.records == old.checkpoint.records
                                     && batch.source.checkpoint.digest == old.checkpoint.digest
@@ -1150,16 +1316,23 @@ impl Importer {
                                     batch.source.generation = old.generation;
                                     batch.source.checkpoint.revision = old.checkpoint.revision;
                                 } else {
-                                    let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
+                                    let shorter = batch.source.checkpoint.offset
+                                        < old.checkpoint.offset
                                         || batch.source.checkpoint.records < old.checkpoint.records;
                                     // A newer reader can count the same file differently, or go by another file of
                                     // the source. When its reading still has every accepted message and token, that
                                     // does not mean a truncated or replaced file.
-                                    let rotated_or_truncated = (batch.source.file_identity != old.file_identity || shorter)
+                                    let rotated_or_truncated = (batch.source.file_identity
+                                        != old.file_identity
+                                        || shorter)
                                         && !(batch.source.adapter_version != old.adapter_version
                                             && self
                                                 .archive
-                                                .reading_holds_accepted(&key, old.generation, &batch.sessions)
+                                                .reading_holds_accepted(
+                                                    &key,
+                                                    old.generation,
+                                                    &batch.sessions,
+                                                )
                                                 .map_err(|e| e.to_string())?);
 
                                     // Only for agents that keep all sessions in one database, see `remember_refused`.
@@ -1172,7 +1345,8 @@ impl Importer {
                                     } else {
                                         // Incremental advance orders attempts within this generation
                                         batch.source.generation = old.generation;
-                                        batch.source.checkpoint.revision = old.checkpoint.revision + 1;
+                                        batch.source.checkpoint.revision =
+                                            old.checkpoint.revision + 1;
                                     }
                                 }
 
@@ -1205,14 +1379,21 @@ impl Importer {
                                 && batch.sessions.is_empty()
                                 && batch.diagnostics.is_empty()
                                 && batch.read_status == ReadStatus::Complete
-                                && !self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                                && !self
+                                    .archive
+                                    .needs_reading(&key)
+                                    .map_err(|e| e.to_string())?
                             {
                                 // The adapter saw from the checkpoint that nothing changed and did not read the
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
-                                self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
-                                let (sessions, messages) =
-                                    self.archive.source_totals(&key).map_err(|e| e.to_string())?;
+                                self.archive
+                                    .clear_diagnostics(&key)
+                                    .map_err(|e| e.to_string())?;
+                                let (sessions, messages) = self
+                                    .archive
+                                    .source_totals(&key)
+                                    .map_err(|e| e.to_string())?;
                                 if !reread {
                                     agent_known += sessions;
                                     agent_imported += sessions;
@@ -1234,8 +1415,12 @@ impl Importer {
                             // A program that runs other agents files their sessions under the real agent.
                             for id in batch.sessions.iter().map(|s| &s.session.agent_id) {
                                 if *id != target.adapter.id && named.insert(id.clone()) {
-                                    if let Some(real) = builtin_adapters().iter().find(|a| a.id == *id) {
-                                        self.archive.register_agent(&catalogue_agent(real)).map_err(|e| e.to_string())?;
+                                    if let Some(real) =
+                                        builtin_adapters().iter().find(|a| a.id == *id)
+                                    {
+                                        self.archive
+                                            .register_agent(&catalogue_agent(real))
+                                            .map_err(|e| e.to_string())?;
                                     }
                                 }
                             }
@@ -1243,38 +1428,68 @@ impl Importer {
                             // The rows for a source describe its latest read only (R-3): a fixed file
                             // loses its skip notice, and a still-too-large one keeps a single notice.
                             seen.push(key.clone());
-                            self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
+                            self.archive
+                                .clear_diagnostics(&key)
+                                .map_err(|e| e.to_string())?;
                             let conflict = || -> Result<Option<String>, String> {
-                                Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
-                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
+                                Ok(self
+                                    .archive
+                                    .diagnostics(&key)
+                                    .map_err(|e| e.to_string())?
+                                    .into_iter()
+                                    .find(|d| d.code == "conflict")
+                                    .map(|d| d.message))
                             };
-                            let outcome = match self.archive.import_batch_since(&batch, self.emptied) {
-                                Ok(outcome) => outcome,
-                                // The archive kept what it had and stored the reason. The other sessions of the
-                                // agent still come in; only a fault of the archive itself ends the run.
-                                Err(ArchiveError::Invalid(reason)) => {
-                                    incomplete.insert(key.clone());
-                                    let conflict = conflict()?;
-                                    if other_file && conflict.is_some() {
-                                        self.archive.remember_refused(&batch.source).map_err(|e| e.to_string())?;
+                            let outcome =
+                                match self.archive.import_batch_since(&batch, self.emptied) {
+                                    Ok(outcome) => outcome,
+                                    // The archive kept what it had and stored the reason. The other sessions of the
+                                    // agent still come in; only a fault of the archive itself ends the run.
+                                    Err(ArchiveError::Invalid(reason)) => {
+                                        incomplete.insert(key.clone());
+                                        let conflict = conflict()?;
+                                        if other_file && conflict.is_some() {
+                                            self.archive
+                                                .remember_refused(&batch.source)
+                                                .map_err(|e| e.to_string())?;
+                                        }
+                                        observe(progress_for(
+                                            agent_known,
+                                            agent_imported,
+                                            conflict.or(Some(reason)),
+                                        ));
+                                        continue;
                                     }
-                                    observe(progress_for(agent_known, agent_imported, conflict.or(Some(reason))));
-                                    continue;
-                                }
-                                Err(e) => return Err(e.to_string()),
-                            };
+                                    Err(e) => return Err(e.to_string()),
+                                };
 
                             // One session of a database can be refused while the others are in.
                             let refused = outcome.reason.as_deref() == Some("conflicting_sequence");
                             if other_file && refused && !outcome.applied {
-                                self.archive.remember_refused(&batch.source).map_err(|e| e.to_string())?;
+                                self.archive
+                                    .remember_refused(&batch.source)
+                                    .map_err(|e| e.to_string())?;
                             }
-                            let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
-                            if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
-                                for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {
+                            let partly = refused
+                                && outcome.refused.len() < batch.sessions.len()
+                                && batch.sessions.len() > 1;
+                            if !reread
+                                && (outcome.applied
+                                    || partly
+                                    || outcome.reason.as_deref() == Some("replay"))
+                            {
+                                for session in batch
+                                    .sessions
+                                    .iter()
+                                    .filter(|s| !outcome.refused.contains(&s.session.id))
+                                {
                                     let id = &session.session.id;
                                     let stored = if partly {
-                                        Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)
+                                        Some(
+                                            self.archive
+                                                .session_message_count(id)
+                                                .map_err(|e| e.to_string())?,
+                                        )
                                     } else {
                                         None
                                     };
@@ -1282,12 +1497,16 @@ impl Importer {
                                     if let Some(previous) = count {
                                         // The archive may have kept either copy or combined them.
                                         total_messages -= *previous;
-                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
+                                        *previous = self
+                                            .archive
+                                            .session_message_count(id)
+                                            .map_err(|e| e.to_string())?;
                                         total_messages += *previous;
                                     } else {
                                         total_sessions += 1;
                                         agent_imported += 1;
-                                        let messages = stored.unwrap_or(session.messages.len() as u32);
+                                        let messages =
+                                            stored.unwrap_or(session.messages.len() as u32);
                                         total_messages += messages;
                                         *count = Some(messages);
                                     }
@@ -1316,8 +1535,16 @@ impl Importer {
                         // Plain file adapters can re-open only the noted manifest
                         // entries, with the same adapter and approved-root checks.
                         if reread && !codex && source.module.is_none() {
-                            return AdapterEngine::read_manifest(&target.adapter, source, &context, env, &files)
-                                .map(|batches| { ended = import(batches); });
+                            return AdapterEngine::read_manifest(
+                                &target.adapter,
+                                source,
+                                &context,
+                                env,
+                                &files,
+                            )
+                            .map(|batches| {
+                                ended = import(batches);
+                            });
                         }
                         AdapterEngine::source_batches_in_parts(
                             &target.adapter,
@@ -1362,20 +1589,27 @@ impl Importer {
                         seen.push(source_key.clone());
                         // The rows for a source describe its latest read only (R-3).
                         let _ = self.archive.clear_diagnostics(&source_key);
-                        let _ = self.archive.import_batch_since(&ImportBatch {
-                            source: provenance,
-                            mode: armillary_model::ImportMode::Snapshot,
-                            read_status: ReadStatus::Failed,
-                            sessions: vec![],
-                            diagnostics: vec![ImportDiagnostic {
-                                source_key,
-                                code: "read_error".into(),
-                                message: e.to_string(),
-                                retryable: false,
-                            }],
-                            live_updates: vec![],
-                        }, self.emptied);
-                        observe(progress_for(agent_known, agent_imported, Some(e.to_string())));
+                        let _ = self.archive.import_batch_since(
+                            &ImportBatch {
+                                source: provenance,
+                                mode: armillary_model::ImportMode::Snapshot,
+                                read_status: ReadStatus::Failed,
+                                sessions: vec![],
+                                diagnostics: vec![ImportDiagnostic {
+                                    source_key,
+                                    code: "read_error".into(),
+                                    message: e.to_string(),
+                                    retryable: false,
+                                }],
+                                live_updates: vec![],
+                            },
+                            self.emptied,
+                        );
+                        observe(progress_for(
+                            agent_known,
+                            agent_imported,
+                            Some(e.to_string()),
+                        ));
                     }
                 }
             }
@@ -1425,7 +1659,10 @@ struct Change {
 
 fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Change {
     if paths.is_empty() {
-        return Change { t3: !t3_dirs.is_empty(), agents: true };
+        return Change {
+            t3: !t3_dirs.is_empty(),
+            agents: true,
+        };
     }
     let mut found = Change::default();
     for path in paths.iter().filter(|p| !is_watcher_ignored(p, ignored)) {
@@ -1436,7 +1673,8 @@ fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Cha
         // The folder also has logs, caches and attachments, which are not read. The folder itself is
         // named when the system lost count of the changes in it.
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        found.t3 |= name.starts_with("statev2.sqlite") || name == "settings.json" || t3_dirs.contains(path);
+        found.t3 |=
+            name.starts_with("statev2.sqlite") || name == "settings.json" || t3_dirs.contains(path);
     }
     found
 }
@@ -1447,7 +1685,11 @@ fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Cha
 /// and a step that says less than before stays as it was. A step is read only when it is done, so today it
 /// gets shorter for no other reason. A reader that means to store less of a step has to say so here.
 fn keep_cleared_steps(accepted: Vec<Message>, now: &mut NormalizedSession) {
-    let is_step = |m: &Message| m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolCall { .. }));
+    let is_step = |m: &Message| {
+        m.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+    };
     let size = |m: &Message| serde_json::to_string(&m.blocks).map_or(0, |s| s.len());
     let place: std::collections::HashMap<String, usize> = now
         .messages
@@ -1591,7 +1833,14 @@ pub fn spawn_watcher_with_ignores(
     progress_tx: Sender<ImportPayload>,
     extra_ignores: Vec<PathBuf>,
 ) -> Result<ImportWatcher, String> {
-    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new)
+    watch_targets(
+        archive,
+        targets,
+        progress_tx,
+        extra_ignores,
+        crossbeam_channel::never(),
+        Vec::new,
+    )
 }
 
 pub(crate) fn watch_targets(
@@ -1621,7 +1870,8 @@ pub(crate) fn watch_targets(
     let thread_ignore_list = ignore_list.clone();
     let mut watched = std::collections::HashSet::<PathBuf>::new();
     let mut update = move |targets: &[ImportTarget]| {
-        let dirs: std::collections::HashSet<_> = targets.iter()
+        let dirs: std::collections::HashSet<_> = targets
+            .iter()
             .flat_map(|t| &t.data_dirs)
             .filter_map(|dir| dir.canonicalize().ok())
             .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
@@ -1635,8 +1885,12 @@ pub(crate) fn watch_targets(
                 watched.insert(dir);
             }
         }
-        targets.iter().filter(|t| t.adapter.id == T3_CODE)
-            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect::<Vec<_>>()
+        targets
+            .iter()
+            .filter(|t| t.adapter.id == T3_CODE)
+            .flat_map(|t| &t.data_dirs)
+            .map(|d| canonical_or_same(d.clone()))
+            .collect::<Vec<_>>()
     };
     let mut t3_dirs = update(&targets);
 
@@ -1654,7 +1908,10 @@ pub(crate) fn watch_targets(
         let mut t3: Option<u64> = None;
         let mut t3_after = std::time::Instant::now();
         loop {
-            let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
+            let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)]
+                .into_iter()
+                .flatten()
+                .min();
             let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             let (change, epoch) = crossbeam_channel::select! {
                 recv(stop_rx) -> _ => break,
@@ -1701,7 +1958,10 @@ pub(crate) fn watch_targets(
             }
             // Stopped while waiting (consent withdrawn, archive deleted): the watcher was dropped, so
             // its stop channel is closed. No import.
-            if !matches!(stop_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
+            if !matches!(
+                stop_rx.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ) {
                 break;
             }
             let now = std::time::Instant::now();
@@ -1752,7 +2012,10 @@ pub(crate) mod cancel_test_lock {
 
     impl Lock {
         pub(crate) const fn new() -> Self {
-            Self { held: Mutex::new(Held::Shared(0)), freed: Condvar::new() }
+            Self {
+                held: Mutex::new(Held::Shared(0)),
+                freed: Condvar::new(),
+            }
         }
 
         fn held(&self) -> MutexGuard<'_, Held> {
@@ -1807,8 +2070,12 @@ pub(crate) mod cancel_test_lock {
             drop(LOCK.read());
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second reader waits behind the writer");
-        assert!(!writer.is_finished(), "a writer has the lock together with a reader");
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second reader waits behind the writer");
+        assert!(
+            !writer.is_finished(),
+            "a writer has the lock together with a reader"
+        );
         drop(first);
         writer.join().unwrap();
         second.join().unwrap();
@@ -1848,7 +2115,10 @@ pub(crate) mod testutil {
         // 1. Claude Code: <home>/.claude/projects/my-web-app/session-001.jsonl
         let claude_dir = home.join(".claude");
         let claude_projects = claude_dir.join("projects");
-        copy_dir_recursive(&repo_fixtures().join("claude-code/projects"), &claude_projects);
+        copy_dir_recursive(
+            &repo_fixtures().join("claude-code/projects"),
+            &claude_projects,
+        );
         let claude_adapter = builtin_adapters()
             .into_iter()
             .find(|a| a.id == "claude-code")
@@ -1978,7 +2248,10 @@ pub(crate) mod testutil {
             "goose" => {
                 let dir = home.join(".local/share/goose/sessions");
                 std::fs::create_dir_all(&dir).unwrap();
-                let _ = std::fs::copy(fix.join("sessions/sessions.sqlite"), dir.join("sessions.db"));
+                let _ = std::fs::copy(
+                    fix.join("sessions/sessions.sqlite"),
+                    dir.join("sessions.db"),
+                );
                 vec![dir]
             }
             "hermes-agent-cli" => {
@@ -1995,11 +2268,14 @@ pub(crate) mod testutil {
                 vec![dir]
             }
             "kilo-code" => {
-                let dir = home.join("Library/Application Support/Code/User/globalStorage/kilocode.kilo-code/tasks");
+                let dir = home.join(
+                    "Library/Application Support/Code/User/globalStorage/kilocode.kilo-code/tasks",
+                );
                 if fix.join("tasks").is_dir() {
                     copy_dir_recursive(&fix.join("tasks"), &dir);
                 }
-                vec![home.join("Library/Application Support/Code/User/globalStorage/kilocode.kilo-code")]
+                vec![home
+                    .join("Library/Application Support/Code/User/globalStorage/kilocode.kilo-code")]
             }
             "kimi-code-cli" => {
                 let dir = home.join(".kimi-code/sessions");
@@ -2079,7 +2355,10 @@ mod tests {
             .collect();
         let dir = home.path().join(".claude/projects/my-web-app");
         std::fs::create_dir_all(&dir).unwrap();
-        let line = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+        let line = format!(
+            "{{\"type\":\"user\",\"pad\":\"{}\"}}\n",
+            "x".repeat(1024 * 1024)
+        );
         let mut big = String::with_capacity(66 * line.len());
         for _ in 0..66 {
             big.push_str(&line);
@@ -2095,7 +2374,9 @@ mod tests {
             .unwrap();
         let errors = errors.into_inner().unwrap();
         assert!(
-            errors.iter().any(|e| e.starts_with("Skipped, too large") && e.contains("64 MiB") && e.contains("big.jsonl")),
+            errors.iter().any(|e| e.starts_with("Skipped, too large")
+                && e.contains("64 MiB")
+                && e.contains("big.jsonl")),
             "{errors:?}"
         );
     }
@@ -2105,14 +2386,20 @@ mod tests {
     #[test]
     fn an_oversized_source_is_stored_as_a_plain_limit_diagnostic() {
         let home = crate::archive_api::testkit::tmp();
-        let continue_adapter = builtin_adapters().into_iter().find(|a| a.id == "continue").unwrap();
+        let continue_adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == "continue")
+            .unwrap();
         let data_dirs = testutil::stage_history_adapter_to_home(home.path(), "continue");
         let big = data_dirs[0].join("big-session.json");
         std::fs::File::create(&big)
             .unwrap()
             .set_len(orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024)
             .unwrap();
-        let targets = vec![ImportTarget { adapter: continue_adapter, data_dirs }];
+        let targets = vec![ImportTarget {
+            adapter: continue_adapter,
+            data_dirs,
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let errors = std::sync::Mutex::new(Vec::new());
         Importer::new(archive.clone())
@@ -2124,17 +2411,26 @@ mod tests {
             .unwrap();
         let errors = errors.into_inner().unwrap();
         assert!(
-            errors.iter().any(|e| e.starts_with("Skipped, too large (over 64 MiB): ") && e.ends_with("big-session.json")),
+            errors
+                .iter()
+                .any(|e| e.starts_with("Skipped, too large (over 64 MiB): ")
+                    && e.ends_with("big-session.json")),
             "progress: {errors:?}"
         );
         let stored = archive.recent_diagnostics(100).unwrap();
         let limit: Vec<_> = stored.iter().filter(|d| d.code == "limit").collect();
         assert_eq!(limit.len(), 1, "{stored:?}");
         assert!(
-            limit[0].message.starts_with("Skipped, too large (over 64 MiB): ") && limit[0].message.ends_with("big-session.json"),
+            limit[0]
+                .message
+                .starts_with("Skipped, too large (over 64 MiB): ")
+                && limit[0].message.ends_with("big-session.json"),
             "{stored:?}"
         );
-        assert!(archive.stats().unwrap().sessions > 0, "the normal session still imports");
+        assert!(
+            archive.stats().unwrap().sessions > 0,
+            "the normal session still imports"
+        );
     }
 
     use orrery_adapters::env::{MockEnvironment, MockFileSystem, TargetOs};
@@ -2171,8 +2467,6 @@ mod tests {
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
     }
 
-
-
     #[test]
     fn dedupe_data_dirs_merges_case_trailing_and_nested_names() {
         let dirs = vec![
@@ -2204,12 +2498,13 @@ mod tests {
             .find(|t| t.adapter.id == "claude-code")
             .expect("claude-code target");
         assert!(
-            claude.data_dirs.contains(&PathBuf::from("/fakehome/moved-claude/projects")),
+            claude
+                .data_dirs
+                .contains(&PathBuf::from("/fakehome/moved-claude/projects")),
             "the moved Claude config home was not discovered: {:?}",
             claude.data_dirs
         );
     }
-
 
     #[cfg(unix)]
     #[test]
@@ -2267,11 +2562,19 @@ mod tests {
     fn default_and_moved_claude_homes_import_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
-        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        testutil::copy_dir_recursive(
+            &testutil::repo_fixtures().join("claude-code/projects"),
+            &home.join(".claude/projects"),
+        );
         let moved = home.join("moved-claude");
-        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+        testutil::copy_dir_recursive(
+            &testutil::repo_fixtures().join("claude-code/projects"),
+            &moved.join("projects"),
+        );
         let file = moved.join("projects/my-web-app/session-001.jsonl");
-        let text = std::fs::read_to_string(&file).unwrap().replace("claude-sess-alpha-001", "claude-sess-moved-001");
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("claude-sess-alpha-001", "claude-sess-moved-001");
         std::fs::write(&file, text).unwrap();
 
         let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
@@ -2283,7 +2586,10 @@ mod tests {
             .find(|t| t.adapter.id == "claude-code")
             .expect("claude-code target");
         assert!(
-            claude.data_dirs.iter().any(|p| p.ends_with(".claude/projects")),
+            claude
+                .data_dirs
+                .iter()
+                .any(|p| p.ends_with(".claude/projects")),
             "default Claude home missing: {:?}",
             claude.data_dirs
         );
@@ -2297,7 +2603,10 @@ mod tests {
         let importer = Importer::new(archive.clone());
         let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
         let summary = result.expect("import from default and moved Claude homes");
-        assert_eq!(summary.sessions, 2, "both invented sessions come in exactly once");
+        assert_eq!(
+            summary.sessions, 2,
+            "both invented sessions come in exactly once"
+        );
         assert_eq!(archive.stats().unwrap().sessions, 2);
     }
 
@@ -2331,7 +2640,11 @@ mod tests {
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].agent_id, "claude-code");
         let agents = archive.agents().unwrap();
-        assert_eq!(agents.len(), 2, "adapters register themselves in the archive");
+        assert_eq!(
+            agents.len(),
+            2,
+            "adapters register themselves in the archive"
+        );
     }
 
     #[test]
@@ -2425,19 +2738,26 @@ mod tests {
             "watcher emitted a run-level finished import:progress event"
         );
         assert!(
-            progress.iter().any(|p| p.agent_id == "claude-code" && p.phase == "finished"),
+            progress
+                .iter()
+                .any(|p| p.agent_id == "claude-code" && p.phase == "finished"),
             "watcher emitted the changed agent's finished event"
         );
     }
-
 
     #[test]
     fn the_same_claude_chat_in_default_and_moved_homes_stays_one_chat() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
-        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        testutil::copy_dir_recursive(
+            &testutil::repo_fixtures().join("claude-code/projects"),
+            &home.join(".claude/projects"),
+        );
         let moved = home.join("moved-claude");
-        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+        testutil::copy_dir_recursive(
+            &testutil::repo_fixtures().join("claude-code/projects"),
+            &moved.join("projects"),
+        );
 
         let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
             .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
@@ -2447,9 +2767,12 @@ mod tests {
         let importer = Importer::new(archive.clone());
         let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
         result.expect("import copied Claude chat");
-        assert_eq!(archive.stats().unwrap().sessions, 1, "one native session in both homes is archived once");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            1,
+            "one native session in both homes is archived once"
+        );
     }
-
 
     fn claude_copy_pair(home: &Path) -> (Vec<ImportTarget>, MockEnvironment, PathBuf, PathBuf) {
         let default_projects = home.join(".claude/projects");
@@ -2473,14 +2796,26 @@ mod tests {
         let (mut targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
         let first = appended_user_record_with_uuid("first", "one");
         for root in [&default_projects, &moved_projects] {
-            std::fs::write(root.join("app/session.jsonl"), format!("{first}
-")).unwrap();
+            std::fs::write(
+                root.join("app/session.jsonl"),
+                format!(
+                    "{first}
+"
+                ),
+            )
+            .unwrap();
         }
         targets[0].data_dirs.reverse();
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
-        assert_eq!(archive.stats().unwrap().sessions, 1, "the default home is read before the moved copy");
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            1,
+            "the default home is read before the moved copy"
+        );
     }
 
     #[test]
@@ -2494,16 +2829,30 @@ mod tests {
         }
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
-        assert_eq!((archive.stats().unwrap().sessions, archive.stats().unwrap().messages), (1, 1));
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
+        assert_eq!(
+            (
+                archive.stats().unwrap().sessions,
+                archive.stats().unwrap().messages
+            ),
+            (1, 1)
+        );
 
         append_record(
             &moved_projects.join("app/session.jsonl"),
             &appended_user_record_with_uuid("continued in the moved home", "two"),
         );
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
         let stats = archive.stats().unwrap();
-        assert_eq!((stats.sessions, stats.messages), (2, 3), "the continued moved copy is its own whole chat beside the old one");
+        assert_eq!(
+            (stats.sessions, stats.messages),
+            (2, 3),
+            "the continued moved copy is its own whole chat beside the old one"
+        );
     }
 
     #[test]
@@ -2513,16 +2862,30 @@ mod tests {
         let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
         std::fs::write(
             default_projects.join("app/session.jsonl"),
-            format!("{}\n", appended_user_record_with_uuid("default home words", "one")),
-        ).unwrap();
+            format!(
+                "{}\n",
+                appended_user_record_with_uuid("default home words", "one")
+            ),
+        )
+        .unwrap();
         std::fs::write(
             moved_projects.join("app/session.jsonl"),
-            format!("{}\n", appended_user_record_with_uuid("different moved home words", "two")),
-        ).unwrap();
+            format!(
+                "{}\n",
+                appended_user_record_with_uuid("different moved home words", "two")
+            ),
+        )
+        .unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
-        assert_eq!(archive.stats().unwrap().sessions, 2, "the shared native id is not enough proof");
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            2,
+            "the shared native id is not enough proof"
+        );
     }
 
     #[test]
@@ -2536,7 +2899,9 @@ mod tests {
         }
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
         let page = archive.sessions_query(&SessionFilter::default()).unwrap();
         let id = page.items[0].id.clone();
         assert!(archive.remove_session(&id).unwrap());
@@ -2545,8 +2910,122 @@ mod tests {
             &moved_projects.join("app/session.jsonl"),
             &appended_user_record_with_uuid("must not come back", "two"),
         );
-        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
-        assert_eq!(archive.stats().unwrap().sessions, 0, "the removal is honoured in every home");
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .unwrap();
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the removal is honoured in every home"
+        );
+    }
+
+    #[test]
+    fn xdg_at_its_ordinary_value_does_not_make_crush_goose_or_opencode_defaults_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let xdg = home.join(".local/share");
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("XDG_DATA_HOME", xdg.to_str().unwrap())
+            .with_var("CRUSH_DATA_DIR", home.join("moved-crush").to_str().unwrap())
+            .with_var(
+                "GOOSE_PATH_ROOT",
+                home.join("moved-goose").to_str().unwrap(),
+            );
+        assert!(
+            !inside_moved_home_value(&xdg.join("crush"), &env),
+            "crush default is not moved by ordinary XDG"
+        );
+        assert!(
+            !inside_moved_home_value(&xdg.join("goose/sessions"), &env),
+            "goose default is not moved by ordinary XDG"
+        );
+        assert!(
+            !inside_moved_home_value(&xdg.join("opencode"), &env),
+            "opencode default is not moved by ordinary XDG"
+        );
+        assert!(inside_moved_home_value(&home.join("moved-crush"), &env));
+        assert!(inside_moved_home_value(
+            &home.join("moved-goose/data/sessions"),
+            &env
+        ));
+    }
+
+    #[test]
+    fn broad_or_structureless_moved_variables_are_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default = home.join(".local/share/crush");
+        std::fs::create_dir_all(&default).unwrap();
+        let empty_custom = home.join("empty-crush");
+        std::fs::create_dir_all(&empty_custom).unwrap();
+        let fs = orrery_adapters::env::SystemFileSystem;
+        for value in [
+            "/".to_string(),
+            home.to_string_lossy().to_string(),
+            home.parent().unwrap().to_string_lossy().to_string(),
+            empty_custom.to_string_lossy().to_string(),
+        ] {
+            let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+                .with_var("CRUSH_DATA_DIR", &value);
+            let targets = discover_targets(&env, &fs);
+            let crush = targets.iter().find(|t| t.adapter.id == "crush");
+            if let Some(crush) = crush {
+                assert!(
+                    crush.data_dirs.iter().any(|p| p == &default),
+                    "default crush folder remains: {value}"
+                );
+                assert!(
+                    !crush.data_dirs.iter().any(|p| p == &PathBuf::from(&value)),
+                    "unsafe or structureless value is not a store root: {value}"
+                );
+            }
+        }
+
+        std::fs::write(
+            empty_custom.join("crush.db"),
+            b"not a real db for discovery",
+        )
+        .unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CRUSH_DATA_DIR", empty_custom.to_str().unwrap());
+        let targets = discover_targets(&env, &fs);
+        let crush = targets
+            .iter()
+            .find(|t| t.adapter.id == "crush")
+            .expect("crush target with a real db");
+        assert!(crush.data_dirs.iter().any(|p| p == &empty_custom));
+    }
+
+    #[test]
+    fn case_only_data_dirs_merge_only_when_they_are_the_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upper = tmp.path().join("CaseRoot");
+        let lower = tmp.path().join("caseroot");
+        std::fs::create_dir(&upper).unwrap();
+        let lower_made = std::fs::create_dir(&lower).is_ok();
+        let dirs = dedupe_data_dirs(
+            vec![upper.clone(), lower.clone()],
+            orrery_adapters::env::TargetOs::Macos,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same = std::fs::metadata(&upper).unwrap().ino()
+                == std::fs::metadata(&lower).unwrap().ino()
+                && std::fs::metadata(&upper).unwrap().dev()
+                    == std::fs::metadata(&lower).unwrap().dev();
+            assert_eq!(
+                dirs.len(),
+                if same { 1 } else { 2 },
+                "upper/lower merge only for the same file"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(!dirs.is_empty());
+            let _ = lower_made;
+        }
     }
 
     // ---- run_reporting: the import:progress payload stream ----
@@ -2562,7 +3041,8 @@ mod tests {
         env: &dyn Environment,
     ) -> (Result<ImportSummary, String>, Vec<ImportPayload>) {
         let events = std::sync::Mutex::new(Vec::<ImportPayload>::new());
-        let result = importer.run_reporting(targets, filter, env, &|p| events.lock().unwrap().push(p));
+        let result =
+            importer.run_reporting(targets, filter, env, &|p| events.lock().unwrap().push(p));
         (result, events.into_inner().unwrap())
     }
 
@@ -2587,7 +3067,8 @@ mod tests {
                 "projects": ["my-web-app"]
             })
         );
-        let back: ImportPayload = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        let back: ImportPayload =
+            serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         assert_eq!(back, p);
     }
 
@@ -2625,12 +3106,15 @@ mod tests {
             let archive = Arc::new(Archive::in_memory().unwrap());
             let importer = Importer::new(archive.clone());
             for _ in 0..2 {
-                let (result, events) = collect_reporting(&importer, &targets, None, &scoped_env(&home));
+                let (result, events) =
+                    collect_reporting(&importer, &targets, None, &scoped_env(&home));
                 let summary = result.unwrap();
                 let stats = archive.stats().unwrap();
                 assert_eq!((stats.sessions, stats.messages), (1, 2));
                 assert_eq!((summary.sessions, summary.messages), (1, 2));
-                assert!(events.iter().all(|p| p.sessions_known <= 1 && p.sessions_imported <= p.sessions_known));
+                assert!(events
+                    .iter()
+                    .all(|p| p.sessions_known <= 1 && p.sessions_imported <= p.sessions_known));
                 for event in events.iter().filter(|p| p.phase == "finished") {
                     assert_eq!((event.sessions_known, event.sessions_imported), (1, 1));
                 }
@@ -2653,13 +3137,23 @@ mod tests {
 
         // Run-level brackets: empty agent id, started first, finished last with run totals.
         let first = events.first().unwrap();
-        assert_eq!((first.agent_id.as_str(), first.phase.as_str()), ("", "started"));
+        assert_eq!(
+            (first.agent_id.as_str(), first.phase.as_str()),
+            ("", "started")
+        );
         assert_eq!((first.sessions_imported, first.sessions_known), (0, 0));
         assert!(first.error.is_none() && first.projects.is_empty());
         let last = events.last().unwrap();
-        assert_eq!((last.agent_id.as_str(), last.phase.as_str()), ("", "finished"));
+        assert_eq!(
+            (last.agent_id.as_str(), last.phase.as_str()),
+            ("", "finished")
+        );
         assert_eq!((last.sessions_imported, last.sessions_known), (2, 2));
-        assert_eq!(events.iter().filter(|e| e.agent_id.is_empty()).count(), 2, "only two run-level events");
+        assert_eq!(
+            events.iter().filter(|e| e.agent_id.is_empty()).count(),
+            2,
+            "only two run-level events"
+        );
 
         // Per agent: started, progress*, finished; counts monotonic, known >= imported.
         for id in ["claude-code", "codex-cli"] {
@@ -2667,39 +3161,70 @@ mod tests {
             assert!(seq.len() >= 3, "{id}: started, progress, finished");
             assert_eq!(seq.first().unwrap().phase, "started");
             assert_eq!(
-                (seq[0].sessions_imported, seq[0].sessions_known, seq[0].error.clone(), seq[0].projects.clone()),
+                (
+                    seq[0].sessions_imported,
+                    seq[0].sessions_known,
+                    seq[0].error.clone(),
+                    seq[0].projects.clone()
+                ),
                 (0, 0, None, Vec::new())
             );
             let fin = seq.last().unwrap();
             assert_eq!(fin.phase, "finished");
             assert_eq!((fin.sessions_imported, fin.sessions_known), (1, 1));
             assert!(fin.error.is_none());
-            assert!(seq[1..seq.len() - 1].iter().all(|e| e.phase == "progress"), "{id}: only progress between");
-            assert!(seq[1..seq.len() - 1].len() >= 1, "{id}: at least one progress event");
+            assert!(
+                seq[1..seq.len() - 1].iter().all(|e| e.phase == "progress"),
+                "{id}: only progress between"
+            );
+            assert!(
+                seq[1..seq.len() - 1].len() >= 1,
+                "{id}: at least one progress event"
+            );
             let mut prev = (0, 0);
             for e in &seq {
                 assert!(e.sessions_known >= e.sessions_imported, "{id}: {e:?}");
-                assert!(e.sessions_imported >= prev.0 && e.sessions_known >= prev.1, "{id} monotonic: {e:?}");
+                assert!(
+                    e.sessions_imported >= prev.0 && e.sessions_known >= prev.1,
+                    "{id} monotonic: {e:?}"
+                );
                 prev = (e.sessions_imported, e.sessions_known);
             }
         }
 
         // Agents run one after the other: every claude-code event precedes every codex-cli event.
-        let last_claude = events.iter().rposition(|e| e.agent_id == "claude-code").unwrap();
-        let first_codex = events.iter().position(|e| e.agent_id == "codex-cli").unwrap();
+        let last_claude = events
+            .iter()
+            .rposition(|e| e.agent_id == "claude-code")
+            .unwrap();
+        let first_codex = events
+            .iter()
+            .position(|e| e.agent_id == "codex-cli")
+            .unwrap();
         assert!(last_claude < first_codex);
 
         // "finished" lists sorted distinct project basenames taken from the archive.
-        let finished = |id: &str| events.iter().find(|e| e.agent_id == id && e.phase == "finished").unwrap();
+        let finished = |id: &str| {
+            events
+                .iter()
+                .find(|e| e.agent_id == id && e.phase == "finished")
+                .unwrap()
+        };
         let claude_projects = &finished("claude-code").projects;
-        assert!(claude_projects.contains(&"my-web-app".to_string()), "{claude_projects:?}");
+        assert!(
+            claude_projects.contains(&"my-web-app".to_string()),
+            "{claude_projects:?}"
+        );
         for id in ["claude-code", "codex-cli"] {
             let projects = &finished(id).projects;
             let mut sorted = projects.clone();
             sorted.sort();
             sorted.dedup();
             assert_eq!(projects, &sorted, "{id}: sorted and distinct");
-            assert!(projects.iter().all(|p| !p.contains('/') && !p.is_empty()), "{id}: basenames only");
+            assert!(
+                projects.iter().all(|p| !p.contains('/') && !p.is_empty()),
+                "{id}: basenames only"
+            );
         }
     }
 
@@ -2713,10 +3238,21 @@ mod tests {
 
         let (result, events) = collect_reporting(&importer, &targets, Some("codex-cli"), &env);
         assert_eq!(result.unwrap().sessions, 1);
-        assert!(events.iter().all(|e| e.agent_id.is_empty() || e.agent_id == "codex-cli"));
-        assert!(events.iter().any(|e| e.agent_id == "codex-cli" && e.phase == "finished"));
+        assert!(events
+            .iter()
+            .all(|e| e.agent_id.is_empty() || e.agent_id == "codex-cli"));
+        assert!(events
+            .iter()
+            .any(|e| e.agent_id == "codex-cli" && e.phase == "finished"));
         let last = events.last().unwrap();
-        assert_eq!((last.agent_id.as_str(), last.phase.as_str(), last.sessions_imported), ("", "finished", 1));
+        assert_eq!(
+            (
+                last.agent_id.as_str(),
+                last.phase.as_str(),
+                last.sessions_imported
+            ),
+            ("", "finished", 1)
+        );
     }
 
     #[test]
@@ -2725,7 +3261,10 @@ mod tests {
         let env = scoped_env(Path::new("/nonexistent-home"));
         let (result, events) = collect_reporting(&importer, &[], None, &env);
         assert_eq!(result.unwrap().sessions, 0);
-        let shape: Vec<(&str, &str)> = events.iter().map(|e| (e.agent_id.as_str(), e.phase.as_str())).collect();
+        let shape: Vec<(&str, &str)> = events
+            .iter()
+            .map(|e| (e.agent_id.as_str(), e.phase.as_str()))
+            .collect();
         assert_eq!(shape, vec![("", "started"), ("", "finished")]);
     }
 
@@ -2779,13 +3318,19 @@ mod tests {
             .iter()
             .find(|d| d.code == "read_error")
             .unwrap_or_else(|| panic!("a read_error diagnostic is stored: {all:?}"));
-        assert!(read_error.message.contains("Permission denied"), "{}", read_error.message);
+        assert!(
+            read_error.message.contains("Permission denied"),
+            "{}",
+            read_error.message
+        );
         assert!(!read_error.retryable);
 
         // Looked up by its own key (what import_diagnostics(key) does), the real error comes back.
         let by_key = archive.diagnostics(&read_error.source_key).unwrap();
         assert!(
-            by_key.iter().any(|d| d.code == "read_error" && d.message == read_error.message),
+            by_key
+                .iter()
+                .any(|d| d.code == "read_error" && d.message == read_error.message),
             "{by_key:?}"
         );
     }
@@ -2805,10 +3350,21 @@ mod tests {
         let (result, events) = collect_reporting(&importer, &targets, None, &scoped_env(&home));
         result.expect("a read error is not a failed run");
         // The agent finishes with its first read error, and the run still ends.
-        let fin = events.iter().find(|e| e.agent_id == "claude-code" && e.phase == "finished").unwrap();
-        assert!(fin.error.as_deref().is_some_and(|e| e.contains("Permission denied")), "{fin:?}");
+        let fin = events
+            .iter()
+            .find(|e| e.agent_id == "claude-code" && e.phase == "finished")
+            .unwrap();
+        assert!(
+            fin.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Permission denied")),
+            "{fin:?}"
+        );
         let last = events.last().unwrap();
-        assert_eq!((last.agent_id.as_str(), last.phase.as_str()), ("", "finished"));
+        assert_eq!(
+            (last.agent_id.as_str(), last.phase.as_str()),
+            ("", "finished")
+        );
     }
     // ---- home folder redaction in import:progress error text ----
 
@@ -2820,12 +3376,21 @@ mod tests {
     fn redact_home_replaces_the_home_prefix_with_a_tilde() {
         let h = homes(&["/Users/ann"]);
         assert_eq!(
-            redact_home("cannot read /Users/ann/.claude/projects: Permission denied (os error 13)", &h),
+            redact_home(
+                "cannot read /Users/ann/.claude/projects: Permission denied (os error 13)",
+                &h
+            ),
             "cannot read ~/.claude/projects: Permission denied (os error 13)"
         );
         assert_eq!(redact_home("home is /Users/ann", &h), "home is ~");
-        assert_eq!(redact_home("quoted '/Users/ann/x' and \"/Users/ann/y\"", &h), "quoted '~/x' and \"~/y\"");
-        assert_eq!(redact_home("/Users/ann/a: no such file", &h), "~/a: no such file");
+        assert_eq!(
+            redact_home("quoted '/Users/ann/x' and \"/Users/ann/y\"", &h),
+            "quoted '~/x' and \"~/y\""
+        );
+        assert_eq!(
+            redact_home("/Users/ann/a: no such file", &h),
+            "~/a: no such file"
+        );
     }
 
     #[test]
@@ -2840,18 +3405,33 @@ mod tests {
     #[test]
     fn redact_home_respects_path_component_boundaries() {
         let h = homes(&["/Users/ann"]);
-        assert_eq!(redact_home("/Users/annabel/x", &h), "/Users/annabel/x", "a longer name is another folder");
+        assert_eq!(
+            redact_home("/Users/annabel/x", &h),
+            "/Users/annabel/x",
+            "a longer name is another folder"
+        );
         assert_eq!(redact_home("/Users/ann.bak/x", &h), "/Users/ann.bak/x");
-        assert_eq!(redact_home("/mnt/Users/ann/x", &h), "/mnt/Users/ann/x", "only a leading home prefix");
+        assert_eq!(
+            redact_home("/mnt/Users/ann/x", &h),
+            "/mnt/Users/ann/x",
+            "only a leading home prefix"
+        );
         assert_eq!(redact_home("x/Users/ann/y", &h), "x/Users/ann/y");
-        assert_eq!(redact_home("see /Users/ann.", &h), "see ~.", "a sentence-ending dot is not part of the name");
+        assert_eq!(
+            redact_home("see /Users/ann.", &h),
+            "see ~.",
+            "a sentence-ending dot is not part of the name"
+        );
     }
 
     #[test]
     fn redact_home_handles_both_the_raw_and_the_canonical_form() {
         let h = homes(&["/var/folders/xx/T/home", "/private/var/folders/xx/T/home"]);
         assert_eq!(
-            redact_home("a /var/folders/xx/T/home/p and /private/var/folders/xx/T/home/q", &h),
+            redact_home(
+                "a /var/folders/xx/T/home/p and /private/var/folders/xx/T/home/q",
+                &h
+            ),
             "a ~/p and ~/q"
         );
         // Order does not matter and a trailing slash on the home is tolerated.
@@ -2861,7 +3441,10 @@ mod tests {
 
     #[test]
     fn redact_home_never_acts_on_empty_or_root_homes() {
-        assert_eq!(redact_home("/etc/passwd /x", &homes(&["", "/", "//"])), "/etc/passwd /x");
+        assert_eq!(
+            redact_home("/etc/passwd /x", &homes(&["", "/", "//"])),
+            "/etc/passwd /x"
+        );
         assert_eq!(redact_home("anything", &[]), "anything");
         assert_eq!(redact_home("", &homes(&["/Users/ann"])), "");
     }
@@ -2886,15 +3469,23 @@ mod tests {
         let errors: Vec<&str> = events.iter().filter_map(|e| e.error.as_deref()).collect();
         assert!(!errors.is_empty(), "the read error is reported: {events:?}");
         for e in &errors {
-            assert!(!e.contains(&home_text), "the home folder leaked into an event: {e}");
+            assert!(
+                !e.contains(&home_text),
+                "the home folder leaked into an event: {e}"
+            );
         }
         assert!(
-            errors.iter().any(|e| e.contains("~/") && e.contains("Permission denied")),
+            errors
+                .iter()
+                .any(|e| e.contains("~/") && e.contains("Permission denied")),
             "the home prefix is shown as ~ and the cause is kept: {errors:?}"
         );
 
         let stored = archive.recent_diagnostics(100).unwrap();
-        let read_error = stored.iter().find(|d| d.code == "read_error").expect("stored diagnostic");
+        let read_error = stored
+            .iter()
+            .find(|d| d.code == "read_error")
+            .expect("stored diagnostic");
         assert!(
             read_error.message.contains(&home_text),
             "the archive keeps the full text: {}",
@@ -2911,14 +3502,20 @@ mod tests {
         let home = tmp.path().canonicalize().unwrap();
         let cli = home.join(".cline/data");
         let ext = home.join(match TargetOs::current() {
-            TargetOs::Macos => "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
+            TargetOs::Macos => {
+                "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev"
+            }
             _ => ".config/Code/User/globalStorage/saoudrizwan.claude-dev",
         });
         let session = cli.join("sessions/s1");
         let task = ext.join("tasks/t1");
         std::fs::create_dir_all(&session).unwrap();
         std::fs::create_dir_all(&task).unwrap();
-        std::fs::write(session.join("s1.json"), r#"{"session_id":"s1","prompt":"Hi"}"#).unwrap();
+        std::fs::write(
+            session.join("s1.json"),
+            r#"{"session_id":"s1","prompt":"Hi"}"#,
+        )
+        .unwrap();
         let write_reply = |reply: &str| {
             let cli_messages = format!(
                 r#"{{"messages":[{{"role":"user","content":"Hi"}},{{"role":"assistant","content":"{reply}"}}]}}"#
@@ -2930,22 +3527,46 @@ mod tests {
             );
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
         };
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == "cline").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![cli, ext] }];
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == "cline")
+            .unwrap();
+        let targets = vec![ImportTarget {
+            adapter,
+            data_dirs: vec![cli, ext],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
 
         write_reply("a long first answer about quillfern and more words after it");
-        let first = importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+        let first = importer
+            .run_with_env(&targets, None, &env, &|_| {})
+            .unwrap();
         assert_eq!(first.sessions, 2);
         write_reply("zephyrwick");
-        importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+        importer
+            .run_with_env(&targets, None, &env, &|_| {})
+            .unwrap();
 
-        let codes: Vec<String> = archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect();
+        let codes: Vec<String> = archive
+            .recent_diagnostics(100)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
         assert!(codes.is_empty(), "{codes:?}");
-        assert_eq!(archive.search("zephyrwick", &SearchFilter::default()).unwrap().len(), 2);
-        assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty());
+        assert_eq!(
+            archive
+                .search("zephyrwick", &SearchFilter::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(archive
+            .search("quillfern", &SearchFilter::default())
+            .unwrap()
+            .is_empty());
     }
 
     /// An archive written by an older version of an importer: the files have not changed, but they are
@@ -2961,32 +3582,57 @@ mod tests {
                 r#"{{"type":"assistant","uuid":"{uuid}","sessionId":"s1","timestamp":"2026-10-12T14:10:00.000Z","cwd":"/work","message":{{"id":"msg_1","role":"assistant","model":"m","content":[{{"type":"text","text":"{uuid}"}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
             )
         };
-        std::fs::write(project.join("s1.jsonl"), format!("{}\n{}\n", line("a1"), line("a2"))).unwrap();
+        std::fs::write(
+            project.join("s1.jsonl"),
+            format!("{}\n{}\n", line("a1"), line("a2")),
+        )
+        .unwrap();
 
-        let now = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
+        let now = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == "claude-code")
+            .unwrap();
         // What 1.1.0 did: one count per line.
         let mut before = now.clone();
         before.adapter_version = "1.1.0".into();
         for source in &mut before.history_sources {
-            let records = source.mapping.as_mut().and_then(|m| m.records.as_mut()).unwrap();
+            let records = source
+                .mapping
+                .as_mut()
+                .and_then(|m| m.records.as_mut())
+                .unwrap();
             records.usage.as_mut().unwrap().event_id_pointer = None;
         }
-        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")] }];
+        let targets = |adapter: &AdapterDef| {
+            vec![ImportTarget {
+                adapter: adapter.clone(),
+                data_dirs: vec![home.join(".claude")],
+            }]
+        };
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
         let output = || {
-            let sessions = archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            let sessions = archive
+                .sessions_query(&SessionFilter::default())
+                .unwrap()
+                .items;
             assert_eq!(sessions.len(), 1);
             sessions[0].usage.output_tokens
         };
 
-        importer.run_with_env(&targets(&before), None, &env, &|_| {}).unwrap();
+        importer
+            .run_with_env(&targets(&before), None, &env, &|_| {})
+            .unwrap();
         assert_eq!(output(), Some(20));
-        importer.run_with_env(&targets(&now), None, &env, &|_| {}).unwrap();
+        importer
+            .run_with_env(&targets(&now), None, &env, &|_| {})
+            .unwrap();
         assert_eq!(output(), Some(10));
         // And once it is up to date, an unchanged file is only a replay again.
-        importer.run_with_env(&targets(&now), None, &env, &|_| {}).unwrap();
+        importer
+            .run_with_env(&targets(&now), None, &env, &|_| {})
+            .unwrap();
         assert_eq!(output(), Some(10));
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
@@ -3017,29 +3663,53 @@ mod tests {
                 let home = tmp.path().canonicalize().unwrap();
                 let projects = home.join(folder);
                 std::fs::create_dir_all(projects.join("app")).unwrap();
-                let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+                let adapter = builtin_adapters()
+                    .into_iter()
+                    .find(|a| a.id == agent)
+                    .unwrap();
                 let archive = Arc::new(Archive::in_memory().unwrap());
                 archive.register_agent(&catalogue_agent(&adapter)).unwrap();
-                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
-                Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
+                let targets = [ImportTarget {
+                    adapter,
+                    data_dirs: vec![projects.parent().unwrap().to_path_buf()],
+                }];
+                Self {
+                    agent,
+                    version_then,
+                    targets,
+                    projects,
+                    env: scoped_env(&home),
+                    archive,
+                    _tmp: tmp,
+                }
             })
         }
         fn file(&self, session: &str) -> PathBuf {
             self.projects.join("app").join(format!("{session}.jsonl"))
         }
         fn line(&self, session: &str, n: u32, role: &str, content: serde_json::Value) -> String {
-            let kind = if self.agent == "factory-droid" { "message" } else { role };
+            let kind = if self.agent == "factory-droid" {
+                "message"
+            } else {
+                role
+            };
             let id = format!("{session}-{n}");
             serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
                 "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
             .to_string()
         }
         fn later(&self, session: &str, n: u32) -> String {
-            self.line(session, n, "user", serde_json::json!(format!("later{n} {session}")))
+            self.line(
+                session,
+                n,
+                "user",
+                serde_json::json!(format!("later{n} {session}")),
+            )
         }
         /// Three messages, the last one with the picture.
         fn write(&self, session: &str) {
-            let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
+            let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"})
+                .to_string();
             let messages = [
                 self.line(session, 1, "user", serde_json::json!("look at the page")),
                 self.line(session, 2, "assistant", serde_json::json!([
@@ -3055,7 +3725,11 @@ mod tests {
         /// A new file with the same content, and `more` behind it, takes the place of the old one.
         fn replace(&self, session: &str, more: &str) {
             let copy = self.projects.join("app/copy");
-            std::fs::write(&copy, std::fs::read_to_string(self.file(session)).unwrap() + more).unwrap();
+            std::fs::write(
+                &copy,
+                std::fs::read_to_string(self.file(session)).unwrap() + more,
+            )
+            .unwrap();
             std::fs::rename(&copy, self.file(session)).unwrap();
         }
         /// What 0.1.4 stores of these sessions. It counts the files that took each other's place in `generation`.
@@ -3073,13 +3747,28 @@ mod tests {
             };
             let mut stored = 0;
             for source in &before.history_sources {
-                for mut batch in AdapterEngine::source_batches(&before, source, &context, &self.env).unwrap() {
-                    if !batch.sessions.iter().any(|s| sessions.contains(&s.session.native_id.as_deref().unwrap())) {
+                for mut batch in
+                    AdapterEngine::source_batches(&before, source, &context, &self.env).unwrap()
+                {
+                    if !batch
+                        .sessions
+                        .iter()
+                        .any(|s| sessions.contains(&s.session.native_id.as_deref().unwrap()))
+                    {
                         continue;
                     }
-                    for block in batch.sessions.iter_mut().flat_map(|s| &mut s.messages).flat_map(|m| &mut m.blocks) {
+                    for block in batch
+                        .sessions
+                        .iter_mut()
+                        .flat_map(|s| &mut s.messages)
+                        .flat_map(|m| &mut m.blocks)
+                    {
                         if let ContentBlock::ToolResult { output, .. } = block {
-                            assert!(!output.to_string().contains(PICTURE), "{} stores the picture", self.agent);
+                            assert!(
+                                !output.to_string().contains(PICTURE),
+                                "{} stores the picture",
+                                self.agent
+                            );
                             output[1]["source"]["data"] = PICTURE.into();
                         }
                     }
@@ -3088,33 +3777,72 @@ mod tests {
                 }
             }
             assert_eq!(stored, sessions.len());
-            assert_eq!(self.with_data(), self.messages().len(), "control: {}", self.agent);
+            assert_eq!(
+                self.with_data(),
+                self.messages().len(),
+                "control: {}",
+                self.agent
+            );
         }
         fn messages(&self) -> std::collections::BTreeMap<String, Vec<armillary_model::Message>> {
-            let sessions = self.archive.sessions_query(&SessionFilter::default()).unwrap().items;
-            sessions.into_iter().map(|s| (s.native_id.unwrap(), self.archive.session_messages(&s.id).unwrap())).collect()
+            let sessions = self
+                .archive
+                .sessions_query(&SessionFilter::default())
+                .unwrap()
+                .items;
+            sessions
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.native_id.unwrap(),
+                        self.archive.session_messages(&s.id).unwrap(),
+                    )
+                })
+                .collect()
         }
         /// How many messages have the data of the picture. The search has it in the same ones.
         fn with_data(&self) -> usize {
             let messages = self.messages().into_values().flatten();
-            let stored = messages.filter(|m| serde_json::to_string(m).unwrap().contains(PICTURE)).count();
-            assert_eq!(self.archive.search(PICTURE, &SearchFilter::default()).unwrap().len(), stored, "{}", self.agent);
+            let stored = messages
+                .filter(|m| serde_json::to_string(m).unwrap().contains(PICTURE))
+                .count();
+            assert_eq!(
+                self.archive
+                    .search(PICTURE, &SearchFilter::default())
+                    .unwrap()
+                    .len(),
+                stored,
+                "{}",
+                self.agent
+            );
             stored
         }
         /// Imports with this version. Nothing is refused, no picture data is left, and the sessions have these
         /// numbers of messages. Each line that came later is found once.
         fn import(&self, step: &str, expected: &[(&str, usize)]) {
             let agent = self.agent;
-            Importer::new(self.archive.clone()).run_with_env(&self.targets, None, &self.env, &|_| {}).unwrap();
+            Importer::new(self.archive.clone())
+                .run_with_env(&self.targets, None, &self.env, &|_| {})
+                .unwrap();
             let told = self.archive.recent_diagnostics(100).unwrap();
             assert!(told.is_empty(), "{agent}, {step}: {told:?}");
             assert_eq!(self.with_data(), 0, "{agent}, {step}");
-            let counts: Vec<_> = self.messages().into_iter().map(|(id, m)| (id, m.len())).collect();
-            let wanted: Vec<_> = expected.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+            let counts: Vec<_> = self
+                .messages()
+                .into_iter()
+                .map(|(id, m)| (id, m.len()))
+                .collect();
+            let wanted: Vec<_> = expected
+                .iter()
+                .map(|(id, n)| (id.to_string(), *n))
+                .collect();
             assert_eq!(counts, wanted, "{agent}, {step}");
             for (session, count) in expected {
                 for n in 4..=*count {
-                    let hits = self.archive.search(&format!("\"later{n} {session}\""), &SearchFilter::default()).unwrap();
+                    let hits = self
+                        .archive
+                        .search(&format!("\"later{n} {session}\""), &SearchFilter::default())
+                        .unwrap();
                     assert_eq!(hits.len(), 1, "{agent}, {step}: {session} {n}");
                 }
             }
@@ -3130,11 +3858,17 @@ mod tests {
             sessions.into_iter().for_each(|session| p.write(session));
             p.import_with_0_1_4(&sessions, 1);
             append_record(&p.file("waited"), &p.later("waited", 4));
-            p.import("the first import after the update", &[("grown", 3), ("replaced", 3), ("same", 3), ("waited", 4)]);
+            p.import(
+                "the first import after the update",
+                &[("grown", 3), ("replaced", 3), ("same", 3), ("waited", 4)],
+            );
             append_record(&p.file("grown"), &p.later("grown", 4));
             p.replace("replaced", &(p.later("replaced", 4) + "\n"));
             for step in ["new messages", "nothing new"] {
-                p.import(step, &[("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)]);
+                p.import(
+                    step,
+                    &[("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)],
+                );
             }
         }
     }
@@ -3147,11 +3881,16 @@ mod tests {
             let sessions = ["grown", "once", "twice"];
             sessions.into_iter().for_each(|session| p.write(session));
             p.import_with_0_1_4(&sessions, 1);
-            sessions.into_iter().for_each(|session| p.replace(session, ""));
+            sessions
+                .into_iter()
+                .for_each(|session| p.replace(session, ""));
             p.import_with_0_1_4(&sessions, 2);
             append_record(&p.file("grown"), &p.later("grown", 4));
             p.replace("twice", &(p.later("twice", 4) + "\n"));
-            p.import("the first import after the update", &[("grown", 4), ("once", 3), ("twice", 4)]);
+            p.import(
+                "the first import after the update",
+                &[("grown", 4), ("once", 3), ("twice", 4)],
+            );
             append_record(&p.file("grown"), &p.later("grown", 5));
             append_record(&p.file("once"), &p.later("once", 4));
             p.replace("twice", &(p.later("twice", 5) + "\n"));
@@ -3185,10 +3924,14 @@ mod tests {
             p.import_with_0_1_4(&sessions, 1);
             std::fs::rename(p.projects.join("app"), p.projects.join("renamed")).unwrap();
             std::fs::create_dir(p.projects.join("app")).unwrap();
-            let renamed = |session: &str| p.projects.join("renamed").join(format!("{session}.jsonl"));
+            let renamed =
+                |session: &str| p.projects.join("renamed").join(format!("{session}.jsonl"));
             std::fs::copy(renamed("copied"), p.file("copied")).unwrap();
             append_record(&renamed("grown"), &p.later("grown", 4));
-            p.import("the first import after the update", &[("copied", 3), ("grown", 4), ("same", 3)]);
+            p.import(
+                "the first import after the update",
+                &[("copied", 3), ("grown", 4), ("same", 3)],
+            );
             append_record(&renamed("grown"), &p.later("grown", 5));
             append_record(&renamed("same"), &p.later("same", 4));
             append_record(&renamed("copied"), &p.later("copied", 4));
@@ -3237,8 +3980,14 @@ mod tests {
             let data = home.join(storage).join(extension);
             // The answer comes with other text in the first task, and in a message of its own in the second one.
             for (name, answer) in [
-                ("t1", r#"{"type":"tool_result","tool_use_id":"c1","content":"quillfern"},{"type":"text","text":"More"}"#),
-                ("t2", r#"{"type":"tool_result","tool_use_id":"c1","content":"zephyrwick"}"#),
+                (
+                    "t1",
+                    r#"{"type":"tool_result","tool_use_id":"c1","content":"quillfern"},{"type":"text","text":"More"}"#,
+                ),
+                (
+                    "t2",
+                    r#"{"type":"tool_result","tool_use_id":"c1","content":"zephyrwick"}"#,
+                ),
             ] {
                 let task = data.join("tasks").join(name);
                 std::fs::create_dir_all(&task).unwrap();
@@ -3253,7 +4002,10 @@ mod tests {
                 std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
             }
 
-            let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+            let adapter = builtin_adapters()
+                .into_iter()
+                .find(|a| a.id == agent)
+                .unwrap();
             let env = scoped_env(&home);
             let archive = Arc::new(Archive::in_memory().unwrap());
             archive
@@ -3278,11 +4030,15 @@ mod tests {
             before.adapter_version = "1.0.0".into();
             let mut stored = 0;
             for source in &before.history_sources {
-                for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+                for mut batch in
+                    AdapterEngine::source_batches(&before, source, &context, &env).unwrap()
+                {
                     // Without the results, a message that had nothing else was not there and did not count.
                     let session = &mut batch.sessions[0];
                     for message in &mut session.messages {
-                        message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+                        message.blocks.retain(|b| {
+                            !matches!(b, armillary_model::ContentBlock::ToolResult { .. })
+                        });
                     }
                     session.messages.retain(|m| !m.blocks.is_empty());
                     batch.source.checkpoint.records = session.messages.len() as u64;
@@ -3302,18 +4058,36 @@ mod tests {
                 }
             }
             assert_eq!(stored, 4 + 3, "{agent}");
-            assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
+            assert!(
+                archive
+                    .search("quillfern", &SearchFilter::default())
+                    .unwrap()
+                    .is_empty(),
+                "{agent}"
+            );
 
-            let targets = vec![ImportTarget { adapter, data_dirs: vec![data] }];
+            let targets = vec![ImportTarget {
+                adapter,
+                data_dirs: vec![data],
+            }];
             let importer = Importer::new(archive.clone());
             // The second run finds nothing new.
             for _ in 0..2 {
-                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+                importer
+                    .run_with_env(&targets, None, &env, &|_| {})
+                    .unwrap();
                 let diagnostics = archive.recent_diagnostics(100).unwrap();
                 assert!(diagnostics.is_empty(), "{agent}: {diagnostics:?}");
                 assert_eq!(archive.stats().unwrap().messages, 4 + 4, "{agent}");
                 for answer in ["quillfern", "zephyrwick"] {
-                    assert_eq!(archive.search(answer, &SearchFilter::default()).unwrap().len(), 1, "{agent}: {answer}");
+                    assert_eq!(
+                        archive
+                            .search(answer, &SearchFilter::default())
+                            .unwrap()
+                            .len(),
+                        1,
+                        "{agent}: {answer}"
+                    );
                 }
             }
         }
@@ -3327,7 +4101,13 @@ mod tests {
     fn a_task_as_0_1_2_left_it(
         agent: &str,
         extension: &str,
-    ) -> (tempfile::TempDir, PathBuf, AdapterDef, Arc<Archive>, MockEnvironment) {
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        AdapterDef,
+        Arc<Archive>,
+        MockEnvironment,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let storage = match TargetOs::current() {
@@ -3356,7 +4136,10 @@ mod tests {
         ]"#;
         std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
 
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == agent)
+            .unwrap();
         let env = scoped_env(&home);
         let archive = Arc::new(Archive::in_memory().unwrap());
         archive
@@ -3382,11 +4165,14 @@ mod tests {
         before.adapter_version = "1.0.0".into();
         let mut stored = 0;
         for source in &before.history_sources {
-            for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+            for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap()
+            {
                 // Without the results, a message that had nothing else was not there and did not count.
                 let session = &mut batch.sessions[0];
                 for message in &mut session.messages {
-                    message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+                    message
+                        .blocks
+                        .retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
                 }
                 session.messages.retain(|m| !m.blocks.is_empty());
                 batch.source.checkpoint.records = session.messages.len() as u64;
@@ -3406,8 +4192,21 @@ mod tests {
             }
         }
         assert_eq!(stored, 3, "{agent}: user, call and Done");
-        assert_eq!(archive.search("Done", &SearchFilter::default()).unwrap().len(), 1, "{agent}");
-        assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
+        assert_eq!(
+            archive
+                .search("Done", &SearchFilter::default())
+                .unwrap()
+                .len(),
+            1,
+            "{agent}"
+        );
+        assert!(
+            archive
+                .search("quillfern", &SearchFilter::default())
+                .unwrap()
+                .is_empty(),
+            "{agent}"
+        );
         (tmp, data, adapter, archive, env)
     }
 
@@ -3445,12 +4244,24 @@ mod tests {
             ]"#;
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
 
-            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()] }];
+            let targets = vec![ImportTarget {
+                adapter: adapter.clone(),
+                data_dirs: vec![data.clone()],
+            }];
             let importer = Importer::new(archive.clone());
             for _ in 0..2 {
-                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+                importer
+                    .run_with_env(&targets, None, &env, &|_| {})
+                    .unwrap();
                 for text in ["Done", "quillfern", "zephyrwick"] {
-                    assert_eq!(archive.search(text, &SearchFilter::default()).unwrap().len(), 1, "{agent}: {text}");
+                    assert_eq!(
+                        archive
+                            .search(text, &SearchFilter::default())
+                            .unwrap()
+                            .len(),
+                        1,
+                        "{agent}: {text}"
+                    );
                 }
                 let diagnostics = archive.recent_diagnostics(100).unwrap();
                 assert!(diagnostics.is_empty(), "{agent}: {diagnostics:?}");
@@ -3478,16 +4289,33 @@ mod tests {
             lines.join("\n") + "\n"
         };
         let file = project.join("s1.jsonl");
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")] }];
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == "claude-code")
+            .unwrap();
+        let targets = vec![ImportTarget {
+            adapter,
+            data_dirs: vec![home.join(".claude")],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
         let output = || {
-            importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
-            let codes: Vec<String> = archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect();
+            importer
+                .run_with_env(&targets, None, &env, &|_| {})
+                .unwrap();
+            let codes: Vec<String> = archive
+                .recent_diagnostics(100)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.code)
+                .collect();
             assert!(codes.is_empty(), "{codes:?}");
-            let session = archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+            let session = archive
+                .sessions_query(&SessionFilter::default())
+                .unwrap()
+                .items
+                .remove(0);
             (session.usage.output_tokens, session.provenance.generation)
         };
 
@@ -3501,9 +4329,17 @@ mod tests {
         replace(write(&[("kept", 2, 7), ("third", 3, 20)]));
         assert_eq!(output(), (Some(32), 2));
         for (last, total) in [(4, 72), (5, 72), (6, 72)] {
-            std::fs::write(&file, write(&[("kept", 2, 7), ("third", 3, 20), ("next", last, 40)])).unwrap();
+            std::fs::write(
+                &file,
+                write(&[("kept", 2, 7), ("third", 3, 20), ("next", last, 40)]),
+            )
+            .unwrap();
             assert_eq!(output(), (Some(total), 2));
-            assert_eq!(output(), (Some(total), 2), "an unchanged file changes nothing");
+            assert_eq!(
+                output(),
+                (Some(total), 2),
+                "an unchanged file changes nothing"
+            );
         }
         replace(write(&[("last", 7, 100)]));
         assert_eq!(output(), (Some(172), 3));
@@ -3538,7 +4374,12 @@ mod watcher_stop_race {
         find(&home.join(".claude/projects")).unwrap()
     }
 
-    fn keep_writing(session: PathBuf) -> (Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    fn keep_writing(
+        session: PathBuf,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
@@ -3565,7 +4406,7 @@ mod watcher_stop_race {
             std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
             let (stop_writer, writer) = keep_writing(session);
             std::thread::sleep(Duration::from_millis(800)); // the watcher is now inside its debounce loop
-            // Consent withdrawn: what launch::stop_background_services does.
+                                                            // Consent withdrawn: what launch::stop_background_services does.
             let at_stop = {
                 // Wait for all running importers to finish, so only this test's watcher is cancelled.
                 let _only_us = CANCEL_TEST_LOCK.write();
@@ -3580,7 +4421,11 @@ mod watcher_stop_race {
                 continue;
             }
             std::thread::sleep(Duration::from_millis(2500));
-            assert_eq!(archive.stats().unwrap().sessions, 0, "an import still ran after consent was withdrawn");
+            assert_eq!(
+                archive.stats().unwrap().sessions,
+                0,
+                "an import still ran after consent was withdrawn"
+            );
             return;
         }
         panic!("control: the watcher imported every time although events kept coming");
@@ -3591,10 +4436,16 @@ mod watcher_stop_race {
         let home = crate::archive_api::testkit::tmp();
         let data = crate::archive_api::testkit::tmp();
         let targets = staged_targets(home.path());
-        let archive = Arc::new(Archive::open(&data.path().join("armillary-archive.sqlite3")).unwrap());
+        let archive =
+            Arc::new(Archive::open(&data.path().join("armillary-archive.sqlite3")).unwrap());
         let session = first_claude_session(home.path());
-        Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
-        assert!(archive.stats().unwrap().sessions > 0, "control: the archive has data");
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        assert!(
+            archive.stats().unwrap().sessions > 0,
+            "control: the archive has data"
+        );
         let (tx, _rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -3611,7 +4462,11 @@ mod watcher_stop_race {
         stop_writer.store(true, std::sync::atomic::Ordering::SeqCst);
         writer.join().unwrap();
         std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(archive.stats().unwrap().sessions, 0, "the deleted archive was filled again");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the deleted archive was filled again"
+        );
     }
 }
 
@@ -3648,26 +4503,46 @@ mod cancel_stops_reading {
         let archive = Arc::new(Archive::in_memory().unwrap());
         {
             let live = Importer::new(archive.clone());
-            assert!(live.reading(|| boundary.read(&root.join("a.jsonl"))).is_ok(), "control");
+            assert!(
+                live.reading(|| boundary.read(&root.join("a.jsonl")))
+                    .is_ok(),
+                "control"
+            );
         }
         let stopped = stopped_importer(archive.clone());
 
         // The read stop the run installs is this importer's own: cancelled, a read is refused.
-        assert!(stopped.reading(|| boundary.read(&root.join("a.jsonl"))).is_err());
+        assert!(stopped
+            .reading(|| boundary.read(&root.join("a.jsonl")))
+            .is_err());
 
         // run_reporting: no agent read, the whole run ends, the run is still closed.
         let events = std::sync::Mutex::new(Vec::<ImportPayload>::new());
-        let result = stopped.run_reporting_inferred(&targets, None, &|p| events.lock().unwrap().push(p));
+        let result =
+            stopped.run_reporting_inferred(&targets, None, &|p| events.lock().unwrap().push(p));
         let events = events.into_inner().unwrap();
-        assert!(result.is_err(), "a stopped run is not reported as a finished import");
         assert!(
-            events.iter().all(|e| e.sessions_known == 0 && e.sessions_imported == 0),
+            result.is_err(),
+            "a stopped run is not reported as a finished import"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.sessions_known == 0 && e.sessions_imported == 0),
             "sources were read after the stop: {events:?}"
         );
-        let agents_started = events.iter().filter(|e| e.phase == "started" && !e.agent_id.is_empty()).count();
-        assert!(agents_started <= 1, "the run went on to another agent: {events:?}");
+        let agents_started = events
+            .iter()
+            .filter(|e| e.phase == "started" && !e.agent_id.is_empty())
+            .count();
         assert!(
-            events.last().is_some_and(|e| e.agent_id.is_empty() && e.phase == "finished"),
+            agents_started <= 1,
+            "the run went on to another agent: {events:?}"
+        );
+        assert!(
+            events
+                .last()
+                .is_some_and(|e| e.agent_id.is_empty() && e.phase == "finished"),
             "the run-level finished event still closes the run: {events:?}"
         );
 
@@ -3677,13 +4552,21 @@ mod cancel_stops_reading {
             orrery_adapters::env::TargetOs::Macos,
             home.path().to_str().unwrap(),
         );
-        let observed = stopped.run_observed(&targets, None, &env, &|_| {}, &|b| seen.lock().unwrap().push(b));
+        let observed = stopped.run_observed(&targets, None, &env, &|_| {}, &|b| {
+            seen.lock().unwrap().push(b)
+        });
         assert!(observed.is_err());
         let seen = seen.into_inner().unwrap();
-        assert!(seen.iter().all(|b| b.sessions_known == 0), "a source was listed after the stop: {seen:?}");
+        assert!(
+            seen.iter().all(|b| b.sessions_known == 0),
+            "a source was listed after the stop: {seen:?}"
+        );
 
         assert_eq!(archive.stats().unwrap().sessions, 0);
-        assert!(archive.recent_diagnostics(100).unwrap().is_empty(), "nothing is written after a stop");
+        assert!(
+            archive.recent_diagnostics(100).unwrap().is_empty(),
+            "nothing is written after a stop"
+        );
     }
 }
 
@@ -3702,7 +4585,10 @@ mod skip_notices {
         let phases = std::sync::Mutex::new(Vec::new());
         Importer::new(archive.clone())
             .run_reporting_inferred(targets, None, &|p: ImportPayload| {
-                phases.lock().unwrap().push(format!("{}:{}", p.agent_id, p.phase));
+                phases
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", p.agent_id, p.phase));
                 if let Some(e) = p.error {
                     errors.lock().unwrap().push(e);
                 }
@@ -3716,7 +4602,12 @@ mod skip_notices {
     }
 
     fn limit_rows(archive: &Archive) -> Vec<ImportDiagnostic> {
-        archive.recent_diagnostics(500).unwrap().into_iter().filter(|d| d.code == "limit").collect()
+        archive
+            .recent_diagnostics(500)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.code == "limit")
+            .collect()
     }
 
     fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -3734,23 +4625,48 @@ mod skip_notices {
     }
 
     fn sparse(path: &Path) {
-        std::fs::File::create(path).unwrap().set_len(orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024)
+            .unwrap();
     }
 
     #[test]
     fn kimi_state_over_the_limit_in_a_real_session_folder_is_reported_as_skipped() {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "kimi-code-cli");
-        let state = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("state.json")).unwrap();
-        assert!(state.parent().unwrap().join("agents/main/wire.jsonl").is_file(), "control: real two file layout");
+        let state = files_under(&data_dirs[0])
+            .into_iter()
+            .find(|p| p.ends_with("state.json"))
+            .unwrap();
+        assert!(
+            state
+                .parent()
+                .unwrap()
+                .join("agents/main/wire.jsonl")
+                .is_file(),
+            "control: real two file layout"
+        );
         sparse(&state);
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }]);
+        let (errors, phases) = run(
+            &archive,
+            &[ImportTarget {
+                adapter: adapter("kimi-code-cli"),
+                data_dirs,
+            }],
+        );
         assert!(
-            errors.iter().any(|e| e.starts_with("Skipped, too large (over 64 MiB): ") && e.ends_with("state.json")),
+            errors
+                .iter()
+                .any(|e| e.starts_with("Skipped, too large (over 64 MiB): ")
+                    && e.ends_with("state.json")),
             "{errors:?}"
         );
-        assert!(phases.contains(&"kimi-code-cli:finished".to_string()), "{phases:?}");
+        assert!(
+            phases.contains(&"kimi-code-cli:finished".to_string()),
+            "{phases:?}"
+        );
         let stored = archive.recent_diagnostics(100).unwrap();
         assert!(stored.iter().all(|d| d.code != "rejected"), "{stored:?}");
         assert_eq!(limit_rows(&archive).len(), 1, "{stored:?}");
@@ -3761,21 +4677,46 @@ mod skip_notices {
         let home = crate::archive_api::testkit::tmp();
         let dir = home.path().join(".cline/data");
         std::fs::create_dir_all(dir.join("db")).unwrap();
-        let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
+        let sql = |text: &str| {
+            rusqlite::Connection::open(dir.join("db/sessions.db"))
+                .unwrap()
+                .execute_batch(text)
+                .unwrap()
+        };
         sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
              INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let targets = [ImportTarget {
+            adapter: adapter("cline"),
+            data_dirs: vec![dir.clone()],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
+        let told = || {
+            archive
+                .recent_diagnostics(100)
+                .unwrap()
+                .into_iter()
+                .map(|d| format!("{}: {}", d.code, d.message))
+                .collect::<Vec<_>>()
+        };
         for _ in 0..2 {
             run(&archive, &targets);
-            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
+            assert_eq!(
+                told(),
+                ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]
+            );
         }
         sql("INSERT INTO sessions(session_id) VALUES ('one'), ('two');");
         for _ in 0..2 {
             run(&archive, &targets);
-            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
-            assert_eq!(archive.stats().unwrap().sessions, 2, "the other rows come in");
+            assert_eq!(
+                told(),
+                ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]
+            );
+            assert_eq!(
+                archive.stats().unwrap().sessions,
+                2,
+                "the other rows come in"
+            );
         }
         sql("DELETE FROM sessions WHERE session_id IS NULL OR session_id IN ('', x'ff');");
         run(&archive, &targets);
@@ -3786,7 +4727,10 @@ mod skip_notices {
         for gone in [true, false] {
             sql("DELETE FROM sessions; INSERT INTO sessions(session_id) VALUES (NULL);");
             run(&archive, &targets);
-            assert_eq!(told(), ["left_out: Left out 1 session, cannot read its row in db/sessions.db"]);
+            assert_eq!(
+                told(),
+                ["left_out: Left out 1 session, cannot read its row in db/sessions.db"]
+            );
             if gone {
                 sql("DELETE FROM sessions;");
             } else {
@@ -3804,16 +4748,33 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code");
         let log = dir.join("sessions/w/s1/agents/main/wire.jsonl");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        std::fs::write(
+            dir.join("sessions/w/s1/state.json"),
+            r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#,
+        )
+        .unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget {
+            adapter: adapter("kimi-code-cli"),
+            data_dirs: vec![dir],
+        }];
 
-        std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
+        std::fs::write(
+            &log,
+            "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1),
+        )
+        .unwrap();
         run(&archive, &targets);
-        assert_eq!(notices(&archive), ["Skipped, too large (over 250,000 records): sessions/w/s1/agents/main/wire.jsonl"]);
+        assert_eq!(
+            notices(&archive),
+            ["Skipped, too large (over 250,000 records): sessions/w/s1/agents/main/wire.jsonl"]
+        );
         std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
         run(&archive, &targets);
-        assert_eq!(notices(&archive), ["Not updated, damaged line in sessions/w/s1/agents/main/wire.jsonl"]);
+        assert_eq!(
+            notices(&archive),
+            ["Not updated, damaged line in sessions/w/s1/agents/main/wire.jsonl"]
+        );
         std::fs::write(&log, "{}\n").unwrap();
         run(&archive, &targets);
         assert!(archive.recent_diagnostics(100).unwrap().is_empty());
@@ -3827,25 +4788,47 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code");
         let state = dir.join("sessions/w/s1/state.json");
         std::fs::create_dir_all(dir.join("sessions/w/s1/agents/main")).unwrap();
-        let line = r#"{"type":"context.append_message","message":{"role":"user","content":"quillfern"}}"#;
-        std::fs::write(dir.join("sessions/w/s1/agents/main/wire.jsonl"), format!("{line}\n")).unwrap();
+        let line =
+            r#"{"type":"context.append_message","message":{"role":"user","content":"quillfern"}}"#;
+        std::fs::write(
+            dir.join("sessions/w/s1/agents/main/wire.jsonl"),
+            format!("{line}\n"),
+        )
+        .unwrap();
         let whole = r#"{"id":"s1","title":"One","updatedAt":"2026-10-12T12:00:00Z"}"#;
         std::fs::write(&state, whole).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget {
+            adapter: adapter("kimi-code-cli"),
+            data_dirs: vec![dir],
+        }];
         let kept = || {
-            let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
+            let page = archive
+                .sessions_query(&orrery_archive::SessionFilter::default())
+                .unwrap();
             let titles: Vec<_> = page.items.into_iter().map(|s| s.title.unwrap()).collect();
-            (titles, archive.search("quillfern", &orrery_archive::SearchFilter::default()).unwrap().len())
+            (
+                titles,
+                archive
+                    .search("quillfern", &orrery_archive::SearchFilter::default())
+                    .unwrap()
+                    .len(),
+            )
         };
 
         run(&archive, &targets);
-        assert_eq!((notices(&archive), kept()), (vec![], (vec!["One".to_string()], 1)));
+        assert_eq!(
+            (notices(&archive), kept()),
+            (vec![], (vec!["One".to_string()], 1))
+        );
         std::fs::write(&state, &whole[..20]).unwrap();
         for _ in 0..2 {
             let (errors, _) = run(&archive, &targets);
             let told = "Not updated, damaged line in sessions/w/s1/state.json";
-            assert!(!errors.is_empty() && errors.iter().all(|e| e == told), "{errors:?}");
+            assert!(
+                !errors.is_empty() && errors.iter().all(|e| e == told),
+                "{errors:?}"
+            );
             assert_eq!(notices(&archive), [told]);
             assert_eq!(kept(), (vec!["One".to_string()], 1));
         }
@@ -3861,18 +4844,31 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code");
         let session = dir.join("sessions/w/too many (in here)");
         std::fs::create_dir_all(session.join("agents/main")).unwrap();
-        std::fs::write(session.join("state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        std::fs::write(
+            session.join("state.json"),
+            r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#,
+        )
+        .unwrap();
         let log = session.join("agents/main/wire.jsonl");
         let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget {
+            adapter: adapter("kimi-code-cli"),
+            data_dirs: vec![dir],
+        }];
 
         sparse(&log);
         run(&archive, &targets);
-        assert_eq!(notices(&archive), [format!("Skipped, too large (over 64 MiB): {name}")]);
+        assert_eq!(
+            notices(&archive),
+            [format!("Skipped, too large (over 64 MiB): {name}")]
+        );
         std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
         run(&archive, &targets);
-        assert_eq!(notices(&archive), [format!("Not updated, damaged line in {name}")]);
+        assert_eq!(
+            notices(&archive),
+            [format!("Not updated, damaged line in {name}")]
+        );
         std::fs::write(&log, "{}\n").unwrap();
         run(&archive, &targets);
         assert!(archive.recent_diagnostics(100).unwrap().is_empty());
@@ -3884,11 +4880,25 @@ mod skip_notices {
         use std::os::unix::fs::PermissionsExt;
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "kimi-code-cli");
-        let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
-        let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
+        let log = files_under(&data_dirs[0])
+            .into_iter()
+            .find(|p| p.ends_with("wire.jsonl"))
+            .unwrap();
+        let mode =
+            |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
-        let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
+        let targets = [ImportTarget {
+            adapter: adapter("kimi-code-cli"),
+            data_dirs,
+        }];
+        let codes = || {
+            archive
+                .recent_diagnostics(100)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
 
         run(&archive, &targets);
         let messages = archive.stats().unwrap().messages;
@@ -3900,7 +4910,11 @@ mod skip_notices {
         }
         mode(0o644);
         run(&archive, &targets);
-        assert_eq!(codes(), [""; 0], "a log that can be read again keeps its notice");
+        assert_eq!(
+            codes(),
+            [""; 0],
+            "a log that can be read again keeps its notice"
+        );
         assert_eq!(archive.stats().unwrap().messages, messages);
     }
 
@@ -3910,16 +4924,27 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code/sessions");
         std::fs::create_dir_all(&dir).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }]);
+        let (errors, phases) = run(
+            &archive,
+            &[ImportTarget {
+                adapter: adapter("kimi-code-cli"),
+                data_dirs: vec![dir],
+            }],
+        );
         assert!(errors.is_empty(), "{errors:?}");
-        assert!(phases.contains(&"kimi-code-cli:finished".to_string()), "{phases:?}");
+        assert!(
+            phases.contains(&"kimi-code-cli:finished".to_string()),
+            "{phases:?}"
+        );
     }
 
     #[test]
     fn a_file_over_the_record_cap_says_records_not_mib() {
         let home = crate::archive_api::testkit::tmp();
-        let targets: Vec<ImportTarget> =
-            staged_targets(home.path()).into_iter().filter(|t| t.adapter.id == "claude-code").collect();
+        let targets: Vec<ImportTarget> = staged_targets(home.path())
+            .into_iter()
+            .filter(|t| t.adapter.id == "claude-code")
+            .collect();
         let dir = home.path().join(".claude/projects/my-web-app");
         let mut many = String::with_capacity(2_200_000);
         for _ in 0..(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 10) {
@@ -3929,32 +4954,54 @@ mod skip_notices {
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (errors, _) = run(&archive, &targets);
         assert!(
-            errors.iter().any(|e| e.starts_with("Skipped, too large (over 250,000 records): ") && e.ends_with("many.jsonl")),
+            errors.iter().any(
+                |e| e.starts_with("Skipped, too large (over 250,000 records): ")
+                    && e.ends_with("many.jsonl")
+            ),
             "{errors:?}"
         );
-        assert!(errors.iter().all(|e| !(e.contains("64 MiB") && e.contains("many.jsonl"))), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| !(e.contains("64 MiB") && e.contains("many.jsonl"))),
+            "{errors:?}"
+        );
     }
 
     #[test]
     fn a_skip_is_kept_once_and_goes_away_when_the_file_is_fixed_or_removed() {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
-        let targets = vec![ImportTarget { adapter: adapter("continue"), data_dirs: data_dirs.clone() }];
+        let targets = vec![ImportTarget {
+            adapter: adapter("continue"),
+            data_dirs: data_dirs.clone(),
+        }];
         let big = data_dirs[0].join("big-session.json");
         sparse(&big);
         let archive = Arc::new(Archive::in_memory().unwrap());
         for _ in 0..4 {
             run(&archive, &targets);
         }
-        assert_eq!(limit_rows(&archive).len(), 1, "one notice per file, however many runs");
+        assert_eq!(
+            limit_rows(&archive).len(),
+            1,
+            "one notice per file, however many runs"
+        );
         let total = archive.recent_diagnostics(500).unwrap().len();
         run(&archive, &targets);
-        assert_eq!(archive.recent_diagnostics(500).unwrap().len(), total, "the table does not grow per run");
+        assert_eq!(
+            archive.recent_diagnostics(500).unwrap().len(),
+            total,
+            "the table does not grow per run"
+        );
 
         // Removed: the next full run drops its notice.
         std::fs::remove_file(&big).unwrap();
         run(&archive, &targets);
-        assert!(limit_rows(&archive).is_empty(), "a removed file keeps its notice");
+        assert!(
+            limit_rows(&archive).is_empty(),
+            "a removed file keeps its notice"
+        );
 
         // Back, then shrunk below the limit: the notice comes and goes with it.
         sparse(&big);
@@ -3966,13 +5013,20 @@ mod skip_notices {
             .unwrap();
         std::fs::copy(small, &big).unwrap();
         run(&archive, &targets);
-        assert!(limit_rows(&archive).is_empty(), "a fixed file keeps its notice");
+        assert!(
+            limit_rows(&archive).is_empty(),
+            "a fixed file keeps its notice"
+        );
     }
 
     /// What the Field Guide is told: the texts of its notices.
     fn notices(archive: &Archive) -> Vec<String> {
         let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
-        listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+        listed
+            .into_iter()
+            .filter(|d| NOTICES.contains(&d.code.as_str()))
+            .map(|d| d.message)
+            .collect()
     }
 
     /// Writes one conversation the way Cline (or an extension like it) does; no words, no file.
@@ -3980,19 +5034,32 @@ mod skip_notices {
         let dir = root.join(folder).join("s");
         std::fs::create_dir_all(&dir).unwrap();
         let session = folder.starts_with("sessions");
-        let messages: Vec<_> = words.iter().enumerate().map(|(i, text)| {
-            let mut m = serde_json::json!({"role": (["user", "assistant"][i % 2]), "content": text});
-            if session {
-                m["id"] = format!("m{i}").into();
-                m["ts"] = (1_791_800_000_000 + i as i64).into();
-            }
-            m
-        }).collect();
+        let messages: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut m =
+                    serde_json::json!({"role": (["user", "assistant"][i % 2]), "content": text});
+                if session {
+                    m["id"] = format!("m{i}").into();
+                    m["ts"] = (1_791_800_000_000 + i as i64).into();
+                }
+                m
+            })
+            .collect();
         if session {
             std::fs::write(dir.join("s.json"), r#"{"session_id":"s"}"#).unwrap();
-            std::fs::write(dir.join("s.messages.json"), serde_json::json!({"messages": messages}).to_string()).unwrap();
+            std::fs::write(
+                dir.join("s.messages.json"),
+                serde_json::json!({"messages": messages}).to_string(),
+            )
+            .unwrap();
         } else {
-            std::fs::write(dir.join("api_conversation_history.json"), serde_json::json!(messages).to_string()).unwrap();
+            std::fs::write(
+                dir.join("api_conversation_history.json"),
+                serde_json::json!(messages).to_string(),
+            )
+            .unwrap();
         }
     }
 
@@ -4002,13 +5069,22 @@ mod skip_notices {
 
     fn missing(archive: &Archive, words: &[String]) -> Vec<String> {
         let words = words.iter().flat_map(|w| w.split(' '));
-        words.filter(|w| archive.search(w, &Default::default()).unwrap().is_empty()).map(str::to_owned).collect()
+        words
+            .filter(|w| archive.search(w, &Default::default()).unwrap().is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 
     fn cline_store(home: &Path) -> (PathBuf, [ImportTarget; 1]) {
         let root = home.join(".cline/data");
         std::fs::create_dir_all(&root).unwrap();
-        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root] }])
+        (
+            root.clone(),
+            [ImportTarget {
+                adapter: adapter("cline"),
+                data_dirs: vec![root],
+            }],
+        )
     }
 
     #[test]
@@ -4045,7 +5121,11 @@ mod skip_notices {
     fn a_task_that_differs_from_its_session_comes_in_whichever_is_first() {
         let task = words("question part followup");
         let session = words("question different followup more evenmore");
-        for order in [&["tasks", "sessions"][..], &["sessions", "tasks"], &["both"]] {
+        for order in [
+            &["tasks", "sessions"][..],
+            &["sessions", "tasks"],
+            &["both"],
+        ] {
             let home = crate::archive_api::testkit::tmp();
             let (root, targets) = cline_store(home.path());
             let archive = Arc::new(Archive::in_memory().unwrap());
@@ -4061,10 +5141,16 @@ mod skip_notices {
                 assert_eq!(missing(&archive, &task), [""; 0], "{order:?}");
                 assert_eq!(missing(&archive, &session), [""; 0], "{order:?}");
                 assert_eq!(notices(&archive), [""; 0]);
-                let hit = archive.search("different", &Default::default()).unwrap().remove(0);
+                let hit = archive
+                    .search("different", &Default::default())
+                    .unwrap()
+                    .remove(0);
                 let owner = archive.get_session(&hit.session_id).unwrap().unwrap();
                 assert_eq!(owner.native_id.as_deref(), Some("s"));
-                let hit = archive.search("part", &Default::default()).unwrap().remove(0);
+                let hit = archive
+                    .search("part", &Default::default())
+                    .unwrap()
+                    .remove(0);
                 let copy = archive.get_session(&hit.session_id).unwrap().unwrap();
                 assert_eq!(copy.title.as_deref(), Some("Saved copy of question"));
                 assert_eq!(archive.stats().unwrap().sessions, 2);
@@ -4087,7 +5173,10 @@ mod skip_notices {
             let home = crate::archive_api::testkit::tmp();
             let root = home.path().join("store");
             std::fs::create_dir_all(&root).unwrap();
-            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()] }];
+            let targets = [ImportTarget {
+                adapter: adapter(id),
+                data_dirs: vec![root.clone()],
+            }];
             let archive = Arc::new(Archive::in_memory().unwrap());
             let mut files = vec![Vec::<String>::new(); folders.len()];
             let mut cut = vec![false; folders.len()];
@@ -4111,7 +5200,10 @@ mod skip_notices {
                     }
                     2 if files[at].len().is_multiple_of(2) && !files[at].is_empty() => {
                         count += 1;
-                        files[at].last_mut().unwrap().push_str(&format!(" w{count}"));
+                        files[at]
+                            .last_mut()
+                            .unwrap()
+                            .push_str(&format!(" w{count}"));
                     }
                     _ => {
                         for _ in 0..1 + roll(3) {
@@ -4125,7 +5217,12 @@ mod skip_notices {
                 if scan {
                     run(&archive, &targets);
                 }
-                story.push(format!("{} {}{}", folders[at], files[at].join(" "), if scan { ", scan" } else { "" }));
+                story.push(format!(
+                    "{} {}{}",
+                    folders[at],
+                    files[at].join(" "),
+                    if scan { ", scan" } else { "" }
+                ));
             }
             let told = |archive: &Archive| {
                 let told = notices(archive);
@@ -4137,24 +5234,39 @@ mod skip_notices {
                     }
                 }
                 let gone = missing(archive, &files.concat());
-                assert!(gone.iter().all(|w| named.contains(&w.as_str())), "{id} {seed}: {gone:?}, {told:?}, {story:#?}");
+                assert!(
+                    gone.iter().all(|w| named.contains(&w.as_str())),
+                    "{id} {seed}: {gone:?}, {told:?}, {story:#?}"
+                );
                 told
             };
             run(&archive, &targets);
             let first = (told(&archive), archive.stats().unwrap());
             run(&archive, &targets);
-            assert_eq!((told(&archive), archive.stats().unwrap()), first, "{id} {seed}: {story:#?}");
+            assert_eq!(
+                (told(&archive), archive.stats().unwrap()),
+                first,
+                "{id} {seed}: {story:#?}"
+            );
             // The same files in a new archive: everything is there and nothing is named.
             let fresh = Arc::new(Archive::in_memory().unwrap());
             run(&fresh, &targets);
             assert_eq!(notices(&fresh), [""; 0], "{id} {seed}: {story:#?}");
-            assert_eq!(missing(&fresh, &files.concat()), [""; 0], "{id} {seed}: {story:#?}");
+            assert_eq!(
+                missing(&fresh, &files.concat()),
+                [""; 0],
+                "{id} {seed}: {story:#?}"
+            );
         }
     }
 
     #[test]
     fn copies_of_a_conversation_end_the_same_in_any_order() {
-        any_order_ends_the_same("cline", &["tasks", "sessions", "sessions-backup", "tasks-backup"], 1..40);
+        any_order_ends_the_same(
+            "cline",
+            &["tasks", "sessions", "sessions-backup", "tasks-backup"],
+            1..40,
+        );
         for id in ["roo-code", "kilo-code"] {
             any_order_ends_the_same(id, &["tasks", "tasks-old", "tasks-backup"], 1..12);
         }
@@ -4168,15 +5280,31 @@ mod skip_notices {
             let (root, targets) = cline_store(home.path());
             let archive = Arc::new(Archive::in_memory().unwrap());
             let backup = format!("{live}-backup");
-            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+            for (folder, text) in [
+                (live, "aa xx yy"),
+                (&backup, "aa bb cc"),
+                (&backup, "aa xx"),
+                (live, "aa ww zz"),
+            ] {
                 conversation(&root, folder, &words(text));
                 run(&archive, &targets);
             }
             for scan in 1..=3 {
-                assert_eq!(missing(&archive, &words("aa ww zz")), [""; 0], "{live}, scan {scan}");
-                assert_eq!(missing(&archive, &words("aa xx")), ["xx"], "{live}, scan {scan}");
+                assert_eq!(
+                    missing(&archive, &words("aa ww zz")),
+                    [""; 0],
+                    "{live}, scan {scan}"
+                );
+                assert_eq!(
+                    missing(&archive, &words("aa xx")),
+                    ["xx"],
+                    "{live}, scan {scan}"
+                );
                 let told = notices(&archive);
-                assert!(told.len() == 1 && told[0].contains(&format!("in {backup}/s/")), "{live}, scan {scan}: {told:?}");
+                assert!(
+                    told.len() == 1 && told[0].contains(&format!("in {backup}/s/")),
+                    "{live}, scan {scan}: {told:?}"
+                );
                 run(&archive, &targets);
             }
             conversation(&root, &backup, &words("aa ww zz"));
@@ -4200,7 +5328,12 @@ mod skip_notices {
                 FILE_READS.with(|n| n.get())
             };
             let backup = format!("{live}-backup");
-            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+            for (folder, text) in [
+                (live, "aa xx yy"),
+                (&backup, "aa bb cc"),
+                (&backup, "aa xx"),
+                (live, "aa ww zz"),
+            ] {
                 conversation(&root, folder, &words(text));
                 run(&archive, &targets);
             }
@@ -4219,7 +5352,10 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget {
+            adapter: adapter("claude-code"),
+            data_dirs: vec![root],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (early, late) = (project.join("a.jsonl"), project.join("b.jsonl"));
         let record = |word| appended_user_record_with_uuid(word, word);
@@ -4231,12 +5367,25 @@ mod skip_notices {
         assert!(run(&archive, &targets).0.is_empty());
 
         // The first file goes another way, and the second, read after it, gives up what was against that.
-        std::fs::write(&early, format!("{shared}\n{}\n{}\n", record("original"), record("onward"))).unwrap();
-        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(both.len()));
+        std::fs::write(
+            &early,
+            format!("{shared}\n{}\n{}\n", record("original"), record("onward")),
+        )
+        .unwrap();
+        let metadata = format!(
+            r#"{{"type":"summary","summary":"{}"}}"#,
+            "x".repeat(both.len())
+        );
         std::fs::write(&late, format!("{shared}\n{metadata}\n{metadata}\n")).unwrap();
         run(&archive, &targets);
-        assert_eq!(notices(&archive), ["Not updated, conflicting messages in projects/app/a.jsonl"]);
-        assert_eq!(missing(&archive, &words("shared original onward")), ["original", "onward"]);
+        assert_eq!(
+            notices(&archive),
+            ["Not updated, conflicting messages in projects/app/a.jsonl"]
+        );
+        assert_eq!(
+            missing(&archive, &words("shared original onward")),
+            ["original", "onward"]
+        );
         for _ in 0..2 {
             assert!(run(&archive, &targets).0.is_empty());
             assert_eq!(notices(&archive), [""; 0]);
@@ -4250,7 +5399,10 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget {
+            adapter: adapter("claude-code"),
+            data_dirs: vec![root],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let file = project.join("session.jsonl");
         let original = appended_user_record_with_uuid("original", "one");
@@ -4264,7 +5416,13 @@ mod skip_notices {
             let told = "Not updated, conflicting messages in projects/app/session.jsonl";
             assert_eq!(notices(&archive), [told], "{errors:?}");
             assert!(errors.iter().any(|e| e == told));
-            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+            assert_eq!(
+                archive
+                    .search("original", &Default::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
         }
         std::fs::write(file, original).unwrap();
         run(&archive, &targets);
@@ -4275,16 +5433,27 @@ mod skip_notices {
     fn a_cline_copy_with_a_changed_native_message_is_kept_apart() {
         let home = crate::archive_api::testkit::tmp();
         let root = home.path().join(".cline/data");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()] }];
+        let targets = [ImportTarget {
+            adapter: adapter("cline"),
+            data_dirs: vec![root.clone()],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         // The first copy was made while the reply was being written, and has nothing of its own.
-        for (folder, text) in [("sessions", "part finished"), ("sessions-old", "part"), ("sessions-older", "other")] {
+        for (folder, text) in [
+            ("sessions", "part finished"),
+            ("sessions-old", "part"),
+            ("sessions-older", "other"),
+        ] {
             let dir = root.join(folder).join("s");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("s.json"), r#"{"session_id":"s"}"#).unwrap();
-            std::fs::write(dir.join("s.messages.json"), format!(
-                r#"{{"messages":[{{"id":"reply","role":"assistant","content":"{text}"}}]}}"#
-            )).unwrap();
+            std::fs::write(
+                dir.join("s.messages.json"),
+                format!(
+                    r#"{{"messages":[{{"id":"reply","role":"assistant","content":"{text}"}}]}}"#
+                ),
+            )
+            .unwrap();
             run(&archive, &targets);
         }
         let (errors, _) = run(&archive, &targets);
@@ -4302,7 +5471,10 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget {
+            adapter: adapter("claude-code"),
+            data_dirs: vec![root],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let accepted = appended_user_record_with_uuid("original", "one");
         let other = appended_user_record_with_uuid("different", "two");
@@ -4316,11 +5488,24 @@ mod skip_notices {
             for _ in 0..2 {
                 let (errors, _) = run(&archive, &targets);
                 let told = "Not updated, conflicting messages in projects/app/copy.jsonl";
-                assert!(archive.recent_diagnostics(10).unwrap().iter().any(|d| d.code == "conflicting_sequence"));
+                assert!(archive
+                    .recent_diagnostics(10)
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.code == "conflicting_sequence"));
                 assert_eq!(notices(&archive), [told]);
                 assert!(errors.iter().any(|e| e == told), "{errors:?}");
-                assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
-                assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+                assert_eq!(
+                    archive
+                        .search("original", &Default::default())
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(archive
+                    .search("different", &Default::default())
+                    .unwrap()
+                    .is_empty());
             }
             if repair {
                 std::fs::write(&copy, &accepted).unwrap();
@@ -4338,7 +5523,10 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget {
+            adapter: adapter("claude-code"),
+            data_dirs: vec![root],
+        }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let owner = project.join("a.jsonl");
         let record = |word| appended_user_record_with_uuid(word, word);
@@ -4356,15 +5544,27 @@ mod skip_notices {
         assert!(run(&archive, &targets).0.is_empty());
 
         // Replace two messages with metadata without shrinking the file or record count.
-        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(second.len()));
+        let metadata = format!(
+            r#"{{"type":"summary","summary":"{}"}}"#,
+            "x".repeat(second.len())
+        );
         std::fs::write(&owner, format!("{prefix}\n{metadata}\n{metadata}\n")).unwrap();
         let told = "Not updated, conflicting messages in projects/app/c.jsonl";
         for scan in 1..=3 {
             let (errors, _) = run(&archive, &targets);
             assert_eq!(notices(&archive), [told], "scan {scan}, errors {errors:?}");
             assert!(errors.iter().any(|e| e == told), "{errors:?}");
-            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
-            assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+            assert_eq!(
+                archive
+                    .search("original", &Default::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(archive
+                .search("different", &Default::default())
+                .unwrap()
+                .is_empty());
         }
 
         std::fs::write(copy, &first).unwrap();
@@ -4378,10 +5578,17 @@ mod skip_notices {
         let dir = home.path().join(".gemini/antigravity-cli");
         let log = dir.join("brain/u1/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
+        let line = |text: &str| {
+            format!(
+                r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#
+            )
+        };
         let (one, two) = (line("one"), line("two"));
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget {
+            adapter: adapter("antigravity-cli"),
+            data_dirs: vec![dir],
+        }];
         let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
         let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
 
@@ -4393,7 +5600,11 @@ mod skip_notices {
         }
         std::fs::write(&log, format!("{one}\n{two}\n")).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
-        assert_eq!(notices(&archive), [""; 0], "a repaired file keeps its notice");
+        assert_eq!(
+            notices(&archive),
+            [""; 0],
+            "a repaired file keeps its notice"
+        );
         assert_eq!(archive.stats().unwrap().messages, 2);
 
         damage();
@@ -4401,14 +5612,24 @@ mod skip_notices {
         assert_eq!(notices(&archive), [told]);
         std::fs::remove_file(&log).unwrap();
         run(&archive, &targets);
-        assert_eq!(notices(&archive), [""; 0], "a removed file keeps its notice");
+        assert_eq!(
+            notices(&archive),
+            [""; 0],
+            "a removed file keeps its notice"
+        );
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
     #[test]
     fn other_parse_failures_keep_their_reason_and_are_no_notice() {
         for (id, folder, file, content, reason) in [
-            ("amp", "amp", "threads/T-a.json", "{cut", "Parse error: thread is not valid JSON"),
+            (
+                "amp",
+                "amp",
+                "threads/T-a.json",
+                "{cut",
+                "Parse error: thread is not valid JSON",
+            ),
             (
                 "claude-code",
                 ".claude",
@@ -4416,8 +5637,20 @@ mod skip_notices {
                 r#"{"type":"user","sessionId":"s","timestamp":"2026-10-12T12:00:00Z","message":{"role":"user","content":[{"type":"hologram"}]}}"#,
                 "Parse error: unsupported content block hologram",
             ),
-            ("cursor-cli", ".cursor", "chats/h/c/store.db", "not a database", "Parse error: "),
-            ("t3-code", ".t3/userdata", "statev2.sqlite", "", "Parse error: this version of the T3 Code database is not supported: no "),
+            (
+                "cursor-cli",
+                ".cursor",
+                "chats/h/c/store.db",
+                "not a database",
+                "Parse error: ",
+            ),
+            (
+                "t3-code",
+                ".t3/userdata",
+                "statev2.sqlite",
+                "",
+                "Parse error: this version of the T3 Code database is not supported: no ",
+            ),
         ] {
             let home = crate::archive_api::testkit::tmp();
             let dir = home.path().join(folder);
@@ -4425,15 +5658,34 @@ mod skip_notices {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, content).unwrap();
             match id {
-                "cursor-cli" => std::fs::write(file.with_file_name("meta.json"), r#"{"agentId":"c"}"#).unwrap(),
-                "t3-code" => rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE other (id TEXT);").unwrap(),
+                "cursor-cli" => {
+                    std::fs::write(file.with_file_name("meta.json"), r#"{"agentId":"c"}"#).unwrap()
+                }
+                "t3-code" => rusqlite::Connection::open(&file)
+                    .unwrap()
+                    .execute_batch("CREATE TABLE other (id TEXT);")
+                    .unwrap(),
                 _ => {}
             }
             let archive = Arc::new(Archive::in_memory().unwrap());
-            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
-            assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
+            let (errors, _) = run(
+                &archive,
+                &[ImportTarget {
+                    adapter: adapter(id),
+                    data_dirs: vec![dir],
+                }],
+            );
+            assert!(
+                errors.iter().any(|e| e.starts_with(reason)),
+                "{id}: {errors:?}"
+            );
             let stored = archive.recent_diagnostics(100).unwrap();
-            assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
+            assert!(
+                stored
+                    .iter()
+                    .any(|d| d.code == "parse" && d.message.starts_with(reason)),
+                "{id}: {stored:?}"
+            );
             assert_eq!(notices(&archive), [""; 0], "{id}");
         }
     }
@@ -4444,7 +5696,13 @@ mod skip_notices {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
         sparse(&data_dirs[0].join("big-session.json"));
-        run(&archive, &[ImportTarget { adapter: adapter("continue"), data_dirs }]);
+        run(
+            &archive,
+            &[ImportTarget {
+                adapter: adapter("continue"),
+                data_dirs,
+            }],
+        );
         // 150 newer diagnostics of other kinds for other sources.
         for i in 0..150 {
             let key = format!("{:064x}", i + 1);
@@ -4458,7 +5716,12 @@ mod skip_notices {
                         source_path: format!("f{i}"),
                         file_identity: "i".into(),
                         generation: 1,
-                        checkpoint: armillary_model::Checkpoint { revision: 1, offset: 0, records: 0, digest: "0".repeat(64) },
+                        checkpoint: armillary_model::Checkpoint {
+                            revision: 1,
+                            offset: 0,
+                            records: 0,
+                            digest: "0".repeat(64),
+                        },
                     },
                     mode: armillary_model::ImportMode::Snapshot,
                     read_status: ReadStatus::Failed,
@@ -4470,7 +5733,10 @@ mod skip_notices {
             let _ = key;
         }
         let listed = crate::archive_api::import_diagnostics_core(&archive, None).unwrap();
-        assert!(listed.iter().any(|d| d.code == "limit"), "the skip fell out of the list");
+        assert!(
+            listed.iter().any(|d| d.code == "limit"),
+            "the skip fell out of the list"
+        );
     }
 }
 
@@ -4484,10 +5750,16 @@ mod project_named_like_a_key_file {
     #[test]
     fn a_claude_project_named_keychain_app_imports() {
         let home = crate::archive_api::testkit::tmp();
-        let targets: Vec<ImportTarget> =
-            staged_targets(home.path()).into_iter().filter(|t| t.adapter.id == "claude-code").collect();
+        let targets: Vec<ImportTarget> = staged_targets(home.path())
+            .into_iter()
+            .filter(|t| t.adapter.id == "claude-code")
+            .collect();
         let projects = home.path().join(".claude/projects");
-        std::fs::rename(projects.join("my-web-app"), projects.join("-Users-dev-code-keychain-app")).unwrap();
+        std::fs::rename(
+            projects.join("my-web-app"),
+            projects.join("-Users-dev-code-keychain-app"),
+        )
+        .unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
         let errors = std::sync::Mutex::new(Vec::new());
         Importer::new(archive.clone())
@@ -4498,8 +5770,15 @@ mod project_named_like_a_key_file {
             })
             .unwrap();
         assert!(errors.into_inner().unwrap().is_empty());
-        assert!(archive.stats().unwrap().sessions > 0, "the project's history was not imported");
-        assert!(archive.recent_diagnostics(100).unwrap().iter().all(|d| d.code != "credential_blocked"));
+        assert!(
+            archive.stats().unwrap().sessions > 0,
+            "the project's history was not imported"
+        );
+        assert!(archive
+            .recent_diagnostics(100)
+            .unwrap()
+            .iter()
+            .all(|d| d.code != "credential_blocked"));
     }
 }
 
@@ -4520,12 +5799,15 @@ mod t3_watching {
         let discovered = targets.clone();
         let _watcher = watch_targets(archive.clone(), vec![], tx, vec![], refresh, move || {
             discovered.lock().unwrap().clone()
-        }).unwrap();
+        })
+        .unwrap();
         let target = staged_targets(home.path()).remove(0);
         let file = target.data_dirs[0].join("projects/my-web-app/session-001.jsonl");
         targets.lock().unwrap().push(target);
         let wait = || loop {
-            let event = rx.recv_timeout(Duration::from_secs(8)).expect("no import for the new agent");
+            let event = rx
+                .recv_timeout(Duration::from_secs(8))
+                .expect("no import for the new agent");
             if event.agent_id.is_empty() && event.phase == "finished" {
                 break;
             }
@@ -4541,15 +5823,42 @@ mod t3_watching {
     #[test]
     fn only_the_database_and_the_settings_ask_for_an_import() {
         let t3 = [PathBuf::from("/home/.t3/userdata")];
-        let of = |paths: &[&str]| change_of(&paths.iter().map(PathBuf::from).collect::<Vec<_>>(), &[], &t3);
-        let (nothing, only_t3) = (Change::default(), Change { t3: true, agents: false });
-        let (agents, both) = (Change { t3: false, agents: true }, Change { t3: true, agents: true });
+        let of = |paths: &[&str]| {
+            change_of(
+                &paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                &[],
+                &t3,
+            )
+        };
+        let (nothing, only_t3) = (
+            Change::default(),
+            Change {
+                t3: true,
+                agents: false,
+            },
+        );
+        let (agents, both) = (
+            Change {
+                t3: false,
+                agents: true,
+            },
+            Change {
+                t3: true,
+                agents: true,
+            },
+        );
         assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite-wal"]), only_t3);
         assert_eq!(of(&["/home/.t3/userdata/settings.json"]), only_t3);
         assert_eq!(of(&["/home/.t3/userdata"]), only_t3);
         assert_eq!(of(&["/home/.t3/userdata/logs/server.log"]), nothing);
         assert_eq!(of(&["/home/.claude/projects/a/b.jsonl"]), agents);
-        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite", "/home/.claude/projects/a/b.jsonl"]), both);
+        assert_eq!(
+            of(&[
+                "/home/.t3/userdata/statev2.sqlite",
+                "/home/.claude/projects/a/b.jsonl"
+            ]),
+            both
+        );
         assert_eq!(of(&[]), both, "no path: anything can have changed");
     }
 
@@ -4557,11 +5866,20 @@ mod t3_watching {
     fn session(messages: &[(&str, &str, bool)]) -> NormalizedSession {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == T3_CODE)
+            .unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
         let targets = [ImportTarget { adapter, data_dirs }];
-        Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
-        let session = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items.remove(0);
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        let session = archive
+            .sessions_query(&orrery_archive::SessionFilter::default())
+            .unwrap()
+            .items
+            .remove(0);
         let messages = messages
             .iter()
             .enumerate()
@@ -4570,7 +5888,12 @@ mod t3_watching {
                 session_id: session.id.clone(),
                 native_id: Some(id.to_string()),
                 seq: i as u32 + 1,
-                role: if id.starts_with('u') { "user" } else { "assistant" }.into(),
+                role: if id.starts_with('u') {
+                    "user"
+                } else {
+                    "assistant"
+                }
+                .into(),
                 at: None,
                 blocks: if *step {
                     vec![
@@ -4588,7 +5911,9 @@ mod t3_watching {
                         },
                     ]
                 } else {
-                    vec![ContentBlock::Text { text: text.to_string() }]
+                    vec![ContentBlock::Text {
+                        text: text.to_string(),
+                    }]
                 },
             })
             .collect();
@@ -4605,17 +5930,42 @@ mod t3_watching {
             ("a1", "a longer answer", false),
             ("t3", "last", true),
         ]);
-        let mut now = session(&[("u1", "question", false), ("t2", "more", true), ("a1", "answer", false), ("u2", "next", false)]);
+        let mut now = session(&[
+            ("u1", "question", false),
+            ("t2", "more", true),
+            ("a1", "answer", false),
+            ("u2", "next", false),
+        ]);
         keep_cleared_steps(old.messages.clone(), &mut now);
-        let ids: Vec<_> = now.messages.iter().map(|m| m.native_id.as_deref().unwrap()).collect();
+        let ids: Vec<_> = now
+            .messages
+            .iter()
+            .map(|m| m.native_id.as_deref().unwrap())
+            .collect();
         assert_eq!(ids, ["t0", "u1", "t1", "t2", "a1", "t3", "u2"]);
-        assert_eq!(now.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            now.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6, 7]
+        );
         assert_eq!(now.session.turns, 2);
-        assert_eq!(now.messages[3].blocks, old.messages[3].blocks, "a step that was shortened stays whole");
-        assert_eq!(now.messages[4].blocks, [ContentBlock::Text { text: "answer".into() }], "an edited message is new");
+        assert_eq!(
+            now.messages[3].blocks, old.messages[3].blocks,
+            "a step that was shortened stays whole"
+        );
+        assert_eq!(
+            now.messages[4].blocks,
+            [ContentBlock::Text {
+                text: "answer".into()
+            }],
+            "an edited message is new"
+        );
 
         // Nothing is gone: the reading stays as it is.
-        let mut grown = session(&[("u1", "question", false), ("t1", "output", true), ("a1", "answer", false)]);
+        let mut grown = session(&[
+            ("u1", "question", false),
+            ("t1", "output", true),
+            ("a1", "answer", false),
+        ]);
         let before = grown.clone();
         keep_cleared_steps(before.messages[..2].to_vec(), &mut grown);
         assert_eq!(grown, before);
@@ -4627,15 +5977,29 @@ mod t3_watching {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == T3_CODE)
+            .unwrap();
         let targets = vec![ImportTarget { adapter, data_dirs }];
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let run = || Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let run = || {
+            Importer::new(archive.clone())
+                .run_reporting_inferred(&targets, None, &|_| {})
+                .unwrap()
+        };
         run();
-        let sessions = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items;
+        let sessions = archive
+            .sessions_query(&orrery_archive::SessionFilter::default())
+            .unwrap()
+            .items;
         let all = || {
             let messages = |s: &armillary_model::Session| archive.session_messages(&s.id).unwrap();
-            sessions.iter().flat_map(messages).map(|m| (m.native_id, m.seq, m.blocks)).collect::<Vec<_>>()
+            sessions
+                .iter()
+                .flat_map(messages)
+                .map(|m| (m.native_id, m.seq, m.blocks))
+                .collect::<Vec<_>>()
         };
         let before = all();
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -4650,7 +6014,9 @@ mod t3_watching {
         run();
         assert_eq!(all(), before, "shortened");
         let steps = "'command_execution','file_change','file_search','web_search','dynamic_tool'";
-        let gone = conn.execute(&format!("DELETE FROM {table} WHERE type IN ({steps})"), []).unwrap();
+        let gone = conn
+            .execute(&format!("DELETE FROM {table} WHERE type IN ({steps})"), [])
+            .unwrap();
         assert!(gone > 0);
         for _ in 0..2 {
             run();
@@ -4671,8 +6037,12 @@ mod t3_watching {
         let targets = vec![target("continue"), target(T3_CODE)];
         let big = targets[0].data_dirs[0].join("big-session.json");
         let too_large = orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024;
-        std::fs::File::create(&big).unwrap().set_len(too_large).unwrap();
-        let db = rusqlite::Connection::open(targets[1].data_dirs[0].join("statev2.sqlite")).unwrap();
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(too_large)
+            .unwrap();
+        let db =
+            rusqlite::Connection::open(targets[1].data_dirs[0].join("statev2.sqlite")).unwrap();
         let grown = db
             .execute(
                 "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.text',hex(zeroblob(?1)))
@@ -4683,10 +6053,16 @@ mod t3_watching {
         assert_eq!(grown, 1);
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        importer
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
         let notices = || {
             let all = archive.recent_diagnostics(100).unwrap();
-            let of = |name: &str| all.iter().filter(|d| d.code == "limit" && d.message.contains(name)).count();
+            let of = |name: &str| {
+                all.iter()
+                    .filter(|d| d.code == "limit" && d.message.contains(name))
+                    .count()
+            };
             (of("big-session.json"), of("statev2.sqlite"))
         };
         assert_eq!(notices(), (1, 1));
@@ -4707,25 +6083,50 @@ mod t3_watching {
             adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
             data_dirs: stage_history_adapter_to_home(home.path(), id),
         };
-        let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
+        let targets = vec![
+            target("continue"),
+            target("antigravity-cli"),
+            target(T3_CODE),
+        ];
         let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("transcript.jsonl"), "{}\n{cut\n{}\n").unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
-        let notices = || archive.recent_diagnostics(100).unwrap().iter().filter(|d| d.code == "damaged_line").count();
-        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let notices = || {
+            archive
+                .recent_diagnostics(100)
+                .unwrap()
+                .iter()
+                .filter(|d| d.code == "damaged_line")
+                .count()
+        };
+        importer
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
         assert_eq!(notices(), 1);
         importer.run_after_change(&targets, true, &|_| {});
-        assert_eq!(notices(), 1, "the file is still damaged, only T3 Code was read");
+        assert_eq!(
+            notices(),
+            1,
+            "the file is still damaged, only T3 Code was read"
+        );
         importer.run_after_change(&targets[..1], false, &|_| {});
-        assert_eq!(notices(), 1, "the file is still damaged, the watcher does not know its agent");
+        assert_eq!(
+            notices(),
+            1,
+            "the file is still damaged, the watcher does not know its agent"
+        );
 
         // A run over one agent clears the notices of its own removed files, and of no other's.
         std::fs::remove_file(logs.join("transcript.jsonl")).unwrap();
-        importer.run_reporting_inferred(&targets, Some("continue"), &|_| {}).unwrap();
+        importer
+            .run_reporting_inferred(&targets, Some("continue"), &|_| {})
+            .unwrap();
         assert_eq!(notices(), 1);
-        importer.run_reporting_inferred(&targets, Some("antigravity-cli"), &|_| {}).unwrap();
+        importer
+            .run_reporting_inferred(&targets, Some("antigravity-cli"), &|_| {})
+            .unwrap();
         assert_eq!(notices(), 0);
     }
 
@@ -4737,7 +6138,10 @@ mod t3_watching {
         let other = targets[0].clone();
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let noisy = data_dirs[0].join("statev2.sqlite-noise");
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == T3_CODE)
+            .unwrap();
         targets.push(ImportTarget { adapter, data_dirs });
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(Arc::new(Archive::in_memory().unwrap()), targets, tx).unwrap();
@@ -4752,7 +6156,9 @@ mod t3_watching {
             for event in rx.try_iter() {
                 match (event.agent_id.as_str(), event.phase.as_str()) {
                     ("", "started") => run.clear(),
-                    ("", "finished") if run.contains(&other.adapter.id) => found = Some(run.clone()),
+                    ("", "finished") if run.contains(&other.adapter.id) => {
+                        found = Some(run.clone())
+                    }
                     (id, "started") => run.push(id.to_string()),
                     _ => {}
                 }
@@ -4760,7 +6166,10 @@ mod t3_watching {
         }
         drop(watcher);
         let found = found.expect("no import of the other agent while T3 Code was writing");
-        assert!(!found.contains(&T3_CODE.to_string()), "T3 Code has its own pace: {found:?}");
+        assert!(
+            !found.contains(&T3_CODE.to_string()),
+            "T3 Code has its own pace: {found:?}"
+        );
     }
 
     /// The writer never pauses for as long as the quiet time. The imports come all the same, but not one
@@ -4771,7 +6180,10 @@ mod t3_watching {
         let mut targets = staged_targets(home.path());
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
-        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let adapter = builtin_adapters()
+            .into_iter()
+            .find(|a| a.id == T3_CODE)
+            .unwrap();
         targets.push(ImportTarget { adapter, data_dirs });
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -4791,7 +6203,10 @@ mod t3_watching {
             .unwrap();
             std::thread::sleep(Duration::from_millis(40));
             for event in rx.try_iter() {
-                assert!(event.agent_id.is_empty() || event.agent_id == T3_CODE, "{event:?}");
+                assert!(
+                    event.agent_id.is_empty() || event.agent_id == T3_CODE,
+                    "{event:?}"
+                );
                 if event.agent_id == T3_CODE && event.phase == "started" {
                     runs.push(Instant::now());
                 }
@@ -4805,9 +6220,19 @@ mod t3_watching {
         }
         drop(watcher);
         assert_eq!(runs.len(), 2, "no import while the database was written to");
-        assert!(runs[1] - runs[0] >= T3_GAP - Duration::from_millis(200), "{:?}", runs[1] - runs[0]);
-        let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
+        assert!(
+            runs[1] - runs[0] >= T3_GAP - Duration::from_millis(200),
+            "{:?}",
+            runs[1] - runs[0]
+        );
+        let page = archive
+            .sessions_query(&orrery_archive::SessionFilter::default())
+            .unwrap();
         assert_eq!(page.items[0].agent_id, "devin");
-        assert!(page.items[0].title.as_deref().unwrap().starts_with("title "));
+        assert!(page.items[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .starts_with("title "));
     }
 }
