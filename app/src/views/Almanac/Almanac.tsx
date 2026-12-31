@@ -358,10 +358,10 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
   // A displayed status group is an exact set of raw statuses. One uses the scalar filter;
   // several use the multi-status form of the same sessions_query filter.
   const serverStatuses = useMemo(
-    () => (selectedStatus ? rawStatusesIn(selectedStatus, knownStatuses) : []),
+    () => (selectedStatus ? rawStatusesIn(selectedStatus, knownStatuses) : null),
     [selectedStatus, knownStatuses],
   );
-  const serverStatus = serverStatuses.length === 1 ? serverStatuses[0] : "";
+  const serverStatus = serverStatuses && serverStatuses.length === 1 ? serverStatuses[0] : "";
 
   // The archive filter behind both the session pages and the token count. The picker's YYYY-MM-DD
   // days are local calendar days, like the day groups: local midnight to the next local midnight
@@ -371,7 +371,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     if (selectedAgent) filter.agent = selectedAgent;
     if (selectedProject) filter.project = selectedProject;
     if (serverStatus) filter.status = serverStatus;
-    else if (serverStatuses.length > 1) filter.statuses = serverStatuses;
+    else if (serverStatuses && serverStatuses.length > 1) filter.statuses = serverStatuses;
     if (selectedModel) filter.model = selectedModel;
     const localMidnight = (iso: string, addDays = 0) => {
       const [y, m, d] = iso.split("-").map(Number);

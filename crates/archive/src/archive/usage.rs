@@ -5,7 +5,7 @@
 //! when the first-message witness proves a fork and a cumulative parent baseline can be subtracted;
 //! every other parent-linked count is unknown.
 
-use super::{session_filter_where, Archive, SessionFilter};
+use super::{session_filter_where, statuses_json, Archive, SessionFilter};
 use crate::{
     error::{ArchiveError, Result},
     model::{UsageSemantics, MAX_SAFE_INTEGER},
