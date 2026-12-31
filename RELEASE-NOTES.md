@@ -1,6 +1,6 @@
 # Unreleased
 
-- **Very large HTML exports finish sooner.** The file written is the same as before.
+- **Very large HTML exports finish sooner, and the app stays responsive while one is built.** Armillary builds the page in small pieces and writes the same self-contained file as before.
 
 # Armillary 0.1.12: release notes
 

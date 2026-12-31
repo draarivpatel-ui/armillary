@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { exportHtml, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
+import { exportHtml, exportHtmlAsync, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
 import { redact } from "../src/redact";
 import { screen, renderFolio, user } from "./helpers";
@@ -129,6 +129,35 @@ describe("export to a self contained HTML file", () => {
     });
     expect(out).toContain("&lt;script&gt;");
     expect(out).not.toContain("<script>alert(1)</script>");
+  });
+
+  it("builds the progressive HTML export byte for byte as the synchronous one", async () => {
+    const rich = {
+      ...debugging,
+      messages: [
+        ...debugging.messages,
+        {
+          session_id: debugging.session.id,
+          seq: 991,
+          role: "assistant" as const,
+          text: [
+            "עברית و العربية ![picture <&>](https://example.com/pic.png)",
+            "",
+            "```ts",
+            "const quoted = \"double\"; // it's here",
+            "if (a < b && c > d) return `<tag>&`;",
+            "```",
+          ].join("\n"),
+          at: 1700000000991,
+        },
+      ],
+    };
+    for (const redact of [true, false]) {
+      for (const theme of ["dark", "light"] as const) {
+        const options = { redact, theme };
+        await expect(exportHtmlAsync(rich, options)).resolves.toBe(exportHtml(rich, options));
+      }
+    }
   });
 });
 

@@ -10,7 +10,7 @@ import { useVirtualList } from "./virtual/useVirtualList";
 import { buildFind } from "./find";
 import {
   exportFileName,
-  exportHtml,
+  exportHtmlAsync,
   exportMarkdown,
   formatDuration,
   modelLabel,
@@ -241,7 +241,7 @@ export function Folio(props: FolioProps) {
         const contents =
           format === "markdown"
             ? exportMarkdown(complete, { redact: redactExport })
-            : exportHtml(complete, { redact: redactExport, theme });
+            : await exportHtmlAsync(complete, { redact: redactExport, theme });
         const name = exportFileName(complete.session, format);
         const answer = await props.onExport({ format, name, contents });
         if (answer?.status === "cancelled") {
