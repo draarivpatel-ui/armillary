@@ -111,6 +111,16 @@ fn batch(source: SourceProvenance, sessions: Vec<NormalizedSession>) -> ImportBa
     }
 }
 
+fn advance_read(batch: &mut ImportBatch, revision: u64) {
+    batch.source.checkpoint.revision = revision;
+    batch.source.checkpoint.offset = 100 * revision;
+    batch.source.checkpoint.records = revision;
+    batch.source.checkpoint.digest = stable_id(
+        "checkpoint",
+        &[&batch.source.store.id, &revision.to_string()],
+    );
+}
+
 fn archive() -> Archive {
     let archive = Archive::in_memory().unwrap();
     archive.register_agent(&agent("goose")).unwrap();
@@ -389,6 +399,7 @@ fn a_stored_moved_copy_keeps_updating_after_the_default_is_removed() {
         moved.clone(),
         vec![normalized(&moved, "chat", &["one", "two", "three"])],
     );
+    advance_read(&mut later, 2);
     assert_eq!(suppress(&archive, &mut later, &[default.store.clone()]), 0);
     archive.import_batch(&later).unwrap();
     let stats = archive.stats().unwrap();
@@ -420,6 +431,7 @@ fn a_stored_default_copy_keeps_updating_after_the_moved_one_is_removed() {
         default.clone(),
         vec![normalized(&default, "chat", &["one", "two", "three"])],
     );
+    advance_read(&mut later, 2);
     assert_eq!(suppress(&archive, &mut later, &[moved.store.clone()]), 0);
     archive.import_batch(&later).unwrap();
     let stats = archive.stats().unwrap();
