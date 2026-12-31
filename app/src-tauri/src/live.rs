@@ -2639,7 +2639,12 @@ mod tests {
         assert!(list.is_ok());
     }
 
-    fn archive_with_removed_session(root: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+    fn put_archived_session(
+        archive: &orrery_archive::Archive,
+        root: &Path,
+        native_id: &str,
+        expected_id: &str,
+    ) {
         use armillary_model::{
             Agent, Checkpoint, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession,
             ReadStatus, Session, SourceProvenance, StoreIdentity, Usage,
@@ -2648,7 +2653,6 @@ mod tests {
         let store = StoreIdentity::new("claude-history", &canonical.to_string_lossy(), "default");
         let id = armillary_model::stable_session_id(&store.id, native_id);
         assert_eq!(id, expected_id, "the test archive must use the live detector's store identity");
-        let archive = orrery_archive::Archive::in_memory().unwrap();
         archive
             .register_agent(&Agent {
                 id: "claude-code".into(),
@@ -2704,7 +2708,12 @@ mod tests {
             live_updates: vec![],
         };
         assert!(archive.import_batch(&batch).unwrap().applied);
-        assert!(archive.remove_session(&id).unwrap());
+    }
+
+    fn archive_with_removed_session(root: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        assert!(archive.remove_session(expected_id).unwrap());
         archive
     }
 
@@ -2772,6 +2781,90 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn file_archive_with_session(root: &Path, path: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::open(path).unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        archive
+    }
+
+    struct RemovedLiveFixture {
+        data: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        detector: Mutex<LiveDetector>,
+        archive: orrery_archive::Archive,
+        removed_id: String,
+        archive_path: PathBuf,
+    }
+
+    fn one_removed_live_fixture() -> RemovedLiveFixture {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "removed.jsonl", "removed-live", "/proj", false, now - Duration::from_secs(30));
+        let detector = claim_detector(dir.path(), vec![claude_proc(6100, "/proj")]);
+        let removed_id = expected_session_id(&detector, &path, "removed-live");
+        let archive_path = dir.path().join("archive.sqlite");
+        let archive = file_archive_with_session(dir.path(), &archive_path, "removed-live", &removed_id);
+        RemovedLiveFixture {
+            data,
+            _dir: dir,
+            detector: Mutex::new(detector),
+            archive,
+            removed_id,
+            archive_path,
+        }
+    }
+
+    #[test]
+    fn live_list_keeps_last_marks_when_marker_read_fails() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+        assert!(first[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+
+        rusqlite::Connection::open(&fixture.archive_path)
+            .unwrap()
+            .execute_batch("DROP TABLE removed_sessions")
+            .unwrap();
+
+        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+            .expect("a marker read failure must not hide running agents");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, LiveState::Working);
+        assert!(list[0].process.is_some());
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "the last good marks remain in use");
+    }
+
+    #[test]
+    fn busy_archive_does_not_delay_live_list_and_mark_follows_when_free() {
+        let fixture = one_removed_live_fixture();
+        let outside = rusqlite::Connection::open(&fixture.archive_path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| fixture.archive.remove_session(&fixture.removed_id));
+            std::thread::sleep(Duration::from_millis(250));
+            let started = Instant::now();
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+                .expect("a busy archive must not hide running agents");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "the live list waited for the archive: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(list.len(), 1);
+            assert!(list[0].process.is_some());
+            assert!(!list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "no mark has been read yet");
+
+            outside.execute_batch("ROLLBACK").unwrap();
+            assert!(removal.join().unwrap().unwrap(), "the synthetic chat is removed once the archive is free");
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+            assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "a later scan reads the mark");
+        });
     }
 
     #[test]
