@@ -1436,6 +1436,12 @@ pub async fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> R
         .await
         .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())));
     trace_result("session_remove", &result, |r| format!("removed=1 aside_copies={}", r.aside_copies));
+    if result.is_ok() {
+        // The chat is gone from every table. Writing the file anew takes seconds for a large archive, so the page
+        // does not wait. If the app is closed first, the next start goes on.
+        let archive = state.archive.clone();
+        std::thread::spawn(move || archive.sweep_removed(|| false));
+    }
     result
 }
 

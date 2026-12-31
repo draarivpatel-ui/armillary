@@ -91,3 +91,20 @@ fn punctuation_and_operator_words_never_become_search_commands() {
     assert_eq!(seqs(&a, "\"prefix*\""), vec![2]);
     assert_eq!(seqs(&a, "\"OR NEAR\""), vec![4]);
 }
+
+#[test]
+fn a_sign_that_stands_alone_does_not_hide_the_words_beside_it() {
+    let a = imported(&[
+        "npm run build && npm test",
+        "fix - login page",
+        "done ✅ 今天天气很好 deploy",
+        "other words",
+    ]);
+    assert_eq!(seqs(&a, "build && npm"), vec![1]);
+    assert_eq!(seqs(&a, "- login"), vec![2]);
+    assert_eq!(seqs(&a, "login -"), vec![2]);
+    assert_eq!(seqs(&a, "done ✅ 天气"), vec![3]);
+    assert_eq!(seqs(&a, "✅ 天气"), vec![3]);
+    assert_eq!(seqs(&a, "&&"), Vec::<u32>::new());
+    assert_eq!(seqs(&a, "- missing"), Vec::<u32>::new());
+}

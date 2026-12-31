@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -14,6 +14,9 @@ pub const BUILTIN_CLAUDE_CODE: &str = include_str!("../../../crates/adapters/src
 pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/builtins/codex-cli.toml");
 
 pub use orrery_adapters::{Confidence, Evidence, Live, LiveState, ProcessIdentity};
+
+/// Evidence kind for a live chat whose archive copy was removed. It carries no archived content.
+pub const REMOVED_FROM_ARCHIVE: &str = "removed_from_archive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeTarget {
@@ -276,10 +279,17 @@ fn path_inside_any_install_path(path: &OsStr, install_paths: &[String]) -> bool 
 
 fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
     let text = arg0.to_string_lossy();
-    let Some(rest) = text.strip_prefix("npm exec ") else {
+    let Some(rest) = text.strip_prefix("npm exec ").or_else(|| text.strip_prefix("npm x ")) else {
         return false;
     };
     rest == package || rest.strip_prefix(package).is_some_and(|tail| tail.starts_with(' '))
+}
+
+/// npm writes its command line over argv[0], so `npm install @openai/codex` ends like a path to the
+/// agent. Only `npm exec` is evidence, and npm_exec_title_matches looks at it.
+fn is_package_manager_title(arg0: &OsStr) -> bool {
+    let text = arg0.to_string_lossy();
+    text.split_once(' ').is_some_and(|(program, _)| matches!(program, "npm" | "pnpm" | "yarn" | "bun"))
 }
 
 fn joined_npm_script_path<'a>(
@@ -358,15 +368,20 @@ fn option_takes_separate_value(text: &str) -> bool {
             | "--import"
             | "--loader"
             | "--experimental-loader"
-            | "--inspect"
-            | "--inspect-brk"
             | "--inspect-port"
+            | "--inspect-publish-uid"
             | "--cpu-prof-name"
             | "--cpu-prof-dir"
             | "--heapsnapshot-name"
             | "--heapsnapshot-dir"
             | "--check-hash-based-pycs"
     )
+}
+
+/// Claude's own binary is also its bfs, ugrep and rg, and it starts itself under those names for
+/// each search. Such a run is a search, not a second chat, and its options are no resume command.
+fn is_search_tool_run(cmd: &[OsString]) -> bool {
+    cmd.first().is_some_and(|arg0| matches!(path_tail_lower(arg0).as_str(), "bfs" | "ugrep" | "rg"))
 }
 
 /// The script argument index of a supported interpreter. Later positional arguments belong to
@@ -551,6 +566,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         );
 
         let mut candidates = Vec::new();
+        let mut npm_titles = HashMap::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -560,6 +576,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                 .unwrap_or_default();
             let interpreter = is_interpreter_name(&proc_name) || is_interpreter_name(&exe_name);
             if (inside_app_bundle(process.exe()) && !interpreter) || !process_belongs_to_current_user(process) {
+                continue;
+            }
+            if is_search_tool_run(process.cmd()) {
                 continue;
             }
             let javascript_interpreter = is_javascript_interpreter_name(&proc_name)
@@ -589,7 +608,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                 let matches_argv0 = process
                     .cmd()
                     .first()
-                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower));
+                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower) && !is_package_manager_title(arg0));
                 // Only an interpreter may use its script path as evidence, and only the script
                 // itself counts. For node, bun and deno that script must be inside the agent's
                 // own npm package; a bare cli.js or codex.js in someone's project never counts.
@@ -642,6 +661,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
+                    if matches_npm_exec {
+                        npm_titles.insert(pid.as_u32(), known.binary.clone());
+                    }
                     candidates.push((
                         ProcessInfo {
                             pid: pid.as_u32(),
@@ -656,6 +678,14 @@ impl ProcessScanner for SysinfoProcessScanner {
                 }
             }
         }
+
+        // npm writes its title over its own arguments. Once the agent it started is there, that
+        // process alone counts: only it still has the whole resume command and its own start.
+        let started_by_npm: HashSet<u32> = candidates
+            .iter()
+            .filter_map(|(info, parent)| parent.filter(|parent| npm_titles.get(parent) == Some(&info.binary)))
+            .collect();
+        candidates.retain(|(info, _)| !started_by_npm.contains(&info.pid));
 
         // A helper or wrapper child of the same agent in the same folder is evidence only
         // through its parent. In another folder it can be a real second chat and counts on its own.
@@ -1269,13 +1299,15 @@ impl LiveDetector {
         &mut self,
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
+        removed: &[String],
     ) -> Result<bool, String> {
         let now = Instant::now();
         if !self.rate_limiter.can_emit(now) {
             return Ok(false);
         }
 
-        let list = self.scan(now_ms);
+        let mut list = self.scan(now_ms);
+        mark_removed_sessions(&mut list, removed);
         app_handle
             .emit("live:update", &list)
             .map_err(|e| e.to_string())?;
@@ -1290,9 +1322,10 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        removed: &[String],
     ) -> Result<bool, String> {
         let never = std::sync::atomic::AtomicBool::new(false);
-        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, &never)
+        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, removed, &never)
     }
 
     pub fn maybe_emit_if_changed_until<R: tauri::Runtime>(
@@ -1300,6 +1333,7 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        removed: &[String],
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, String> {
         let now = Instant::now();
@@ -1307,9 +1341,10 @@ impl LiveDetector {
             return Ok(false);
         }
 
-        let Some(list) = self.scan_until(now_ms, stop) else {
+        let Some(mut list) = self.scan_until(now_ms, stop) else {
             return Ok(false);
         };
+        mark_removed_sessions(&mut list, removed);
         if !gate.should_emit(&list) {
             return Ok(false);
         }
@@ -1978,16 +2013,45 @@ impl EmitGate {
     }
 }
 
+/// Add content-free removal evidence to a scan. The caller reads the marker snapshot outside the
+/// detector lock, so archive work can never hold up process detection.
+fn mark_removed_sessions(list: &mut [Live], removed_ids: &[String]) {
+    let removed: BTreeSet<&str> = removed_ids.iter().map(String::as_str).collect();
+    for live in list {
+        if removed.contains(live.session_id.as_str()) {
+            live.evidence.push(Evidence {
+                kind: REMOVED_FROM_ARCHIVE.into(),
+                detail: "Session was removed from the archive".into(),
+                native_event_id: None,
+                at: None,
+            });
+        }
+    }
+}
+
+fn live_list_from_reading(
+    detector: &Mutex<LiveDetector>,
+    removed: &[String],
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+    let mut list = {
+        let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
+            code: "live_failed".to_string(),
+            message: format!("Detector lock error: {}", e),
+        })?;
+        d.get_live_list()
+    };
+    mark_removed_sessions(&mut list, removed);
+    Ok(list)
+}
+
 /// Runs the list command against a given detector; a poisoned lock is the typed
 /// `live_failed` error.
 pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
-    let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
-        code: "live_failed".to_string(),
-        message: format!("Detector lock error: {}", e),
-    })?;
-    Ok(d.get_live_list())
+    let removed = archive.removed_sessions_nonblocking();
+    live_list_from_reading(detector, &removed)
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -1995,6 +2059,7 @@ pub fn live_list_from(
 pub fn start_background_detector<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    archive: std::sync::Arc<orrery_archive::Archive>,
 ) {
     std::thread::spawn(move || {
         let mut gate = EmitGate::new();
@@ -2004,8 +2069,9 @@ pub fn start_background_detector<R: tauri::Runtime>(
                 break;
             }
             let now_ms = now_unix_ms();
+            let removed = archive.removed_sessions_nonblocking();
             if let Ok(mut detector) = get_global_detector().lock() {
-                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &stop);
+                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
             }
         }
     });
@@ -2016,15 +2082,19 @@ pub fn start_background_detector<R: tauri::Runtime>(
 pub fn live_list_in(
     data_dir: &Path,
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    live_list_from(detector)
+    live_list_from(detector, archive)
 }
 
 #[tauri::command]
-pub fn live_list(app: tauri::AppHandle) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+pub fn live_list(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::archive_api::CoreState>,
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let data_dir = crate::archive_api::app_data_dir_of(&app)?;
-    live_list_in(&data_dir, get_global_detector())
+    live_list_in(&data_dir, get_global_detector(), &state.archive)
 }
 
 #[cfg(test)]
@@ -2266,12 +2336,14 @@ mod tests {
             if declined {
                 write_declined(data.path());
             }
-            let err = live_list_in(data.path(), &detector).unwrap_err();
+            let archive = orrery_archive::Archive::in_memory().unwrap();
+            let err = live_list_in(data.path(), &detector, &archive).unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0, "no process scan");
         }
         write_consented(data.path());
-        let list = live_list_in(data.path(), &detector).unwrap();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
         assert_eq!(list.len(), 1, "control: consent reads the fake history");
         assert!(scans.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
@@ -2584,8 +2656,278 @@ mod tests {
 
     #[test]
     fn test_live_list_command() {
-        let list = live_list_from(get_global_detector());
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_from(get_global_detector(), &archive);
         assert!(list.is_ok());
+    }
+
+    fn put_archived_session(
+        archive: &orrery_archive::Archive,
+        root: &Path,
+        native_id: &str,
+        expected_id: &str,
+    ) {
+        use armillary_model::{
+            Agent, Checkpoint, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession,
+            ReadStatus, Session, SourceProvenance, StoreIdentity, Usage,
+        };
+        let canonical = root.canonicalize().unwrap();
+        let store = StoreIdentity::new("claude-history", &canonical.to_string_lossy(), "default");
+        let id = armillary_model::stable_session_id(&store.id, native_id);
+        assert_eq!(id, expected_id, "the test archive must use the live detector's store identity");
+        archive
+            .register_agent(&Agent {
+                id: "claude-code".into(),
+                name: "Claude Code".into(),
+                vendor: "Anthropic".into(),
+                family: "anthropic".into(),
+                kind: "cli".into(),
+            })
+            .unwrap();
+        let source = SourceProvenance {
+            store,
+            source_id: "history".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: "removed.jsonl".into(),
+            file_identity: "synthetic:removed-live".into(),
+            generation: 1,
+            checkpoint: Checkpoint { revision: 1, offset: 1, records: 1, digest: "0".repeat(64) },
+        };
+        let message = Message {
+            id: armillary_model::stable_message_id(&id, "m1"),
+            session_id: id.clone(),
+            native_id: Some("m1".into()),
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "removed words".into() }],
+        };
+        let session = Session {
+            id: id.clone(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some(native_id.into()),
+            provenance: source.clone(),
+            project_root: Some("/proj".into()),
+            title: Some("removed words".into()),
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let batch = ImportBatch {
+            source,
+            mode: ImportMode::Snapshot,
+            read_status: ReadStatus::Complete,
+            sessions: vec![NormalizedSession { session, messages: vec![message] }],
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        assert!(archive.import_batch(&batch).unwrap().applied);
+    }
+
+    fn archive_with_removed_session(root: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        assert!(archive.remove_session(expected_id).unwrap());
+        archive
+    }
+
+    #[test]
+    fn live_list_marks_only_a_removed_running_chat() {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let removed_path = write_claude_session(
+            dir.path(),
+            "removed.jsonl",
+            "removed-live",
+            "/proj",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let kept_path = write_claude_session(
+            dir.path(),
+            "kept.jsonl",
+            "kept-live",
+            "/other",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let detector = claim_detector(
+            dir.path(),
+            vec![claude_proc(6100, "/proj"), claude_proc(6101, "/other")],
+        );
+        let removed_id = expected_session_id(&detector, &removed_path, "removed-live");
+        let kept_id = expected_session_id(&detector, &kept_path, "kept-live");
+        let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
+        let detector = Mutex::new(detector);
+
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+
+        let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
+        assert_eq!(removed.state, LiveState::Working);
+        assert!(removed.process.is_some(), "the running agent is not hidden");
+        assert!(removed.evidence.iter().any(|e| e.kind == "process_and_activity"));
+        assert!(
+            removed.evidence.iter().any(|e| e.kind == "removed_from_archive"),
+            "the live answer must say that this chat was removed: {removed:?}"
+        );
+        let kept = list.iter().find(|live| live.session_id == kept_id).expect("kept chat stays live");
+        assert!(!kept.evidence.iter().any(|e| e.kind == "removed_from_archive"));
+    }
+
+    #[test]
+    fn live_list_marks_a_supplied_removed_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "one.jsonl", "one", "/proj", false, now - Duration::from_secs(30));
+        let detector = scan_disabled_detector(dir.path(), 600);
+        let id = expected_session_id(&detector, &path, "one");
+        let detector = Mutex::new(detector);
+        let list = live_list_from_reading(&detector, &[id]).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+    }
+
+    fn file_archive_with_session(root: &Path, path: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::open(path).unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        archive
+    }
+
+    struct RemovedLiveFixture {
+        data: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        detector: Mutex<LiveDetector>,
+        archive: orrery_archive::Archive,
+        removed_id: String,
+        archive_path: PathBuf,
+    }
+
+    fn one_removed_live_fixture() -> RemovedLiveFixture {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "removed.jsonl", "removed-live", "/proj", false, now - Duration::from_secs(30));
+        let detector = claim_detector(dir.path(), vec![claude_proc(6100, "/proj")]);
+        let removed_id = expected_session_id(&detector, &path, "removed-live");
+        let archive_path = dir.path().join("archive.sqlite");
+        let archive = file_archive_with_session(dir.path(), &archive_path, "removed-live", &removed_id);
+        RemovedLiveFixture {
+            data,
+            _dir: dir,
+            detector: Mutex::new(detector),
+            archive,
+            removed_id,
+            archive_path,
+        }
+    }
+
+    #[test]
+    fn live_list_keeps_last_marks_when_marker_read_fails() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+        assert!(first[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+
+        rusqlite::Connection::open(&fixture.archive_path)
+            .unwrap()
+            .execute_batch("DROP TABLE removed_sessions")
+            .unwrap();
+
+        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+            .expect("a marker read failure must not hide running agents");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, LiveState::Working);
+        assert!(list[0].process.is_some());
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "the last good marks remain in use");
+    }
+
+    #[test]
+    fn busy_archive_does_not_delay_live_list_and_mark_follows_when_free() {
+        let fixture = one_removed_live_fixture();
+        let outside = rusqlite::Connection::open(&fixture.archive_path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| fixture.archive.remove_session(&fixture.removed_id));
+            std::thread::sleep(Duration::from_millis(250));
+            let started = Instant::now();
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+                .expect("a busy archive must not hide running agents");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "the live list waited for the archive: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(list.len(), 1);
+            assert!(list[0].process.is_some());
+            assert!(!list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "no mark has been read yet");
+
+            outside.execute_batch("ROLLBACK").unwrap();
+            assert!(removal.join().unwrap().unwrap(), "the synthetic chat is removed once the archive is free");
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+            assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "a later scan reads the mark");
+        });
+    }
+
+    /// The clean-up after a removal rewrites the archive file, for a large one in many seconds. It is held in the
+    /// middle of that here: a write waits, the live view does not.
+    #[test]
+    fn a_running_clean_up_does_not_delay_live_list() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let path = fixture.archive_path.clone();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE filler AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+                 SELECT i FROM n",
+            )
+            .unwrap();
+        let (paused, ready) = crossbeam_channel::bounded(1);
+        let (go, wait) = crossbeam_channel::bounded::<()>(0);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| {
+                fixture.archive.sweep_removed(move || {
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    other.busy_timeout(Duration::ZERO).unwrap();
+                    if other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() && paused.try_send(()).is_ok() {
+                        // Not for ever: if the live list waited for the archive, it has to fail here and not hang.
+                        let _ = wait.recv_timeout(Duration::from_secs(10));
+                    }
+                    false
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(20)).expect("the clean-up never held the archive");
+            let write = scope.spawn(|| fixture.archive.clear_diagnostics("synthetic"));
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..5 {
+                let started = Instant::now();
+                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive);
+                let took = started.elapsed();
+                let still_held = !write.is_finished();
+                if took > Duration::from_secs(1) || !still_held {
+                    drop(go);
+                    panic!("the live list took {took:?}, the archive was still held: {still_held}");
+                }
+                assert!(list.unwrap()[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+            }
+            drop(go);
+            write.join().unwrap().unwrap();
+            sweep.join().unwrap().unwrap();
+        });
     }
 
     #[test]
@@ -2865,7 +3207,8 @@ mod tests {
                 })
                 .join();
         });
-        let err = live_list_from(&detector).unwrap_err();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let err = live_list_from(&detector, &archive).unwrap_err();
         assert_eq!(err.code, "live_failed");
         assert!(!err.message.is_empty());
     }
@@ -3929,7 +4272,15 @@ mod tests {
         let binary = dir.join(binary_name);
         fs::write(
             &source,
-            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+            r#"fn main() {
+                // ARM_RUN: a program and its arguments, one per line, to start as a child first.
+                if let Ok(run) = std::env::var("ARM_RUN") {
+                    let mut words = run.lines();
+                    let mut child = std::process::Command::new(words.next().unwrap());
+                    let _ = child.args(words).env_remove("ARM_RUN").status();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }"#,
         ).unwrap();
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let output = std::process::Command::new(rustc)
@@ -4105,6 +4456,90 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sysinfo_scanner_keeps_the_resume_of_an_agent_started_by_npm_exec() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let script = write_npm_script(dir.path(), "@openai/codex", "bin/codex.js");
+        let node = compile_sleep_program(dir.path(), "node");
+        // npm writes its title over its own arguments, so only the child still has them whole.
+        let npm = std::process::Command::new(&node)
+            .arg0("npm exec @openai/codex resume abc")
+            .env("ARM_RUN", format!("{}\n{}\nresume\nabc", node.display(), script.display()))
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let npm = ChildGuard(npm);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let real = fs::canonicalize(&project).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = Vec::new();
+        while Instant::now() < deadline {
+            found = scanner.scan(std::slice::from_ref(&rule));
+            found.retain(|p| p.cwd.as_deref() == Some(real.as_path()));
+            if found.iter().any(|p| p.pid != npm.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for p in found.iter().filter(|p| p.pid != npm.id()) {
+            unsafe { libc::kill(p.pid as i32, libc::SIGKILL) };
+        }
+        assert_eq!(found.len(), 1, "npm and the agent it started are one agent: {found:?}");
+        assert_eq!(found[0].resume, Some(ResumeTarget::Session("abc".into())), "{found:?}");
+        npm.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_the_search_tools_inside_claude() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir_all(&versions).unwrap();
+        let versioned = versions.join("2.1.358");
+        fs::rename(compile_sleep_program(dir.path(), "versioned-claude"), &versioned).unwrap();
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink(&versioned, &link).unwrap();
+        let mut children = Vec::new();
+        for program in [&versioned, &link] {
+            for tool in ["ugrep", "bfs", "rg"] {
+                let child = std::process::Command::new(program)
+                    .arg0(tool)
+                    .args(["-c", "word"])
+                    .current_dir(dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                children.push(ChildGuard(child));
+            }
+        }
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let found = scanner.scan(std::slice::from_ref(&rule));
+            assert!(
+                found.iter().all(|p| children.iter().all(|c| c.id() != p.pid)),
+                "a search that Claude runs from its own binary is not a second Claude: {found:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for child in &mut children {
+            assert!(child.0.try_wait().unwrap().is_none(), "every search ran during the whole look");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sysinfo_scanner_never_counts_another_npm_exec_package() {
         use std::os::unix::process::CommandExt;
         let dir = tempdir().unwrap();
@@ -4131,6 +4566,56 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_npm_exec_titles_are_a_running_agent() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let cases = [
+            ("npm install @openai/codex", false),
+            ("npm i @openai/codex", false),
+            ("npm view @openai/codex", false),
+            ("pnpm add @openai/codex", false),
+            ("yarn add @openai/codex", false),
+            ("bun add @openai/codex", false),
+            ("npm exec cowsay @openai/codex", false),
+            ("npm exec @openai/codex", true),
+            ("npm x @openai/codex", true),
+        ];
+        let mut children = Vec::new();
+        for (title, runs_package) in cases {
+            let child = std::process::Command::new(&node)
+                .arg0(title)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            children.push((ChildGuard(child), title, runs_package));
+        }
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let found: Vec<u32> = scanner.scan(std::slice::from_ref(&rule)).into_iter().map(|p| p.pid).collect();
+            for (child, title, runs_package) in &children {
+                assert_eq!(
+                    found.contains(&child.0.id()),
+                    *runs_package,
+                    "process title {title:?} has the wrong live-agent meaning"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (child, title, _) in &mut children {
+            assert!(child.0.try_wait().unwrap().is_none(), "process title {title:?} ended during the look");
+        }
     }
 
     #[cfg(unix)]
@@ -4961,6 +5446,10 @@ fn main() {
             interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("/tmp/claude")),
         );
+        for options in [&["--inspect"][..], &["--inspect-brk"], &["--inspect-port", "9229"], &["--inspect-publish-uid", "http"]] {
+            let line = [&["node"][..], options, &["/tmp/claude"]].concat();
+            assert_eq!(interpreter_script(&cmd(&line), "node"), Some(OsStr::new("/tmp/claude")), "{line:?}");
+        }
         assert_eq!(
             interpreter_script(&cmd(&["deno", "run", "/tmp/claude"]), "deno"),
             Some(OsStr::new("/tmp/claude")),

@@ -115,6 +115,14 @@ impl Default for ServiceSlot {
 
 static SERVICES: ServiceSlot = ServiceSlot::new();
 
+/// The slow work on the archive file, off the launch and import paths. Failure is local to it, and what is left
+/// is tried again at the next launch.
+fn search_upkeep(archive: &orrery_archive::Archive, stopped: impl Fn() -> bool + Clone + Send + 'static) {
+    let _ = archive.refresh_search(&stopped);
+    // What a removal could not finish before the app was closed, or what 0.1.11 left of a removed chat.
+    let _ = archive.sweep_removed(stopped);
+}
+
 /// Start everything that reads the user's agent folders: discovery, the file watcher, the live
 /// detector and one initial import. Idempotent: a second call does nothing until a stop. Must only
 /// be called after consent (the caller checks `consent_recorded` or `services_allowed_at_launch`).
@@ -158,10 +166,8 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let launch_priority = archive.prioritize_import();
     let search_archive = archive.clone();
     let Some(stop) = SERVICES.install(watcher, epoch, move |stop| {
-        // Failure is local to search maintenance. Pending rows retry next launch.
-        let _ = search_archive.refresh_search(|| {
-            stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch
-        });
+        let stopped = move || stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch;
+        search_upkeep(&search_archive, stopped);
     }) else {
         return;
     };
@@ -175,7 +181,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         });
     }
 
-    crate::live::start_background_detector(app.clone(), stop);
+    crate::live::start_background_detector(app.clone(), stop, archive.clone());
 
     // One initial import of everything discovered. A stop cancels it before its next file read.
     // The importer uses the epoch read when the services started (above), so a stop that comes
@@ -470,6 +476,36 @@ mod tests {
         }).unwrap();
         assert!(imported);
         assert!(archive.search("oldword", &Default::default()).unwrap().is_empty());
+    }
+
+    /// The app was closed right after a removal: the next launch takes the words out of the file.
+    #[test]
+    fn the_launch_worker_finishes_what_a_removal_left_in_the_file() {
+        let (home, data) = (crate::archive_api::testkit::tmp(), crate::archive_api::testkit::tmp());
+        let targets = staged_targets(home.path());
+        let file = targets[0].data_dirs[0].join("projects/my-web-app/session-001.jsonl");
+        let path = data.path().join("archive.db");
+        let archive = Archive::open(&path).unwrap();
+        let archive = Arc::new(archive);
+        let importer = crate::importer::Importer::new(archive.clone());
+        for i in 0..12 {
+            let record = serde_json::json!({
+                "type":"user", "uuid":format!("grown{i}"), "sessionId":"claude-sess-alpha-001",
+                "timestamp":"2026-10-12T14:11:00.000Z", "cwd":"/Users/developer/code/my-web-app",
+                "message":{"role":"user","content":format!("vexillology{i} {}", "and more ".repeat(200))}
+            });
+            crate::importer::testutil::append_record(&file, &record.to_string());
+            importer.run_reporting_inferred(&targets[..1], None, &|_| {}).unwrap();
+        }
+        let id = archive.search("vexillology0", &Default::default()).unwrap()[0].session_id.clone();
+        assert!(archive.remove_session(&id).unwrap());
+        let words = || std::fs::read(&path).unwrap().windows(11).filter(|w| w == b"vexillology").count();
+        assert!(words() > 0, "the removal alone does not reach every part of the file");
+        drop((importer, archive));
+
+        search_upkeep(&Archive::open(&path).unwrap(), || false);
+
+        assert_eq!(words(), 0);
     }
 
     #[test]

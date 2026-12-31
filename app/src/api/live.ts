@@ -192,6 +192,10 @@ export function orreryFamily(family: string | undefined): AgentFamily {
 
 const ACTIVITY: Record<LiveState, number> = { working: 0.85, waiting: 0.5, idle: 0.15, unknown: 0.1, done: 0 };
 
+function isRemovedLive(live: Live): boolean {
+  return live.evidence.some((e) => e.kind === "removed_from_archive");
+}
+
 function basename(root: string): string {
   const parts = root.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts[parts.length - 1] || root;
@@ -210,7 +214,8 @@ export function buildLiveModel(
   const projects = new Map<string, LiveProject>();
   const out: LiveSession[] = [];
   for (const live of lives) {
-    const s = sessions.get(live.session_id);
+    const removed = isRemovedLive(live);
+    const s = removed ? undefined : sessions.get(live.session_id);
     const root = s?.project_root ?? "";
     if (!projects.has(root)) {
       projects.set(root, { id: root || "unknown-project", name: root ? basename(root) : "unknown project", root });
@@ -221,7 +226,7 @@ export function buildLiveModel(
       agent_id: agentId,
       family: orreryFamily(families.get(agentId)),
       project_root: root,
-      title: s ? sessionLabel(s) : "Untitled session",
+      title: removed ? "Removed chat" : s ? sessionLabel(s) : "Untitled session",
       turns: s?.turns ?? 0,
       archived: Boolean(s),
       activity: ACTIVITY[live.state] ?? 0,
@@ -399,6 +404,7 @@ async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
   const ids = new Set(lives.map((live) => live.session_id));
   await Promise.all(
     [...ids].map(async (id) => {
+      if (lives.some((live) => live.session_id === id && isRemovedLive(live))) return;
       const s = await sessionGet(id).catch(() => null);
       if (s) sessions.set(id, s);
     }),

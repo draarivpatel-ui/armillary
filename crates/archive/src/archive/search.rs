@@ -183,21 +183,18 @@ fn query_pieces(query: &str) -> Vec<String> {
     pieces
 }
 
+/// The pieces stand side by side, because then FTS5 passes over one without a word in it, such as a
+/// lone dash. With AND between them such a piece would find nothing.
 fn fts_query(query: &str) -> String {
-    query_pieces(query)
-        .into_iter()
-        .map(|piece| {
-            let segmented = segment_wordless(&piece);
-            if segmented == piece {
-                quoted(&piece)
-            } else {
-                // An archive can be partly updated. The first form finds rows written before the
-                // background pass, the second finds rows written or refreshed with character tokens.
-                format!("({} OR {})", quoted(&piece), quoted(&segmented))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
+    let pieces = query_pieces(query);
+    let plain = pieces.iter().map(|piece| quoted(piece)).collect::<Vec<_>>().join(" ");
+    let segmented = pieces.iter().map(|piece| quoted(&segment_wordless(piece))).collect::<Vec<_>>().join(" ");
+    if segmented == plain {
+        return plain;
+    }
+    // An archive can be partly updated. The first form finds rows written before the
+    // background pass, the second finds rows written or refreshed with character tokens.
+    format!("({plain}) OR ({segmented})")
 }
 
 fn snippet() -> String {

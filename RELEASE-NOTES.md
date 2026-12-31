@@ -2,8 +2,33 @@
 
 - **The Almanac counts token use by agent.** It covers all chats that match your filters, also chats beyond the limit of the list beside it. A chat counts only when both input and output are known, and if a running count falls, that side stays unknown for the chat. Aider is marked as approximate, and Amp chats read by adapter 1.1.0 or older are unknown.
 - **Chats that go on from another one.** A chat that goes on from another one is left out when its count could hold the other's part. Claude Code and Gemini CLI subagents count their own records when the importing adapter version proves that they hold only their own records. Copied records with Claude Code's own pointer do not count again, and a Claude Code file whose head looks like a resume copy is left out of token counting.
+
+# Armillary 0.1.12: release notes
+
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.12, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.12.dmg` and `Armillary-0.1.12.app.zip` from the [v0.1.12 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.12).
+
+macOS only. The build produces an unsigned `Armillary.app` (about 19 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
+
+## What changed since 0.1.11
+
+### Live view
+
 - **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
+- **A chat resumed through npx is shown as idle, not as done.** npm's own process no longer hides the agent that it started.
+- **A search that Claude runs from its own program is not a second Claude.** It could show a finished chat as running, even one from days ago.
+- **An agent started through `node --inspect` or `node --inspect-brk` is recognized.**
+- **Installing, updating or viewing an agent's npm package is not shown as a running agent.**
+- **A removed chat that still runs stays in the Orrery as "Removed chat".** Its old title, project and counts are not shown.
+
+### Removed chats
+
+- **A removed chat leaves the archive file, too.** Remove from archive took the chat out of every list and out of search, but words of it could stay in unused parts of the file and in old parts of the search index. Now Armillary writes the file anew in the background after a removal. You can go on reading meanwhile. Chats that 0.1.11 removed are cleaned out at the first start. It needs free disk space of a bit more than twice the archive's size; with less, it tries again at a later start. The session id and the path of the agent's file are kept.
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
+
+### Updating
+
+- An archive written by 0.1.9, 0.1.10 or 0.1.11 opens in place and stays at archive version 5. Quit Armillary, replace the app in Applications and open it.
+- Known limit: an agent that you run with node from a folder of its own source code, not from an installed package, is not recognized.
 
 # Armillary 0.1.11: release notes
 
@@ -23,7 +48,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 19 MB). It is 
 ### Live view and archive repairs
 
 - **A running agent keeps its quiet chat visible in the Orrery.** The process scan now reads the working folder, start time and command line of your own agent processes. The exact project folder matches first, a parent folder counts only when no chat has the exact one, and a helper process of the same agent in the same folder is not a second chat. A process that started after a chat's last message belongs to that chat only when its command line says so. After `/clear` the old chat stays listed as idle until the new one has its first message. A resume list without a choice says nothing. Agents running as `codex.js` or `cli.js` are not recognized by that name (#138). When an agent gives no title of its own, the selected session uses the same first-prompt title as the Almanac.
-- **A message removed or rewritten in Goose, Crush or Hermes stays archived.** The old wording moves into a Taken back session beside the conversation, search still finds it, and the chat goes on. A message that comes back with the same or more words returns to the conversation. If it comes back shorter or different, the old wording stays in Taken back and the new one is in the conversation (#137).
+- **A message removed or rewritten in Goose, Crush or Hermes stays archived.** The old wording moves into a Taken back session beside the conversation, search still finds it, and the chat goes on. A message that comes back with the same or more words returns to the conversation. If it comes back shorter or different, the old wording stays in Taken back and the new one is in the conversation (#137). Words that the agent changes in place, in the same database row, are not kept.
 - **One chat can be removed from the archive.** The Folio's Remove from archive first asks one clear question. The chat goes with its messages, title, search entries, statistics, pins and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, but Armillary does not read that chat in again; only its id is kept. Copies of the archive moved aside earlier are not touched. Going back to the removed chat later says it is not in the archive yet. Released 0.1.10 can open the archive but does not know the removal and can read the chat in again; the next start of 0.1.11 removes it again (#139).
 
 ### Orrery and framework

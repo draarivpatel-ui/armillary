@@ -12,12 +12,16 @@ use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicUsize, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError,
+    },
     time::{Duration, Instant},
 };
 
 mod search;
 mod search_refresh;
+mod sweep;
 pub mod usage;
 pub use search::{SearchHits, SessionHead};
 pub use search_refresh::ImportGuard;
@@ -110,6 +114,42 @@ pub struct Archive {
     conn: Mutex<Connection>,
     imports: AtomicUsize,
     file_path: Mutex<Option<PathBuf>>,
+    removed_sessions_cache: Mutex<Vec<String>>,
+    /// Held to write, and by the sweep after a removal. Always taken before `conn`.
+    turn: Mutex<()>,
+    /// Writes that a person waits for. They end a running sweep instead of waiting for it.
+    urgent: Arc<AtomicUsize>,
+    /// One sweep at a time.
+    sweeping: Mutex<()>,
+}
+/// Counts a person's write in `urgent` while it waits, also when the code in between panics.
+struct Urgent<'a>(&'a AtomicUsize);
+impl<'a> Urgent<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+impl Drop for Urgent<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+/// The connection, for a write. Waiting for the turn first leaves `conn` free for the reads.
+struct Writer<'a> {
+    conn: MutexGuard<'a, Connection>,
+    _turn: MutexGuard<'a, ()>,
+}
+impl std::ops::Deref for Writer<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+impl std::ops::DerefMut for Writer<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -149,11 +189,13 @@ impl Archive {
     }
     /// Replace the in-memory fallback only after the existing file opens successfully.
     pub fn retry_open(&self, path: &Path) -> Result<()> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if guard.path().is_some_and(|p| !p.is_empty()) {
             return invalid("the archive is already open");
         }
         let reopened = Self::open_file(path, false)?;
+        self.clear_removed_sessions_cache();
         *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
         self.set_file_path(path);
         Ok(())
@@ -163,7 +205,11 @@ impl Archive {
     /// connection lock, so every holder of this handle sees either the old or the new archive and
     /// none of the old content survives on disk.
     pub fn reset_to_empty(&self, path: &Path) -> Result<()> {
+        let waiting = Urgent::new(&self.urgent);
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        drop(waiting);
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_removed_sessions_cache();
         let placeholder = Connection::open_in_memory()?;
         let old = std::mem::replace(&mut *guard, placeholder);
         // Checkpoint first so closing cannot leave a -wal behind; a failure here is not fatal
@@ -188,6 +234,8 @@ impl Archive {
         conn.pragma_update(None, "foreign_keys", true)?;
         use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Rows that an import replaces are overwritten too, so that little is left for the sweep after a removal.
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.execute_batch(search_refresh::LOG_FILE)?;
         conn.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -233,8 +281,7 @@ impl Archive {
             tx.commit()?;
         }
         // Removal markers are additive and deliberately leave user_version unchanged. The table is
-        // checked again under the writer lock, so two copies can open together. FTS5 secure-delete is
-        // not enabled here: it is removal work, and an ordinary open stays read-only.
+        // checked again under the writer lock, so two copies can open together.
         let has_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
         if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
             let tx = writing(&mut conn)?;
@@ -277,7 +324,21 @@ impl Archive {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
             file_path: Mutex::new(None),
+            removed_sessions_cache: Mutex::new(Vec::new()),
+            turn: Mutex::new(()),
+            urgent: Arc::default(),
+            sweeping: Mutex::new(()),
         })
+    }
+    fn to_write(&self) -> Writer<'_> {
+        let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // A write inside a transaction is rolled back when a panic drops the transaction.
+        Writer { conn: self.conn.lock().unwrap_or_else(|e| e.into_inner()), _turn: turn }
+    }
+    /// Like `to_write`, for something a person just asked for.
+    fn to_write_now(&self) -> Writer<'_> {
+        let _waiting = Urgent::new(&self.urgent);
+        self.to_write()
     }
     pub fn schema_version(&self) -> Result<u32> {
         Ok(self
@@ -301,14 +362,14 @@ impl Archive {
         if agent.id.is_empty() {
             return invalid("agent id is empty");
         }
-        self.conn.lock().unwrap().execute("INSERT INTO agents(id,name,vendor,family,kind) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,vendor=excluded.vendor,family=excluded.family,kind=excluded.kind WHERE (name,vendor,family,kind) IS NOT (excluded.name,excluded.vendor,excluded.family,excluded.kind)",params![agent.id,agent.name,agent.vendor,agent.family,agent.kind])?;
+        self.to_write().execute("INSERT INTO agents(id,name,vendor,family,kind) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,vendor=excluded.vendor,family=excluded.family,kind=excluded.kind WHERE (name,vendor,family,kind) IS NOT (excluded.name,excluded.vendor,excluded.family,excluded.kind)",params![agent.id,agent.name,agent.vendor,agent.family,agent.kind])?;
         Ok(())
     }
     pub fn register_install(&self, install: &Install) -> Result<()> {
         if install.id.is_empty() || install.profile_id.is_empty() {
             return invalid("installation id or profile is empty");
         }
-        self.conn.lock().unwrap().execute("INSERT INTO installs(id,agent_id,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",params![install.id,install.agent_id,serde_json::to_string(install)?])?;
+        self.to_write().execute("INSERT INTO installs(id,agent_id,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",params![install.id,install.agent_id,serde_json::to_string(install)?])?;
         Ok(())
     }
     pub fn agents(&self) -> Result<Vec<Agent>> {
@@ -328,13 +389,13 @@ impl Archive {
         Ok(out)
     }
     pub fn pin_session(&self, session_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_write_now();
         conn.execute_batch(schema::SESSION_PINS)?;
         conn.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![session_id])?;
         Ok(())
     }
     pub fn unpin_session(&self, session_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_write_now();
         if has_pins(&conn)? {
             conn.execute("DELETE FROM session_pins WHERE session_id=?1", params![session_id])?;
         }
@@ -355,7 +416,7 @@ impl Archive {
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
         let key = batch.source.key();
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
         tx.execute_batch(schema::SESSION_PINS)?;
         // An older version can write while this archive is open. Act on its notes
@@ -1063,7 +1124,7 @@ impl Archive {
     /// for agents that keep all sessions in one database. Others keep one session per file and can edit an earlier
     /// message there. Such a file is followed when it is as long as before.
     pub fn remember_refused(&self, source: &SourceProvenance) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
         let key = source.key();
         let known: Option<String> = tx
@@ -1087,7 +1148,7 @@ impl Archive {
         {
             return invalid("source deletion requires explicit confirmed_source_deletion evidence");
         }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
         let key = deletion.source.key();
         let old: Option<String> = tx
@@ -1180,20 +1241,14 @@ impl Archive {
         if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return invalid("session id must be 64 lowercase hexadecimal characters");
         }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write_now();
         // Another window can be inside its short import write. Wait for that writer instead of
         // making the person retry, then put the connection's timeout back exactly as it was.
         let previous_busy: u32 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
-        conn.pragma_update(None, "secure_delete", true)?;
-        if let Err(e) = conn.busy_timeout(Duration::from_secs(5)) {
-            let _ = conn.pragma_update(None, "secure_delete", false);
-            return Err(e.into());
-        }
+        conn.busy_timeout(Duration::from_secs(5))?;
         let outcome = remove_session_write(&mut conn, id);
         let busy_restore = conn.busy_timeout(Duration::from_millis(previous_busy as u64));
-        let secure_restore = conn.pragma_update(None, "secure_delete", false);
         busy_restore?;
-        secure_restore?;
         if !outcome? {
             return Ok(false);
         }
@@ -1207,7 +1262,7 @@ impl Archive {
     fn truncate_removed_log(&self) -> Result<()> {
         for _ in 0..80 {
             {
-                let conn = self.conn.lock().unwrap();
+                let conn = self.to_write_now();
                 if conn.path().is_none_or(|p| p.is_empty()) {
                     return Ok(());
                 }
@@ -1236,9 +1291,7 @@ impl Archive {
     /// Drop every diagnostic of one source. The importer calls this before it imports a fresh read
     /// of that source, so the rows describe its latest read only (R-3, r2 fix round 2).
     pub fn clear_diagnostics(&self, key: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
+        self.to_write()
             .run("DELETE FROM import_diagnostics WHERE source_key=?1", params![key])?;
         Ok(())
     }
@@ -1251,7 +1304,7 @@ impl Archive {
         keep: &std::collections::HashSet<String>,
         was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_write();
         let rows: Vec<(i64, String, Option<String>, String)> = conn
             .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -1300,6 +1353,39 @@ impl Archive {
             |r| r.get(0),
         )?;
         Ok(count > 0)
+    }
+    /// Every content-free stable id whose session was removed, ordered by id. Live detection uses
+    /// these markers without reading the removed conversation back.
+    pub fn removed_sessions(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let rows = read_removed_sessions(&conn)?;
+        self.store_removed_sessions_cache(&rows);
+        Ok(rows)
+    }
+    /// Latest removal markers without waiting for the archive connection. A busy or failed read
+    /// returns the last successful read, which is empty before the first one.
+    pub fn removed_sessions_nonblocking(&self) -> Vec<String> {
+        let read = |conn: &Connection| match read_removed_sessions(conn) {
+            Ok(rows) => {
+                self.store_removed_sessions_cache(&rows);
+                rows
+            }
+            Err(_) => self.cached_removed_sessions(),
+        };
+        match self.conn.try_lock() {
+            Ok(conn) => read(&conn),
+            Err(TryLockError::WouldBlock) => self.cached_removed_sessions(),
+            Err(TryLockError::Poisoned(err)) => read(&err.into_inner()),
+        }
+    }
+    fn cached_removed_sessions(&self) -> Vec<String> {
+        self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn store_removed_sessions_cache(&self, rows: &[String]) {
+        *self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()) = rows.to_vec();
+    }
+    fn clear_removed_sessions_cache(&self) {
+        self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
         load_messages(&self.conn.lock().unwrap(), id)
@@ -1417,8 +1503,10 @@ impl Archive {
         let mut s = conn.prepare("SELECT payload FROM live ORDER BY observed_at DESC")?;
         decode_rows(&mut s, [])
     }
+    /// Waits its turn like an import. The app's live view does not call it: that keeps its states in memory and
+    /// reads only the removal marks here, with `removed_sessions_nonblocking`.
     pub fn live_update(&self, mutation: &LiveMutation) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
         apply_live(&tx, mutation)?;
         tx.commit()?;
@@ -1444,7 +1532,7 @@ impl Archive {
         })
     }
     pub fn compact(&self) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
         let sessions = {
             let mut s = tx.prepare("SELECT payload FROM sessions")?;
@@ -2598,18 +2686,15 @@ fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
         }
         return Ok(());
     }
-    conn.pragma_update(None, "secure_delete", true)?;
-    let outcome = purge_removed_write(conn);
-    let secure_restore = conn.pragma_update(None, "secure_delete", false);
-    secure_restore?;
-    if outcome? {
+    if purge_removed_write(conn)? {
         checkpoint_removed_log_once(conn)?;
     }
     Ok(())
 }
 
-/// The removal write, with FTS5 secure-delete on only around the rows it deletes. The pair stays in
-/// the transaction: a rollback cannot leave the costlier mode on for ordinary index updates.
+/// The removal write. The search index only notes that the rows are gone; the sweep that this asks for takes their
+/// words out. FTS5 could do that here (`secure-delete`), but it needed 34 seconds for a chat of 200 long messages in
+/// an archive of 1.2 GB, and nothing could be read meanwhile.
 fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     let tx = writing(conn)?;
     let Some(session) = stored_session(&tx, id)? else {
@@ -2628,18 +2713,17 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     for id in &ids {
         tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    sweep::ask(&tx)?;
     tx.commit()?;
     Ok(true)
 }
 
 /// The downgrade purge. Returns whether rows really had to be removed, so the caller checkpoints
-/// only after work. Like removal, the FTS5 mode is on only inside this transaction.
+/// only after work.
 fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
     let tx = writing(conn)?;
     let ids = restored_removed_ids(&tx)?;
@@ -2652,12 +2736,11 @@ fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
             sessions.push(session);
         }
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    sweep::ask(&tx)?;
     tx.commit()?;
     Ok(true)
 }
@@ -2690,6 +2773,12 @@ fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+fn read_removed_sessions(conn: &Connection) -> Result<Vec<String>> {
+    let mut s = conn.prepare_cached("SELECT session_id FROM removed_sessions ORDER BY session_id")?;
+    let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
