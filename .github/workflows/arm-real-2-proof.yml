@@ -221,7 +221,9 @@ jobs:
               }
               // Released 0.1.11 accepted these contentless approval rows as blank text. The
               // repaired reader leaves them out; the upgrade must not show empty taken-back chats.
-              let db = home().join(".local/share/goose/sessions/sessions.db");
+              let modern_db = home().join(".local/share/goose/sessions/sessions.db");
+              let legacy_db = home().join(".local/share/goose/sessions/sessions.sqlite");
+              let db = if legacy_db.exists() { legacy_db } else { modern_db };
               let conn = rusqlite::Connection::open(db).unwrap();
               for n in 0..3 {
                   conn.execute(
