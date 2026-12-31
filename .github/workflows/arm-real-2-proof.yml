@@ -391,6 +391,7 @@ jobs:
         run: |
           cp /tmp/arm-upgrade/upgrade_probe.rs app/src-tauri/tests/upgrade_probe.rs
           cd app/src-tauri
+          set -o pipefail
           cargo test --test upgrade_probe upgrade_probe -- --nocapture 2>&1 | tee /tmp/arm-upgrade/verify.log
 
   # One name to look at, and to require, however many jobs there are.
