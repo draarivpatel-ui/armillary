@@ -3043,8 +3043,8 @@ fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     )?;
     let mut ids: BTreeSet<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     // A released build does not know the native marker and can put a moved copy back. Purge that
-    // row too when its first-message fingerprint proves it is the removed conversation. Profiles
-    // stay isolated even when their messages happen to be identical.
+    // row too when its message lineage, or the source that proved it before removal, identifies the
+    // removed conversation. Profiles stay isolated even when their messages happen to be identical.
     let mut rows = conn.prepare_cached(
         "SELECT r.profile_id,r.fingerprint,s.id,s.payload FROM removed_native_sessions r
          JOIN sessions s ON s.agent_id=r.agent_id AND s.native_id=r.native_id",
@@ -3058,7 +3058,9 @@ fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
             continue;
         }
         let messages = load_messages(conn, &id)?;
-        if removed_lineage_matches_for(session.native_id.as_deref().unwrap_or(""), &marker, &messages) {
+        if removed_lineage_matches_for(session.native_id.as_deref().unwrap_or(""), &marker, &messages)
+            || parse_removed_lineage(&marker).is_some_and(|(_, _, sources)| sources.contains(&session.provenance.key()))
+        {
             ids.insert(id);
         }
     }
