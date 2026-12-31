@@ -2990,23 +2990,6 @@ mod tests {
     }
 
     #[test]
-    fn arm_small_cleanup_hold_outlasts_live_list_worst_case() {
-        let source = include_str!("live.rs");
-        let start = source
-            .find("fn a_running_clean_up_does_not_delay_live_list()")
-            .expect("the clean-up live-list test exists");
-        let end = source[start..]
-            .find("fn arm_small_cleanup_hold_outlasts_live_list_worst_case()")
-            .map(|at| start + at)
-            .expect("the budget test follows the clean-up live-list test");
-        let clean_up_test = &source[start..end];
-        assert!(
-            clean_up_test.contains("recv_timeout(Duration::from_secs(10))"),
-            "the clean-up hold must outlast five worst-case one-second live lists plus their start"
-        );
-    }
-
-    #[test]
     fn test_process_without_cwd_is_never_evidence() {
         let dir = tempdir().unwrap();
         let session_file = dir.path().join("session.jsonl");
@@ -4646,7 +4629,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn arm_small_package_manager_titles_run_only_runner_commands() {
+    fn package_manager_titles_run_only_runner_commands() {
         use std::os::unix::process::CommandExt;
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");

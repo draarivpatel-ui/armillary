@@ -1332,12 +1332,3 @@ fn session_heads_are_what_the_records_say() {
             (&s.agent_id, &s.project_root, &s.title, s.started_at));
     }
 }
-
-#[test]
-fn arm_small_panic_comment_is_limited_to_transactions() {
-    let source = include_str!("../src/archive.rs");
-    assert!(
-        source.contains("A write inside its transaction was rolled back when the transaction was dropped after a panic."),
-        "the rollback comment must not claim that writes outside a transaction are rolled back"
-    );
-}

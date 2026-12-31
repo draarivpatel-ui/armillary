@@ -550,7 +550,7 @@ fn builtins_public_api_returns_all_parsed_adapters() {
 
 
 #[test]
-fn arm_small_opencode_process_packages_cover_both_published_names() {
+fn opencode_process_packages_cover_both_published_names() {
     let (_, adapter) = load(&builtins_dir().join("opencode.toml"));
     assert_eq!(
         adapter.detection.process_npm_packages,
