@@ -308,10 +308,10 @@ fn read_tables(
         );
         let started_at = created_raw
             .and_then(|v| parse_timestamp(&v, None))
-            .map(normalize_ms);
+            .and_then(normalize_ms);
         let ended_at = updated_raw
             .and_then(|v| parse_timestamp(&v, None))
-            .map(normalize_ms);
+            .and_then(normalize_ms);
 
         let model = model_raw.and_then(|m| {
             if let Ok(parsed) = serde_json::from_str::<Value>(&m) {
@@ -401,7 +401,7 @@ fn read_tables(
                             })
                             .unwrap_or_else(|| "user".to_string());
 
-                        let at = msg_ts.map(normalize_ms).or(started_at);
+                        let at = msg_ts.and_then(normalize_ms).or(started_at);
                         let mut blocks = Vec::new();
                         let mut synthetic_note = false;
                         let mut real_part = false;
@@ -913,7 +913,7 @@ fn read_v2_messages(
                 native_id: Some(id),
                 seq,
                 role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
-                at: at.map(normalize_ms),
+                at: at.and_then(normalize_ms),
                 blocks,
             },
             durable_seq,
@@ -922,11 +922,13 @@ fn read_v2_messages(
     messages
 }
 
-fn normalize_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 100_000_000_000 {
-        ts * 1000
+fn normalize_ms(ts: i64) -> Option<i64> {
+    if ts <= 0 {
+        None
+    } else if ts < 100_000_000_000 {
+        Some(ts * 1000)
     } else {
-        ts
+        Some(ts)
     }
 }
 
