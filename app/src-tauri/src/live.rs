@@ -1090,13 +1090,6 @@ impl LiveDetector {
                             ))
                         })
                         .min_by_key(|p| (
-                            resume_choice_rank(
-                                p.resume.as_ref(),
-                                &session.native_id,
-                                &session.file_path,
-                                now_ms,
-                                &self.path_cache,
-                            ),
                             p.cwd.as_ref().map(|cwd| cwd.components().count()),
                             std::cmp::Reverse(p.started_at),
                         ));
@@ -1583,21 +1576,6 @@ fn process_exactly_in_root(
     process.cwd.as_ref().is_some_and(|cwd| {
         same_project_path_text_or_real_cached(root, &cwd.to_string_lossy(), now_ms, cache)
     })
-}
-
-fn resume_choice_rank(
-    target: Option<&ResumeTarget>,
-    native_id: &str,
-    file_path: &Path,
-    now_ms: i64,
-    cache: &RefCell<CanonicalPathCache>,
-) -> u8 {
-    match target {
-        None => 1,
-        Some(ResumeTarget::Any) => 2,
-        Some(_) if resume_target_matches_session(target, native_id, file_path, now_ms, cache) => 0,
-        Some(_) => 2,
-    }
 }
 
 fn resume_target_matches_session(
