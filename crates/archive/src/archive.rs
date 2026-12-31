@@ -963,6 +963,7 @@ impl Archive {
                 read_others_again(tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
+                let mut kept_empty = Vec::new();
                 if deletes_turns(&session) {
                     // Replace by id as part of the usual deletion. Only the missing rows remain
                     // to be read, even when an edit left the number of messages unchanged.
@@ -973,6 +974,8 @@ impl Archive {
                     let mut rest = tx.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND session_id=?2
                         AND source_generation=?3 AND restored=0 ORDER BY seq")?;
                     let gone: Vec<Message> = decode_rows(&mut rest, params![key, session.id, batch.source.generation as i64])?;
+                    let (empty, gone): (Vec<Message>, Vec<Message>) = gone.into_iter().partition(|m| !has_visible_content(m));
+                    kept_empty = empty.into_iter().map(|m| m.id).collect();
                     if !gone.is_empty() {
                         removed.insert(session.id.clone(), gone);
                         read_others_again(tx, &key, &session.id)?;
@@ -984,8 +987,9 @@ impl Archive {
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
                 tx.run(
-                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3",
-                    params![key, session.id, batch.source.generation as i64],
+                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3
+                     AND id NOT IN (SELECT value FROM json_each(?4))",
+                    params![key, session.id, batch.source.generation as i64, serde_json::to_string(&kept_empty)?],
                 )?;
             }
             if carried_on.contains(&session.id) {
