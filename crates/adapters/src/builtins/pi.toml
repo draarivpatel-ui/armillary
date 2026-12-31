@@ -24,6 +24,7 @@ docs_url = "https://github.com/earendil-works/pi/tree/main/packages/coding-agent
 [detection]
 binaries = ["pi"]
 generic_binaries = ["pi"]
+process_npm_packages = ["@earendil-works/pi-coding-agent"]
 app_bundles = []
 version_args = ["--version"]
 

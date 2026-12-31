@@ -151,6 +151,10 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
+        if adapter.id == "pi" {
+            data_dirs = pi_session_data_dirs(data_dirs, os, env, fs);
+        }
+
         if adapter.id == "crush" {
             data_dirs.extend(crush_projects(&data_dirs, fs));
         }
@@ -176,6 +180,64 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
     targets
 }
 
+/// Pi's agent folder also holds settings, extensions and credentials. Imports may use only its
+/// `sessions` folder; a custom session folder from `PI_CODING_AGENT_SESSION_DIR` is already the
+/// exact folder and stays as it is.
+fn pi_session_data_dirs(
+    data_dirs: Vec<PathBuf>,
+    os: orrery_adapters::env::TargetOs,
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+) -> Vec<PathBuf> {
+    let mut agent_roots = Vec::new();
+    for pattern in ["~/.pi/agent", "$PI_CODING_AGENT_DIR"] {
+        if let Ok(path) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
+            agent_roots.push(canonical_or_same(path));
+        }
+    }
+    data_dirs
+        .into_iter()
+        .filter_map(|dir| {
+            if agent_roots.iter().any(|root| root == &canonical_or_same(dir.clone())) {
+                let sessions = dir.join("sessions");
+                fs.is_dir(&sessions).then_some(sessions)
+            } else {
+                Some(dir)
+            }
+        })
+        .collect()
+}
+
+/// Whether a known project folder sits in a place macOS protects with a folder permission.
+/// Armillary must not cause that prompt from a background import. The check is deliberately
+/// lexical and happens before the path is touched; project roots that agents record through a
+/// link into one of these places are still rejected after canonicalization below.
+fn macos_protected_project_path(path: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    let lower = text.to_lowercase();
+    if lower.starts_with("/volumes/") || lower.starts_with("/network/") {
+        return true;
+    }
+    let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) else {
+        return false;
+    };
+    let home = home.trim_end_matches('/').to_lowercase();
+    [
+        "desktop",
+        "documents",
+        "downloads",
+        "library",
+        "movies",
+        "music",
+        "pictures",
+    ]
+    .iter()
+    .any(|name| lower.starts_with(&format!("{home}/{name}/")) || lower == format!("{home}/{name}"))
+}
+
 /// Project folders the archive already knows whose own Aider history file may be read.
 /// This is deliberately not a search: every candidate comes from an archived chat of another
 /// agent, and the Aider reader opens only `.aider.chat.history.md` at that folder.
@@ -187,11 +249,11 @@ fn aider_project_dirs(archive: &Archive, existing: &[PathBuf]) -> Result<Vec<Pat
     let mut out = Vec::new();
     for project in archive.projects()? {
         let path = PathBuf::from(project.root);
-        if !path.is_absolute() {
+        if !path.is_absolute() || macos_protected_project_path(&path) {
             continue;
         }
         let Ok(real) = path.canonicalize() else { continue };
-        if !real.is_dir() || real.parent().is_none() {
+        if macos_protected_project_path(&real) || !real.is_dir() || real.parent().is_none() {
             continue;
         }
         let exists = match real.join(".aider.chat.history.md").try_exists() {
@@ -214,14 +276,27 @@ pub fn discover_targets_with_archive(
     archive: &Archive,
 ) -> Vec<ImportTarget> {
     let mut targets = discover_targets(env, fs);
+    let mut aider_extra = Vec::new();
+    let mut have_aider = false;
     for target in &mut targets {
         if target.adapter.id != "aider" {
             continue;
         }
+        have_aider = true;
         if let Ok(extra) = aider_project_dirs(archive, &target.data_dirs) {
             target.data_dirs.extend(extra);
             target.data_dirs.sort();
             target.data_dirs.dedup();
+        }
+    }
+    if !have_aider {
+        if let Ok(extra) = aider_project_dirs(archive, &[]) {
+            aider_extra = extra;
+        }
+        if !aider_extra.is_empty() {
+            if let Some(adapter) = builtin_adapters().into_iter().find(|adapter| adapter.id == "aider") {
+                targets.push(ImportTarget { adapter, data_dirs: aider_extra });
+            }
         }
     }
     targets
@@ -917,11 +992,16 @@ impl Importer {
     ) -> Result<ImportSummary, String> {
         let canonical = CanonicalHomeEnvironment { base: env };
         let env: &dyn Environment = &canonical;
-        let targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
+        let mut targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
             targets.iter().filter(|t| t.adapter.id == agent_id).collect()
         } else {
             targets.iter().collect()
         };
+        if agent_filter.is_none() {
+            // Aider reads only project folders already known from other chats. Let those chats
+            // come in first on a first scan; later scans use the archive as it is then.
+            targets_to_run.sort_by_key(|target| target.adapter.id == "aider");
+        }
 
         let adapters_total = targets_to_run.len() as u32;
 
@@ -1562,24 +1642,40 @@ pub(crate) fn watch_targets(
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
     let thread_ignore_list = ignore_list.clone();
-    let mut watched = std::collections::HashSet::<(PathBuf, bool)>::new();
+    let mut watched = std::collections::HashMap::<PathBuf, bool>::new();
     let mut update = move |targets: &[ImportTarget]| {
         // Aider project folders are watched only at their top level. The history file is direct
         // there, and the importer never needs the names or contents of a project's nested files.
-        let watch_items: std::collections::HashSet<(PathBuf, bool)> = targets.iter()
+        // When another agent already needs the same folder recursively, the recursive watch wins.
+        let mut watch_items = std::collections::HashMap::<PathBuf, bool>::new();
+        for (agent, dir) in targets.iter()
             .flat_map(|t| t.data_dirs.iter().map(move |dir| (t.adapter.id.as_str(), dir)))
-            .filter_map(|(agent, dir)| dir.canonicalize().ok().map(|dir| (dir, agent != "aider")))
-            .filter(|(dir, _)| !is_watcher_ignored(dir, &ignore_list))
-            .collect();
-        for (dir, _) in watched.difference(&watch_items) {
-            let _ = watcher.unwatch(dir);
+        {
+            let Ok(dir) = dir.canonicalize() else { continue };
+            if is_watcher_ignored(&dir, &ignore_list) {
+                continue;
+            }
+            let recursive = agent != "aider";
+            watch_items
+                .entry(dir)
+                .and_modify(|old| *old |= recursive)
+                .or_insert(recursive);
         }
-        watched.retain(|item| watch_items.contains(item));
+        for dir in watched.keys().filter(|dir| !watch_items.contains_key(*dir)).cloned().collect::<Vec<_>>() {
+            let _ = watcher.unwatch(&dir);
+        }
+        watched.retain(|dir, recursive| watch_items.get(dir) == Some(recursive));
         for (dir, recursive) in watch_items {
+            if watched.get(&dir) == Some(&recursive) {
+                continue;
+            }
+            if watched.contains_key(&dir) {
+                let _ = watcher.unwatch(&dir);
+                watched.remove(&dir);
+            }
             let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-            let item = (dir.clone(), recursive);
-            if !watched.contains(&item) && watcher.watch(&dir, mode).is_ok() {
-                watched.insert(item);
+            if watcher.watch(&dir, mode).is_ok() {
+                watched.insert(dir, recursive);
             }
         }
         targets.iter().filter(|t| t.adapter.id == T3_CODE)
@@ -2117,6 +2213,24 @@ mod tests {
             .data_dirs
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
     }
+
+    #[test]
+    fn discover_targets_limits_pi_to_session_folders() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("PI_CODING_AGENT_SESSION_DIR", "/fakehome/pi-custom-sessions");
+        let mut fs = MockFileSystem::new();
+        fs.add_dir("/fakehome/.pi/agent");
+        fs.add_dir("/fakehome/.pi/agent/sessions");
+        fs.add_dir("/fakehome/pi-custom-sessions");
+        fs.add_binary("pi", PathBuf::from("/usr/local/bin/pi"));
+
+        let targets = discover_targets(&env, &fs);
+        let pi = targets.iter().find(|target| target.adapter.id == "pi").unwrap();
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent/sessions")));
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/pi-custom-sessions")));
+        assert!(!pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent")));
+    }
+
 
     #[test]
     fn importer_run_upserts_and_emits_progress() {
@@ -4186,6 +4300,7 @@ mod aider_pi_project_import {
 
     /// Put one otherwise unrelated chat into the archive, so the archive knows `root` as a project.
     fn seed_project_root(archive: &Archive, root: &Path) {
+        archive.register_agent(&catalogue_agent(&adapter("claude-code"))).unwrap();
         let root = root.canonicalize().unwrap();
         let store = orrery_adapters::StoreIdentity::new("seed-history", "seed://store", "synthetic");
         let source_path = "seed.jsonl";
@@ -4245,6 +4360,31 @@ mod aider_pi_project_import {
             })
             .unwrap();
         assert!(outcome.applied);
+    }
+
+    #[test]
+    fn archive_projects_create_an_aider_target_when_aider_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("gone-aider-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let archive = Archive::in_memory().unwrap();
+        seed_project_root(&archive, &project);
+        let env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            "/fakehome",
+        );
+        let fs = orrery_adapters::env::MockFileSystem::new();
+
+        let targets = discover_targets_with_archive(&env, &fs, &archive);
+        let aider = targets
+            .iter()
+            .find(|target| target.adapter.id == "aider")
+            .expect("known project history should make an Aider target");
+        assert_eq!(
+            aider.data_dirs,
+            vec![project.canonicalize().unwrap()],
+            "the project folder is the only added root"
+        );
     }
 
     fn write_aider_start(path: &Path) {

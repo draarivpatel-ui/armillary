@@ -14,7 +14,7 @@ use std::path::PathBuf;
 const GENERIC: &[&str] = &[
     "agent", "agy", "amp", "code", "continue", "copilot", "cosine", "crush", "cs", "cursor",
     "devin", "droid", "dsh", "goose", "gocode", "happy", "hermes", "i", "interpreter", "jan",
-    "jules", "junie", "kilo", "koda", "letta", "lms", "mentat", "nca", "pdx", "pool", "q", "roo",
+    "jules", "junie", "kilo", "koda", "letta", "lms", "mentat", "nca", "pdx", "pi", "pool", "q", "roo",
     "sweep", "tabby", "terry", "vibe", "void", "zed", "zero",
 ];
 

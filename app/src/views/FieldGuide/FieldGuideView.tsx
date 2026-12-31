@@ -738,6 +738,12 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
 
                         <CoverageScale id={agent.id} coverage={agent.coverage} />
 
+                        {agent.id === "aider" && (
+                          <p className="fg-entry__note">
+                            Reads only `.aider.chat.history.md` in projects already named by other imported chats. Projects in macOS protected document folders are not read in the background.
+                          </p>
+                        )}
+
                         {location && (
                           <p className="fg-entry__where">
                             <span className="obs-visually-hidden">

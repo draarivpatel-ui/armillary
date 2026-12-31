@@ -683,6 +683,21 @@ fn parse_agent_message(
                         entry.line
                     ))
                 })?;
+            if let Some(usage_value) = message_value.get("usage") {
+                // A tool that did nested model work reports it here. Pi counts it in the
+                // session totals beside assistant and summary usage.
+                let input_tokens = usage_value.get("input").and_then(Value::as_u64);
+                let output_tokens = usage_value.get("output").and_then(Value::as_u64);
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    usage = Some(PendingUsage {
+                        native_event_id: entry.id.clone(),
+                        record: entry.line,
+                        input_tokens,
+                        output_tokens,
+                        at,
+                    });
+                }
+            }
             (
                 "tool",
                 vec![ContentBlock::ToolResult {
