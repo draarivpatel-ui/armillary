@@ -250,6 +250,7 @@ fn the_amp_version_guard_uses_the_provenance_adapter_id() {
             "adapter_id": "amp",
             "adapter_version": version,
             "status": "done",
+            "ended_at": 3,
             "model": "amp-model",
             "observations": [
                 {"id": format!("{native}-a"), "semantics": "cumulative", "input_tokens": 100, "output_tokens": 10, "at": 1},
