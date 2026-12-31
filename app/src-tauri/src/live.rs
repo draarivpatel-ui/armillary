@@ -5447,7 +5447,7 @@ fn main() {
             Some(OsStr::new("/tmp/claude")),
         );
         for options in [&["--inspect"][..], &["--inspect-brk"], &["--inspect-port", "9229"], &["--inspect-publish-uid", "http"]] {
-            let line = [&["node"], options, &["/tmp/claude"]].concat();
+            let line = [&["node"][..], options, &["/tmp/claude"]].concat();
             assert_eq!(interpreter_script(&cmd(&line), "node"), Some(OsStr::new("/tmp/claude")), "{line:?}");
         }
         assert_eq!(
