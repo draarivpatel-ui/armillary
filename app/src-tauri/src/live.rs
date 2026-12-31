@@ -1234,7 +1234,7 @@ impl LiveDetector {
                 };
 
                 let since = match self.state_tracker.get(&session_id) {
-                    Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since),
+                    Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since.min(now_ms)),
                     _ => Some(now_ms),
                 };
                 next_tracker.insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
