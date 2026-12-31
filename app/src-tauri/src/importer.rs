@@ -1151,7 +1151,10 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
-                            if target.data_dirs.len() > 1 {
+                            let moved_home_in_use = orrery_adapters::path_expansion::MOVED_HOME_VARS
+                                .iter()
+                                .any(|name| env.var(name).is_some());
+                            if target.data_dirs.len() > 1 || moved_home_in_use {
                                 self.unify_duplicate_native_sessions(&mut batches)?;
                             }
                             // What an earlier version read of a file is brought up to date before other files

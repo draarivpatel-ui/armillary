@@ -2711,6 +2711,14 @@ fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// A content-free marker for "this agent-native chat was removed", independent of the store root.
+/// The real store root is deliberately absent, so a copy appearing later in a moved home still
+/// matches the removal. The pseudo store id is itself a digest and cannot be a real store id.
+fn removed_native_marker(agent_id: &str, native_id: &str) -> String {
+    let pseudo_store = armillary_model::stable_id("removed-native-store", &[agent_id]);
+    stable_session_id(&pseudo_store, native_id)
+}
+
 /// The removal write. The search index only notes that the rows are gone; the sweep that this asks for takes their
 /// words out. FTS5 could do that here (`secure-delete`), but it needed 34 seconds for a chat of 200 long messages in
 /// an archive of 1.2 GB, and nothing could be read meanwhile.
@@ -2731,6 +2739,15 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     }
     for id in &ids {
         tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
+    }
+    for session in &sessions {
+        if let Some(native) = session.native_id.as_deref() {
+            let marker = removed_native_marker(&session.agent_id, native);
+            tx.run(
+                "INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)",
+                params![marker],
+            )?;
+        }
     }
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
@@ -2920,6 +2937,13 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSe
     for n in &batch.sessions {
         if stmt.exists(params![n.session.id.as_str()])? {
             removed.insert(n.session.id.clone());
+            continue;
+        }
+        if let Some(native) = n.session.native_id.as_deref() {
+            let marker = removed_native_marker(&n.session.agent_id, native);
+            if stmt.exists(params![marker])? {
+                removed.insert(n.session.id.clone());
+            }
         }
     }
     Ok(removed)
