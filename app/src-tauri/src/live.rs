@@ -1059,7 +1059,13 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let process = candidates.iter().copied()
+                    let order = |p: &ProcessInfo| (
+                        p.cwd.as_ref().map(|cwd| cwd.components().count()),
+                        std::cmp::Reverse(p.started_at),
+                    );
+                    let mut explicit = Vec::new();
+                    let mut by_write = Vec::new();
+                    for p in candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
                         .filter(|p| {
                             !exact_owner_pids.contains(&p.pid)
@@ -1070,29 +1076,42 @@ impl LiveDetector {
                                     &self.path_cache,
                                 )
                         })
+                    {
+                        let targeted = matches!(p.resume, Some(ResumeTarget::Session(_) | ResumeTarget::TranscriptPath(_)));
+                        let names_this = resume_target_matches_session(
+                            p.resume.as_ref(),
+                            &session.native_id,
+                            &session.file_path,
+                            now_ms,
+                            &self.path_cache,
+                        );
+                        if targeted && names_this {
+                            explicit.push(p);
+                            continue;
+                        }
+                        // A process that named another chat never takes this one only because its folder wrote.
+                        if targeted {
+                            continue;
+                        }
                         // Process starts have whole seconds. A two-second filesystem clock
                         // can round a write down to the second before that start.
-                        .filter(|p| {
-                            let has_write_evidence = p.started_at.is_none_or(|start| {
-                                start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
-                                    // If the parent process exits, its unchanged transcript
-                                    // must not take the process we saw resume in the child.
-                                    || self.previous_claims.get(&p.pid).is_some_and(|old|
-                                        old.started_at == start && old.session_id == session.session_id
-                                            && old.newest_write == newest_write[&p.pid])
-                            });
-                            has_write_evidence || (allow_resume && resume_target_matches_session(
-                                p.resume.as_ref(),
-                                &session.native_id,
-                                &session.file_path,
-                                now_ms,
-                                &self.path_cache,
-                            ))
-                        })
-                        .min_by_key(|p| (
-                            p.cwd.as_ref().map(|cwd| cwd.components().count()),
-                            std::cmp::Reverse(p.started_at),
-                        ));
+                        let has_write_evidence = p.started_at.is_none_or(|start| {
+                            start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
+                                // If the parent process exits, its unchanged transcript
+                                // must not take the process we saw resume in the child.
+                                || self.previous_claims.get(&p.pid).is_some_and(|old|
+                                    old.started_at == start && old.session_id == session.session_id
+                                        && old.newest_write == newest_write[&p.pid])
+                        });
+                        if has_write_evidence || (allow_resume && names_this) {
+                            by_write.push(p);
+                        }
+                    }
+                    let process = if explicit.is_empty() {
+                        by_write.into_iter().min_by_key(|p| order(p))
+                    } else {
+                        explicit.into_iter().min_by_key(|p| order(p))
+                    };
                     if let Some(p) = process {
                         claimed_pids.insert(p.pid);
                         if let Some(started_at) = p.started_at {
