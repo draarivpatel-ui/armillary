@@ -2965,7 +2965,7 @@ fn one_message_lineage(stored: &[Message], candidate: &[Message]) -> bool {
 fn rewrite_usage_session_id(session: &mut NormalizedSession, old: &str, new: &str, source_key: &str, generation: u64) {
     let old_summary = armillary_model::stable_id("usage-summary", &[old]);
     let new_summary = armillary_model::stable_id("usage-summary", &[new]);
-    for observation in &mut session.usage.observations {
+    for observation in &mut session.session.usage.observations {
         if observation.event_id == old_summary {
             observation.event_id.clone_from(&new_summary);
             continue;
