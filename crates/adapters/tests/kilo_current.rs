@@ -335,7 +335,7 @@ fn missing_times_sort_last() {
         -- Durable row with a known time.
         INSERT INTO session_message VALUES ('d_timed','ses_nt','user',1,1000,1000,
             '{"time":{"created":1000},"text":"Timed durable","files":[],"agents":[]}');
-        -- V1-only row with time_created = 0 (which normalize_ms may map to None or 0).
+        -- V1-only row with time_created = 0. Zero is no time, never the earliest time.
         INSERT INTO message VALUES ('v1_notime','ses_nt',0,0,'{"role":"user"}');
         INSERT INTO part VALUES ('v1_notime_p','v1_notime','ses_nt',0,0,'{"type":"text","text":"V1 no time"}');
     "#).unwrap();
@@ -349,10 +349,8 @@ fn missing_times_sort_last() {
             _ => None,
         }
     }).collect();
-    // Both rows must be present; the exact order depends on how normalize_ms
-    // handles time 0, but neither may be lost.
-    assert!(texts.contains(&"Timed durable"), "Timed durable missing: {:?}", texts);
-    assert!(texts.contains(&"V1 no time"), "V1 no time missing: {:?}", texts);
+    // Zero counts as no time, so the timed row comes first and the timeless row last.
+    assert_eq!(texts, ["Timed durable", "V1 no time"], "{texts:?}");
 }
 
 /// SWE review Must 1: migrated version-1 rows share one created time and carry
