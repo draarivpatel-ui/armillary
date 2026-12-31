@@ -157,7 +157,7 @@ jobs:
         run: |
           cp /tmp/arm-bench/codex_rollout_benchmark.rs crates/adapters/tests/codex_rollout_benchmark.rs
           CARGO_TARGET_DIR=/tmp/arm-bench/head-target cargo test --release -p orrery-adapters --test codex_rollout_benchmark --no-run
-          find /tmp/arm-bench/head-target/release/deps -type f -perm -111 -name 'codex_rollout_benchmark-*' | head -1 > /tmp/arm-bench/head-bin
+          find /tmp/arm-bench/head-target/release -type f -perm -111 -name 'codex_rollout_benchmark-*' | head -1 > /tmp/arm-bench/head-bin
       - name: Fetch and build the base benchmark
         run: |
           git fetch --depth=1 origin 6ede5824bac83b2d54aecb2c5d3bd13d3de7aafd
@@ -165,7 +165,7 @@ jobs:
           cp /tmp/arm-bench/codex_rollout_benchmark.rs /tmp/arm-bench/base/crates/adapters/tests/codex_rollout_benchmark.rs
           cd /tmp/arm-bench/base
           CARGO_TARGET_DIR=/tmp/arm-bench/base-target cargo test --release -p orrery-adapters --test codex_rollout_benchmark --no-run
-          find /tmp/arm-bench/base-target/release/deps -type f -perm -111 -name 'codex_rollout_benchmark-*' | head -1 > /tmp/arm-bench/base-bin
+          find /tmp/arm-bench/base-target/release -type f -perm -111 -name 'codex_rollout_benchmark-*' | head -1 > /tmp/arm-bench/base-bin
       - name: Measure base and head three times in turn
         run: |
           : > /tmp/arm-bench/results.txt
@@ -254,7 +254,7 @@ jobs:
                       "id": &m.id,
                       "native_id": m.native_id.as_deref(),
                       "seq": m.seq,
-                      "role": m.role,
+                      "role": &m.role,
                       "at": m.at,
                   })).collect();
                   json!({
