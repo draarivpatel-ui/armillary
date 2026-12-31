@@ -51,12 +51,36 @@ fn claude_code_tool_calls_list_the_files_they_touch() {
     let line = assistant_line(
         "a1",
         json!([
-            tool_use("t1", "Read", json!({"file_path": "/Users/developer/code/app/src/main.rs", "limit": 50})),
-            tool_use("t2", "Edit", json!({"file_path": "/Users/developer/code/app/src/lib.rs", "old_string": "a", "new_string": "b"})),
-            tool_use("t3", "Write", json!({"file_path": "/Users/developer/code/app/NOTES.md", "content": "x"})),
-            tool_use("t4", "NotebookEdit", json!({"notebook_path": "/Users/developer/code/app/lab.ipynb", "new_source": "1", "cell_id": "c1"})),
-            tool_use("t5", "Glob", json!({"pattern": "**/*.rs", "path": "/Users/developer/code/app/src"})),
-            tool_use("t6", "Grep", json!({"pattern": "TODO", "path": "/Users/developer/code/app"})),
+            tool_use(
+                "t1",
+                "Read",
+                json!({"file_path": "/Users/developer/code/app/src/main.rs", "limit": 50})
+            ),
+            tool_use(
+                "t2",
+                "Edit",
+                json!({"file_path": "/Users/developer/code/app/src/lib.rs", "old_string": "a", "new_string": "b"})
+            ),
+            tool_use(
+                "t3",
+                "Write",
+                json!({"file_path": "/Users/developer/code/app/NOTES.md", "content": "x"})
+            ),
+            tool_use(
+                "t4",
+                "NotebookEdit",
+                json!({"notebook_path": "/Users/developer/code/app/lab.ipynb", "new_source": "1", "cell_id": "c1"})
+            ),
+            tool_use(
+                "t5",
+                "Glob",
+                json!({"pattern": "**/*.rs", "path": "/Users/developer/code/app/src"})
+            ),
+            tool_use(
+                "t6",
+                "Grep",
+                json!({"pattern": "TODO", "path": "/Users/developer/code/app"})
+            ),
             tool_use("t7", "Bash", json!({"command": "cargo test"})),
         ]),
     );
@@ -65,16 +89,26 @@ fn claude_code_tool_calls_list_the_files_they_touch() {
     assert_eq!(got["Read"], one("/Users/developer/code/app/src/main.rs"));
     assert_eq!(got["Edit"], one("/Users/developer/code/app/src/lib.rs"));
     assert_eq!(got["Write"], one("/Users/developer/code/app/NOTES.md"));
-    assert_eq!(got["NotebookEdit"], one("/Users/developer/code/app/lab.ipynb"));
+    assert_eq!(
+        got["NotebookEdit"],
+        one("/Users/developer/code/app/lab.ipynb")
+    );
     assert_eq!(got["Glob"], one("/Users/developer/code/app/src"));
     assert_eq!(got["Grep"], one("/Users/developer/code/app"));
-    assert_eq!(got["Bash"], Vec::<String>::new(), "a shell command has no mapped file");
+    assert_eq!(
+        got["Bash"],
+        Vec::<String>::new(),
+        "a shell command has no mapped file"
+    );
 }
 
 #[test]
 fn claude_code_optional_path_absent_means_no_files() {
     let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
-    let line = assistant_line("a1", json!([tool_use("t8", "Glob", json!({"pattern": "*.toml"}))]));
+    let line = assistant_line(
+        "a1",
+        json!([tool_use("t8", "Glob", json!({"pattern": "*.toml"}))]),
+    );
     let got = files_by_tool(&adapter, &[line]);
     assert_eq!(got["Glob"], Vec::<String>::new());
 }
@@ -82,7 +116,7 @@ fn claude_code_optional_path_absent_means_no_files() {
 #[test]
 fn claude_code_mapping_change_bumps_the_adapter_version() {
     let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
-    assert_eq!(adapter.adapter_version, "1.5.0");
+    assert_eq!(adapter.adapter_version, "1.6.0");
     assert!(adapter.children_count_own_usage);
 }
 
@@ -116,18 +150,27 @@ name_pointer = "/name"
 input_pointer = "/input"
 files_pointers = ["/input/a", "/input/b", "/input/c"]
 "#;
-    let adapter = AdapterDef::from_toml(toml).expect("files_pointers must be a supported mapping field");
+    let adapter =
+        AdapterDef::from_toml(toml).expect("files_pointers must be a supported mapping field");
     let dir = tempdir().unwrap();
     let line = json!({"type": "assistant", "sessionId": "s1", "message": {"role": "assistant", "content": [
         tool_use("t1", "x", json!({"a": "one", "b": "one", "c": ["two", "three"]}))
     ]}});
     std::fs::write(dir.path().join("s.jsonl"), line.to_string() + "\n").unwrap();
     let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
-    let files: Vec<_> = sessions[0].messages.iter().flat_map(|m| m.blocks.iter()).filter_map(|b| match b {
-        ContentBlock::ToolCall { files, .. } => Some(files.clone()),
-        _ => None,
-    }).collect();
-    assert_eq!(files, vec![vec!["one".to_string(), "two".into(), "three".into()]]);
+    let files: Vec<_> = sessions[0]
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolCall { files, .. } => Some(files.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        files,
+        vec![vec!["one".to_string(), "two".into(), "three".into()]]
+    );
 }
 
 #[test]
@@ -146,7 +189,10 @@ fixture_paths = ["*.jsonl"]
 [history_sources.mapping.records.tool_calls]
 files_pointers = ["input.path"]
 "#;
-    assert!(AdapterDef::from_toml(toml).is_err(), "a pointer without a leading slash must be refused");
+    assert!(
+        AdapterDef::from_toml(toml).is_err(),
+        "a pointer without a leading slash must be refused"
+    );
 }
 
 #[test]
@@ -175,14 +221,24 @@ fn claude_code_thinking_and_image_blocks_do_not_fail_the_transcript() {
     std::fs::write(proj.join("s.jsonl"), format!("{image}\n{thinking}\n")).unwrap();
     let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
     assert_eq!(sessions.len(), 1);
-    let blocks: Vec<&ContentBlock> = sessions[0].messages.iter().flat_map(|m| &m.blocks).collect();
-    assert!(matches!(
-        blocks[0],
-        ContentBlock::Attachment { mime_type: Some(m), .. } if m == "image/png"
-    ), "{blocks:?}");
+    let blocks: Vec<&ContentBlock> = sessions[0]
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .collect();
+    assert!(
+        matches!(
+            blocks[0],
+            ContentBlock::Attachment { mime_type: Some(m), .. } if m == "image/png"
+        ),
+        "{blocks:?}"
+    );
     assert_eq!(blocks.len(), 3, "{blocks:?}");
     let all = format!("{blocks:?}");
-    assert!(!all.contains("CANARY") && !all.contains("plan the change"), "{all}");
+    assert!(
+        !all.contains("CANARY") && !all.contains("plan the change"),
+        "{all}"
+    );
 }
 
 #[test]
@@ -291,18 +347,29 @@ fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
     assert_eq!(sessions.len(), 1);
 
     let serialized = serde_json::to_string(&sessions).unwrap();
-    assert!(!serialized.contains(&image_data), "inline image data survived in the saved session");
-    assert!(!serialized.contains(&pdf_data), "inline PDF data survived in the saved session");
-    assert!(!serialized.contains(&nested_data), "image data inside a document survived in the saved session");
+    assert!(
+        !serialized.contains(&image_data),
+        "inline image data survived in the saved session"
+    );
+    assert!(
+        !serialized.contains(&pdf_data),
+        "inline PDF data survived in the saved session"
+    );
+    assert!(
+        !serialized.contains(&nested_data),
+        "image data inside a document survived in the saved session"
+    );
 
     let results: BTreeMap<_, _> = sessions[0]
         .messages
         .iter()
         .flat_map(|m| &m.blocks)
         .filter_map(|b| match b {
-            ContentBlock::ToolResult { call_id, output, is_error } => {
-                Some((call_id.as_str(), (output, *is_error)))
-            }
+            ContentBlock::ToolResult {
+                call_id,
+                output,
+                is_error,
+            } => Some((call_id.as_str(), (output, *is_error))),
             _ => None,
         })
         .collect();

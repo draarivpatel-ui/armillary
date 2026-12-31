@@ -334,7 +334,7 @@ with a diagnostic rather than disappear from a supposedly complete snapshot.
 
 Usage mappings support event match type, filter pointer/value, input/output pointers,
 native event-ID pointer, explicit semantics and `copied_record_pointer`. A record with a non-null
-value at that pointer is a copy: its message is kept, but its usage is not counted again. Version every
+value at that pointer is a copy: its message is kept, but its usage is not counted again. Claude Code resume copies without that pointer are recognized from the fork's own head and treated the same way. Version every
 history adapter before claiming compatibility with an actual release. The reference version is `1.0.0`;
 unversioned existing adapters are labelled `0.1.0-unverified` in provenance.
 

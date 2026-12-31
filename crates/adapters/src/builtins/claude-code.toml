@@ -3,7 +3,7 @@ name = "Claude Code"
 vendor = "Anthropic"
 family = "Anthropic"
 kind = "cli"
-adapter_version = "1.5.0"
+adapter_version = "1.6.0"
 # Sidechain and subagent files hold only that child's own token records.
 children_count_own_usage = true
 store_namespace = "claude-history"
@@ -97,7 +97,7 @@ semantics = "delta"
 # One reply is written as several lines, one per content block. Each has its own uuid but the same
 # message id, and repeats the usage of the whole reply: count the reply once, by its last line.
 # https://code.claude.com/docs/en/agent-sdk/cost-tracking
-# A copied record in a branch or fork names its source here; do not count its tokens again.
+# A copied record in a branch names its source here. Resume copies are recognized from the fork head. Do not count copied tokens again.
 copied_record_pointer = "/forkedFrom"
 event_id_pointer = "/message/id"
 tokens_in_pointer = "/message/usage/input_tokens"

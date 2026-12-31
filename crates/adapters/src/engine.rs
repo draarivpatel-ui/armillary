@@ -3,7 +3,7 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
-    codex, gemini,
+    claude, codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     qwen,
@@ -159,7 +159,9 @@ impl AdapterEngine {
             adapter.validate()?;
             let boundary = ReadBoundary::new(&context.approved_roots)?;
             let root = Path::new(&context.store.canonical_root).canonicalize()?;
-            crate::modules::t3_code::read_batches(adapter, source, context, &boundary, &root, known, take);
+            crate::modules::t3_code::read_batches(
+                adapter, source, context, &boundary, &root, known, take,
+            );
         } else {
             take(Self::source_batches(adapter, source, context, env)?);
         }
@@ -181,10 +183,15 @@ impl AdapterEngine {
         let boundary = ReadBoundary::new(&context.approved_roots)?;
         let store_root = Path::new(&context.store.canonical_root);
         let archive = context.approved_roots.iter().find(|path| {
-            codex::keeps_rollouts(&adapter.id) && path.ends_with("archived_sessions")
+            codex::keeps_rollouts(&adapter.id)
+                && path.ends_with("archived_sessions")
                 && path.with_file_name("sessions") == store_root
         });
-        let root = if archive.is_some() { store_root.to_path_buf() } else { store_root.canonicalize()? };
+        let root = if archive.is_some() {
+            store_root.to_path_buf()
+        } else {
+            store_root.canonicalize()?
+        };
         if let Some(module_name) = &source.module {
             return crate::modules::dispatch_module_batches(
                 module_name,
@@ -203,7 +210,10 @@ impl AdapterEngine {
             } else {
                 file.strip_prefix(&root)?.to_path_buf()
             };
-            let relative = relative.to_str().ok_or("non-UTF-8 source path")?.replace('\\', "/");
+            let relative = relative
+                .to_str()
+                .ok_or("non-UTF-8 source path")?
+                .replace('\\', "/");
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
@@ -296,6 +306,9 @@ impl AdapterEngine {
                 match source.format.as_str() {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
+                        if adapter.id == "claude-code" {
+                            claude::mark_resume_fork_copies(&mut rows);
+                        }
                         if codex::keeps_rollouts(&adapter.id) {
                             codex::project(&mut rows);
                         }
@@ -357,7 +370,11 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
+                let d = crate::modules::shared::failure_diagnostic(
+                    &provenance,
+                    &provenance.source_path,
+                    &e,
+                );
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,
@@ -422,7 +439,11 @@ fn canonical_pattern(full: &Path) -> PathBuf {
         return full.to_path_buf();
     };
     let (prefix, rest) = (&text[..slash], &text[slash + 1..]);
-    let prefix_path = if prefix.is_empty() { Path::new("/") } else { Path::new(prefix) };
+    let prefix_path = if prefix.is_empty() {
+        Path::new("/")
+    } else {
+        Path::new(prefix)
+    };
     match prefix_path.canonicalize() {
         Ok(canonical) => canonical.join(rest),
         Err(_) => full.to_path_buf(),
@@ -445,7 +466,10 @@ fn matches_source(
         let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
             // An optional Codex home is additional to the default location.
             Err(crate::path_expansion::PathError::UnresolvedEnv(name))
-                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
+                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" =>
+            {
+                continue
+            }
             result => result?,
         };
         let full = if expanded.is_absolute() {
@@ -551,7 +575,15 @@ fn normalize(
             groups
                 .values()
                 .map(|r| {
-                    normalize_one(adapter, &mapping, provenance, installation_id.clone(), r, r, None)
+                    normalize_one(
+                        adapter,
+                        &mapping,
+                        provenance,
+                        installation_id.clone(),
+                        r,
+                        r,
+                        None,
+                    )
                 })
                 .collect()
         }
@@ -560,7 +592,14 @@ fn normalize(
                 return Ok(vec![]);
             }
             if taken_back.contains(&true) {
-                return normalize_apart(adapter, &mapping, provenance, installation_id, rows, taken_back);
+                return normalize_apart(
+                    adapter,
+                    &mapping,
+                    provenance,
+                    installation_id,
+                    rows,
+                    taken_back,
+                );
             }
             Ok(vec![normalize_one(
                 adapter,
@@ -586,10 +625,22 @@ fn normalize_apart(
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
     let mut apart = vec![Value::Null; rows.len()];
     let exchange = |a: &mut [Value], b: &mut [Value]| {
-        a.iter_mut().zip(b).zip(taken_back).filter(|(_, gone)| **gone).for_each(|((a, b), _)| std::mem::swap(a, b));
+        a.iter_mut()
+            .zip(b)
+            .zip(taken_back)
+            .filter(|(_, gone)| **gone)
+            .for_each(|((a, b), _)| std::mem::swap(a, b));
     };
     let read = |rows: &[Value], of: Option<&Session>| {
-        normalize_one(adapter, mapping, provenance, installation_id.clone(), rows, rows, of)
+        normalize_one(
+            adapter,
+            mapping,
+            provenance,
+            installation_id.clone(),
+            rows,
+            rows,
+            of,
+        )
     };
     exchange(&mut rows, &mut apart);
     let conversation = read(&rows, None)?;
@@ -599,19 +650,33 @@ fn normalize_apart(
         exchange(&mut rows, &mut apart);
         return Ok(vec![read(&rows, None)?]);
     }
-    let asked = back.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.blocks).find_map(|b| match b {
-        ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
-        _ => None,
-    });
+    let asked = back
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ContentBlock::Text { text } => {
+                text.lines().map(str::trim).find(|line| !line.is_empty())
+            }
+            _ => None,
+        });
     back.session.title = Some(match asked {
         Some(line) if line.chars().count() > 60 => {
-            format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
+            format!(
+                "Taken back: {}...",
+                line.chars().take(57).collect::<String>().trim_end()
+            )
         }
         Some(line) => format!("Taken back: {line}"),
         None => "Taken back turns".into(),
     });
     let of = &conversation.session;
-    back.session.project_root = back.session.project_root.take().or_else(|| of.project_root.clone());
+    back.session.project_root = back
+        .session
+        .project_root
+        .take()
+        .or_else(|| of.project_root.clone());
     back.session.model = back.session.model.take().or_else(|| of.model.clone());
     Ok(vec![conversation, back])
 }
@@ -676,9 +741,13 @@ fn normalize_one(
         }
     }
     let subagent = s.and_then(|s| {
-        let first = metadata.iter().find(|v| pointer(v, s.id.as_ref()).is_some())?;
+        let first = metadata
+            .iter()
+            .find(|v| pointer(v, s.id.as_ref()).is_some())?;
         let is_one = pointer(first, s.subagent_pointer.as_ref()) == Some(&Value::Bool(true));
-        is_one.then(|| string(pointer(first, s.subagent_id.as_ref()))).flatten()
+        is_one
+            .then(|| string(pointer(first, s.subagent_id.as_ref())))
+            .flatten()
     });
     let (native_id, main_session) = match subagent {
         _ if conversation.is_some() => (native_id.as_deref().map(taken_back_id), native_id),
@@ -711,7 +780,8 @@ fn normalize_one(
         } else {
             None
         };
-    let native_parent_id = main_session.or_else(|| string(get(s.and_then(|s| s.parent_id.as_ref()))));
+    let native_parent_id =
+        main_session.or_else(|| string(get(s.and_then(|s| s.parent_id.as_ref()))));
     let mut messages: Vec<Message> = vec![];
     let mut places = HashMap::new();
     let mut observations = vec![];
@@ -769,7 +839,14 @@ fn normalize_one(
             if !shape.blocks.is_empty() {
                 break;
             }
-            shape = read_shape(record, r, other.messages.as_ref(), other.tool_calls.as_ref(), provenance, index)?;
+            shape = read_shape(
+                record,
+                r,
+                other.messages.as_ref(),
+                other.tool_calls.as_ref(),
+                provenance,
+                index,
+            )?;
         }
         if !shape.blocks.is_empty() {
             let message = Message {
@@ -795,14 +872,19 @@ fn normalize_one(
             };
             // A message that is in the file again stays where it began. Two different messages with one
             // id are still refused, unless the agent is known to save each change of a message.
-            let last_wins = r.and_then(|r| r.messages.as_ref()).is_some_and(|m| m.last_version_wins);
-            let earlier = message.native_id.clone().and_then(|id| match places.entry(id) {
-                Entry::Occupied(place) => Some(*place.get()),
-                Entry::Vacant(place) => {
-                    place.insert(messages.len());
-                    None
-                }
-            });
+            let last_wins = r
+                .and_then(|r| r.messages.as_ref())
+                .is_some_and(|m| m.last_version_wins);
+            let earlier = message
+                .native_id
+                .clone()
+                .and_then(|id| match places.entry(id) {
+                    Entry::Occupied(place) => Some(*place.get()),
+                    Entry::Vacant(place) => {
+                        place.insert(messages.len());
+                        None
+                    }
+                });
             match earlier.and_then(|i| messages.get_mut(i)) {
                 Some(kept) if last_wins => kept.blocks = message.blocks,
                 Some(kept) if kept.role == message.role && kept.blocks == message.blocks => {}
@@ -877,8 +959,12 @@ fn normalize_one(
             model: string(get(s.and_then(|s| s.model.as_ref()))).or_else(|| {
                 let (s, r) = (s?, r?);
                 let kind = s.model_match_type.as_ref()?;
-                let named = records.iter().filter(|v| record_matches(v, Some(r), Some(kind)));
-                named.into_iter().find_map(|v| string(pointer(v, s.model.as_ref())))
+                let named = records
+                    .iter()
+                    .filter(|v| record_matches(v, Some(r), Some(kind)));
+                named
+                    .into_iter()
+                    .find_map(|v| string(pointer(v, s.model.as_ref())))
             }),
             status,
             completion,
@@ -906,7 +992,11 @@ fn headers<'a>(meta: &'a [Value], s: Option<&SessionMappingDef>) -> Vec<&'a Valu
                 )
             })
         })
-        .take(if s.and_then(|s| s.first_header_only) == Some(true) { 1 } else { usize::MAX })
+        .take(if s.and_then(|s| s.first_header_only) == Some(true) {
+            1
+        } else {
+            usize::MAX
+        })
         .collect()
 }
 /// One record read through one message and tool mapping. No blocks: the mapping does not describe it.
@@ -975,7 +1065,12 @@ fn read_shape(
             }
         }
     }
-    Ok(Shape { native_event, at, role, blocks })
+    Ok(Shape {
+        native_event,
+        at,
+        role,
+        blocks,
+    })
 }
 fn content_blocks(
     v: &Value,
@@ -1000,7 +1095,10 @@ fn content_blocks(
                     blocks.push(ContentBlock::Text { text: text.into() });
                     continue;
                 }
-                if let Some(half) = (transform == Some("gemini_parts")).then(|| gemini_tool(v)).flatten() {
+                if let Some(half) = (transform == Some("gemini_parts"))
+                    .then(|| gemini_tool(v))
+                    .flatten()
+                {
                     blocks.push(half);
                     continue;
                 }
@@ -1033,7 +1131,8 @@ fn content_blocks(
                     "thinking" | "redacted_thinking" => {}
                     // Images and documents keep references only; inline base64 data is never stored.
                     // A Codex user attaches the kinds after "document", mostly by path.
-                    "image" | "document" | "local_image" | "audio" | "local_audio" | "skill" | "mention" => blocks.push(ContentBlock::Attachment {
+                    "image" | "document" | "local_image" | "audio" | "local_audio" | "skill"
+                    | "mention" => blocks.push(ContentBlock::Attachment {
                         reference: v
                             .pointer("/source/url")
                             .or_else(|| v.get("path"))
@@ -1074,18 +1173,32 @@ fn content_blocks(
 }
 /// The halves of a tool call in the parts of a Gemini API message, for an agent that keeps them only there.
 fn gemini_tool(v: &Value) -> Option<ContentBlock> {
-    let half = v.get("functionCall").or_else(|| v.get("functionResponse"))?;
+    let half = v
+        .get("functionCall")
+        .or_else(|| v.get("functionResponse"))?;
     let name = string(half.get("name"))?;
     let native_id = string(half.get("id"));
     let call_id = native_id.clone().unwrap_or_else(|| name.clone());
     if v.get("functionResponse").is_some() {
         let output = half.get("response").cloned().unwrap_or(Value::Null);
         let is_error = output.get("error").map(|_| true);
-        return Some(ContentBlock::ToolResult { call_id, output, is_error });
+        return Some(ContentBlock::ToolResult {
+            call_id,
+            output,
+            is_error,
+        });
     }
     let input = half.get("args").cloned().unwrap_or(Value::Null);
-    let files = ["file_path", "absolute_path", "path"].iter().find_map(|key| string(input.get(key)));
-    Some(ContentBlock::ToolCall { call_id, native_id, name, input, files: files.into_iter().collect() })
+    let files = ["file_path", "absolute_path", "path"]
+        .iter()
+        .find_map(|key| string(input.get(key)));
+    Some(ContentBlock::ToolCall {
+        call_id,
+        native_id,
+        name,
+        input,
+        files: files.into_iter().collect(),
+    })
 }
 /// A part of a Gemini message that is not text. It has no `type`, only one field with its content:
 /// https://ai.google.dev/api/caching#Part. Gemini CLI has the halves of a tool call in `toolCalls` too, so
@@ -1102,7 +1215,11 @@ fn gemini_part(v: &Value) -> Option<Option<ContentBlock>> {
     }
     let file = v.get("inlineData").or_else(|| v.get("fileData"))?;
     let mime_type = file.get("mimeType").and_then(Value::as_str);
-    let kind = if mime_type.is_some_and(|m| m.starts_with("image/")) { "image" } else { "document" };
+    let kind = if mime_type.is_some_and(|m| m.starts_with("image/")) {
+        "image"
+    } else {
+        "document"
+    };
     let reference = file.get("fileUri").and_then(Value::as_str);
     Some(Some(ContentBlock::Attachment {
         reference: reference.map_or_else(|| format!("inline {kind}"), str::to_owned),
@@ -1183,7 +1300,11 @@ fn tool_block(
         .cloned()
         .unwrap_or(Value::Null);
     let mut files: Vec<String> = Vec::new();
-    for p in tc.files_pointer.iter().chain(tc.files_pointers.iter().flatten()) {
+    for p in tc
+        .files_pointer
+        .iter()
+        .chain(tc.files_pointers.iter().flatten())
+    {
         let found: Vec<String> = match resolve_pointer(v, p) {
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(a)) => a
@@ -1242,7 +1363,9 @@ mod tests {
             id: None,
             format: "jsonl".into(),
             source_unit: None,
-            paths: [("default".to_string(), vec![pattern.to_string()])].into_iter().collect(),
+            paths: [("default".to_string(), vec![pattern.to_string()])]
+                .into_iter()
+                .collect(),
             fixture_paths: vec![],
             query: None,
             mapping: None,
@@ -1278,7 +1401,11 @@ mod tests {
         let (_tmp, real_home, linked_home, file) = symlinked_home();
         let env = MockEnvironment::new(TargetOs::Macos, linked_home.to_str().unwrap());
         let ctx = context(&real_home.join(".agent"));
-        for pattern in ["~/.agent/projects/**/*.jsonl", "~/.agent/projects/p/s.jsonl", "~/.agent/*/p/s.jsonl"] {
+        for pattern in [
+            "~/.agent/projects/**/*.jsonl",
+            "~/.agent/projects/p/s.jsonl",
+            "~/.agent/*/p/s.jsonl",
+        ] {
             assert!(
                 matches_source(&source(pattern), &ctx, &env, &file).unwrap(),
                 "{pattern} must match {} through a symlinked HOME",
@@ -1287,7 +1414,9 @@ mod tests {
         }
         // A file outside the pattern still does not match.
         let other = real_home.join(".agent/other/s.jsonl");
-        assert!(!matches_source(&source("~/.agent/projects/**/*.jsonl"), &ctx, &env, &other).unwrap());
+        assert!(
+            !matches_source(&source("~/.agent/projects/**/*.jsonl"), &ctx, &env, &other).unwrap()
+        );
     }
 
     #[test]
