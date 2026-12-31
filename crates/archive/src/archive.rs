@@ -18,7 +18,7 @@ use std::{
 
 mod search;
 mod search_refresh;
-mod usage;
+pub mod usage;
 pub use search::{SearchHits, SessionHead};
 pub use search_refresh::ImportGuard;
 

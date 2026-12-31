@@ -128,6 +128,18 @@ Session-level mapped token fields are cumulative summaries. Do not also configur
 them alongside delta usage without a dedicated reconciliation policy: mixed
 semantics intentionally produce unknown totals.
 
+Archive usage reports aggregate the accepted observations without changing the stored
+format. Delta observations count at their own times. A cumulative stream becomes the
+differences between neighbouring accepted records; a falling or inconsistent metric stays
+unknown. The first value of an independent cumulative stream counts on its observation day
+only when the session is known to have started on the same local day, because an earlier
+part cannot otherwise be split across midnight. When a cumulative child provably continues
+its parent (their first native message is the same), the parent's total at the child's first
+usage event is the baseline, so their shared prefix counts once. A parent link without that
+message witness is treated as independent, which also covers subagents. Rows keep the finest
+grouping (local day, project, agent and model), and report coverage counts chats with no
+usable dated number instead of treating them as zero.
+
 ## Source provenance and import batches
 
 Each physical source file has SourceProvenance: store, logical source ID, adapter ID

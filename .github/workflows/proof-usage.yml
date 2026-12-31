@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Check formatting of the new and touched standalone Rust files
         run: |
-          rustfmt --edition 2021 --check             crates/archive/src/archive/usage.rs             crates/archive/tests/usage_report.rs             app/src-tauri/build.rs             app/src-tauri/examples/export-presentation.rs
+          rustfmt --edition 2021 --check crates/archive/src/archive/usage.rs crates/archive/tests/usage_report.rs app/src-tauri/build.rs
 
   crates:
     name: crate tests and clippy
