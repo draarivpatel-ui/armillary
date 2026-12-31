@@ -375,7 +375,7 @@ fn removing_a_conflicting_chat_removes_the_notice_that_names_it() {
 
 
 #[test]
-fn removing_the_current_chat_does_not_block_its_saved_copy() {
+fn removing_the_current_chat_leaves_its_saved_copy_as_stored() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let backup = "tasks-backup/s/api_conversation_history.json";
@@ -390,7 +390,7 @@ fn removing_the_current_chat_does_not_block_its_saved_copy() {
     a.sweep_removed(|| false).unwrap();
     write(root, backup, &OLD.replace("part", "discarded expanded"));
     scan(&a, root, "cline");
-    assert_eq!((hits(&a,"current"),hits(&a,"discarded"),hits(&a,"expanded")), (0,1,1));
+    assert_eq!((hits(&a,"current"),hits(&a,"discarded"),hits(&a,"expanded")), (0,1,0));
     assert!(a.get_session(&current).unwrap().is_none());
     assert!(a.get_session(&copy).unwrap().is_some());
 }

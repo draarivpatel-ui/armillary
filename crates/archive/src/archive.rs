@@ -704,16 +704,6 @@ impl Archive {
                 }
             }
         }
-        if !went_another_way {
-            for normalized in &batch.sessions {
-                if stored_session(tx, &normalized.session.id)?.is_none()
-                    && source_has_saved_copy(tx, &key, &normalized.session)?
-                {
-                    went_another_way = true;
-                    break;
-                }
-            }
-        }
         // The session stays with the other file, and this one has a document of its own from here on. The rules
         // for a file that is read again are the same there. An unchanged file is only here because words it
         // shared with the session may be gone from it, so it is written like a new reading.
@@ -728,7 +718,7 @@ impl Archive {
         let removed = removed_in_batch(tx, batch)?;
         if !removed.is_empty() {
             let filtered = without_removed(batch, &removed);
-            let listed = pass.listed.unwrap_or(&batch.sessions);
+            let listed = pass.listed.unwrap_or(&shared.sessions);
             return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
         }
         let pin_copies: HashMap<String, String> = if went_another_way {
@@ -1129,6 +1119,14 @@ impl Archive {
                     (SELECT count(*) FROM messages WHERE source_key=?1)",
         )?;
         Ok(s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+    /// The distinct stored documents a source is linked to. Importers use these ids, rather than
+    /// per-source row counts, so one document shared by sources is counted once.
+    pub fn source_session_ids(&self, key: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
+        let ids = s.query_map(params![key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
     }
     /// The project folders of all sessions that came through one importer, also those it files under
     /// another agent.
@@ -2851,24 +2849,29 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
         rows
     };
     let mut delete = BTreeSet::new();
-    let mut conflict_sources = BTreeSet::new();
+    let mut technical: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut file_notices = Vec::new();
     for (row, payload) in &rows {
         let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
-        if matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
-            && needles.iter().any(|n| d.message.contains(n))
-        {
-            delete.insert(*row);
-            if d.code == "conflicting_sequence" {
-                conflict_sources.insert(d.source_key);
+        match d.code.as_str() {
+            "conflicting_sequence" => {
+                let names_removed = needles.iter().any(|n| d.message.contains(n));
+                let counts = technical.entry(d.source_key.clone()).or_default();
+                counts.0 += 1;
+                if names_removed {
+                    counts.1 += 1;
+                    delete.insert(*row);
+                }
             }
+            "conflict" => file_notices.push((*row, d.source_key)),
+            _ => {}
         }
     }
-    // The plain notice names the incoming title, which can differ from the archived one. Its technical
-    // counterpart carries the content-free session id; the two are written for the same source together.
-    for (row, payload) in &rows {
-        let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
-        if d.code == "conflict" && conflict_sources.contains(&d.source_key) {
-            delete.insert(*row);
+    // The file notice stands for every technical conflict of that file. It goes only when those
+    // notices are all for removed chats; one conflict that remains belongs in the notice.
+    for (row, source) in file_notices {
+        if technical.get(&source).is_some_and(|counts| counts.1 > 0 && counts.1 == counts.0) {
+            delete.insert(row);
         }
     }
     for row in delete {
@@ -2952,8 +2955,8 @@ struct Pass<'a> {
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
 }
-/// Whether this source already has the independent document made for a copy that went another way.
-/// Without this, removing the current chat would make every later reading of the copy look like that chat.
+/// Whether this source already links the document whose durable id is made from its file.
+/// The title is presentation only and is never part of recognition.
 fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> Result<bool> {
     if session.native_id.is_none() {
         return Ok(false);
@@ -2964,8 +2967,7 @@ fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> 
     }
     Ok(tx.prepare_cached(
         "SELECT 1 FROM source_sessions JOIN sessions ON sessions.id=source_sessions.session_id
-         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL
-           AND sessions.title LIKE 'Saved copy of %'",
+         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL",
     )?.exists(params![key, copy])?)
 }
 /// The stored documents an unchanged reading stands for. A copy that went another way keeps that
@@ -2991,10 +2993,9 @@ fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Re
 /// Sessions in this reading whose content-free ids are remembered as removed.
 fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
     let mut removed = BTreeSet::new();
-    let key = batch.source.key();
     let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
     for n in &batch.sessions {
-        if stmt.exists(params![n.session.id.as_str()])? && !source_has_saved_copy(tx, &key, &n.session)? {
+        if stmt.exists(params![n.session.id.as_str()])? {
             removed.insert(n.session.id.clone());
         }
     }
@@ -3629,12 +3630,6 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
     let key = copy.provenance.key();
     let original = copy.id.clone();
     name_saved_copy(&mut copy);
-    if tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?.exists(params![copy.id])? {
-        // The branch cannot become a document the person removed. It goes away instead of blocking the live fork.
-        drop_session(tx, &original)?;
-        sweep::ask(tx)?;
-        return Ok(());
-    }
     write_session(tx, &copy)?;
     copy_session_pin(tx, &original, &copy.id)?;
     tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",

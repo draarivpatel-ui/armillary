@@ -984,6 +984,8 @@ impl LiveDetector {
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
             let mut exact_owner_pids = HashSet::new();
+            let mut resume_native_mtimes = HashMap::new();
+            let mut resume_paths = Vec::new();
             for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return None;
@@ -1004,6 +1006,11 @@ impl LiveDetector {
                     &mut stores,
                 );
                 let project_root = header_info.cwd;
+                resume_native_mtimes
+                    .entry(native_id.clone())
+                    .and_modify(|old: &mut i64| *old = (*old).max(mtime_ms))
+                    .or_insert(mtime_ms);
+                resume_paths.push((file_path.to_string_lossy().to_string(), mtime_ms));
 
                 if seen_sessions.contains_key(&session_id) {
                     continue;
@@ -1049,9 +1056,9 @@ impl LiveDetector {
             // Most specific project first, newest transcript first within a project.
             // Keep the original file order for the resulting live list.
             claims.sort_by_key(|(depth, _, _)| *depth);
-            // First match writes that could belong to each process. A process younger than
-            // that write is accepted in the second pass only when its command line really
-            // resumes the chat.
+            // Match exact resume arguments first, then writes that could belong to each process.
+            // An untargeted process younger than that write is accepted in the second pass only
+            // when its command line still shows a resume.
             let mut safety_blocked = Vec::new();
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
@@ -1065,6 +1072,7 @@ impl LiveDetector {
                     );
                     let mut explicit = Vec::new();
                     let mut by_write = Vec::new();
+                    let mut mistargeted = Vec::new();
                     for p in candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
                         .filter(|p| {
@@ -1089,10 +1097,6 @@ impl LiveDetector {
                             explicit.push(p);
                             continue;
                         }
-                        // A process that named another chat never takes this one only because its folder wrote.
-                        if targeted {
-                            continue;
-                        }
                         // Process starts have whole seconds. A two-second filesystem clock
                         // can round a write down to the second before that start.
                         let has_write_evidence = p.started_at.is_none_or(|start| {
@@ -1103,15 +1107,33 @@ impl LiveDetector {
                                     old.started_at == start && old.session_id == session.session_id
                                         && old.newest_write == newest_write[&p.pid])
                         });
+                        if targeted {
+                            // A clear or fork leaves the old id in the command line while the new
+                            // transcript is the one being written. It may follow that write only
+                            // when the named transcript was not written later.
+                            if has_write_evidence
+                                && p.resume.as_ref().is_some_and(|target| {
+                                    resume_target_not_written_later(
+                                        target,
+                                        session.mtime_ms,
+                                        &resume_native_mtimes,
+                                        &resume_paths,
+                                        now_ms,
+                                        &self.path_cache,
+                                    )
+                                })
+                            {
+                                mistargeted.push(p);
+                            }
+                            continue;
+                        }
                         if has_write_evidence || (allow_resume && names_this) {
                             by_write.push(p);
                         }
                     }
-                    let process = if explicit.is_empty() {
-                        by_write.into_iter().min_by_key(|p| order(p))
-                    } else {
-                        explicit.into_iter().min_by_key(|p| order(p))
-                    };
+                    let process = explicit.into_iter().min_by_key(|p| order(p))
+                        .or_else(|| by_write.into_iter().min_by_key(|p| order(p)))
+                        .or_else(|| mistargeted.into_iter().min_by_key(|p| order(p)));
                     if let Some(p) = process {
                         claimed_pids.insert(p.pid);
                         if let Some(started_at) = p.started_at {
@@ -1128,6 +1150,20 @@ impl LiveDetector {
                         } else {
                             deferred.push((depth, session, candidates));
                         }
+                    } else if candidates.iter().any(|p| {
+                        claimed_pids.contains(&p.pid)
+                            && matches!(p.resume, Some(ResumeTarget::Session(_) | ResumeTarget::TranscriptPath(_)))
+                            && resume_target_matches_session(
+                                p.resume.as_ref(),
+                                &session.native_id,
+                                &session.file_path,
+                                now_ms,
+                                &self.path_cache,
+                            )
+                    }) {
+                        // The process that named this chat was evidence for its newer follower instead.
+                        // The named chat really is over, so it remains visible as Done.
+                        sessions.push((session, None));
                     }
                 }
                 claims = deferred;
@@ -1595,6 +1631,25 @@ fn process_exactly_in_root(
     process.cwd.as_ref().is_some_and(|cwd| {
         same_project_path_text_or_real_cached(root, &cwd.to_string_lossy(), now_ms, cache)
     })
+}
+
+/// Whether the transcript named in a mismatched resume argument was not written after this one.
+/// An unknown target gives no positive evidence, so it does not qualify.
+fn resume_target_not_written_later(
+    target: &ResumeTarget,
+    this_mtime: i64,
+    native_mtimes: &HashMap<String, i64>,
+    transcript_paths: &[(String, i64)],
+    now_ms: i64,
+    cache: &RefCell<CanonicalPathCache>,
+) -> bool {
+    match target {
+        ResumeTarget::Session(id) => native_mtimes.get(id).is_some_and(|mtime| *mtime <= this_mtime),
+        ResumeTarget::TranscriptPath(path) => transcript_paths.iter().any(|(transcript, mtime)| {
+            *mtime <= this_mtime && same_path_text_or_real_cached(path, transcript, now_ms, cache)
+        }),
+        ResumeTarget::Any => false,
+    }
 }
 
 fn resume_target_matches_session(
