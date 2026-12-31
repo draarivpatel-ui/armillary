@@ -197,7 +197,13 @@ fn normalized_path_parts(path: &OsStr) -> Vec<String> {
     out
 }
 
-fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
+fn path_has_node_modules_part(path: &OsStr) -> bool {
+    Path::new(path)
+        .components()
+        .any(|part| part.as_os_str() == OsStr::new("node_modules"))
+}
+
+fn normalized_parts_inside_npm_package(parts: &[String], package: &str) -> bool {
     let package_parts = package
         .split('/')
         .filter(|part| !part.is_empty())
@@ -205,7 +211,6 @@ fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
     if package_parts.is_empty() {
         return false;
     }
-    let parts = normalized_path_parts(path);
     if parts.iter().any(|part| part == "..") || parts.len() <= package_parts.len() + 1 {
         return false;
     }
@@ -218,6 +223,14 @@ fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
                 .eq(package_parts.iter().copied())
             && start + width < parts.len()
     })
+}
+
+fn normalized_parts_inside_any_npm_package(parts: &[String], packages: &[String]) -> bool {
+    packages.iter().any(|package| normalized_parts_inside_npm_package(parts, package))
+}
+
+fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
+    normalized_parts_inside_npm_package(&normalized_path_parts(path), package)
 }
 
 fn path_inside_any_npm_package(path: &OsStr, packages: &[String]) -> bool {
@@ -252,24 +265,56 @@ fn path_inside_any_install_path(path: &OsStr, install_paths: &[String]) -> bool 
 
 fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
     let text = arg0.to_string_lossy();
-    let prefix = format!("npm exec {package}");
-    text == prefix || text.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(' '))
+    let Some(rest) = text.strip_prefix("npm exec ") else {
+        return false;
+    };
+    rest == package || rest.strip_prefix(package).is_some_and(|tail| tail.starts_with(' '))
 }
 
-fn npm_script_evidence_path(script: &OsStr, process_cwd: Option<&Path>) -> Option<PathBuf> {
+fn joined_npm_script_path(script: &OsStr, process_cwd: Option<&Path>) -> Option<PathBuf> {
     let typed = PathBuf::from(script);
-    let path = if typed.is_absolute() {
-        typed
+    if typed.is_absolute() {
+        Some(typed)
     } else {
-        process_cwd.map(|cwd| cwd.join(typed))?
-    };
+        process_cwd.map(|cwd| cwd.join(typed))
+    }
+}
+
+fn resolve_npm_script_link(path: PathBuf) -> PathBuf {
     let is_link = fs::symlink_metadata(&path)
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false);
     if !is_link {
+        return path;
+    }
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn tail_matches_binary_name(tail: &str, binary: &str) -> bool {
+    tail.eq_ignore_ascii_case(binary)
+        || tail.strip_suffix(".exe").is_some_and(|stem| stem.eq_ignore_ascii_case(binary))
+}
+
+fn npm_script_evidence_path(
+    script: &OsStr,
+    process_cwd: Option<&Path>,
+    known_agents: &[ProcessMatchRule],
+) -> Option<PathBuf> {
+    let path = joined_npm_script_path(script, process_cwd)?;
+    let already_inside_package = path_has_node_modules_part(path.as_os_str())
+        && known_agents.iter().any(|known| path_inside_any_npm_package(path.as_os_str(), &known.npm_packages));
+    if already_inside_package {
         return Some(path);
     }
-    Some(fs::canonicalize(&path).unwrap_or(path))
+    let tail = path_tail_lower(path.as_os_str());
+    let may_be_npm_bin = known_agents
+        .iter()
+        .any(|known| tail_matches_binary_name(&tail, &known.binary));
+    if may_be_npm_bin {
+        Some(resolve_npm_script_link(path))
+    } else {
+        Some(path)
+    }
 }
 
 fn option_is_eval_or_module(text: &str) -> bool {
@@ -493,10 +538,14 @@ impl ProcessScanner for SysinfoProcessScanner {
                 || is_javascript_interpreter_name(&exe_name);
             let script_evidence_path = if javascript_interpreter {
                 interpreter_script(process.cmd())
-                    .and_then(|script| npm_script_evidence_path(script, process.cwd()))
+                    .and_then(|script| npm_script_evidence_path(script, process.cwd(), known_agents))
             } else {
                 None
             };
+            let script_evidence_parts = script_evidence_path
+                .as_ref()
+                .filter(|path| path_has_node_modules_part(path.as_os_str()))
+                .map(|path| normalized_path_parts(path.as_os_str()));
 
             for known in known_agents {
                 let known_lower = known.binary.to_lowercase();
@@ -513,8 +562,8 @@ impl ProcessScanner for SysinfoProcessScanner {
                 // own npm package; a bare cli.js or codex.js in someone's project never counts.
                 let matches_script = interpreter
                     && (if javascript_interpreter {
-                        script_evidence_path.as_ref().is_some_and(|path| {
-                            path_inside_any_npm_package(path.as_os_str(), &known.npm_packages)
+                        script_evidence_parts.as_ref().is_some_and(|parts| {
+                            normalized_parts_inside_any_npm_package(parts, &known.npm_packages)
                         })
                     } else {
                         interpreter_script(process.cmd())
