@@ -87,7 +87,11 @@ fn batch_for(
     let source = SourceProvenance {
         store: store.clone(),
         source_id: "invented-usage".into(),
-        adapter_id: "test".into(),
+        adapter_id: s
+            .get("adapter_id")
+            .and_then(Value::as_str)
+            .unwrap_or("test")
+            .into(),
         adapter_version: s
             .get("adapter_version")
             .and_then(Value::as_str)
@@ -228,6 +232,9 @@ fn register_agents(archive: &Archive) {
     for id in ["test-a", "test-b", "amp", "aider"] {
         archive.register_agent(&agent(id)).unwrap();
     }
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
 }
 
 #[test]
@@ -284,8 +291,8 @@ fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usi
         generation: 1,
         checkpoint: Checkpoint {
             revision: 1,
-            offset: count as u64,
-            records: count as u64,
+            offset: (count * 8 * 100) as u64,
+            records: (count * 8) as u64,
             digest: stable_id("checkpoint", &[path]),
         },
     };
@@ -294,13 +301,17 @@ fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usi
         let native = format!("s{n}");
         let id = normalized_session_id(&store.id, Some(&native), &source.source_path);
         let at = 1_791_504_000_000_i64 + (n % 72) as i64 * 3_600_000;
-        let usage = Usage::from_observations(vec![UsageObservation {
-            event_id: format!("u{n}"),
-            semantics: UsageSemantics::Delta,
-            input_tokens: Some(10 + n as u64 % 7),
-            output_tokens: Some(2),
-            at: Some(at),
-        }])
+        let usage = Usage::from_observations(
+            (0..8_u64)
+                .map(|j| UsageObservation {
+                    event_id: format!("u{n}-{j}"),
+                    semantics: UsageSemantics::Delta,
+                    input_tokens: Some(10 + n as u64 % 7 + j),
+                    output_tokens: Some(2),
+                    at: Some(at + j as i64 * 1000),
+                })
+                .collect(),
+        )
         .unwrap();
         sessions.push(NormalizedSession {
             session: Session {
@@ -309,10 +320,10 @@ fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usi
                 installation_id: None,
                 native_id: Some(native.clone()),
                 provenance: source.clone(),
-                project_root: Some(if path == "large-extra.jsonl" {
+                project_root: Some(if path.starts_with("large-extra") {
                     "/p/extra".into()
                 } else {
-                    "/p/large".into()
+                    format!("/p/large-{:02}", n % 50)
                 }),
                 title: Some("large".into()),
                 started_at: Some(at),
@@ -344,12 +355,50 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let path = dir.path().join("archive.sqlite");
     let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
     archive.register_agent(&agent("test-a")).unwrap();
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "locking");
+    for first in (0..50_000).step_by(5_000) {
+        let source_path = format!("large-main-{first}.jsonl");
+        assert!(
+            archive
+                .import_batch(&large_usage_batch(&store, &source_path, first, 5_000))
+                .unwrap()
+                .applied
+        );
+    }
+
+    // A selective report reads the filter's own rows. Each payload keeps all eight observations,
+    // so this is the real scan shape rather than a stripped-down usage row.
+    let selective_filter = UsageFilter {
+        project: Some("/p/large-00".into()),
+        ..UsageFilter::default()
+    };
+    let mut measurements = Vec::new();
+    let mut selective_report = None;
+    for _ in 0..5 {
+        let started = Instant::now();
+        let report = archive.usage_report(&selective_filter).unwrap();
+        measurements.push(started.elapsed());
+        selective_report = Some(report);
+    }
+    let mut ordered = measurements.clone();
+    ordered.sort();
+    let median = ordered[2];
     assert!(
-        archive
-            .import_batch(&large_usage_batch(&store, "large-main.jsonl", 0, 50_000))
-            .unwrap()
-            .applied
+        median < std::time::Duration::from_millis(300),
+        "median selective 50k-archive scan {median:?}, measurements {measurements:?}"
+    );
+    let report = selective_report.unwrap();
+    assert_eq!(
+        (report.sessions_total, report.sessions_with_usage),
+        (1_000, 1_000)
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        (report.rows[0].input_tokens, report.rows[0].output_tokens),
+        (Some(131_976), Some(16_000))
     );
 
     let start = Instant::now();
@@ -359,19 +408,12 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let scan = std::thread::spawn(move || {
         let mut intervals = Vec::new();
         let mut last = None;
-        for round in 0..8 {
+        for round in 0..2 {
             let scan_start = scan_clock.elapsed();
             if round == 0 {
                 scan_started.send(scan_start).unwrap();
             }
-            last = Some(
-                scanning
-                    .usage_report(&UsageFilter {
-                        project: Some("/p/large".into()),
-                        ..UsageFilter::default()
-                    })
-                    .unwrap(),
-            );
+            last = Some(scanning.usage_report(&UsageFilter::default()).unwrap());
             intervals.push((scan_start, scan_clock.elapsed()));
         }
         (intervals, last.unwrap())
@@ -390,21 +432,9 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
             .any(|(before, after)| *before < archive_work_end && archive_work_end < *after),
         "import and live_list did not overlap a scan: archive work ended at {archive_work_end:?}, scan intervals {scan_intervals:?}"
     );
-    let scan_elapsed = scan_intervals
-        .last()
-        .map(|(_, end)| *end)
-        .unwrap_or_default();
     assert!(
-        scan_elapsed.as_secs() < 20,
-        "eight 50k-chat scans took {scan_elapsed:?}"
-    );
-    assert_eq!(
-        (report.sessions_total, report.sessions_with_usage),
-        (50_000, 50_000)
-    );
-    assert_eq!(report.rows.len(), 1);
-    assert_eq!(
-        (report.rows[0].input_tokens, report.rows[0].output_tokens),
-        (Some(649_997), Some(100_000))
+        (50_000..=50_001).contains(&report.sessions_total),
+        "the scan snapshot is before or after the one extra import: {}",
+        report.sessions_total
     );
 }

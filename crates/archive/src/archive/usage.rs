@@ -58,6 +58,38 @@ struct Totals {
 }
 
 impl Archive {
+    /// Remember whether this adapter version proves that its child sessions hold only their own
+    /// token records. The fact is versioned because a later importer can read the same agent differently.
+    pub fn register_adapter_usage_rule(
+        &self,
+        adapter_id: &str,
+        adapter_version: &str,
+        children_count_own_usage: bool,
+    ) -> Result<()> {
+        if adapter_id.is_empty() || adapter_version.is_empty() {
+            return Err(ArchiveError::Invalid(
+                "adapter id or version is empty".into(),
+            ));
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS adapter_usage_rules(
+                adapter_id TEXT NOT NULL,
+                adapter_version TEXT NOT NULL,
+                children_count_own_usage INTEGER NOT NULL,
+                PRIMARY KEY(adapter_id, adapter_version)
+            )",
+        )?;
+        conn.execute(
+            "INSERT INTO adapter_usage_rules(adapter_id,adapter_version,children_count_own_usage)
+             VALUES(?1,?2,?3)
+             ON CONFLICT(adapter_id,adapter_version) DO UPDATE SET
+             children_count_own_usage=excluded.children_count_own_usage",
+            rusqlite::params![adapter_id, adapter_version, children_count_own_usage],
+        )?;
+        Ok(())
+    }
+
     /// Token use of the archive. File archives are read on a new read-only SQLite connection, so
     /// this scan never queues behind or blocks the connection used by imports and live views.
     /// In-memory archives have no file to reopen and use their one test connection.

@@ -3,7 +3,8 @@ name = "Claude Code"
 vendor = "Anthropic"
 family = "Anthropic"
 kind = "cli"
-adapter_version = "1.4.0"
+adapter_version = "1.5.0"
+children_count_own_usage = true
 store_namespace = "claude-history"
 homepage = "https://code.claude.com"
 docs_url = "https://docs.anthropic.com/en/docs/agents-and-tools/claude-code"
@@ -95,6 +96,7 @@ semantics = "delta"
 # One reply is written as several lines, one per content block. Each has its own uuid but the same
 # message id, and repeats the usage of the whole reply: count the reply once, by its last line.
 # https://code.claude.com/docs/en/agent-sdk/cost-tracking
+copied_record_pointer = "/forkedFrom"
 event_id_pointer = "/message/id"
 tokens_in_pointer = "/message/usage/input_tokens"
 tokens_out_pointer = "/message/usage/output_tokens"

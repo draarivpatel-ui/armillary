@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 T = 1_790_000_000_000
+MAX_SAFE = 9_007_199_254_740_991
+OWN_USAGE_ADAPTERS = {("test", "1")}
 
 def obs(i, sem, inp, out, at="default"):
     x = {"id": f"u{i}", "semantics": sem}
@@ -21,16 +23,17 @@ def session(native, kind="delta", agent="test-a", model="m1", project="/p/a", st
     shapes = {
         "delta": [obs(0, "delta", 100, 20), obs(1, "delta", 150, 30)],
         "cumulative": [obs(0, "cumulative", 100, 20), obs(1, "cumulative", 250, 50)],
-        "partial": [obs(0, "cumulative", 100, 20), obs(1, "cumulative", 250, None)],
+        "partial": [obs(0, "cumulative", 100, None), obs(1, "cumulative", 250, None)],
         "falling": [obs(0, "cumulative", 200, 30), obs(1, "cumulative", 100, 40)],
         "mixed": [obs(0, "delta", 100, 20), obs(1, "cumulative", 250, 50)],
         "unknown": [obs(0, "unknown", 100, 20)],
         "undated": [obs(0, "delta", 80, 10, None)],
+        "huge": [obs(0, "delta", MAX_SAFE, 1)],
     }
     return {
         "native_id": native, "agent_id": agent, "project_root": project, "model": model, "status": status,
         "started_at": started, "ended_at": started + 5000, "parent_native": parent, "rewrite_prefix": rewrite,
-        "adapter_version": version, "messages": [msg(0), msg(1, 1)], "observations": shapes.get(kind, []),
+        "adapter_id": "test", "adapter_version": version, "messages": [msg(0), msg(1, 1)], "observations": shapes.get(kind, []),
     }
 
 def fork_pair(witness=True):
@@ -41,7 +44,7 @@ def fork_pair(witness=True):
     return [parent, child]
 
 def one_case(i):
-    k, n = i % 21, f"c{i:03d}"
+    k, n = i % 22, f"c{i:03d}"
     sessions, removed, pins, filt = [session(n, "delta")], [], [], {}
     if k == 1: sessions = [session(n, "cumulative")]
     elif k == 2: sessions = [session(n, "partial")]
@@ -52,7 +55,10 @@ def one_case(i):
     elif k == 7: sessions = [session(n, "delta", rewrite=1)]
     elif k == 8: sessions, removed = [session(n), session("gone")], ["gone"]
     elif k == 9: sessions = fork_pair(True)
-    elif k == 10: sessions = fork_pair(False)
+    elif k == 10:
+        sessions = fork_pair(False)
+        sessions[1]["observations"] = [obs(2, "delta", 30, 5)]
+        sessions[1]["adapter_version"] = "2"
     elif k == 11:
         sessions = fork_pair(True)
         sessions[1]["observations"] = [obs(2, "cumulative", 300, 60, None), obs(3, "cumulative", 360, 75)]
@@ -74,6 +80,8 @@ def one_case(i):
         filt = {"model": "mx", "statuses": ["working", "done"]}
     elif k == 19:
         sessions, pins, filt = [session("pinned"), session("plain")], ["pinned"], {"pinned": True}
+    elif k == 21:
+        sessions = [session("huge-a", "huge"), session("huge-b", "huge"), session("huge-c", "huge")]
     return {"sessions": sessions, "removed": removed, "pins": pins, "filter": filt}
 
 def unique(observations):
@@ -106,24 +114,14 @@ def clear_totals(s):
     if s["agent_id"] == "amp" and not version_at_least(s.get("adapter_version", "1")): return "unknown", None, None
     return sem, inp, out
 
-def witness(parent, child):
-    return bool(parent["messages"] and child["messages"] and parent["messages"][0]["id"] == child["messages"][0]["id"])
+def own_usage_adapter(s):
+    return (s.get("adapter_id", "test"), s.get("adapter_version", "1")) in OWN_USAGE_ADAPTERS
 
-def countable(s, by_native):
+def countable(s):
     sem, inp, out = clear_totals(s)
-    parent = by_native.get(s.get("parent_native") or "")
-    if parent is None: return inp, out
-    psem, _, _ = clear_totals(parent)
-    child_observations = unique(s["observations"])
-    fork_at = child_observations[0].get("at") if child_observations else None
-    if not witness(parent, s) or sem != "cumulative" or psem != "cumulative" or fork_at is None: return None, None
-    baseline, result = {}, []
-    for key, total in (("input_tokens", inp), ("output_tokens", out)):
-        base = None
-        for o in unique(parent["observations"]):
-            if o.get("at") is not None and o["at"] <= fork_at and key in o: base = o[key]
-        result.append(None if total is None or base is None or base > total else total - base)
-    return result
+    if inp is None or out is None: return None, None
+    if s.get("parent_native") and not (sem == "delta" and own_usage_adapter(s)): return None, None
+    return inp, out
 
 def selected(s, f, pinned):
     start = s.get("started_at")
@@ -138,22 +136,26 @@ def selected(s, f, pinned):
         (f.get("pinned") is not None and (s["native_id"] in pinned) != f["pinned"])
     )
 
+def add_safe(total, add):
+    if total is None: return None
+    value = total + add
+    return value if value <= MAX_SAFE else None
+
 def report(case):
     removed, pinned, filt = set(case.get("removed", [])), set(case.get("pins", [])), case.get("filter", {})
     sessions = [s for s in case["sessions"] if s["native_id"] not in removed]
-    by_native = {s["native_id"]: s for s in sessions}
     rows, covered, total = {}, 0, 0
     for s in sessions:
         if not selected(s, filt, pinned): continue
         total += 1
-        inp, out = countable(s, by_native)
-        if inp is None and out is None: continue
+        inp, out = countable(s)
+        if inp is None or out is None: continue
         covered += 1
         key = (s["agent_id"], s.get("model"))
-        row = rows.setdefault(key, {"input_tokens": None, "output_tokens": None, "sessions": 0})
+        row = rows.setdefault(key, {"input_tokens": 0, "output_tokens": 0, "sessions": 0})
         row["sessions"] += 1
-        for name, value in (("input_tokens", inp), ("output_tokens", out)):
-            if value is not None: row[name] = (row[name] or 0) + value
+        row["input_tokens"] = add_safe(row["input_tokens"], inp)
+        row["output_tokens"] = add_safe(row["output_tokens"], out)
     return {
         "rows": [
             {"agent_id": a, "model": m, "input_tokens": r["input_tokens"], "output_tokens": r["output_tokens"], "sessions": r["sessions"], "approximate": a == "aider"}

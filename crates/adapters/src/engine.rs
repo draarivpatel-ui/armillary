@@ -631,6 +631,9 @@ fn filter(v: &Value, p: Option<&String>, expected: Option<&String>) -> bool {
         _ => true,
     }
 }
+fn not_a_copy(v: &Value, p: Option<&String>) -> bool {
+    p.is_none_or(|p| pointer(v, Some(p)).is_none_or(Value::is_null))
+}
 fn record_matches(v: &Value, r: Option<&RecordsMappingDef>, expected: Option<&String>) -> bool {
     expected.is_none_or(|e| {
         r.and_then(|r| pointer(v, r.type_pointer.as_ref()))
@@ -813,6 +816,7 @@ fn normalize_one(
                     u.usage_filter_pointer.as_ref(),
                     u.usage_filter_value.as_ref(),
                 )
+                && not_a_copy(record, u.copied_record_pointer.as_ref())
         }) {
             let input = pointer(record, u.tokens_in_pointer.as_ref()).and_then(Value::as_u64);
             let output = pointer(record, u.tokens_out_pointer.as_ref()).and_then(Value::as_u64);
