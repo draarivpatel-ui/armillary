@@ -105,6 +105,8 @@ describe("Orrery Live View & Client Integration", () => {
     const legend = screen.getByRole("note", { name: /how to read the orrery/i });
     expect(legend).toHaveTextContent(/agent.s colour/i);
     expect(legend).toHaveTextContent(/needs you/i);
+    expect(legend).toHaveTextContent(/move between planets,\s*Enter\s*selects one/i);
+    expect(legend).not.toHaveTextContent(/opens one/i);
     expect(legend.querySelectorAll("kbd").length).toBeGreaterThanOrEqual(2);
   });
 

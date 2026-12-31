@@ -362,9 +362,11 @@ describe("live client", () => {
       live("c", "unknown"),
       live("orphan", "idle"),
     ];
+    const derived = session("b", { project_root: "/p/skyline-weather", agent_id: "codex-cli" }) as Session & { display_title?: string | null };
+    derived.display_title = "First prompt title";
     const sessions = new Map<string, Session>([
       ["a", session("a", { project_root: "/p/skyline-weather", title: "Radar", turns: 12, started_at: 1 })],
-      ["b", session("b", { project_root: "/p/skyline-weather", agent_id: "codex-cli" })],
+      ["b", derived],
       ["c", session("c", { project_root: "/p/nexus-gateway", parent_id: "a" })],
     ]);
     const families = new Map([
@@ -376,6 +378,7 @@ describe("live client", () => {
     const a = model.sessions.find((s) => s.id === "a")!;
     expect(a).toMatchObject({ state: "waiting", family: "anthropic", title: "Radar", turns: 12, waiting_since: 5 });
     expect(model.sessions.find((s) => s.id === "b")!.family).toBe("openai");
+    expect(model.sessions.find((s) => s.id === "b")!.title).toBe("First prompt title");
     expect(model.sessions.find((s) => s.id === "c")!).toMatchObject({ state: "unknown", parent_id: "a" });
     const orphan = model.sessions.find((s) => s.id === "orphan")!;
     expect(orphan.project_root).toBe("");

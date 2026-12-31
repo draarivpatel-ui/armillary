@@ -3098,6 +3098,103 @@ mod tests {
         assert!(list.is_empty(), "a new non-resume process must not wake the finished chat: {list:?}");
     }
 
+    // One Claude process often has several transcripts at once: the main chat and the
+    // sidechain files of its subagents, all in the same folder. The newest claims the
+    // process. Every other one is part of the same running work, so it must never read
+    // Done with "process terminated or not found" while that process runs.
+    #[test]
+    fn a_running_main_chat_or_sidechain_is_never_listed_as_done() {
+        for (main_age, side_age) in [(60u64, 5u64), (5, 60)] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let main = write_claude_session(dir.path(), "main.jsonl", "main", "/proj", false,
+                                            now - Duration::from_secs(main_age));
+            let side = write_claude_session(dir.path(), "agent-side.jsonl", "side", "/proj", false,
+                                            now - Duration::from_secs(side_age));
+            let process = started_process(31, "/proj", now - Duration::from_secs(600));
+            let mut detector = claim_detector(dir.path(), vec![process]);
+            let list = detector.scan(ms(now));
+            for live in &list {
+                assert_ne!(live.state, LiveState::Done,
+                           "main {main_age}s side {side_age}s: a chat of the running process reads Done: {list:?}");
+            }
+            let newest_id = expected_session_id(&detector, if side_age < main_age { &side } else { &main },
+                                                if side_age < main_age { "side" } else { "main" });
+            let owner = list.iter().find(|live| live.session_id == newest_id)
+                .unwrap_or_else(|| panic!("the newest transcript is missing: {list:?}"));
+            assert_eq!(owner.process.as_ref().map(|p| p.pid), Some(31), "{list:?}");
+            assert_eq!(owner.state, LiveState::Working, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn two_running_sidechains_are_never_listed_as_done() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "main.jsonl", "main", "/proj", false,
+                             now - Duration::from_secs(90));
+        write_claude_session(dir.path(), "agent-a.jsonl", "side-a", "/proj", false,
+                             now - Duration::from_secs(30));
+        let side_b = write_claude_session(dir.path(), "agent-b.jsonl", "side-b", "/proj", false,
+                                          now - Duration::from_secs(5));
+        let process = started_process(32, "/proj", now - Duration::from_secs(600));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        for live in &list {
+            assert_ne!(live.state, LiveState::Done,
+                       "a chat of the running process reads Done: {list:?}");
+        }
+        let newest_id = expected_session_id(&detector, &side_b, "side-b");
+        let owner = list.iter().find(|live| live.session_id == newest_id)
+            .unwrap_or_else(|| panic!("the newest transcript is missing: {list:?}"));
+        assert_eq!(owner.process.as_ref().map(|p| p.pid), Some(32), "{list:?}");
+    }
+
+    #[test]
+    fn a_running_codex_child_chat_is_never_listed_as_done() {
+        for (parent_age, child_age) in [(60u64, 5u64), (5, 60)] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let parent = write_codex_session(dir.path(), "parent.jsonl", "codex-parent", "/proj",
+                                             now - Duration::from_secs(parent_age));
+            let child = write_codex_session(dir.path(), "child.jsonl", "codex-child", "/proj",
+                                            now - Duration::from_secs(child_age));
+            let mut process = started_process(33, "/proj", now - Duration::from_secs(600));
+            process.binary = "codex".to_string();
+            let mut detector = codex_claim_detector(dir.path(), vec![process]);
+            let list = detector.scan(ms(now));
+            for live in &list {
+                assert_ne!(live.state, LiveState::Done,
+                           "parent {parent_age}s child {child_age}s: a chat of the running process reads Done: {list:?}");
+            }
+            let newest_id = expected_codex_session_id(&detector, if child_age < parent_age { &child } else { &parent },
+                                                      if child_age < parent_age { "codex-child" } else { "codex-parent" });
+            let owner = list.iter().find(|live| live.session_id == newest_id)
+                .unwrap_or_else(|| panic!("the newest transcript is missing: {list:?}"));
+            assert_eq!(owner.process.as_ref().map(|p| p.pid), Some(33), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn the_follower_of_a_clear_is_never_listed_as_done() {
+        // /clear ends one transcript and the same process goes on in a new one. The follower
+        // owns the process. The cleared chat is honestly finished, whatever the list does with it.
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                             now - Duration::from_secs(30));
+        let follower = write_claude_session(dir.path(), "new.jsonl", "new", "/proj", false,
+                                            now - Duration::from_secs(5));
+        let process = started_process(34, "/proj", now - Duration::from_secs(600));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower, "new");
+        let owner = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("the follower is missing: {list:?}"));
+        assert_eq!(owner.process.as_ref().map(|p| p.pid), Some(34), "{list:?}");
+        assert_ne!(owner.state, LiveState::Done, "{list:?}");
+    }
+
     #[test]
     fn quiet_prompt_process_stays_after_days() {
         let dir = tempdir().unwrap();
