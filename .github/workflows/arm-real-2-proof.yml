@@ -78,7 +78,7 @@ jobs:
   app:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: read
