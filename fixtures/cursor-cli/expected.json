@@ -14,7 +14,7 @@
         },
         "source_id": "cursor-cli-history",
         "adapter_id": "cursor-cli",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "chats/4e8a2b1c/d3f4a5b6-7c8d-4e9f-a0b1-c2d3e4f5a6b7/meta.json",
         "file_identity": "synthetic:chats/4e8a2b1c/d3f4a5b6-7c8d-4e9f-a0b1-c2d3e4f5a6b7/meta.json",
         "generation": 1,

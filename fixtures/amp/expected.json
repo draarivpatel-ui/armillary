@@ -14,7 +14,7 @@
         },
         "source_id": "amp-threads",
         "adapter_id": "amp",
-        "adapter_version": "1.1.1",
+        "adapter_version": "1.2.0",
         "source_path": "threads/T-0f3a9c2e-88d5-4c7f-9d21-7be3a1e5c4f9.json",
         "file_identity": "synthetic:threads/T-0f3a9c2e-88d5-4c7f-9d21-7be3a1e5c4f9.json",
         "generation": 1,
