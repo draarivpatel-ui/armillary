@@ -176,6 +176,57 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
     targets
 }
 
+/// Project folders the archive already knows whose own Aider history file may be read.
+/// This is deliberately not a search: every candidate comes from an archived chat of another
+/// agent, and the Aider reader opens only `.aider.chat.history.md` at that folder.
+fn aider_project_dirs(archive: &Archive, existing: &[PathBuf]) -> Result<Vec<PathBuf>, ArchiveError> {
+    let mut seen: std::collections::HashSet<PathBuf> = existing
+        .iter()
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for project in archive.projects()? {
+        let path = PathBuf::from(project.root);
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(real) = path.canonicalize() else { continue };
+        if !real.is_dir() || real.parent().is_none() {
+            continue;
+        }
+        let exists = match real.join(".aider.chat.history.md").try_exists() {
+            Ok(exists) => exists,
+            // Keep the root so the exact-file read reports the permission or I/O error instead
+            // of the history silently staying absent.
+            Err(_) => true,
+        };
+        if exists && seen.insert(real.clone()) {
+            out.push(real);
+        }
+    }
+    Ok(out)
+}
+
+/// Discover targets, then add the project-local files Aider can honestly find from the archive.
+pub fn discover_targets_with_archive(
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+    archive: &Archive,
+) -> Vec<ImportTarget> {
+    let mut targets = discover_targets(env, fs);
+    for target in &mut targets {
+        if target.adapter.id != "aider" {
+            continue;
+        }
+        if let Ok(extra) = aider_project_dirs(archive, &target.data_dirs) {
+            target.data_dirs.extend(extra);
+            target.data_dirs.sort();
+            target.data_dirs.dedup();
+        }
+    }
+    targets
+}
+
 /// Crush keeps the chats of a project in the project's own folder and lists these folders in a file of its
 /// own. Without the list only the project that Armillary was started in would be read.
 fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
@@ -907,8 +958,17 @@ impl Importer {
                 error,
             };
 
+            let mut data_dirs = target.data_dirs.clone();
+            if target.adapter.id == "aider" {
+                data_dirs.extend(
+                    aider_project_dirs(&self.archive, &data_dirs).map_err(|e| e.to_string())?,
+                );
+                data_dirs.sort();
+                data_dirs.dedup();
+            }
+
             let mut visited_codex = std::collections::HashSet::new();
-            for data_dir in &target.data_dirs {
+            for data_dir in &data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
                 }
@@ -925,7 +985,7 @@ impl Importer {
                     if !visited_codex.insert(store.id.clone()) {
                         continue;
                     }
-                    target.data_dirs.iter()
+                    data_dirs.iter()
                         .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
                         .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
                         .collect()
@@ -1502,20 +1562,24 @@ pub(crate) fn watch_targets(
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
     let thread_ignore_list = ignore_list.clone();
-    let mut watched = std::collections::HashSet::<PathBuf>::new();
+    let mut watched = std::collections::HashSet::<(PathBuf, bool)>::new();
     let mut update = move |targets: &[ImportTarget]| {
-        let dirs: std::collections::HashSet<_> = targets.iter()
-            .flat_map(|t| &t.data_dirs)
-            .filter_map(|dir| dir.canonicalize().ok())
-            .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
+        // Aider project folders are watched only at their top level. The history file is direct
+        // there, and the importer never needs the names or contents of a project's nested files.
+        let watch_items: std::collections::HashSet<(PathBuf, bool)> = targets.iter()
+            .flat_map(|t| t.data_dirs.iter().map(move |dir| (t.adapter.id.as_str(), dir)))
+            .filter_map(|(agent, dir)| dir.canonicalize().ok().map(|dir| (dir, agent != "aider")))
+            .filter(|(dir, _)| !is_watcher_ignored(dir, &ignore_list))
             .collect();
-        for dir in watched.difference(&dirs) {
+        for (dir, _) in watched.difference(&watch_items) {
             let _ = watcher.unwatch(dir);
         }
-        watched.retain(|dir| dirs.contains(dir));
-        for dir in dirs {
-            if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
-                watched.insert(dir);
+        watched.retain(|item| watch_items.contains(item));
+        for (dir, recursive) in watch_items {
+            let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            let item = (dir.clone(), recursive);
+            if !watched.contains(&item) && watcher.watch(&dir, mode).is_ok() {
+                watched.insert(item);
             }
         }
         targets.iter().filter(|t| t.adapter.id == T3_CODE)
@@ -2032,7 +2096,7 @@ mod tests {
             .filter(|a| !a.history_sources.is_empty())
             .map(|a| a.id.clone())
             .collect();
-        assert_eq!(history_adapters.len(), 23);
+        assert_eq!(history_adapters.len(), 24);
         assert!(history_adapters.contains(&"claude-code".to_string()));
         assert!(history_adapters.contains(&"codex-cli".to_string()));
         assert!(history_adapters.contains(&"t3-code".to_string()));
@@ -4268,7 +4332,7 @@ mod aider_pi_project_import {
         let ids: Vec<String> = page.items.iter().map(|s| s.id.clone()).collect();
 
         let file = pi_home.join("sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl");
-        let row = serde_json::json!({"type":"message","id":"u5000001","parentId":"b3000001","timestamp":"2026-12-30T15:00:17.000Z","message":{"role":"user","content":"one more step","timestamp":1798642817000}});
+        let row = serde_json::json!({"type":"message","id":"u5000001","parentId":"b3000001","timestamp":"2026-12-30T15:00:17.000Z","message":{"role":"user","content":"one more step","timestamp":1798642817000i64}});
         append_record(&file, &serde_json::to_string(&row).unwrap());
         importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
 
