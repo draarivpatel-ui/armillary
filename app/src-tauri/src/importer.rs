@@ -4373,7 +4373,7 @@ mod aider_pi_project_import {
     use super::*;
     use orrery_archive::SessionFilter;
 
-    fn adapter(id: &str) -> AdapterDef {
+    pub(super) fn adapter(id: &str) -> AdapterDef {
         builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
     }
 

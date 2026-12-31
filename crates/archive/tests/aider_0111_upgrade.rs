@@ -68,7 +68,22 @@ fn batches() -> Vec<orrery_archive::ImportBatch> {
 }
 
 fn import_current_batches(archive: &Archive) {
-    for batch in batches() {
+    // The application importer advances the checkpoint when the adapter version changes, even when
+    // the bytes did not. This direct crate-level handoff must make the same choice: replaying the
+    // old revision with new provenance is rightly refused by the archive.
+    for mut batch in batches() {
+        if let Some(old) = archive.source_checkpoint(&batch.source.key()).unwrap() {
+            let same_reading = batch.source.adapter_version == old.adapter_version
+                && batch.source.checkpoint.offset == old.checkpoint.offset
+                && batch.source.checkpoint.records == old.checkpoint.records
+                && batch.source.checkpoint.digest == old.checkpoint.digest
+                && batch.source.file_identity == old.file_identity;
+            batch.source.generation = old.generation;
+            batch.source.checkpoint.revision = if same_reading { old.checkpoint.revision } else { old.checkpoint.revision + 1 };
+            for session in &mut batch.sessions {
+                session.session.provenance = batch.source.clone();
+            }
+        }
         archive.import_batch(&batch).unwrap();
     }
 }
