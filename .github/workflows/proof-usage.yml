@@ -147,10 +147,18 @@ jobs:
           tour = json.load(open(source))
           steps = []
           for step in tour["steps"]:
+              if step.get("op") == "quit":
+                  steps.extend([
+                      {"op": "hook", "name": "__armillaryCapture.textScale", "args": [2]},
+                      {"op": "navigate", "view": "almanac"},
+                      {"op": "waitFor", "selector": "[data-testid='almanac-session-item']", "timeoutMs": 30000},
+                      {"op": "waitFor", "selector": "[data-testid='almanac-usage-agent']", "timeoutMs": 30000},
+                      {"op": "snapshot", "name": "text200-2-almanac"},
+                  ])
               steps.append(step)
               if step.get("op") == "navigate" and step.get("view") == "almanac":
                   steps.append({"op": "waitFor", "selector": "[data-testid='almanac-session-item']", "timeoutMs": 30000})
-                  steps.append({"op": "waitFor", "selector": "[data-testid='almanac-usage-day']", "timeoutMs": 30000})
+                  steps.append({"op": "waitFor", "selector": "[data-testid='almanac-usage-agent']", "timeoutMs": 30000})
           tour["steps"] = steps
           json.dump(tour, open("/tmp/arm-usage-tour.json", "w"))
           PY

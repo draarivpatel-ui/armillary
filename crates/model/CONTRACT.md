@@ -128,21 +128,15 @@ Session-level mapped token fields are cumulative summaries. Do not also configur
 them alongside delta usage without a dedicated reconciliation policy: mixed
 semantics intentionally produce unknown totals.
 
-Archive usage reports aggregate the accepted observations without changing the stored
-format. Delta observations count at their own times. A cumulative stream becomes the
-differences between neighbouring accepted records; a falling or inconsistent metric stays
-unknown. The first value of an independent cumulative stream counts on its observation day
-only when the session is known to have started on the same local day, because an earlier
-part cannot otherwise be split across midnight. When a cumulative child provably continues
-its parent (their first native message is the same), the parent's total at the child's first
-usage event is the baseline, so their shared prefix counts once. That parent baseline is read
-even when the parent itself is outside the report's agent, project, model, status or pin filter.
-A parent link without that message witness is treated as independent, which also covers subagents.
-Rows keep the finest
-grouping (local day, project, agent and model), and report coverage counts chats with no
-usable dated number instead of treating them as zero. Amp usage ledger events are per-request
-deltas; archives imported before that correction can carry the old cumulative label, which the
-report reads as the delta shape the source always had.
+Archive usage reports read stored session usage sums and aggregate them by agent and model for exactly
+the sessions selected by the sessions query filter. A stored sum counts when its stream has one known
+shape and coherent observations: delta sums count as written, cumulative sums count at their last value,
+a partially observed or falling cumulative metric is unknown, and mixed or unknown semantics are unknown.
+Amp's published CLI appends one usage ledger event for each completed inference, so adapter 1.1.1 reads
+those events as per-request deltas. Chats imported by Amp adapter 1.1.0 or older are unknown and are
+never remapped. A fork counts without its parent's part only when the first shared message proves the
+fork relationship; otherwise, if a parent is stored and the child's count could include the parent's part,
+the child is unknown. There is no day split and no exact total across agents.
 
 ## Source provenance and import batches
 

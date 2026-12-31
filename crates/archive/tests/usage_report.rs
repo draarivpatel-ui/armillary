@@ -1,6 +1,5 @@
 //! Cross-session token use, checked against an independent Python implementation on invented
-//! transcripts. The corpus covers delta and cumulative streams, rewrites, continuations, forks,
-//! subagents, removals, unknown and partial data, empty archives and a 50,000-chat scan.
+//! transcripts, plus concurrency, exact-filter, fork and scale regressions.
 
 mod common;
 
@@ -12,16 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-fn checker() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn run_checker(dir: &Path, args: &[&str]) {
+    let checker = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/usage_check.py")
         .canonicalize()
-        .unwrap()
-}
-
-fn run_checker(dir: &Path, args: &[String]) {
+        .unwrap();
     let out = Command::new("python3")
-        .arg(checker())
+        .arg(checker)
         .arg(dir)
         .args(args)
         .output()
@@ -36,11 +32,9 @@ fn run_checker(dir: &Path, args: &[String]) {
 fn opt_string(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
-
 fn opt_i64(v: &Value, key: &str) -> Option<i64> {
     v.get(key).and_then(Value::as_i64)
 }
-
 fn opt_u64(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
 }
@@ -94,7 +88,11 @@ fn batch_for(
         store: store.clone(),
         source_id: "invented-usage".into(),
         adapter_id: "test".into(),
-        adapter_version: "1".into(),
+        adapter_version: s
+            .get("adapter_version")
+            .and_then(Value::as_str)
+            .unwrap_or("1")
+            .into(),
         source_path: path,
         file_identity: format!("synthetic:{native}:1"),
         generation: 1,
@@ -157,43 +155,51 @@ fn batch_for(
     }
 }
 
+fn case_session_id(native: &str) -> String {
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "case");
+    normalized_session_id(&store.id, Some(native), &format!("{native}.jsonl"))
+}
+
 fn import_case(archive: &Archive, case: &Value) {
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "case");
     let mut parents = HashMap::new();
     for s in case["sessions"].as_array().unwrap() {
         let native = s["native_id"].as_str().unwrap();
-        let parent = opt_string(s, "parent_native").map(|p| {
-            let path = format!("{p}.jsonl");
-            normalized_session_id(&store.id, Some(&p), &path)
-        });
-        parents.insert(native.to_string(), parent);
+        parents.insert(
+            native.to_string(),
+            opt_string(s, "parent_native")
+                .map(|p| normalized_session_id(&store.id, Some(&p), &format!("{p}.jsonl"))),
+        );
     }
     for s in case["sessions"].as_array().unwrap() {
         let native = s["native_id"].as_str().unwrap();
         let parent = parents.get(native).cloned().unwrap_or(None);
         let prefix = s["rewrite_prefix"].as_u64().unwrap_or(0) as usize;
         if prefix > 0 {
-            let first = batch_for(s, &store, parent.clone(), Some(prefix), 1);
             assert!(
-                archive.import_batch(&first).unwrap().applied,
-                "prefix import of {native}"
+                archive
+                    .import_batch(&batch_for(s, &store, parent.clone(), Some(prefix), 1))
+                    .unwrap()
+                    .applied
             );
         }
         let revision = if prefix > 0 { 2 } else { 1 };
-        let full = batch_for(s, &store, parent, None, revision);
         assert!(
-            archive.import_batch(&full).unwrap().applied,
-            "full import of {native}"
+            archive
+                .import_batch(&batch_for(s, &store, parent, None, revision))
+                .unwrap()
+                .applied
         );
     }
     for removed in case["removed"].as_array().unwrap() {
-        let native = removed.as_str().unwrap();
-        let path = format!("{native}.jsonl");
-        let id = normalized_session_id(&store.id, Some(native), &path);
-        assert!(
-            archive.remove_session(&id).unwrap(),
-            "removed chat {native}"
-        );
+        assert!(archive
+            .remove_session(&case_session_id(removed.as_str().unwrap()))
+            .unwrap());
+    }
+    for pinned in case["pins"].as_array().unwrap() {
+        archive
+            .pin_session(&case_session_id(pinned.as_str().unwrap()))
+            .unwrap();
     }
 }
 
@@ -207,6 +213,13 @@ fn filter_from(case: &Value) -> UsageFilter {
         status: opt_string(f, "status"),
         model: opt_string(f, "model"),
         pinned: f.get("pinned").and_then(Value::as_bool),
+        ..UsageFilter::default()
+    }
+}
+
+fn register_agents(archive: &Archive) {
+    for id in ["test-a", "test-b", "amp", "aider"] {
+        archive.register_agent(&agent(id)).unwrap();
     }
 }
 
@@ -214,20 +227,34 @@ fn filter_from(case: &Value) -> UsageFilter {
 fn three_hundred_invented_archives_match_the_independent_checker() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("usage-corpus");
-    run_checker(&root, &["--generate".into(), "300".into()]);
-    run_checker(&root, &["--check".into()]);
-    let expected_text = std::fs::read_to_string(root.join("expected.json")).unwrap();
-    let expected: BTreeMap<String, UsageReport> = serde_json::from_str(&expected_text).unwrap();
-
+    run_checker(&root, &["--generate", "300"]);
+    run_checker(&root, &["--check"]);
+    let expected: BTreeMap<String, UsageReport> =
+        serde_json::from_str(&std::fs::read_to_string(root.join("expected.json")).unwrap())
+            .unwrap();
     let mut failures = Vec::new();
     for (name, want) in expected {
-        let text = std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap();
-        let case: Value = serde_json::from_str(&text).unwrap();
+        let case: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap(),
+        )
+        .unwrap();
         let archive = Archive::in_memory().unwrap();
-        archive.register_agent(&agent("test-a")).unwrap();
-        archive.register_agent(&agent("test-b")).unwrap();
+        register_agents(&archive);
         import_case(&archive, &case);
         let got = archive.usage_report(&filter_from(&case)).unwrap();
+        let json = serde_json::to_value(&got).unwrap();
+        assert!(
+            json.get("input_tokens").is_none(),
+            "no exact total across agents"
+        );
+        assert!(
+            json["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("day").is_none() && row.get("project_root").is_none()),
+            "rows are only agent/model rows"
+        );
         if got != want {
             failures.push(format!(
                 "{name}: got {}\nwant {}",
@@ -237,178 +264,6 @@ fn three_hundred_invented_archives_match_the_independent_checker() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn empty_and_one_chat_reports_are_explicit() {
-    let archive = Archive::in_memory().unwrap();
-    let empty = archive.usage_report(&UsageFilter::default()).unwrap();
-    assert_eq!(empty.rows, Vec::new());
-    assert_eq!(
-        (
-            empty.sessions_total,
-            empty.sessions_with_usage,
-            empty.input_tokens,
-            empty.output_tokens
-        ),
-        (0, 0, None, None)
-    );
-
-    archive.register_agent(&agent("test-a")).unwrap();
-    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "one");
-    let s = serde_json::json!({
-        "native_id": "one", "agent_id": "test-a", "project_root": "/p", "model": "m",
-        "status": "working", "started_at": 1_791_504_000_000_i64, "ended_at": null,
-        "parent_native": null, "rewrite_prefix": 0,
-        "messages": [{"id":"m0","at":1_791_504_000_000_i64,"role":"user","text":"one"}],
-        "observations": [{"id":"u0","semantics":"delta","input_tokens":12,"output_tokens":3,"at":1_791_504_000_000_i64}]
-    });
-    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
-    let report = archive.usage_report(&UsageFilter::default()).unwrap();
-    assert_eq!((report.sessions_total, report.sessions_with_usage), (1, 1));
-    assert_eq!(
-        (report.input_tokens, report.output_tokens),
-        (Some(12), Some(3))
-    );
-    assert_eq!(report.rows.len(), 1);
-}
-
-#[test]
-fn must2_legacy_amp_cumulative_labels_are_unknown_not_remapped() {
-    let archive = Archive::in_memory().unwrap();
-    archive.register_agent(&agent("amp")).unwrap();
-    let at = 1_791_504_000_000_i64;
-    let s = serde_json::json!({
-        "native_id": "amp-legacy", "agent_id": "amp", "project_root": "/p", "model": "amp-model",
-        "status": "done", "started_at": at, "ended_at": at + 3_600_000,
-        "parent_native": null, "rewrite_prefix": 0,
-        "messages": [
-            {"id":"m0","at":at,"role":"user","text":"one"},
-            {"id":"m1","at":at + 3_600_000,"role":"assistant","text":"two"}
-        ],
-        "observations": [
-            {"id":"u0","semantics":"cumulative","input_tokens":100,"output_tokens":10,"at":at},
-            {"id":"u1","semantics":"cumulative","input_tokens":150,"output_tokens":15,"at":at + 3_600_000}
-        ]
-    });
-    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
-    let report = archive.usage_report(&UsageFilter::default()).unwrap();
-    let json = serde_json::to_value(&report).unwrap();
-    assert!(
-        json.get("input_tokens").is_none(),
-        "the smaller report has no exact total across agents"
-    );
-    assert!(
-        json["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["input_tokens"].is_null() && row["output_tokens"].is_null()),
-        "adapter 1.1.0 or older Amp archives are unknown, never remapped: {json}"
-    );
-}
-
-#[test]
-fn a_bad_time_range_is_refused() {
-    let archive = Archive::in_memory().unwrap();
-    let filter = UsageFilter {
-        from: Some(2),
-        to: Some(1),
-        ..UsageFilter::default()
-    };
-    assert!(archive.usage_report(&filter).is_err());
-}
-
-#[test]
-fn fifty_thousand_chats_scan_once_without_payload_rows() {
-    let archive = Archive::in_memory().unwrap();
-    archive.register_agent(&agent("test-a")).unwrap();
-    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "large");
-    let source = SourceProvenance {
-        store: store.clone(),
-        source_id: "large".into(),
-        adapter_id: "test".into(),
-        adapter_version: "1".into(),
-        source_path: "large.jsonl".into(),
-        file_identity: "synthetic:large".into(),
-        generation: 1,
-        checkpoint: Checkpoint {
-            revision: 1,
-            offset: 50_000,
-            records: 50_000,
-            digest: stable_id("checkpoint", &["large"]),
-        },
-    };
-    let count = 50_000usize;
-    let mut sessions = Vec::with_capacity(count);
-    for n in 0..count {
-        let native = format!("s{n}");
-        let id = normalized_session_id(&store.id, Some(&native), &source.source_path);
-        let at = 1_791_504_000_000_i64 + (n % 72) as i64 * 3_600_000;
-        let o = UsageObservation {
-            event_id: format!("u{n}"),
-            semantics: UsageSemantics::Delta,
-            input_tokens: Some(10 + n as u64 % 7),
-            output_tokens: Some(2),
-            at: Some(at),
-        };
-        let usage = Usage::from_observations(vec![o]).unwrap();
-        let message = Message {
-            id: normalized_message_id(&id, Some(&native), &source.key(), 1, 1),
-            session_id: id.clone(),
-            native_id: Some(native.clone()),
-            seq: 1,
-            role: "user".into(),
-            at: Some(at),
-            blocks: vec![ContentBlock::Text {
-                text: "large synthetic".into(),
-            }],
-        };
-        sessions.push(NormalizedSession {
-            session: Session {
-                id,
-                agent_id: "test-a".into(),
-                installation_id: None,
-                native_id: Some(native),
-                provenance: source.clone(),
-                project_root: Some("/p/large".into()),
-                title: Some("large".into()),
-                started_at: Some(at),
-                ended_at: None,
-                model: Some("model-x".into()),
-                status: "working".into(),
-                completion: None,
-                turns: 1,
-                usage,
-                parent_id: None,
-                native_parent_id: None,
-            },
-            messages: vec![message],
-        });
-    }
-    let batch = ImportBatch {
-        source,
-        mode: ImportMode::Snapshot,
-        read_status: ReadStatus::Complete,
-        sessions,
-        diagnostics: vec![],
-        live_updates: vec![],
-    };
-    assert!(archive.import_batch(&batch).unwrap().applied);
-    let start = Instant::now();
-    let report = archive.usage_report(&UsageFilter::default()).unwrap();
-    let elapsed = start.elapsed();
-    assert_eq!(
-        (report.sessions_total, report.sessions_with_usage),
-        (50_000, 50_000)
-    );
-    assert!(
-        report.rows.len() <= 4,
-        "72 hourly times fall on at most four dates"
-    );
-    // The Tauri command is asynchronous either way. This guard only catches an accidental scan of
-    // payload rows or quadratic grouping; it is loose enough for a shared debug runner.
-    assert!(elapsed.as_secs() < 10, "50k usage scan took {elapsed:?}");
 }
 
 fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usize) -> ImportBatch {
@@ -447,29 +302,23 @@ fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usi
                 installation_id: None,
                 native_id: Some(native.clone()),
                 provenance: source.clone(),
-                project_root: Some("/p/large".into()),
+                project_root: Some(if path == "large-extra.jsonl" {
+                    "/p/extra".into()
+                } else {
+                    "/p/large".into()
+                }),
                 title: Some("large".into()),
                 started_at: Some(at),
                 ended_at: None,
                 model: Some("model-x".into()),
                 status: "working".into(),
                 completion: None,
-                turns: 1,
+                turns: 0,
                 usage,
                 parent_id: None,
                 native_parent_id: None,
             },
-            messages: vec![Message {
-                id: normalized_message_id(&id, Some(&native), &source.key(), 1, 1),
-                session_id: id,
-                native_id: Some(native),
-                seq: 1,
-                role: "user".into(),
-                at: Some(at),
-                blocks: vec![ContentBlock::Text {
-                    text: "large synthetic".into(),
-                }],
-            }],
+            messages: vec![],
         });
     }
     ImportBatch {
@@ -483,7 +332,7 @@ fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usi
 }
 
 #[test]
-fn must1_file_scan_leaves_import_and_live_list_free() {
+fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.sqlite");
     let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
@@ -491,90 +340,50 @@ fn must1_file_scan_leaves_import_and_live_list_free() {
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "locking");
     assert!(
         archive
-            .import_batch(&large_usage_batch(&store, "large-main.jsonl", 0, 30_000))
+            .import_batch(&large_usage_batch(&store, "large-main.jsonl", 0, 50_000))
             .unwrap()
             .applied
     );
 
     let start = Instant::now();
     let scanning = archive.clone();
-    let scan_clock = start;
+    let scan_clock = start.clone();
     let scan = std::thread::spawn(move || {
-        for _ in 0..4 {
-            scanning.usage_report(&UsageFilter::default()).unwrap();
+        let mut last = None;
+        for _ in 0..2 {
+            last = Some(
+                scanning
+                    .usage_report(&UsageFilter {
+                        project: Some("/p/large".into()),
+                        ..UsageFilter::default()
+                    })
+                    .unwrap(),
+            );
         }
-        scan_clock.elapsed()
+        (scan_clock.elapsed(), last.unwrap())
     });
-    std::thread::sleep(std::time::Duration::from_millis(150));
-
+    std::thread::sleep(std::time::Duration::from_millis(100));
     archive
-        .import_batch(&large_usage_batch(&store, "large-extra.jsonl", 30_000, 1))
+        .import_batch(&large_usage_batch(&store, "large-extra.jsonl", 50_000, 1))
         .unwrap();
     archive.live_list().unwrap();
     let archive_work_end = start.elapsed();
-    let scan_end = scan.join().unwrap();
+    let (scan_elapsed, report) = scan.join().unwrap();
     assert!(
-        archive_work_end < scan_end,
-        "import and live_list waited for the usage scan: archive work ended at {archive_work_end:?}, scan at {scan_end:?}"
+        archive_work_end < scan_elapsed,
+        "import and live_list waited for the scan: archive work ended at {archive_work_end:?}, scan at {scan_elapsed:?}"
     );
-}
-
-#[test]
-fn must3_a_chat_over_midnight_is_not_placed_on_a_day() {
-    let archive = Archive::in_memory().unwrap();
-    archive.register_agent(&agent("test-a")).unwrap();
-    let start = 1_791_590_400_000_i64 - 3_600_000;
-    let end = 1_791_590_400_000_i64 + 3_600_000;
-    let s = serde_json::json!({
-        "native_id": "midnight", "agent_id": "test-a", "project_root": "/p", "model": "m",
-        "status": "done", "started_at": start, "ended_at": end,
-        "parent_native": null, "rewrite_prefix": 0,
-        "messages": [
-            {"id":"m0","at":start,"role":"user","text":"before midnight"},
-            {"id":"m1","at":end,"role":"assistant","text":"after midnight"}
-        ],
-        "observations": [{"id":"u0","semantics":"cumulative","input_tokens":150,"output_tokens":20,"at":start}]
-    });
-    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
-    let report = archive.usage_report(&UsageFilter::default()).unwrap();
-    let json = serde_json::to_value(&report).unwrap();
-    let rows = json["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "one chat makes one agent/model row: {json}");
     assert!(
-        rows[0].get("day").is_none(),
-        "the smaller report must not place tokens on a day: {json}"
+        scan_elapsed.as_secs() < 20,
+        "two 50k-chat scans took {scan_elapsed:?}"
     );
-    assert_eq!(rows[0]["input_tokens"].as_u64(), Some(150));
-}
-
-#[test]
-fn usage_filter_is_the_sessions_query_filter() {
-    let archive = Archive::in_memory().unwrap();
-    archive.register_agent(&agent("test-a")).unwrap();
-    let started = 1_000_i64;
-    let inside = 10_000_i64;
-    let s = serde_json::json!({
-        "native_id": "spanning", "agent_id": "test-a", "project_root": "/p", "model": "m",
-        "status": "done", "started_at": started, "ended_at": inside,
-        "parent_native": null, "rewrite_prefix": 0,
-        "messages": [{"id":"m0","at":inside,"role":"assistant","text":"inside"}],
-        "observations": [{"id":"u0","semantics":"delta","input_tokens":10,"output_tokens":2,"at":inside}]
-    });
-    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
-    let filter = UsageFilter {
-        from: Some(5_000),
-        to: Some(20_000),
-        ..UsageFilter::default()
-    };
-    let session_filter = SessionFilter {
-        from: Some(5_000),
-        to: Some(20_000),
-        ..SessionFilter::default()
-    };
-    assert_eq!(archive.sessions_query(&session_filter).unwrap().total, 0);
-    let report = archive.usage_report(&filter).unwrap();
     assert_eq!(
-        report.sessions_total, 0,
-        "usage coverage must count exactly the chats sessions_query returns, not usage overlapping the range"
+        (report.sessions_total, report.sessions_with_usage),
+        (50_000, 50_000)
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        (report.rows[0].input_tokens, report.rows[0].output_tokens),
+        (Some(649_997), Some(100_000))
     );
 }

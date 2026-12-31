@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
 };
@@ -108,6 +108,7 @@ pub struct ImportOutcome {
 pub struct Archive {
     conn: Mutex<Connection>,
     imports: AtomicUsize,
+    file_path: Mutex<Option<PathBuf>>,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -133,7 +134,7 @@ impl Archive {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| ArchiveError::Invalid(e.to_string()))?;
         }
-        if create {
+        let archive = if create {
             Self::init(Connection::open(path)?)
         } else {
             use rusqlite::OpenFlags;
@@ -141,7 +142,9 @@ impl Archive {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?)
-        }
+        }?;
+        archive.set_file_path(path);
+        Ok(archive)
     }
     /// Replace the in-memory fallback only after the existing file opens successfully.
     pub fn retry_open(&self, path: &Path) -> Result<()> {
@@ -151,6 +154,7 @@ impl Archive {
         }
         let reopened = Self::open_file(path, false)?;
         *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.set_file_path(path);
         Ok(())
     }
     /// Delete archive and reset (R2-REV-3): close the database file, delete it with its -wal,
@@ -176,6 +180,7 @@ impl Archive {
         }
         let fresh = Self::open(path)?;
         *guard = fresh.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.set_file_path(path);
         Ok(())
     }
     fn init(mut conn: Connection) -> Result<Self> {
@@ -270,6 +275,7 @@ impl Archive {
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
+            file_path: Mutex::new(None),
         })
     }
     pub fn schema_version(&self) -> Result<u32> {
@@ -282,13 +288,13 @@ impl Archive {
 
     /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
     /// it moves aside; the archive crate only reports where the live file is.
-    pub fn path(&self) -> Option<std::path::PathBuf> {
-        self.conn
-            .lock()
-            .unwrap()
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(std::path::PathBuf::from)
+    pub fn path(&self) -> Option<PathBuf> {
+        self.file_path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_file_path(&self, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        *self.file_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     }
     pub fn register_agent(&self, agent: &Agent) -> Result<()> {
         if agent.id.is_empty() {
@@ -1385,14 +1391,7 @@ impl Archive {
         let limit = f.limit.unwrap_or(50).clamp(1, 200);
         let offset = f.offset.unwrap_or(0);
         let conn = self.conn.lock().unwrap();
-        const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
-        let pin = match f.pinned {
-            None => "",
-            Some(wanted) if !has_pins(&conn)? => if wanted { " AND 0" } else { "" },
-            Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
-            Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
-        };
-        let filter = format!("{WHERE}{pin}");
+        let filter = session_filter_where(&conn, f)?;
         let total: u64 = conn.query_row(
             &format!("SELECT count(*) FROM sessions {filter}"),
             params![f.agent, f.project, f.from, f.to, f.status, f.model],
@@ -3145,6 +3144,17 @@ fn against_other_file(
 fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
+fn session_filter_where(conn: &Connection, f: &SessionFilter) -> Result<String> {
+    const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
+    let pin = match f.pinned {
+        None => "",
+        Some(wanted) if !has_pins(conn)? => if wanted { " AND 0" } else { "" },
+        Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
+        Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
+    };
+    Ok(format!("{WHERE}{pin}"))
+}
+
 fn has_pins(conn: &Connection) -> Result<bool> {
     Ok(conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])?)
 }

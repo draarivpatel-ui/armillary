@@ -1,6 +1,7 @@
 # Unreleased
 
-- **The Almanac counts token use across chats.** A small table above the history shows input and output tokens by local day, with a simple comparison bar and the number of chats covered. Running totals are counted as steps, a fork does not count the parent's shared messages again, and unknown, undated, mixed or partial counts stay unknown instead of looking like zero.
+- **The Almanac counts token use by agent.** A small table above the history shows input as reported and output for exactly the chats in the same view, with model rows when known and the number of chats covered. Input is not added across agents because its cache meaning differs by agent. Aider counts are marked as approximate because Aider rounds them before writing them. Amp usage ledger events count as per-request steps; Amp chats imported by adapter 1.1.0 or older are unknown and are never remapped.
+- **Fork token counts.** A fork counts without its parent's part only when the first shared message proves the fork relationship. Otherwise, if a parent is stored and the child's count could include the parent's part, the child is unknown.
 - **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
 

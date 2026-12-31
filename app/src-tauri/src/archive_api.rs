@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use armillary_model::{stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic, Message, Session};
 use orrery_archive::{
-    Archive, HitKind, Page, Project, SearchFilter, SessionFilter, UsageFilter, UsageReport,
+    Archive, HitKind, Page, Project, SearchFilter, SessionFilter, UsageReport,
     HIT_END, HIT_START,
 };
 use serde::{Deserialize, Serialize};
@@ -740,21 +740,23 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
     Ok(Page { items: enrich(archive, page.items)?, total: page.total, limit: page.limit, offset: page.offset })
 }
 
-/// Cross-session token use for the history view. It deliberately has no paging cap: paging the
-/// sessions and adding them in the browser would miss every chat after the cap.
+/// Cross-session token use for the history view. It uses the session filter itself; paging is a
+/// display control and deliberately does not narrow coverage.
 pub fn usage_report_core(archive: &Archive, query: &SessionQuery) -> Result<UsageReport, ApiError> {
     if let (Some(from), Some(to)) = (query.from, query.to) {
         if from > to {
             return Err(ApiError::invalid("from timestamp cannot be greater than to timestamp"));
         }
     }
-    let filter = UsageFilter {
+    let filter = SessionFilter {
         agent: query.agent.clone(),
         project: query.project.clone(),
         from: query.from,
         to: query.to,
         status: query.status.clone(),
         model: query.model.clone(),
+        limit: None,
+        offset: None,
         pinned: query.pinned,
     };
     archive.usage_report(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))

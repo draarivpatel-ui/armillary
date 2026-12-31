@@ -57,28 +57,24 @@ export interface SessionFilter {
 }
 
 
-/** usage_report input. Times bound usage events; the other fields match sessions_query. */
+/** usage_report input: exactly the sessions_query filter, without its paging controls. */
 export type UsageFilter = Omit<SessionFilter, "limit" | "offset">;
 
-/** One finest-grain usage sum, grouped by local day, project, agent and model. */
+/** One exact agent or model sum. Null means unknown, never zero. */
 export interface UsageReportRow {
-  day: string;
-  project_root: string | null;
   agent_id: string;
   model: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
   sessions: number;
+  approximate: boolean;
 }
 
-/** Cross-session token use plus its coverage. Null means unknown, never zero. */
+/** Token use for exactly the chats in the same filter. There is no total across agents. */
 export interface UsageReport {
   rows: UsageReportRow[];
-  input_tokens: number | null;
-  output_tokens: number | null;
   sessions_with_usage: number;
   sessions_total: number;
-  sessions_without_usage: number;
 }
 
 /** search input filter (the query string is passed separately). */

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { usageReport, type UsageFilter, type UsageReport } from "../../api/archive";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { usageReport, type UsageFilter, type UsageReport, type UsageReportRow } from "../../api/archive";
 
 interface UsageTableProps {
   filter: UsageFilter;
@@ -7,11 +7,13 @@ interface UsageTableProps {
   refreshKey?: number;
 }
 
-interface DayUsage {
-  day: string;
+interface AgentUsage {
+  agentId: string;
   inputTokens: number | null;
   outputTokens: number | null;
   sessions: number;
+  approximate: boolean;
+  models: UsageReportRow[];
 }
 
 type LoadState =
@@ -19,60 +21,67 @@ type LoadState =
   | { state: "error"; message: string }
   | { state: "ready"; report: UsageReport };
 
-function tokenText(value: number | null): string {
-  return value == null ? "unknown" : value.toLocaleString();
+function tokenText(value: number | null, approximate = false): string {
+  return value == null ? "unknown" : `${approximate ? "about " : ""}${value.toLocaleString()}`;
 }
 
-function dayText(day: string): string {
-  const [year, month, date] = day.split("-").map(Number);
-  if (!year || !month || !date) return day;
-  return new Date(year, month - 1, date).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+function addToken(total: number | null, value: number | null): number | null {
+  return value == null ? total : (total ?? 0) + value;
 }
 
-function daysOf(report: UsageReport): DayUsage[] {
-  const byDay = new Map<string, DayUsage>();
+/** Rows arrive by agent and model. The visible agent row is the sum of exactly those rows; input is
+ * never added across agents because its cache meaning differs between agents. */
+function agentsOf(report: UsageReport): AgentUsage[] {
+  const agents = new Map<string, AgentUsage>();
   for (const row of report.rows) {
-    const day = byDay.get(row.day) ?? { day: row.day, inputTokens: null, outputTokens: null, sessions: 0 };
-    if (row.input_tokens != null) day.inputTokens = (day.inputTokens ?? 0) + row.input_tokens;
-    if (row.output_tokens != null) day.outputTokens = (day.outputTokens ?? 0) + row.output_tokens;
-    day.sessions += row.sessions;
-    byDay.set(row.day, day);
+    const agent = agents.get(row.agent_id) ?? {
+      agentId: row.agent_id,
+      inputTokens: null,
+      outputTokens: null,
+      sessions: 0,
+      approximate: row.approximate,
+      models: [],
+    };
+    agent.inputTokens = addToken(agent.inputTokens, row.input_tokens);
+    agent.outputTokens = addToken(agent.outputTokens, row.output_tokens);
+    agent.sessions += row.sessions;
+    agent.models.push(row);
+    agents.set(row.agent_id, agent);
   }
-  return [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
+  return [...agents.values()].sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
-/** The small honest usage table of the Almanac. It is deliberately a table first; the bar is only
- * a comparison shape, never the carrier of the numbers. */
+/** The small honest usage table of the Almanac. */
 export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
   const [load, setLoad] = useState<LoadState>({ state: "loading" });
+  const request = useRef(0);
   const filterKey = JSON.stringify(filter);
 
   useEffect(() => {
     let active = true;
+    const ticket = ++request.current;
     setLoad({ state: "loading" });
-    usageReport(filter).then(
-      (report) => {
-        if (active) setLoad({ state: "ready", report });
-      },
-      (err: unknown) => {
-        if (active) setLoad({ state: "error", message: err instanceof Error ? err.message : String(err) });
-      },
-    );
+    const timer = window.setTimeout(() => {
+      usageReport(filter).then(
+        (report) => {
+          if (active && ticket === request.current) setLoad({ state: "ready", report });
+        },
+        (err: unknown) => {
+          if (active && ticket === request.current) {
+            setLoad({ state: "error", message: err instanceof Error ? err.message : String(err) });
+          }
+        },
+      );
+    }, 150);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
     // filterKey is the stable form of the object; JSON key order is fixed where the object is made.
   }, [filterKey, refreshKey]);
 
   const report = load.state === "ready" ? load.report : null;
-  const days = useMemo(() => (report ? daysOf(report) : []), [report]);
-  const dayTotal = (day: DayUsage) => (day.inputTokens != null && day.outputTokens != null ? day.inputTokens + day.outputTokens : null);
-  const maxTotal = Math.max(1, ...days.map((d) => dayTotal(d) ?? 0));
+  const agents = useMemo(() => (report ? agentsOf(report) : []), [report]);
 
   return (
     <section className="almanac-usage" aria-labelledby="almanac-usage-title" data-testid="almanac-usage">
@@ -97,66 +106,51 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
           Could not count token use. {load.message}
         </p>
       )}
-      {report && days.length === 0 && (
+      {report && agents.length === 0 && (
         <p className="almanac-usage__note">
           {report.sessions_total === 0 ? "No sessions in this view." : "No usable token counts in this view."}
         </p>
       )}
 
-      {report && days.length > 0 && (
-        <div className="almanac-usage__scroll" role="region" aria-label="Token use by day" tabIndex={0}>
+      {report && agents.length > 0 && (
+        <div className="almanac-usage__scroll" role="region" aria-label="Token use by agent" tabIndex={0}>
           <table className="almanac-usage__table">
-            <caption className="obs-visually-hidden">Input and output tokens by local day</caption>
+            <caption className="obs-visually-hidden">Input as reported and output tokens by agent and model</caption>
             <thead>
               <tr>
-                <th scope="col">Day</th>
-                <th scope="col" className="almanac-usage__numeric">
-                  Input
-                </th>
-                <th scope="col" className="almanac-usage__numeric">
-                  Output
-                </th>
-                <th scope="col" className="almanac-usage__numeric">
-                  Chats
-                </th>
-                <th scope="col">
-                  <span className="obs-visually-hidden">Comparison</span>
-                </th>
+                <th scope="col">Agent</th>
+                <th scope="col" className="almanac-usage__numeric">Input as reported</th>
+                <th scope="col" className="almanac-usage__numeric">Output</th>
+                <th scope="col" className="almanac-usage__numeric">Chats</th>
               </tr>
             </thead>
             <tbody>
-              {days.map((day) => {
-                const total = dayTotal(day);
+              {agents.map((agent) => {
+                const knownModels = agent.models.filter((row) => row.model != null);
+                const unknownModel = agent.models.find((row) => row.model == null);
+                const modelRows = unknownModel && knownModels.length > 0 ? [...knownModels, unknownModel] : knownModels;
                 return (
-                  <tr key={day.day} data-testid="almanac-usage-day">
-                    <th scope="row">
-                      <time dateTime={day.day}>{dayText(day.day)}</time>
-                    </th>
-                    <td className="almanac-usage__numeric" data-testid="almanac-usage-input">
-                      {tokenText(day.inputTokens)}
-                    </td>
-                    <td className="almanac-usage__numeric">{tokenText(day.outputTokens)}</td>
-                    <td className="almanac-usage__numeric">{day.sessions.toLocaleString()}</td>
-                    <td className="almanac-usage__bar-cell" aria-hidden="true">
-                      <span className="almanac-usage__bar">
-                        {total != null && <span className="almanac-usage__bar-fill" style={{ width: `${(total / maxTotal) * 100}%` }} />}
-                      </span>
-                    </td>
-                  </tr>
+                  <Fragment key={agent.agentId}>
+                    <tr className="almanac-usage__agent-row" data-testid="almanac-usage-agent">
+                      <th scope="row">{agent.agentId}</th>
+                      <td className="almanac-usage__numeric" data-testid="almanac-usage-input">
+                        {tokenText(agent.inputTokens, agent.approximate)}
+                      </td>
+                      <td className="almanac-usage__numeric">{tokenText(agent.outputTokens, agent.approximate)}</td>
+                      <td className="almanac-usage__numeric">{agent.sessions.toLocaleString()}</td>
+                    </tr>
+                    {modelRows.map((row) => (
+                      <tr key={`${agent.agentId}-${row.model ?? "unknown"}`} className="almanac-usage__model-row" data-testid="almanac-usage-model">
+                        <th scope="row">{row.model ?? "Model unknown"}</th>
+                        <td className="almanac-usage__numeric">{tokenText(row.input_tokens, row.approximate)}</td>
+                        <td className="almanac-usage__numeric">{tokenText(row.output_tokens, row.approximate)}</td>
+                        <td className="almanac-usage__numeric">{row.sessions.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </Fragment>
                 );
               })}
             </tbody>
-            <tfoot>
-              <tr>
-                <th scope="row">Total</th>
-                <td className="almanac-usage__numeric" data-testid="almanac-usage-total-input">
-                  {tokenText(report.input_tokens)}
-                </td>
-                <td className="almanac-usage__numeric">{tokenText(report.output_tokens)}</td>
-                <td className="almanac-usage__numeric">{report.sessions_with_usage.toLocaleString()}</td>
-                <td />
-              </tr>
-            </tfoot>
           </table>
         </div>
       )}

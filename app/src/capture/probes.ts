@@ -65,3 +65,31 @@ export function webglProbe(): string {
 export function removeProbe(): void {
   document.getElementById(PROBE_ID)?.remove();
 }
+
+const TEXT_PROBE_ID = "armillary-capture-text-scale";
+
+/** Scales the design system's type tokens for the one capture-only text-size proof. */
+export function textScale(scale = 2): string {
+  document.getElementById(TEXT_PROBE_ID)?.remove();
+  const style = document.createElement("style");
+  style.id = TEXT_PROBE_ID;
+  const sizes: Record<string, number> = {
+    "--text-2xs": 11,
+    "--text-xs": 12,
+    "--text-sm": 13,
+    "--text-base": 14,
+    "--text-lg": 16,
+    "--text-xl": 18,
+    "--text-2xl": 22,
+    "--text-3xl": 28,
+    "--text-4xl": 36,
+    "--text-display-sm": 24,
+    "--text-display-md": 32,
+    "--text-display-lg": 40,
+    "--text-numeral": 56,
+  };
+  const body = Object.entries(sizes).map(([name, px]) => `${name}: ${px * scale}px;`).join(" ");
+  style.textContent = `:root { ${body} }`;
+  document.head.appendChild(style);
+  return "ok";
+}
