@@ -283,7 +283,10 @@ jobs:
 
           fn delete_part_of_sources() {
               for (n, path) in files_under(&home()).into_iter().enumerate() {
-                  if n % 3 == 0 {
+                  // Never remove an agent's only remaining file: the check is an upgrade with part
+                  // of the sources gone, not one that skips most repaired readers altogether.
+                  let siblings = path.parent().and_then(|dir| fs::read_dir(dir).ok()).map_or(0, |entries| entries.count());
+                  if n % 3 == 0 && siblings > 1 {
                       fs::remove_file(path).unwrap();
                   }
               }
