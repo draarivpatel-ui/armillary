@@ -2,6 +2,8 @@
 
 - **Very large HTML exports finish sooner, with the longest measured window pause down from 33.9 seconds to 1.3 seconds in a 50,000-message test.** Armillary builds the page in small pieces and writes the same self-contained file as before.
 - **Archive reads keep answering after an internal fault.** One panic while the archive lock is held no longer makes later reads fail until restart.
+- **The Almanac counts token use by agent.** It covers all chats that match your filters, also chats beyond the limit of the list beside it. A chat counts only when both input and output are known, and if a running count falls, that side stays unknown for the chat. Aider is marked as approximate, and Amp chats read by adapter 1.1.0 or older are unknown.
+- **Chats that go on from another one.** A chat that goes on from another one is left out when its count could hold the other's part. Claude Code and Gemini CLI subagents count their own records when the importing adapter version proves that they hold only their own records. Copied records with Claude Code's own pointer do not count again, and a Claude Code file whose head looks like a resume copy is left out of token counting.
 
 # Armillary 0.1.12: release notes
 

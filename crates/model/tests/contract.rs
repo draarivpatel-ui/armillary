@@ -76,6 +76,25 @@ fn cumulative_delta_unknown_and_zero_have_distinct_meanings() {
     assert_eq!(Usage::default().output_tokens, None);
 }
 #[test]
+fn a_falling_cumulative_count_is_unknown_and_does_not_recover() {
+    let input_fell = Usage::from_observations(vec![
+        observation("1", UsageSemantics::Cumulative, Some(200), Some(30)),
+        observation("2", UsageSemantics::Cumulative, Some(100), Some(40)),
+        observation("3", UsageSemantics::Cumulative, Some(300), Some(50)),
+    ])
+    .unwrap();
+    assert_eq!(input_fell.input_tokens, None);
+    assert_eq!(input_fell.output_tokens, Some(50));
+    let output_fell = Usage::from_observations(vec![
+        observation("1", UsageSemantics::Cumulative, Some(200), Some(30)),
+        observation("2", UsageSemantics::Cumulative, Some(250), Some(20)),
+        observation("3", UsageSemantics::Cumulative, Some(300), Some(60)),
+    ])
+    .unwrap();
+    assert_eq!(output_fell.input_tokens, Some(300));
+    assert_eq!(output_fell.output_tokens, None);
+}
+#[test]
 fn duplicate_usage_is_deduplicated_and_conflicts_are_rejected() {
     let one = observation("id", UsageSemantics::Delta, Some(5), None);
     let usage = Usage::from_observations(vec![one.clone(), one.clone()]).unwrap();

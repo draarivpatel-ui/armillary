@@ -1,0 +1,545 @@
+//! Cross-session token use, checked against an independent Python implementation on invented
+//! transcripts, plus concurrency, exact-filter, fork and scale regressions.
+
+mod common;
+
+use common::agent;
+use orrery_archive::*;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+fn run_checker(dir: &Path, args: &[&str]) {
+    let checker = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/usage_check.py")
+        .canonicalize()
+        .unwrap();
+    let out = Command::new("python3")
+        .arg(checker)
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "usage checker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn opt_string(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+fn opt_i64(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(Value::as_i64)
+}
+fn opt_u64(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_u64)
+}
+
+fn usage_observation(o: &Value) -> UsageObservation {
+    UsageObservation {
+        event_id: o["id"].as_str().unwrap().to_string(),
+        semantics: match o["semantics"].as_str().unwrap() {
+            "cumulative" => UsageSemantics::Cumulative,
+            "delta" => UsageSemantics::Delta,
+            _ => UsageSemantics::Unknown,
+        },
+        input_tokens: opt_u64(o, "input_tokens"),
+        output_tokens: opt_u64(o, "output_tokens"),
+        at: opt_i64(o, "at"),
+    }
+}
+
+fn message(session_id: &str, source_key: &str, generation: u64, m: &Value, seq: u32) -> Message {
+    let native = m["id"].as_str().map(str::to_owned);
+    Message {
+        id: normalized_message_id(session_id, native.as_deref(), source_key, generation, seq),
+        session_id: session_id.to_string(),
+        native_id: native,
+        seq,
+        role: m["role"].as_str().unwrap_or("user").to_string(),
+        at: opt_i64(m, "at"),
+        blocks: vec![ContentBlock::Text {
+            text: m["text"].as_str().unwrap_or("synthetic").to_string(),
+        }],
+    }
+}
+
+fn batch_for(
+    s: &Value,
+    store: &StoreIdentity,
+    parent_id: Option<String>,
+    prefix: Option<usize>,
+    revision: u64,
+) -> ImportBatch {
+    let native = s["native_id"].as_str().unwrap();
+    let path = format!("{native}.jsonl");
+    let mut observations: Vec<_> = s["observations"].as_array().unwrap().iter().collect();
+    let mut message_values: Vec<_> = s["messages"].as_array().unwrap().iter().collect();
+    if let Some(prefix) = prefix {
+        observations.truncate(prefix);
+        message_values.truncate(prefix.max(1));
+    }
+    let records = observations.len().max(message_values.len()) as u64;
+    let source = SourceProvenance {
+        store: store.clone(),
+        source_id: "invented-usage".into(),
+        adapter_id: s
+            .get("adapter_id")
+            .and_then(Value::as_str)
+            .unwrap_or("test")
+            .into(),
+        adapter_version: s
+            .get("adapter_version")
+            .and_then(Value::as_str)
+            .unwrap_or("1")
+            .into(),
+        source_path: path,
+        file_identity: format!("synthetic:{native}:1"),
+        generation: 1,
+        checkpoint: Checkpoint {
+            revision,
+            offset: records * 100,
+            records,
+            digest: stable_id("checkpoint", &[native, &revision.to_string()]),
+        },
+    };
+    let session_id = normalized_session_id(&store.id, Some(native), &source.source_path);
+    let usage =
+        Usage::from_observations(observations.iter().map(|o| usage_observation(o)).collect())
+            .unwrap();
+    let ended_at = opt_i64(s, "ended_at");
+    let completion = ended_at.map(|at| Evidence {
+        kind: "native_completion".into(),
+        detail: "invented completion".into(),
+        native_event_id: None,
+        at: Some(at),
+    });
+    let session = Session {
+        id: session_id.clone(),
+        agent_id: s["agent_id"].as_str().unwrap().to_string(),
+        installation_id: None,
+        native_id: Some(native.to_string()),
+        provenance: source.clone(),
+        project_root: opt_string(s, "project_root"),
+        title: Some(format!("Invented {native}")),
+        started_at: opt_i64(s, "started_at"),
+        ended_at,
+        model: opt_string(s, "model"),
+        status: s["status"].as_str().unwrap().to_string(),
+        completion,
+        turns: message_values.len() as u32,
+        usage,
+        parent_id,
+        native_parent_id: opt_string(s, "parent_native"),
+    };
+    let messages = message_values
+        .iter()
+        .enumerate()
+        .map(|(index, m)| {
+            message(
+                &session_id,
+                &source.key(),
+                source.generation,
+                m,
+                index as u32 + 1,
+            )
+        })
+        .collect();
+    ImportBatch {
+        source,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions: vec![NormalizedSession { session, messages }],
+        diagnostics: vec![],
+        live_updates: vec![],
+    }
+}
+
+fn case_session_id(native: &str) -> String {
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "case");
+    normalized_session_id(&store.id, Some(native), &format!("{native}.jsonl"))
+}
+
+fn import_case(archive: &Archive, case: &Value) {
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "case");
+    let mut parents = HashMap::new();
+    for s in case["sessions"].as_array().unwrap() {
+        let native = s["native_id"].as_str().unwrap();
+        parents.insert(
+            native.to_string(),
+            opt_string(s, "parent_native")
+                .map(|p| normalized_session_id(&store.id, Some(&p), &format!("{p}.jsonl"))),
+        );
+    }
+    for s in case["sessions"].as_array().unwrap() {
+        let native = s["native_id"].as_str().unwrap();
+        let parent = parents.get(native).cloned().unwrap_or(None);
+        let prefix = s["rewrite_prefix"].as_u64().unwrap_or(0) as usize;
+        if prefix > 0 {
+            assert!(
+                archive
+                    .import_batch(&batch_for(s, &store, parent.clone(), Some(prefix), 1))
+                    .unwrap()
+                    .applied
+            );
+        }
+        let revision = if prefix > 0 { 2 } else { 1 };
+        assert!(
+            archive
+                .import_batch(&batch_for(s, &store, parent, None, revision))
+                .unwrap()
+                .applied
+        );
+    }
+    for removed in case["removed"].as_array().unwrap() {
+        assert!(archive
+            .remove_session(&case_session_id(removed.as_str().unwrap()))
+            .unwrap());
+    }
+    for pinned in case["pins"].as_array().unwrap() {
+        archive
+            .pin_session(&case_session_id(pinned.as_str().unwrap()))
+            .unwrap();
+    }
+}
+
+fn filter_from(case: &Value) -> UsageFilter {
+    let f = &case["filter"];
+    UsageFilter {
+        agent: opt_string(f, "agent"),
+        project: opt_string(f, "project"),
+        from: opt_i64(f, "from"),
+        to: opt_i64(f, "to"),
+        status: opt_string(f, "status"),
+        statuses: f.get("statuses").and_then(Value::as_array).map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        }),
+        model: opt_string(f, "model"),
+        pinned: f.get("pinned").and_then(Value::as_bool),
+        ..UsageFilter::default()
+    }
+}
+
+fn register_agents(archive: &Archive) {
+    for id in ["test-a", "test-b", "amp", "aider"] {
+        archive.register_agent(&agent(id)).unwrap();
+    }
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
+}
+
+#[test]
+fn the_amp_version_guard_uses_the_provenance_adapter_id() {
+    let archive = Archive::in_memory().unwrap();
+    register_agents(&archive);
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "amp-guard");
+    let session = |native: &str, version: &str| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "test-a",
+            "adapter_id": "amp",
+            "adapter_version": version,
+            "status": "done",
+            "ended_at": 3,
+            "model": "amp-model",
+            "observations": [
+                {"id": format!("{native}-a"), "semantics": "cumulative", "input_tokens": 100, "output_tokens": 10, "at": 1},
+                {"id": format!("{native}-b"), "semantics": "cumulative", "input_tokens": 200, "output_tokens": 20, "at": 2}
+            ],
+            "messages": []
+        })
+    };
+    for (native, version) in [("old-amp", "1.1.0"), ("new-amp", "1.1.1")] {
+        let s = session(native, version);
+        assert!(
+            archive
+                .import_batch(&batch_for(&s, &store, None, None, 1))
+                .unwrap()
+                .applied
+        );
+    }
+
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!(
+        (report.sessions_total, report.sessions_with_usage),
+        (2, 1),
+        "the old adapter is unknown even when the shown agent is not amp"
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        (report.rows[0].input_tokens, report.rows[0].output_tokens),
+        (Some(200), Some(20))
+    );
+}
+
+#[test]
+fn three_hundred_invented_archives_match_the_independent_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("usage-corpus");
+    run_checker(&root, &["--generate", "300"]);
+    run_checker(&root, &["--check"]);
+    let expected: BTreeMap<String, UsageReport> =
+        serde_json::from_str(&std::fs::read_to_string(root.join("expected.json")).unwrap())
+            .unwrap();
+    let mut failures = Vec::new();
+    for (name, want) in expected {
+        let case: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap(),
+        )
+        .unwrap();
+        let archive = Archive::in_memory().unwrap();
+        register_agents(&archive);
+        import_case(&archive, &case);
+        let got = archive.usage_report(&filter_from(&case)).unwrap();
+        let json = serde_json::to_value(&got).unwrap();
+        assert!(
+            json.get("input_tokens").is_none(),
+            "no exact total across agents"
+        );
+        assert!(
+            json["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("day").is_none() && row.get("project_root").is_none()),
+            "rows are only agent/model rows"
+        );
+        if got != want {
+            failures.push(format!(
+                "{name}: got {}\nwant {}",
+                serde_json::to_string(&got).unwrap(),
+                serde_json::to_string(&want).unwrap()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usize) -> ImportBatch {
+    let source = SourceProvenance {
+        store: store.clone(),
+        source_id: "large".into(),
+        adapter_id: "test".into(),
+        adapter_version: "1".into(),
+        source_path: path.into(),
+        file_identity: format!("synthetic:{path}"),
+        generation: 1,
+        checkpoint: Checkpoint {
+            revision: 1,
+            offset: (count * 8 * 100) as u64,
+            records: (count * 8) as u64,
+            digest: stable_id("checkpoint", &[path]),
+        },
+    };
+    let mut sessions = Vec::with_capacity(count);
+    for n in first..first + count {
+        let native = format!("s{n}");
+        let id = normalized_session_id(&store.id, Some(&native), &source.source_path);
+        let at = 1_791_504_000_000_i64 + (n % 72) as i64 * 3_600_000;
+        let usage = Usage::from_observations(
+            (0..8_u64)
+                .map(|j| UsageObservation {
+                    event_id: format!("u{n}-{j}"),
+                    semantics: UsageSemantics::Delta,
+                    input_tokens: Some(10 + n as u64 % 7 + j),
+                    output_tokens: Some(2),
+                    at: Some(at + j as i64 * 1000),
+                })
+                .collect(),
+        )
+        .unwrap();
+        sessions.push(NormalizedSession {
+            session: Session {
+                id: id.clone(),
+                agent_id: "test-a".into(),
+                installation_id: None,
+                native_id: Some(native.clone()),
+                provenance: source.clone(),
+                project_root: Some(if path.starts_with("large-extra") {
+                    "/p/extra".into()
+                } else {
+                    format!("/p/large-{:02}", n % 50)
+                }),
+                title: Some("large".into()),
+                started_at: Some(at),
+                ended_at: None,
+                model: Some("model-x".into()),
+                status: "working".into(),
+                completion: None,
+                turns: 0,
+                usage,
+                parent_id: None,
+                native_parent_id: None,
+            },
+            messages: vec![],
+        });
+    }
+    ImportBatch {
+        source,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions,
+        diagnostics: vec![],
+        live_updates: vec![],
+    }
+}
+
+#[test]
+fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
+    archive.register_agent(&agent("test-a")).unwrap();
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "locking");
+    for first in (0..50_000).step_by(5_000) {
+        let source_path = format!("large-main-{first}.jsonl");
+        assert!(
+            archive
+                .import_batch(&large_usage_batch(&store, &source_path, first, 5_000))
+                .unwrap()
+                .applied
+        );
+    }
+
+    // A selective report reads the filter's own rows. Each payload keeps all eight observations,
+    // so this is the real scan shape rather than a stripped-down usage row.
+    let selective_filter = UsageFilter {
+        project: Some("/p/large-00".into()),
+        ..UsageFilter::default()
+    };
+    let mut measurements = Vec::new();
+    let mut selective_report = None;
+    for _ in 0..5 {
+        let started = Instant::now();
+        let report = archive.usage_report(&selective_filter).unwrap();
+        measurements.push(started.elapsed());
+        selective_report = Some(report);
+    }
+    let mut ordered = measurements.clone();
+    ordered.sort();
+    let median = ordered[2];
+    println!("selective 50k-archive scan measurements: {measurements:?}; median {median:?}");
+    assert!(
+        median < std::time::Duration::from_millis(300),
+        "median selective 50k-archive scan {median:?}, measurements {measurements:?}"
+    );
+    let report = selective_report.unwrap();
+    assert_eq!(
+        (report.sessions_total, report.sessions_with_usage),
+        (1_000, 1_000)
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        (report.rows[0].input_tokens, report.rows[0].output_tokens),
+        (Some(131_976), Some(16_000))
+    );
+
+    let start = Instant::now();
+    let scanning = archive.clone();
+    let scan_clock = start;
+    let (scan_started, scan_is_running) = std::sync::mpsc::channel();
+    let scan = std::thread::spawn(move || {
+        let mut intervals = Vec::new();
+        let mut last = None;
+        for round in 0..2 {
+            let scan_start = scan_clock.elapsed();
+            if round == 0 {
+                scan_started.send(scan_start).unwrap();
+            }
+            last = Some(scanning.usage_report(&UsageFilter::default()).unwrap());
+            intervals.push((scan_start, scan_clock.elapsed()));
+        }
+        (intervals, last.unwrap())
+    });
+    scan_is_running.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    archive
+        .import_batch(&large_usage_batch(&store, "large-extra.jsonl", 50_000, 1))
+        .unwrap();
+    archive.live_list().unwrap();
+    let archive_work_end = start.elapsed();
+    let (scan_intervals, report) = scan.join().unwrap();
+    assert!(
+        scan_intervals
+            .iter()
+            .any(|(before, after)| *before < archive_work_end && archive_work_end < *after),
+        "import and live_list did not overlap a scan: archive work ended at {archive_work_end:?}, scan intervals {scan_intervals:?}"
+    );
+    println!("unfiltered 50k-archive scan intervals while writing: {scan_intervals:?}");
+    assert!(
+        (50_000..=50_001).contains(&report.sessions_total),
+        "the scan snapshot is before or after the one extra import: {}",
+        report.sessions_total
+    );
+}
+
+#[test]
+fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
+    archive.register_agent(&agent("test-a")).unwrap();
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "sweep-scan");
+    for first in (0..20_000).step_by(5_000) {
+        let source_path = format!("large-sweep-{first}.jsonl");
+        assert!(
+            archive
+                .import_batch(&large_usage_batch(&store, &source_path, first, 5_000))
+                .unwrap()
+                .applied
+        );
+    }
+    let first = normalized_session_id(&store.id, Some("s0"), "large-sweep-0.jsonl");
+    assert!(archive.remove_session(&first).unwrap());
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scanner_stop = stop.clone();
+    let scanner_archive = archive.clone();
+    let (started, scanner_started) = std::sync::mpsc::channel();
+    let scan = std::thread::spawn(move || {
+        let mut scans = 0_u32;
+        started.send(()).unwrap();
+        while !scanner_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            scanner_archive
+                .usage_report(&UsageFilter::default())
+                .unwrap();
+            scans += 1;
+        }
+        scans
+    });
+    scanner_started.recv().unwrap();
+    let sweep_started = Instant::now();
+    archive.sweep_removed(|| false).unwrap();
+    let sweep_time = sweep_started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let scans = scan.join().unwrap();
+    assert!(scans > 0, "the scan thread never ran");
+
+    let mut wal_name = path.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal_size = std::fs::metadata(std::path::PathBuf::from(wal_name))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    println!(
+        "usage scans during archive rewrite: {scans}; sweep {sweep_time:?}; wal afterwards {wal_size} bytes"
+    );
+    assert!(
+        wal_size < 1_000_000,
+        "the scan pinned the archive rewrite log: {wal_size} bytes"
+    );
+}

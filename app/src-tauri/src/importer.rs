@@ -446,6 +446,7 @@ impl StoreFinder {
                     family: "Other".into(),
                     kind: "cli".into(),
                     adapter_version: "1.0.0".into(),
+                    children_count_own_usage: false,
                     store_namespace: None,
                     homepage: None,
                     docs_url: None,
@@ -965,6 +966,13 @@ impl Importer {
             }
             // Register adapter catalogue metadata in archive
             let _ = self.archive.register_agent(&catalogue_agent(&target.adapter));
+            self.archive
+                .register_adapter_usage_rule(
+                    &target.adapter.id,
+                    &target.adapter.adapter_version,
+                    target.adapter.children_count_own_usage,
+                )
+                .map_err(|e| e.to_string())?;
             if !target.notes.is_empty() {
                 if let Some(root) = target.data_dirs.first() {
                     let store = store_identity(&target.adapter, root);

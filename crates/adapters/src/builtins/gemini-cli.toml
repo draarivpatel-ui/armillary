@@ -20,7 +20,9 @@ docs_url = "https://geminicli.com/docs/"
 # message's own rows: a checkpoint gives the order and the membership and brings new messages, but
 # its entry never overwrites the words, tool results or tokens the message already has, because the
 # writer can mask a long tool output with a short stand-in (updateMessagesFromHistory).
-adapter_version = "0.11.0-unverified"
+adapter_version = "0.12.0-unverified"
+# A subagent recording starts empty in its own file below the parent session's folder.
+children_count_own_usage = true
 
 [detection]
 binaries = ["gemini"]

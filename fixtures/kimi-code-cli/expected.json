@@ -36,7 +36,7 @@
       "usage": {
         "semantics": "cumulative",
         "input_tokens": 19105,
-        "output_tokens": 311,
+        "output_tokens": null,
         "observations": [
           {
             "event_id": "b17e69289884a47b5c1b4bc5cb8976af83cf219e9f90ad2bdb35a2f10a8dfabb",

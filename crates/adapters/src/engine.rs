@@ -259,6 +259,7 @@ impl AdapterEngine {
             let mut taken_back = Vec::<bool>::new();
             let mut sidecar_project_root = None;
             let mut qwen_sidecars = None;
+            let mut suppress_usage = false;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -328,6 +329,9 @@ impl AdapterEngine {
                         if let Some(sidecars) = &qwen_sidecars {
                             qwen::apply_sidecars(&mut rows, sidecars);
                         }
+                        if adapter.id == "claude-code" {
+                            suppress_usage = claude::copy_looking_head(&rows);
+                        }
                         if codex::keeps_rollouts(&adapter.id) {
                             taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
@@ -381,6 +385,7 @@ impl AdapterEngine {
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
+                suppress_usage,
             )?;
             if let Some(root) = sidecar_project_root {
                 for session in &mut sessions {
@@ -551,11 +556,21 @@ fn normalize(
     installation_id: Option<String>,
     raw: Raw,
     taken_back: &[bool],
+    suppress_usage: bool,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
-    let mapping = source
+    let mut mapping = source
         .mapping
         .clone()
         .unwrap_or_else(|| default_mapping(&source.format));
+    if suppress_usage {
+        if let Some(session) = mapping.session.as_mut() {
+            session.tokens_in = None;
+            session.tokens_out = None;
+        }
+        if let Some(records) = mapping.records.as_mut() {
+            records.usage = None;
+        }
+    }
     match raw {
         Raw::Document(doc) => {
             let pointer = mapping
@@ -679,6 +694,9 @@ fn filter(v: &Value, p: Option<&String>, expected: Option<&String>) -> bool {
         (Some(p), Some(e)) => resolve_pointer(v, p).and_then(Value::as_str) == Some(e.as_str()),
         _ => true,
     }
+}
+fn not_a_copy(v: &Value, p: Option<&String>) -> bool {
+    p.is_none_or(|p| pointer(v, Some(p)).is_none_or(Value::is_null))
 }
 fn record_matches(v: &Value, r: Option<&RecordsMappingDef>, expected: Option<&String>) -> bool {
     expected.is_none_or(|e| {
@@ -862,6 +880,7 @@ fn normalize_one(
                     u.usage_filter_pointer.as_ref(),
                     u.usage_filter_value.as_ref(),
                 )
+                && not_a_copy(record, u.copied_record_pointer.as_ref())
         }) {
             let input = pointer(record, u.tokens_in_pointer.as_ref()).and_then(Value::as_u64);
             let output = pointer(record, u.tokens_out_pointer.as_ref()).and_then(Value::as_u64);

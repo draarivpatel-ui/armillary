@@ -236,12 +236,18 @@ impl Usage {
                 }
             });
             let mut total = None;
+            let mut fell = false;
             for v in values {
                 if v > MAX_SAFE_INTEGER {
                     return Err("usage exceeds JSON safe integer range".into());
                 }
                 total = Some(match semantics {
-                    UsageSemantics::Cumulative => v,
+                    UsageSemantics::Cumulative => {
+                        if total.is_some_and(|last| v < last) {
+                            fell = true;
+                        }
+                        v
+                    }
                     UsageSemantics::Delta => total
                         .unwrap_or(0_u64)
                         .checked_add(v)
@@ -250,7 +256,7 @@ impl Usage {
                     UsageSemantics::Unknown => unreachable!(),
                 });
             }
-            Ok(total)
+            Ok(if fell { None } else { total })
         };
         Ok(Self {
             semantics: if mixed {

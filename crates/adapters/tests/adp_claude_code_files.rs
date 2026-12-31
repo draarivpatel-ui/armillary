@@ -82,7 +82,8 @@ fn claude_code_optional_path_absent_means_no_files() {
 #[test]
 fn claude_code_mapping_change_bumps_the_adapter_version() {
     let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
-    assert_eq!(adapter.adapter_version, "1.8.0");
+    assert_eq!(adapter.adapter_version, "1.9.0");
+    assert!(adapter.children_count_own_usage);
 }
 
 #[test]

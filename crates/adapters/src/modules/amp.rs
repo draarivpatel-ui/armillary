@@ -4,7 +4,8 @@
 // - https://ampcode.com/manual/security
 // - https://ampcode.com/manual/settings
 // - https://ampcode.com/manual/cli
-// - https://github.com/holgern/toktrail/blob/main/toktrail/adapters/amp.py
+// - npm package @sourcegraph/amp 0.0.1767211275-g453f32 (dist/main.js appends one
+//   usageLedger event for every inference:completed usage object)
 
 use super::shared::{failed_file_batch, make_provenance};
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
@@ -162,7 +163,7 @@ fn parse_amp_thread(
                                 provenance.generation,
                                 (idx + 1) as u32,
                             ),
-                            semantics: UsageSemantics::Cumulative,
+                            semantics: UsageSemantics::Delta,
                             input_tokens: inp,
                             output_tokens: out,
                             at: ended_at,
@@ -209,7 +210,7 @@ fn parse_amp_thread(
                                 provenance.generation,
                                 (idx + 1) as u32,
                             ),
-                            semantics: UsageSemantics::Cumulative,
+                            semantics: UsageSemantics::Delta,
                             input_tokens: inp,
                             output_tokens: out,
                             at: None,

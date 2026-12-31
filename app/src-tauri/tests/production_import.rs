@@ -1298,7 +1298,7 @@ fn what_0_1_8_imported_of_kimi_stays_but_for_the_end() {
     let mut lab = Lab::staged("kimi-code-cli");
     import_with_0_1_8(&mut lab, |m| Some(m.clone()), true);
     let before = the_session(&lab.archive);
-    assert_eq!((before.3, before.4, before.5.len()), (Some(19105), Some(311), 5), "control");
+    assert_eq!((before.3, before.4, before.5.len()), (Some(19105), None, 5), "control");
     for _ in 0..2 {
         assert_eq!(lab.import(), [""; 0]);
         assert_eq!((the_session(&lab.archive), end_of(&lab)), (before.clone(), no_end()));

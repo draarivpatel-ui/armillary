@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use armillary_model::{stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic, Message, Session};
-use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
+use orrery_archive::{
+    Archive, HitKind, Page, Project, SearchFilter, SessionFilter, UsageReport,
+    HIT_END, HIT_START,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::importer::{ImportPayload, ImportSummary, ImportTarget, Importer};
@@ -532,6 +535,7 @@ pub struct SessionQuery {
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub status: Option<String>,
+    pub statuses: Option<Vec<String>>,
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -731,6 +735,7 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         from: query.from,
         to: query.to,
         status: query.status.clone(),
+        statuses: query.statuses.clone(),
         model: query.model.clone(),
         limit: query.limit,
         offset: query.offset,
@@ -742,6 +747,29 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         session.usage.observations = Vec::new();
     }
     Ok(Page { items: enrich(archive, page.items)?, total: page.total, limit: page.limit, offset: page.offset })
+}
+
+/// Cross-session token use for the history view. It uses the session filter itself; paging is a
+/// display control and deliberately does not narrow coverage.
+pub fn usage_report_core(archive: &Archive, query: &SessionQuery) -> Result<UsageReport, ApiError> {
+    if let (Some(from), Some(to)) = (query.from, query.to) {
+        if from > to {
+            return Err(ApiError::invalid("from timestamp cannot be greater than to timestamp"));
+        }
+    }
+    let filter = SessionFilter {
+        agent: query.agent.clone(),
+        project: query.project.clone(),
+        from: query.from,
+        to: query.to,
+        status: query.status.clone(),
+        statuses: query.statuses.clone(),
+        model: query.model.clone(),
+        limit: None,
+        offset: None,
+        pinned: query.pinned,
+    };
+    archive.usage_report(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))
 }
 
 pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiError> {
@@ -1388,6 +1416,16 @@ pub fn sessions_query(
 pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>, ApiError> {
     let result = state.archive.projects().map_err(|e| ApiError::archive_failed(e.to_string()));
     trace_result("projects_list", &result, |p| format!("items={}", p.len()));
+    result
+}
+
+// Away from the main thread: adding the use of a very large archive must never freeze the page.
+#[tauri::command(async)]
+pub fn usage_report(state: tauri::State<'_, CoreState>, query: SessionQuery) -> Result<UsageReport, ApiError> {
+    let result = usage_report_core(&state.archive, &query);
+    trace_result("usage_report", &result, |r| {
+        format!("rows={} sessions_with_usage={} sessions_total={}", r.rows.len(), r.sessions_with_usage, r.sessions_total)
+    });
     result
 }
 
