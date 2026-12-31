@@ -152,7 +152,7 @@ jobs:
               println!("codex_rollout_benchmark_ms={elapsed:.3}");
           }
           RS
-          sed -i 's/^          //' /tmp/arm-bench/codex_rollout_benchmark.rs
+          perl -pi -e 's/^          //' /tmp/arm-bench/codex_rollout_benchmark.rs
       - name: Build the head benchmark
         run: |
           cp /tmp/arm-bench/codex_rollout_benchmark.rs crates/adapters/tests/codex_rollout_benchmark.rs
@@ -347,7 +347,7 @@ jobs:
               println!("upgrade_sessions_before={before_count} after={after_count}");
           }
           RS
-          sed -i 's/^          //' /tmp/arm-upgrade/upgrade_probe.rs
+          perl -pi -e 's/^          //' /tmp/arm-upgrade/upgrade_probe.rs
       - name: Build the released 0.1.11 probe and write its archive
         env:
           UPGRADE_MODE: write
