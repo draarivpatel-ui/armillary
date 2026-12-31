@@ -2964,7 +2964,8 @@ fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> 
     }
     Ok(tx.prepare_cached(
         "SELECT 1 FROM source_sessions JOIN sessions ON sessions.id=source_sessions.session_id
-         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL",
+         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL
+           AND sessions.title LIKE 'Saved copy of %'",
     )?.exists(params![key, copy])?)
 }
 /// The stored documents an unchanged reading stands for. A copy that went another way keeps that
