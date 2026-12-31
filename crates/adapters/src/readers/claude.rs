@@ -2,7 +2,7 @@
 use serde_json::Value;
 
 fn at(v: &Value) -> Option<i64> {
-    crate::time::parse_timestamp(v.get("timestamp")?, None)
+    crate::core::time::parse_timestamp(v.get("timestamp")?, None)
 }
 
 /// Yes or no: does this file's head look like a Claude Code resume copy? In that copy the
