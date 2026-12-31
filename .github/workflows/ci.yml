@@ -100,10 +100,40 @@ jobs:
             app/src-tauri/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+  # Temporary proof-only evidence for the moved-home importer. The final proof commit restores this file.
+  perf:
+    name: moved-home unchanged import performance
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: /tmp/arm-homes-perf-target
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the release base and prepare the example
+        run: |
+          set -e
+          git clone -q --depth 1 --branch release-0.1.12 https://github.com/draarivpatel-ui/armillary.git base
+          mkdir -p base/app/src-tauri/examples app/src-tauri/examples
+          cp tools/moved_home_perf.rs base/app/src-tauri/examples/moved_home_perf.rs
+          cp tools/moved_home_perf.rs app/src-tauri/examples/moved_home_perf.rs
+      - name: Measure the release base
+        env:
+          ARMILLARY_PERF_LABEL: base
+        run: cd base/app/src-tauri && cargo run --example moved_home_perf
+      - name: Measure the proof head
+        env:
+          ARMILLARY_PERF_LABEL: head
+        run: cd app/src-tauri && cargo run --example moved_home_perf
+
   # One name to look at, and to require, however many jobs there are.
   test:
     name: test
-    needs: [web, crates, app]
+    needs: [web, crates, app, perf]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -114,4 +144,5 @@ jobs:
           WEB: ${{ needs.web.result }}
           CRATES: ${{ needs.crates.result }}
           APP: ${{ needs.app.result }}
-        run: test "$WEB $CRATES $APP" = "success success success"
+          PERF: ${{ needs.perf.result }}
+        run: test "$WEB $CRATES $APP $PERF" = "success success success success"
