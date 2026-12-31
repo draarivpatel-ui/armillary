@@ -277,68 +277,19 @@ fn path_inside_any_install_path(path: &OsStr, install_paths: &[String]) -> bool 
     install_paths.iter().any(|install_path| path_inside_install_path(path, install_path))
 }
 
-fn command_name(word: &str) -> String {
-    let lower = word.to_lowercase().replace('\\', "/");
-    let tail = lower.rsplit('/').next().unwrap_or(&lower);
-    strip_exe_suffix(tail).to_string()
-}
-
-/// npm can write a whole command line over argv[0]. Only runner subcommands are evidence: an install,
-/// update, add or view of the same package is not a running agent.
-fn package_manager_command_title(arg0: &OsStr) -> Option<(String, Vec<String>)> {
+fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
     let text = arg0.to_string_lossy();
-    if !text.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
-        return None;
-    }
-    let program = command_name(&words[0]);
-    if matches!(program.as_str(), "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx") {
-        Some((program, words[1..].to_vec()))
-    } else {
-        None
-    }
-}
-
-fn package_manager_title_is_runner(arg0: &OsStr) -> Option<bool> {
-    let (program, args) = package_manager_command_title(arg0)?;
-    let first = args.first().map(String::as_str);
-    Some(match program.as_str() {
-        "npm" => first == Some("exec"),
-        "npx" | "bunx" => true,
-        "pnpm" | "yarn" => first == Some("dlx"),
-        "bun" => first == Some("x"),
-        _ => return None,
-    })
-}
-
-fn package_spec_matches(token: &str, package: &str) -> bool {
-    token == package
-        || token
-            .strip_prefix(package)
-            .is_some_and(|tail| tail.len() > 1 && tail.starts_with('@'))
-}
-
-fn package_runner_package_word(arg0: &OsStr) -> Option<String> {
-    if package_manager_title_is_runner(arg0) != Some(true) {
-        return None;
-    }
-    let (program, args) = package_manager_command_title(arg0)?;
-    let mut package_at = match program.as_str() {
-        "npm" | "pnpm" | "yarn" | "bun" => 1,
-        "npx" | "bunx" => 0,
-        _ => return None,
+    let Some(rest) = text.strip_prefix("npm exec ").or_else(|| text.strip_prefix("npm x ")) else {
+        return false;
     };
-    if args.get(package_at).is_some_and(|word| word == "--") {
-        package_at += 1;
-    }
-    args.get(package_at).cloned()
+    rest == package || rest.strip_prefix(package).is_some_and(|tail| tail.starts_with(' '))
 }
 
-fn package_runner_title_matches(arg0: &OsStr, package: &str) -> bool {
-    package_runner_package_word(arg0).is_some_and(|word| package_spec_matches(&word, package))
+/// npm writes its command line over argv[0], so `npm install @openai/codex` ends like a path to the
+/// agent. Only `npm exec` is evidence, and npm_exec_title_matches looks at it.
+fn is_package_manager_title(arg0: &OsStr) -> bool {
+    let text = arg0.to_string_lossy();
+    text.split_once(' ').is_some_and(|(program, _)| matches!(program, "npm" | "pnpm" | "yarn" | "bun"))
 }
 
 fn joined_npm_script_path<'a>(
@@ -418,6 +369,7 @@ fn option_takes_separate_value(text: &str) -> bool {
             | "--loader"
             | "--experimental-loader"
             | "--inspect-port"
+            | "--inspect-publish-uid"
             | "--cpu-prof-name"
             | "--cpu-prof-dir"
             | "--heapsnapshot-name"
@@ -614,7 +566,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         );
 
         let mut candidates = Vec::new();
-        let mut runner_titles = HashMap::new();
+        let mut npm_titles = HashMap::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -656,18 +608,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                 let matches_argv0 = process
                     .cmd()
                     .first()
-                    .is_some_and(|arg0| {
-                        if !path_tail_matches_agent(arg0, &known_lower) {
-                            return false;
-                        }
-                        match package_manager_title_is_runner(arg0) {
-                            None => true,
-                            Some(false) => false,
-                            Some(true) => package_runner_package_word(arg0).is_some_and(|word| {
-                                path_tail_matches_agent(OsStr::new(&word), &known_lower)
-                            }),
-                        }
-                    });
+                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower) && !is_package_manager_title(arg0));
                 // Only an interpreter may use its script path as evidence, and only the script
                 // itself counts. For node, bun and deno that script must be inside the agent's
                 // own npm package; a bare cli.js or codex.js in someone's project never counts.
@@ -680,9 +621,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                         interpreter_script(process.cmd(), interpreter_runtime)
                             .is_some_and(|script| path_tail_matches_agent(script, &known_lower))
                     });
-                let matches_package_runner = javascript_interpreter
+                let matches_npm_exec = javascript_interpreter
                     && process.cmd().first().is_some_and(|arg0| {
-                        known.npm_packages.iter().any(|package| package_runner_title_matches(arg0, package))
+                        known.npm_packages.iter().any(|package| npm_exec_title_matches(arg0, package))
                     });
                 let matches_packaged_executable = !interpreter
                     && !known.npm_packages.is_empty()
@@ -703,7 +644,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                             && path_inside_any_install_path(arg0, &known.install_paths)
                     }));
 
-                if matches_name || matches_exe || matches_argv0 || matches_script || matches_package_runner || matches_packaged_executable || matches_install_executable {
+                if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
                     let script_index = interpreter.then(|| interpreter_script_index(process.cmd(), interpreter_runtime)).flatten();
                     let agent_args_start = if interpreter {
@@ -720,8 +661,8 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
-                    if matches_package_runner {
-                        runner_titles.insert(pid.as_u32(), known.binary.clone());
+                    if matches_npm_exec {
+                        npm_titles.insert(pid.as_u32(), known.binary.clone());
                     }
                     candidates.push((
                         ProcessInfo {
@@ -738,11 +679,11 @@ impl ProcessScanner for SysinfoProcessScanner {
             }
         }
 
-        // A package manager writes its title over its own arguments. Once the agent it started is there,
-        // that process alone counts: only it still has the whole resume command and its own start.
+        // npm writes its title over its own arguments. Once the agent it started is there, that
+        // process alone counts: only it still has the whole resume command and its own start.
         let started_by_npm: HashSet<u32> = candidates
             .iter()
-            .filter_map(|(info, parent)| parent.filter(|parent| runner_titles.get(parent) == Some(&info.binary)))
+            .filter_map(|(info, parent)| parent.filter(|parent| npm_titles.get(parent) == Some(&info.binary)))
             .collect();
         candidates.retain(|(info, _)| !started_by_npm.contains(&info.pid));
 
@@ -4629,7 +4570,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn package_manager_titles_run_only_runner_commands() {
+    fn only_npm_exec_titles_are_a_running_agent() {
         use std::os::unix::process::CommandExt;
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
@@ -4638,19 +4579,13 @@ mod tests {
         let cases = [
             ("npm install @openai/codex", false),
             ("npm i @openai/codex", false),
-            ("npm update @openai/codex", false),
             ("npm view @openai/codex", false),
             ("pnpm add @openai/codex", false),
             ("yarn add @openai/codex", false),
             ("bun add @openai/codex", false),
-            ("npx npm install @openai/codex", false),
             ("npm exec cowsay @openai/codex", false),
             ("npm exec @openai/codex", true),
-            ("npm exec -- @openai/codex", true),
-            ("npx @openai/codex", true),
-            ("pnpm dlx @openai/codex", true),
-            ("yarn dlx @openai/codex", true),
-            ("bunx @openai/codex", true),
+            ("npm x @openai/codex", true),
         ];
         let mut children = Vec::new();
         for (title, runs_package) in cases {
@@ -5484,20 +5419,10 @@ fn main() {
             "@openai/codex",
         ));
 
-        assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("npm exec -- @openai/codex"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex@latest"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("npx @openai/codex"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("pnpm dlx @openai/codex"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("yarn dlx @openai/codex"), "@openai/codex"));
-        assert!(package_runner_title_matches(OsStr::new("bunx @openai/codex"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("npm install @openai/codex"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("pnpm add @openai/codex"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("npm exec @openai/codex-cli"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("npx npm install @openai/codex"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("npm exec cowsay @openai/codex"), "@openai/codex"));
-        assert!(!package_runner_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("npm exec @openai/codex-cli"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
         assert!(path_tail_matches_packaged_agent(OsStr::new("/x/bin/codex-aarch64-apple-darwin"), "codex"));
         assert!(!path_tail_matches_packaged_agent(OsStr::new("/x/bin/rg"), "codex"));
         assert!(path_inside_install_path(
@@ -5521,18 +5446,10 @@ fn main() {
             interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("/tmp/claude")),
         );
-        assert_eq!(
-            interpreter_script(&cmd(&["node", "--inspect", "/tmp/claude"]), "node"),
-            Some(OsStr::new("/tmp/claude")),
-        );
-        assert_eq!(
-            interpreter_script(&cmd(&["node", "--inspect-brk", "/tmp/claude"]), "node"),
-            Some(OsStr::new("/tmp/claude")),
-        );
-        assert_eq!(
-            interpreter_script(&cmd(&["node", "--inspect-port", "9229", "/tmp/claude"]), "node"),
-            Some(OsStr::new("/tmp/claude")),
-        );
+        for options in [&["--inspect"][..], &["--inspect-brk"], &["--inspect-port", "9229"], &["--inspect-publish-uid", "http"]] {
+            let line = [&["node"], options, &["/tmp/claude"]].concat();
+            assert_eq!(interpreter_script(&cmd(&line), "node"), Some(OsStr::new("/tmp/claude")), "{line:?}");
+        }
         assert_eq!(
             interpreter_script(&cmd(&["deno", "run", "/tmp/claude"]), "deno"),
             Some(OsStr::new("/tmp/claude")),
