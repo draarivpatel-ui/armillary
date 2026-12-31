@@ -96,7 +96,7 @@ fn test_pi_current_system_usage_and_context_edit_entries() {
         serde_json::json!({"type":"message","id":"u1000001","parentId":"sys00001","timestamp":"2026-12-30T00:00:03.000Z","message":{"role":"user","content":"hello","timestamp":1798642803000i64}}),
         serde_json::json!({"type":"usage","id":"use00001","parentId":"u1000001","timestamp":"2026-12-30T00:00:04.000Z","kind":"cache_warm","provider":"mock","model":"mock-large","usage":{"input":0,"output":0,"cacheRead":500,"cacheWrite":0,"totalTokens":500}}),
         serde_json::json!({"type":"message","id":"a1000001","parentId":"use00001","timestamp":"2026-12-30T00:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"toolCall","id":"call-nested-1","name":"lookup","arguments":{"path":"src/lib.rs"}}],"api":"mock","provider":"mock","model":"mock-large","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15},"stopReason":"toolUse","timestamp":1798642805000i64}}),
-        serde_json::json!({"type":"message","id":"t1000001","parentId":"a1000001","timestamp":"2026-12-30T00:00:05.500Z","message":{"role":"toolResult","toolCallId":"call-nested-1","toolName":"lookup","content":[{"type":"text","text":"nested answer"}],"usage":{"input":4,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":5},"isError":false,"timestamp":1798642805500i64}}),
+        serde_json::json!({"type":"message","id":"t1000001","parentId":"a1000001","timestamp":"2026-12-30T00:00:05.500Z","message":{"role":"toolResult","toolCallId":"call-nested-1","toolName":"lookup","content":[{"type":"text","text":"nested answer"}],"details":{"answerBytes":13},"nestedCalls":{"calls":[{"id":"inner-1","name":"read","arguments":{"path":"src/lib.rs"},"status":"ok"}],"complete":true},"durationMs":42,"usage":{"input":4,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":5},"isError":false,"timestamp":1798642805500i64}}),
         serde_json::json!({"type":"compaction","id":"c1000001","parentId":"t1000001","timestamp":"2026-12-30T00:00:06.000Z","summary":"so far","firstKeptEntryId":"u1000001","tokensBefore":100,"systemMessage":{"role":"system","content":"Checkpoint prompt","toolsAdded":[],"timestamp":1798642806000i64},"usage":{"input":3,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":5}}),
         serde_json::json!({"type":"context_edit","id":"x1000001","parentId":"c1000001","timestamp":"2026-12-30T00:00:07.000Z","targetId":"u1000001","replacement":null}),
     ];
@@ -134,11 +134,51 @@ fn test_pi_current_system_usage_and_context_edit_entries() {
     assert!(system_text.contains("toolsAdded"));
     let compaction_text = serde_json::to_string(&session.messages[4].blocks).unwrap();
     assert!(compaction_text.contains("Checkpoint prompt"));
+    let tool_text = serde_json::to_string(&session.messages[3].blocks).unwrap();
+    assert!(tool_text.contains("answerBytes"));
+    assert!(tool_text.contains("inner-1"));
+    assert!(tool_text.contains("durationMs"));
     assert_eq!(session.session.usage.input_tokens, Some(17));
     assert_eq!(session.session.usage.output_tokens, Some(8));
     assert_eq!(session.session.usage.observations.len(), 4);
     assert_eq!(session.session.model.as_deref(), Some("mock-large"));
     assert_eq!(session.session.completion, None);
+}
+
+#[test]
+fn test_pi_orphan_entry_is_a_root_like_pis_own_tree() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("orphan.jsonl");
+    std::fs::write(
+        &file,
+        r#"{"type":"session","version":3,"id":"s","timestamp":"2026-12-30T00:00:00.000Z","cwd":"/tmp"}
+{"type":"message","id":"m1000001","parentId":"gone0001","timestamp":"2026-12-30T00:00:01.000Z","message":{"role":"user","content":"orphaned but shown","timestamp":1798642801000}}
+"#,
+    )
+    .unwrap();
+    let adapter = pi_adapter();
+    let source = adapter.history_sources[0].clone();
+    let context = SourceContext {
+        store: StoreIdentity::new("pi-history", "fixture://pi-history", "synthetic"),
+        approved_roots: vec![dir.path().to_path_buf()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+    let batches =
+        dispatch_module_batches("pi", &adapter, &source, &context, &boundary, dir.path()).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].read_status, ReadStatus::Complete);
+    let sessions = batches
+        .into_iter()
+        .flat_map(|batch| batch.sessions)
+        .collect::<Vec<_>>();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].messages.len(), 1);
+    assert!(serde_json::to_string(&sessions[0].messages[0].blocks)
+        .unwrap()
+        .contains("orphaned but shown"));
 }
 
 #[test]
@@ -156,6 +196,10 @@ fn test_pi_malformed_files_fail_loudly() {
         (
             "unknown-entry",
             "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"future_entry\",\"id\":\"e1000001\",\"parentId\":null,\"timestamp\":\"2026-12-30T00:00:01.000Z\"}\n",
+        ),
+        (
+            "disconnected-cycle",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"custom\",\"id\":\"a1000001\",\"parentId\":\"b1000001\",\"timestamp\":\"2026-12-30T00:00:01.000Z\",\"customType\":\"x\"}\n{\"type\":\"custom\",\"id\":\"b1000001\",\"parentId\":\"a1000001\",\"timestamp\":\"2026-12-30T00:00:02.000Z\",\"customType\":\"x\"}\n",
         ),
     ];
     for (name, content) in cases {

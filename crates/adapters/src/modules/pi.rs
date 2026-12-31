@@ -1,10 +1,10 @@
 // Pi history module.
 //
 // Verification sources:
-// - Session format: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
-// - SessionManager implementation: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts
-// - Message types: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/messages.ts
-// - Base message types: https://github.com/earendil-works/pi/blob/main/packages/ai/src/types.ts
+// - Session format: https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/session-format.md
+// - SessionManager implementation: https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts
+// - Message types: https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/messages.ts
+// - Base message types: https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts
 // Versions 1 to 3 are read. Version 1 is a linear sequence. Versions 2 and 3 form a tree with
 // id/parentId. Every leaf path is kept as a conversation. Branch identity follows the first child
 // that left its parent path, so it stays stable as either side of the branch grows. Thinking blocks
@@ -149,7 +149,12 @@ fn parse_pi_file(
             "first JSONL record is not a pi session header".into(),
         ));
     }
-    let version = header.get("version").and_then(Value::as_u64).unwrap_or(1);
+    let version = match header.get("version") {
+        None => 1,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            ReaderError::Parse("pi session version is not a positive integer".into())
+        })?,
+    };
     if !(1..=3).contains(&version) {
         return Err(ReaderError::Parse(format!(
             "unsupported pi session version {version}"
@@ -189,6 +194,39 @@ fn parse_pi_file(
                     children[parent_index].push(index);
                 }
             }
+        }
+    }
+
+    if version >= 2 {
+        // Pi itself treats an entry with a missing or self parent as a root. A disconnected
+        // cycle is different: pi's own tree silently drops it, so the archive fails loudly
+        // instead of accepting a partial history as complete.
+        let roots = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let orphan = entry
+                    .parent_id
+                    .as_deref()
+                    .is_none_or(|parent| entry.id.as_deref() == Some(parent) || !by_id.contains_key(parent));
+                orphan.then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let mut reachable = vec![false; entries.len()];
+        let mut stack = roots;
+        let mut reached = 0usize;
+        while let Some(index) = stack.pop() {
+            if reachable[index] {
+                continue;
+            }
+            reachable[index] = true;
+            reached += 1;
+            stack.extend(children[index].iter().copied());
+        }
+        if reached != entries.len() {
+            return Err(ReaderError::Parse(
+                "pi entry tree has an unreachable entry or parent cycle".into(),
+            ));
         }
     }
 
@@ -673,7 +711,23 @@ fn parse_agent_message(
                 None | Some(Value::Null) => &empty_content,
                 Some(content) => content,
             };
-            let output = without_image_data(content);
+            let content_output = without_image_data(content);
+            let mut output_parts = Map::new();
+            for key in ["details", "nestedCalls", "durationMs"] {
+                if let Some(value) = message_value.get(key) {
+                    if !value.is_null() {
+                        output_parts.insert(key.into(), value.clone());
+                    }
+                }
+            }
+            // The model-visible result is the content array. Tool details and nested-tool records
+            // are session data outside that array; when present, keep them beside it explicitly.
+            let output = if output_parts.is_empty() {
+                content_output
+            } else {
+                output_parts.insert("content".into(), content_output);
+                Value::Object(output_parts)
+            };
             let is_error = message_value
                 .get("isError")
                 .and_then(Value::as_bool)
@@ -995,5 +1049,7 @@ fn parent_native_id(parent_session: &str, root: &Path) -> Option<String> {
         return None;
     }
     let stem = full.file_stem()?.to_str()?;
-    Some(stem.rsplit('_').next().unwrap_or(stem).to_string())
+    // The timestamp itself contains no underscore; the first one separates it from the session
+    // id. The id may contain underscores of its own.
+    Some(stem.split_once('_').map(|(_, id)| id).unwrap_or(stem).to_string())
 }

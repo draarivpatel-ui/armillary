@@ -3,8 +3,8 @@
 #   https://aider.chat/docs/config/options.html (chat-history-file, input-history-file defaults)
 #   https://aider.chat/docs/config/aider_conf.html (config file resolution, home ~/.aider.conf.yml)
 #   https://aider.chat/docs/install.html (installers, binary name "aider")
-#   https://github.com/Aider-AI/aider/blob/main/aider/utils.py (split_chat_history_markdown, checked 2026-10-12)
-#   https://github.com/Aider-AI/aider/blob/main/aider/io.py (append_chat_history)
+#   https://github.com/Aider-AI/aider/blob/v0.86.2/aider/utils.py (split_chat_history_markdown, checked 2026-12-31)
+#   https://github.com/Aider-AI/aider/blob/v0.86.2/aider/io.py (append_chat_history)
 # Aider keeps chat history inside each Git repository as <git-root>/.aider.chat.history.md,
 # a single append-only Markdown file holding MANY sessions. Session boundaries are the
 # header line "# aider chat started at YYYY-MM-DD HH:MM:SS"; user turns are "#### " lines,
@@ -23,7 +23,7 @@ name = "Aider"
 vendor = "Paul Gauthier (Aider-AI)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.3.0"
+adapter_version = "1.3.1"
 store_namespace = "aider-history"
 coverage = "history"
 homepage = "https://aider.chat"
@@ -64,17 +64,13 @@ module = "aider"
 fixture_paths = ["**/.aider.chat.history.md"]
 
 [history_sources.paths]
-default = [".aider.chat.history.md"]
 macos = [
-    "~/.aider/.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "~/.aider/.aider.chat.history.md"
 ]
 linux = [
-    "~/.aider/.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "~/.aider/.aider.chat.history.md"
 ]
 windows = [
-    "%USERPROFILE%\\.aider\\.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "%USERPROFILE%\\.aider\\.aider.chat.history.md"
 ]
 

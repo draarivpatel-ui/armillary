@@ -1,10 +1,10 @@
 # Pi adapter. Coverage: history (Rust module).
 # Paths and storage verified against:
-#   https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/session-format.md
 #     (~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl, versions 1 to 3)
-#   https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/configuration.md
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/configuration.md
 #     (PI_CODING_AGENT_DIR overrides ~/.pi/agent)
-#   https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/providers.md
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/providers.md
 #     (credentials live in auth.json and are never opened)
 # Pi stores append-only JSONL session trees. The dedicated Rust module reads versions 1 to 3,
 # keeps the first written path and every other leaf as a branch session, keeps tool calls and token
@@ -15,11 +15,11 @@ name = "Pi"
 vendor = "Earendil Works"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.0.0"
+adapter_version = "1.0.1"
 store_namespace = "pi-history"
 coverage = "history"
 homepage = "https://github.com/earendil-works/pi"
-docs_url = "https://github.com/earendil-works/pi/tree/main/packages/coding-agent/docs"
+docs_url = "https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent/docs"
 
 [detection]
 binaries = ["pi"]

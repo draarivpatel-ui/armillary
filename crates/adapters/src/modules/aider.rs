@@ -1,21 +1,21 @@
 // Aider history module.
 //
-// The real format of .aider.chat.history.md (verified against the project's source, main branch,
-// read 2026-10-12):
-// - https://github.com/Aider-AI/aider/blob/main/aider/utils.py `split_chat_history_markdown`:
+// The real format of .aider.chat.history.md (verified against the project's source, tag v0.86.2,
+// read 2026-12-31):
+// - https://github.com/Aider-AI/aider/blob/v0.86.2/aider/utils.py `split_chat_history_markdown`:
 //   a line starting "> " is TOOL output, a line starting "#### " is the USER's input, a line starting
 //   "# " is skipped, every other line belongs to the ASSISTANT's reply.
-// - https://github.com/Aider-AI/aider/blob/main/aider/io.py: `user_input` writes "#### " + each input
+// - https://github.com/Aider-AI/aider/blob/v0.86.2/aider/io.py: `user_input` writes "#### " + each input
 //   line, `tool_output` / `tool_error` / `tool_warning` write "> " + text, `ai_output` writes the
 //   reply as plain text, `__init__` writes "# aider chat started at YYYY-MM-DD HH:MM:SS".
-// - https://github.com/Aider-AI/aider/blob/main/aider/coders/base_coder.py: `get_announcements`
+// - https://github.com/Aider-AI/aider/blob/v0.86.2/aider/coders/base_coder.py: `get_announcements`
 //   ("Aider v...", "Main model: <name> with <fmt> edit format" or "Model: ..."), and
 //   `calculate_and_show_tokens_and_cost` + `show_usage_report`: one "Tokens: <n> sent[, ...],
 //   <n> received." tool line per message, with the per-message counters reset after each report.
 //   Counts are rounded by format_tokens (8.1k, 12k), so token totals are approximate.
-// - https://github.com/Aider-AI/aider/blob/main/aider/commands.py `cmd_run`: the output of /run is
+// - https://github.com/Aider-AI/aider/blob/v0.86.2/aider/commands.py `cmd_run`: the output of /run is
 //   shown in the terminal and is NOT written to the history file.
-// - https://github.com/Aider-AI/aider/blob/main/aider/coders/editblock_prompts.py: a SEARCH/REPLACE
+// - https://github.com/Aider-AI/aider/blob/v0.86.2/aider/coders/editblock_prompts.py: a SEARCH/REPLACE
 //   block is "the FULL file path alone on a line", the opening fence, "<<<<<<< SEARCH", the old text,
 //   "=======", the new text, ">>>>>>> REPLACE", the closing fence.
 // Also: https://aider.chat/docs/config/options.html, https://aider.chat/docs/install.html
@@ -129,7 +129,10 @@ pub fn parse_batches(
             // A real store keeps the file's own identity (device and inode) so rotation is detected.
             provenance.file_identity = bytes.file_identity.clone();
         }
-        let project_root = (!fixture).then(|| root.to_string_lossy().to_string());
+        // The legacy home store is a folder of Aider's own, not the project a chat happened in.
+        // Project roots added from other agents' archived chats do name the project exactly.
+        let legacy_home_store = root.file_name().and_then(|name| name.to_str()) == Some(".aider");
+        let project_root = (!fixture && !legacy_home_store).then(|| root.to_string_lossy().to_string());
         let sessions = parse_history(adapter, &provenance, content, project_root);
         provenance.checkpoint.records = sessions.iter().map(|s| s.messages.len() as u64).sum();
         // The same file has other times once the computer is in another time zone.

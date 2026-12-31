@@ -256,13 +256,9 @@ fn aider_project_dirs(archive: &Archive, existing: &[PathBuf]) -> Result<Vec<Pat
         if macos_protected_project_path(&real) || !real.is_dir() || real.parent().is_none() {
             continue;
         }
-        let exists = match real.join(".aider.chat.history.md").try_exists() {
-            Ok(exists) => exists,
-            // Keep the root so the exact-file read reports the permission or I/O error instead
-            // of the history silently staying absent.
-            Err(_) => true,
-        };
-        if exists && seen.insert(real.clone()) {
+        // The folder is a target even before its first history file exists. Nothing in it is
+        // read here; the exact-file reader reports a permission or I/O error when there is one.
+        if seen.insert(real.clone()) {
             out.push(real);
         }
     }
@@ -1664,7 +1660,7 @@ pub(crate) fn watch_targets(
         for dir in watched.keys().filter(|dir| !watch_items.contains_key(*dir)).cloned().collect::<Vec<_>>() {
             let _ = watcher.unwatch(&dir);
         }
-        watched.retain(|dir, recursive| watch_items.get(dir) == Some(recursive));
+        watched.retain(|dir, recursive| watch_items.get(dir).copied() == Some(*recursive));
         for (dir, recursive) in watch_items {
             if watched.get(&dir) == Some(&recursive) {
                 continue;
@@ -2212,6 +2208,19 @@ mod tests {
         assert!(targets[0]
             .data_dirs
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
+    }
+
+    #[test]
+    fn macos_protected_project_paths_are_refused_before_they_are_touched() {
+        if cfg!(target_os = "macos") {
+            let home = std::env::var("HOME").unwrap();
+            assert!(macos_protected_project_path(&PathBuf::from(&home).join("Documents/project")));
+            assert!(macos_protected_project_path(&PathBuf::from(&home).join("Library/Mobile Documents/project")));
+            assert!(macos_protected_project_path(&PathBuf::from("/Volumes/external/project")));
+            assert!(!macos_protected_project_path(&PathBuf::from(&home).join("Projects/project")));
+        } else {
+            assert!(!macos_protected_project_path(&PathBuf::from("/home/user/Documents/project")));
+        }
     }
 
     #[test]
@@ -4452,12 +4461,28 @@ mod aider_pi_project_import {
     }
 
     #[test]
+    fn aider_legacy_home_history_has_no_invented_project_root() {
+        let home = crate::archive_api::testkit::tmp();
+        let aider_home = home.path().join(".aider");
+        std::fs::create_dir_all(&aider_home).unwrap();
+        write_aider_start(&aider_home.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![aider_home] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        let page = aider_page(&archive);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].project_root, None);
+    }
+
+    #[test]
     fn pi_sessions_import_once_then_grow_without_doubling() {
         let home = crate::archive_api::testkit::tmp();
         let pi_home = home.path().join(".pi/agent");
         copy_dir_recursive(&repo_fixtures().join("pi/sessions"), &pi_home.join("sessions"));
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("pi"), data_dirs: vec![pi_home.clone()] }];
+        let targets = [ImportTarget { adapter: adapter("pi"), data_dirs: vec![pi_home.join("sessions")] }];
         let importer = Importer::new(archive.clone());
         importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
 
