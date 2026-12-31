@@ -548,3 +548,13 @@ fn builtins_public_api_returns_all_parsed_adapters() {
     assert!(a6.len() >= A6_MIN_ENTRIES);
 }
 
+
+#[test]
+fn arm_small_opencode_process_packages_cover_both_published_names() {
+    let (_, adapter) = load(&builtins_dir().join("opencode.toml"));
+    assert_eq!(
+        adapter.detection.process_npm_packages,
+        vec!["opencode-ai".to_string(), "@opencode/cli".to_string()],
+        "OpenCode 1 is published as opencode-ai and OpenCode 2 as @opencode/cli"
+    );
+}
