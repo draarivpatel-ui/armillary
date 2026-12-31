@@ -1329,7 +1329,8 @@ pub fn import_now_in(
     import_now_core_with_importer(state, importer, agent_id, emit)
 }
 
-#[tauri::command]
+// Not on the main thread: an import waits until a sweep after a removal has written the archive anew.
+#[tauri::command(async)]
 pub fn import_now(
     app: tauri::AppHandle,
     state: tauri::State<'_, CoreState>,
@@ -1383,7 +1384,8 @@ pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<Ses
     result
 }
 
-#[tauri::command]
+// Not on the main thread: the last part of a sweep after a removal can hold up a write for seconds.
+#[tauri::command(async)]
 pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: bool) -> Result<(), ApiError> {
     let result = session_pin_set_core(&state.archive, &id, pinned);
     trace_result("session_pin_set", &result, |_| "items=1".to_string());
