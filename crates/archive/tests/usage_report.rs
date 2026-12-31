@@ -237,6 +237,45 @@ fn register_agents(archive: &Archive) {
         .unwrap();
 }
 
+
+#[test]
+fn the_amp_version_guard_uses_the_provenance_adapter_id() {
+    let archive = Archive::in_memory().unwrap();
+    register_agents(&archive);
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "amp-guard");
+    let session = |native: &str, version: &str| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "test-a",
+            "adapter_id": "amp",
+            "adapter_version": version,
+            "status": "done",
+            "model": "amp-model",
+            "observations": [
+                {"id": format!("{native}-a"), "semantics": "cumulative", "input_tokens": 100, "output_tokens": 10, "at": 1},
+                {"id": format!("{native}-b"), "semantics": "cumulative", "input_tokens": 200, "output_tokens": 20, "at": 2}
+            ],
+            "messages": []
+        })
+    };
+    for (native, version) in [("old-amp", "1.1.0"), ("new-amp", "1.1.1")] {
+        let s = session(native, version);
+        assert!(archive.import_batch(&batch_for(&s, &store, None, None, 1)).unwrap().applied);
+    }
+
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!(
+        (report.sessions_total, report.sessions_with_usage),
+        (2, 1),
+        "the old adapter is unknown even when the shown agent is not amp"
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        (report.rows[0].input_tokens, report.rows[0].output_tokens),
+        (Some(200), Some(20))
+    );
+}
+
 #[test]
 fn three_hundred_invented_archives_match_the_independent_checker() {
     let dir = tempfile::tempdir().unwrap();
