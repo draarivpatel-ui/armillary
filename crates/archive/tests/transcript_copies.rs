@@ -367,3 +367,25 @@ fn removing_a_conflicting_chat_removes_the_notice_that_names_it() {
     assert!(a.get_session(&id).unwrap().is_none());
     assert!(!contains_title());
 }
+
+
+#[test]
+fn removing_the_current_chat_does_not_block_its_saved_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let backup = "tasks-backup/s/api_conversation_history.json";
+    write(root, TASK, &OLD.replace("part", "current"));
+    write(root, backup, &OLD.replace("part", "discarded"));
+    let a = Archive::in_memory().unwrap();
+    scan(&a, root, "cline");
+    let current = a.search("current", &Default::default()).unwrap().remove(0).session_id;
+    let copy = a.search("discarded", &Default::default()).unwrap().remove(0).session_id;
+    assert_ne!(current, copy);
+    assert!(a.remove_session(&current).unwrap());
+    a.sweep_removed(|| false).unwrap();
+    write(root, backup, &OLD.replace("part", "discarded expanded"));
+    scan(&a, root, "cline");
+    assert_eq!((hits(&a,"current"),hits(&a,"discarded"),hits(&a,"expanded")), (0,1,1));
+    assert!(a.get_session(&current).unwrap().is_none());
+    assert!(a.get_session(&copy).unwrap().is_some());
+}
