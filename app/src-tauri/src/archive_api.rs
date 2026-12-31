@@ -741,8 +741,16 @@ pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiEr
     validate_hex_id(id)?;
     let session = archive
         .get_session(id)
-        .map_err(|e| ApiError::archive_failed(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("session not found: {id}")))?;
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let Some(session) = session else {
+        let removed = archive
+            .session_removed(id)
+            .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+        if removed {
+            return Err(ApiError { code: "session_removed".into(), message: format!("session removed from archive: {id}") });
+        }
+        return Err(ApiError::not_found(format!("session not found: {id}")));
+    };
     Ok(enrich(archive, vec![session])?.remove(0))
 }
 
@@ -2885,6 +2893,8 @@ mod tests {
         let id = &batch.sessions[0].session.id;
         session_remove_core(&archive, id).unwrap();
         assert!(archive.get_session(id).unwrap().is_none());
+        let err = session_get_core(&archive, id).unwrap_err();
+        assert_eq!(err.code, "session_removed");
         let err = session_remove_core(&archive, id).unwrap_err();
         assert_eq!(err.code, "not_found");
         for bad in ["", "zz not hex", "../etc"] {

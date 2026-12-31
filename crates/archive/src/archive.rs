@@ -1284,6 +1284,15 @@ impl Archive {
         p.map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
     }
+    pub fn session_removed(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM removed_sessions WHERE session_id=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
         load_messages(&self.conn.lock().unwrap(), id)
     }

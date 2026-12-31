@@ -54,6 +54,8 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
         assert!(!a.remove_session(&target).unwrap(), "a second removal is simply absent");
 
         assert!(a.get_session(&target).unwrap().is_none());
+        assert!(a.session_removed(&target).unwrap());
+        assert!(!a.session_removed(&other_id).unwrap());
         assert!(a.session_messages(&target).unwrap().is_empty());
         assert!(a.search(secret, &SearchFilter::default()).unwrap().is_empty());
         assert_eq!(a.stats().unwrap().sessions, 1);
