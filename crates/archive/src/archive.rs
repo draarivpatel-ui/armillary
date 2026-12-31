@@ -2836,19 +2836,32 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
     }
     let rows = {
         let mut stmt = tx.prepare_cached("SELECT id,payload FROM import_diagnostics")?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (row, payload) in rows {
-        let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
-            .ok()
-            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
-                && needles.iter().any(|n| d.message.contains(n)));
-        if mentions {
-            tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
+    let mut delete = BTreeSet::new();
+    let mut conflict_sources = BTreeSet::new();
+    for (row, payload) in &rows {
+        let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
+        if matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
+            && needles.iter().any(|n| d.message.contains(n))
+        {
+            delete.insert(*row);
+            if d.code == "conflicting_sequence" {
+                conflict_sources.insert(d.source_key);
+            }
         }
+    }
+    // The plain notice names the incoming title, which can differ from the archived one. Its technical
+    // counterpart carries the content-free session id; the two are written for the same source together.
+    for (row, payload) in &rows {
+        let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
+        if d.code == "conflict" && conflict_sources.contains(&d.source_key) {
+            delete.insert(*row);
+        }
+    }
+    for row in delete {
+        tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
     }
     Ok(())
 }
