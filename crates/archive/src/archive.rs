@@ -118,6 +118,8 @@ pub struct Archive {
     urgent: Arc<AtomicUsize>,
     /// One sweep at a time.
     sweeping: Mutex<()>,
+    /// How often this handle emptied the archive. Changed only while `turn` is held.
+    emptied: AtomicUsize,
 }
 /// Counts a person's write in `urgent` while it waits, also when the code in between panics.
 struct Urgent<'a>(&'a AtomicUsize);
@@ -202,6 +204,7 @@ impl Archive {
         let waiting = Urgent::new(&self.urgent);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         drop(waiting);
+        self.emptied.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_removed_sessions_cache();
         let placeholder = Connection::open_in_memory()?;
@@ -283,14 +286,6 @@ impl Archive {
             }
             tx.commit()?;
         }
-        let has_native_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_native_sessions'";
-        if !conn.query_row(has_native_removed, [], |r| r.get::<_, bool>(0))? {
-            let tx = writing(&mut conn)?;
-            if !tx.query_row(has_native_removed, [], |r| r.get::<_, bool>(0))? {
-                tx.execute_batch(schema::REMOVED_NATIVE_SESSIONS)?;
-            }
-            tx.commit()?;
-        }
         // If a released build (which cannot know the additive marker) was used in between and read the
         // agent's file again, upgrading must not make the removed conversation visible once more.
         purge_removed_sessions(&mut conn)?;
@@ -313,9 +308,6 @@ impl Archive {
         // If the disk is full or another copy of the app writes, the archive opens without pins and the next write
         // makes the table.
         let _ = conn.execute_batch(schema::SESSION_PINS);
-        // Cross-store duplicate detection by an agent's native session id. An index is additive:
-        // released builds can still open the archive, and a failed optional index only costs time.
-        let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_agent_native_time ON sessions(agent_id,native_id,started_at DESC)");
         // The list of sessions, and the first and last time of each, without reading records and messages. Made once
         // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
         // copy of the app writes, a later start tries again: without them the list is only slower.
@@ -331,6 +323,7 @@ impl Archive {
             turn: Mutex::new(()),
             urgent: Arc::default(),
             sweeping: Mutex::new(()),
+            emptied: AtomicUsize::new(0),
         })
     }
     fn to_write(&self) -> Writer<'_> {
@@ -417,9 +410,24 @@ impl Archive {
         let rows = stmt.query_map(params_from_iter(session_ids.iter().map(|id| id.as_ref())), |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    /// Changes when `reset_to_empty` empties the archive. For `import_batch_since`.
+    pub fn emptied(&self) -> usize {
+        self.emptied.load(Ordering::SeqCst)
+    }
+    /// `import_batch`, unless the archive was emptied after `emptied` was read. A batch can wait for seconds for
+    /// its turn to write, and what was read before a reset must not come into the new archive.
+    pub fn import_batch_since(&self, batch: &ImportBatch, emptied: usize) -> Result<ImportOutcome> {
+        self.write_batch(batch, Some(emptied))
+    }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
+        self.write_batch(batch, None)
+    }
+    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.to_write();
+        if since.is_some_and(|since| since != self.emptied()) {
+            return invalid("the archive was emptied after this was read");
+        }
         let tx = writing(&mut conn)?;
         tx.execute_batch(schema::SESSION_PINS)?;
         // An older version can write while this archive is open. Act on its notes
@@ -514,22 +522,7 @@ impl Archive {
             let listed = pass.listed.unwrap_or(&batch.sessions);
             return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
         }
-        if !pass.unified {
-            validate_batch(batch)?;
-        }
-        // Cross-store copies cannot be rewritten before validation: their own store-scoped id is
-        // the valid id for this reading. Inside the transaction, after validation, content-proven
-        // copies adopt the archived chat id and then use the ordinary other-file merge below.
-        // Recursive conflict and replay calls inherit `unified`, so they never validate those
-        // adopted ids against the store-scoped formula a second time.
-        let unchanged_source = accepted_source_unchanged(tx, &key, &batch.source)?;
-        let unified_storage = if pass.unified {
-            None
-        } else {
-            unify_moved_home_copies(tx, batch, unchanged_source)?
-        };
-        let batch = unified_storage.as_ref().unwrap_or(batch);
-        let pass = Pass { unified: true, ..pass };
+        validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
         // A growing fork child read without its parent is merged with what is stored, see the guard below.
         let merged_batch: ImportBatch;
@@ -888,7 +881,7 @@ impl Archive {
                 if save_previous.contains(&session.id) {
                     // Another copy that agreed with this branch does not agree with the session any more.
                     read_others_again(tx, &key, &session.id)?;
-                    save_diverged_branch(tx, previous)?;
+                    save_fork(tx, previous)?;
                 } else if moved_here.contains(&session.id) {
                     // This file has every message. The rows come back below under its ids. Tokens that only the
                     // other file counted stay with the session.
@@ -1351,23 +1344,6 @@ impl Archive {
             .map(|(_, d)| d)
             .collect())
     }
-    /// The archived stable id of a session with this agent-native id, whatever store root it came from.
-    /// Moved-home copies of one chat can otherwise appear once per root.
-    pub fn session_id_for_native(&self, agent_id: &str, native_id: &str) -> Result<Option<String>> {
-        Ok(self.session_ids_for_native(agent_id, native_id)?.into_iter().next())
-    }
-
-    /// Every archived stable id with this agent-native id. Native ids are unique only inside one
-    /// store, so a moved-home comparison must look at each collision and use content as proof.
-    pub fn session_ids_for_native(&self, agent_id: &str, native_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut s = conn.prepare(
-            "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC",
-        )?;
-        let rows = s.query_map(params![agent_id, native_id], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         let conn = self.conn.lock().unwrap();
         let p: Option<String> = conn
@@ -2734,213 +2710,6 @@ fn purge_removed_sessions(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// A digest of one message's stable identity. Seq and the archive's session id are deliberately
-/// absent: taken-back rows are renumbered, and copies of one chat have different store-scoped ids.
-fn removed_message_digest(message: &Message) -> String {
-    let at = message.at.map(|t| t.to_string()).unwrap_or_default();
-    let blocks = serde_json::to_string(&message.blocks).unwrap_or_default();
-    armillary_model::stable_id(
-        "removed-message",
-        &[message.native_id.as_deref().unwrap_or(""), &message.role, &at, &blocks],
-    )
-}
-
-/// The hashes of a removed conversation, in order, together with the exact store-scoped removal
-/// row they belong to. The id is already present in `removed_sessions`; the association keeps a
-/// newer unrelated removal from switching off a legacy store-scoped one.
-fn removed_lineage(session_id: &str, messages: &[Message], sources: &BTreeSet<String>) -> String {
-    let digests: Vec<String> = messages.iter().map(removed_message_digest).collect();
-    let sources: Vec<_> = sources.iter().collect();
-    serde_json::json!({ "session": session_id, "lineage": digests, "sources": sources }).to_string()
-}
-
-fn parse_removed_lineage(marker: &str) -> Option<(Option<String>, Vec<String>, BTreeSet<String>)> {
-    let value: serde_json::Value = serde_json::from_str(marker).ok()?;
-    if let Some(lineage) = value.as_array() {
-        let lineage = lineage.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-        return Some((None, lineage, BTreeSet::new()));
-    }
-    let object = value.as_object()?;
-    let lineage = object.get("lineage")?.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-    let session = object.get("session").and_then(|v| v.as_str()).map(str::to_owned);
-    let sources: BTreeSet<String> = object
-        .get("sources")
-        .and_then(|v| v.as_array())
-        .map(|rows| rows.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
-    Some((session, lineage, sources))
-}
-
-fn contiguous_part(part: &[String], whole: &[String]) -> bool {
-    !part.is_empty() && part.len() <= whole.len() && whole.windows(part.len()).any(|window| window == part)
-}
-
-/// Main copies prove removal by a prefix of the removed lineage. A structural taken-back copy is
-/// different: its rows are a contiguous piece cut out of that lineage, and it can later gain rows.
-fn removed_lineage_matches_for(native_id: &str, marker: &str, messages: &[Message]) -> bool {
-    let Some((_, removed, _)) = parse_removed_lineage(marker) else {
-        return false;
-    };
-    let now: Vec<String> = messages.iter().map(removed_message_digest).collect();
-    if removed.is_empty() || now.is_empty() {
-        return removed.is_empty() && now.is_empty();
-    }
-    if native_id.ends_with("#taken-back") {
-        contiguous_part(&now, &removed) || contiguous_part(&removed, &now)
-    } else {
-        removed.iter().zip(now.iter()).all(|(a, b)| a == b)
-    }
-}
-
-fn insert_removed_native(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str, lineage: &str) -> Result<()> {
-    if moved_home_agent(agent_id) {
-        tx.run(
-            "INSERT OR IGNORE INTO removed_native_sessions(agent_id,native_id,profile_id,fingerprint) VALUES(?1,?2,?3,?4)",
-            params![agent_id, native_id, profile_id, lineage],
-        )?;
-    }
-    Ok(())
-}
-
-fn removed_native_matches(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    native_id: &str,
-    profile_id: &str,
-    source_key: &str,
-    messages: &[Message],
-) -> Result<bool> {
-    if !moved_home_agent(agent_id) {
-        return Ok(false);
-    }
-    let mut rows = tx.prepare_cached(
-        "SELECT fingerprint FROM removed_native_sessions WHERE agent_id=?1 AND native_id=?2 AND profile_id=?3",
-    )?;
-    let markers = rows
-        .query_map(params![agent_id, native_id, profile_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(markers.iter().any(|marker| {
-        removed_lineage_matches_for(native_id, marker, messages)
-            || parse_removed_lineage(marker).is_some_and(|(_, _, sources)| sources.contains(source_key))
-    }))
-}
-
-/// Compatibility with removals written by 0.1.11/0.1.12. Those archives know only the exact
-/// store-scoped removed id. If any store that ever held this agent is known, calculate what that
-/// id would have been there. This legacy path stays independent of newer native markers: they must
-/// not switch off protection for a removal made before native lineages existed.
-fn known_store_profiles(tx: &Transaction<'_>) -> Result<Vec<(String, Option<String>)>> {
-    let mut stores = tx.prepare_cached(
-        "SELECT DISTINCT store_id, json_extract(provenance,'$.store.profile_id') FROM sources
-         UNION
-         SELECT DISTINCT store_id, json_extract(payload,'$.provenance.store.profile_id') FROM sessions",
-    )?;
-    let known = stores
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(known)
-}
-
-fn removed_in_a_known_store(
-    removed_ids: &BTreeSet<String>,
-    native_origins: &BTreeSet<String>,
-    stores: &[(String, Option<String>)],
-    agent_id: &str,
-    native_id: &str,
-    profile_id: &str,
-) -> bool {
-    moved_home_agent(agent_id)
-        && stores.iter().any(|(store, profile)| {
-            let id = stable_session_id(store, native_id);
-            profile.as_deref() == Some(profile_id) && removed_ids.contains(&id) && !native_origins.contains(&id)
-        })
-}
-
-/// Exact removal rows owned by native lineage markers. Anything absent here is a legacy 0.1.12
-/// removal and keeps its conservative cross-store meaning, even if a newer unrelated removal exists.
-fn removed_native_origin_ids(tx: &Transaction<'_>) -> Result<BTreeSet<String>> {
-    let mut rows = tx.prepare_cached("SELECT fingerprint FROM removed_native_sessions")?;
-    let markers = rows
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(markers
-        .iter()
-        .filter_map(|marker| parse_removed_lineage(marker).and_then(|(session, _, _)| session))
-        .collect())
-}
-
-/// Whether a structural taken-back session really belongs to this conversation. An exact parent id
-/// wins. When a moved parent was adopted under another store's id, the stale parent id no longer
-/// exists; then the native parent is enough only if it names one unambiguous conversation in the
-/// same profile. A collision is never a reason to delete another chat.
-fn taken_back_parent_matches(tx: &Transaction<'_>, back: &Session, session: &Session) -> Result<bool> {
-    if back.parent_id.as_deref() == Some(session.id.as_str()) {
-        return Ok(true);
-    }
-    if !is_taken_back_in(back, session) {
-        return Ok(false);
-    }
-    if let Some(parent) = back.parent_id.as_deref() {
-        if stored_session(tx, parent)?.is_some() {
-            return Ok(false);
-        }
-    }
-    let Some(native_parent) = back.native_parent_id.as_deref() else {
-        return Ok(false);
-    };
-    let mut rows = tx.prepare_cached("SELECT payload FROM sessions WHERE agent_id=?1 AND native_id=?2")?;
-    let payloads = rows
-        .query_map(params![back.agent_id.as_str(), native_parent], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut same_profile = 0;
-    let mut this_one = false;
-    for payload in payloads {
-        let parent: Session = serde_json::from_str(&payload)?;
-        if parent.provenance.store.profile_id == session.provenance.store.profile_id {
-            same_profile += 1;
-            this_one |= parent.id == session.id;
-        }
-    }
-    Ok(this_one && same_profile == 1)
-}
-
-/// Taken-back parts related to this conversation, in whichever store root owns them now. Deriving
-/// their id from the conversation's current provenance is wrong after a moved copy takes over;
-/// the parent relationship is the durable fact.
-fn related_taken_back_sessions(tx: &Transaction<'_>, session: &Session) -> Result<Vec<Session>> {
-    let Some(native) = session.native_id.as_deref() else {
-        return Ok(Vec::new());
-    };
-    if native.ends_with("#taken-back") {
-        return Ok(Vec::new());
-    }
-    let back_native = taken_back_id(native);
-    let mut rows = tx.prepare_cached("SELECT payload FROM sessions WHERE agent_id=?1 AND native_id=?2")?;
-    let payloads = rows
-        .query_map(params![session.agent_id.as_str(), back_native.as_str()], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for payload in payloads {
-        let back: Session = serde_json::from_str(&payload)?;
-        if back.provenance.store.profile_id == session.provenance.store.profile_id
-            && taken_back_parent_matches(tx, &back, session)?
-        {
-            out.push(back);
-        }
-    }
-    Ok(out)
-}
-
-/// Source files that proved this session before it was removed. A later reading of one of those files is
-/// part of the same chat even when the agent rewound or edited every message in it.
-fn linked_source_keys(tx: &Transaction<'_>, session_id: &str) -> Result<BTreeSet<String>> {
-    let mut rows = tx.prepare_cached("SELECT source_key FROM source_sessions WHERE session_id=?1")?;
-    let keys = rows
-        .query_map(params![session_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    Ok(keys)
-}
-
 /// The removal write. The search index only notes that the rows are gone; the sweep that this asks for takes their
 /// words out. FTS5 could do that here (`secure-delete`), but it needed 34 seconds for a chat of 200 long messages in
 /// an archive of 1.2 GB, and nothing could be read meanwhile.
@@ -2950,59 +2719,18 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
         return Ok(false);
     };
     let mut ids = BTreeSet::from([id.to_owned()]);
-    if let Some(native) = session.native_id.as_deref().filter(|native| !native.ends_with("#taken-back")) {
-        // The structural taken-back id is content-free and was reserved by the first removal
-        // implementation even before that part existed. Keep that exact marker: released tests and
-        // archives rely on it, while real related rows in every store are added below.
+    if let Some(native) = session.native_id.as_deref() {
         ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
     }
-    for back in related_taken_back_sessions(&tx, &session)? {
-        ids.insert(back.id);
-    }
-    let mut session_rows = Vec::new();
+    let mut sessions = Vec::new();
     for id in &ids {
         if let Some(session) = stored_session(&tx, id)? {
-            let messages = load_messages(&tx, id)?;
-            session_rows.push((session, messages));
+            sessions.push(session);
         }
     }
     for id in &ids {
         tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
     }
-
-    if let Some(native) = session.native_id.as_deref() {
-        let primary_messages = session_rows
-            .iter()
-            .find(|(row, _)| row.id == session.id)
-            .map(|(_, messages)| messages.as_slice())
-            .unwrap_or(&[]);
-        let profile = &session.provenance.store.profile_id;
-        let sources = linked_source_keys(&tx, &session.id)?;
-        let lineage = removed_lineage(&session.id, primary_messages, &sources);
-        insert_removed_native(&tx, &session.agent_id, native, profile, &lineage)?;
-        if !native.ends_with("#taken-back") {
-            // A rewind after the removal makes a structural native#taken-back session out of rows
-            // that are still in this main copy now. Remember the same lineage under that structural
-            // id. It is not a wildcard: an unrelated collision, or a diverged sibling, does not match.
-            let back_id = stable_session_id(&session.provenance.store.id, &taken_back_id(native));
-            let back_lineage = removed_lineage(&back_id, primary_messages, &sources);
-            insert_removed_native(&tx, &session.agent_id, &taken_back_id(native), profile, &back_lineage)?;
-            for (back, messages) in &session_rows {
-                if back.id != session.id && is_taken_back_in(back, &session) {
-                    let back_sources = linked_source_keys(&tx, &back.id)?;
-                    insert_removed_native(
-                        &tx,
-                        &back.agent_id,
-                        back.native_id.as_deref().unwrap_or(""),
-                        profile,
-                        &removed_lineage(&back.id, messages, &back_sources),
-                    )?;
-                }
-            }
-        }
-    }
-
-    let sessions: Vec<Session> = session_rows.into_iter().map(|(session, _)| session).collect();
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
@@ -3041,29 +2769,7 @@ fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut stmt = conn.prepare_cached(
         "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
     )?;
-    let mut ids: BTreeSet<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    // A released build does not know the native marker and can put a moved copy back. Purge that
-    // row too when its message lineage, or the source that proved it before removal, identifies the
-    // removed conversation. Profiles stay isolated even when their messages happen to be identical.
-    let mut rows = conn.prepare_cached(
-        "SELECT r.profile_id,r.fingerprint,s.id,s.payload FROM removed_native_sessions r
-         JOIN sessions s ON s.agent_id=r.agent_id AND s.native_id=r.native_id",
-    )?;
-    let candidates = rows
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (profile, marker, id, payload) in candidates {
-        let session: Session = serde_json::from_str(&payload)?;
-        if session.provenance.store.profile_id != profile {
-            continue;
-        }
-        let messages = load_messages(conn, &id)?;
-        if removed_lineage_matches_for(session.native_id.as_deref().unwrap_or(""), &marker, &messages)
-            || parse_removed_lineage(&marker).is_some_and(|(_, _, sources)| sources.contains(&session.provenance.key()))
-        {
-            ids.insert(id);
-        }
-    }
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(ids)
 }
 
@@ -3205,332 +2911,19 @@ struct Pass<'a> {
     waiting: bool,
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
-    /// The original reading was already validated and may have adopted archived ids.
-    unified: bool,
 }
-/// Messages count as the same message for copy comparison even though their archive id and
-/// session id differ. The native id, time, order, role and content all have to agree.
-fn same_copy_message(a: &Message, b: &Message) -> bool {
-    a.seq == b.seq
-        && a.role == b.role
-        && a.native_id == b.native_id
-        && a.at == b.at
-        && a.blocks == b.blocks
-}
-
-/// True when one reading is exactly the start of the other. A divergence is not proof of a copy:
-/// two agents can reuse a native id, so an ambiguous reading stays separate.
-fn one_message_lineage(stored: &[Message], candidate: &[Message]) -> bool {
-    if stored.is_empty() || candidate.is_empty() {
-        return false;
-    }
-    let shared = stored
-        .iter()
-        .zip(candidate.iter())
-        .take_while(|(a, b)| same_copy_message(a, b))
-        .count();
-    shared > 0 && (shared == stored.len() || shared == candidate.len())
-}
-
-/// Usage event ids contain the session id. Give them the same new home as the messages, using the
-/// message native id (or its path fallback) that made the event. Unknown event ids are left alone:
-/// inventing a new identity for them would risk double-counting.
-fn rewrite_usage_session_id(session: &mut NormalizedSession, old: &str, new: &str, source_key: &str, generation: u64) {
-    let old_summary = armillary_model::stable_id("usage-summary", &[old]);
-    let new_summary = armillary_model::stable_id("usage-summary", &[new]);
-    // Message event ids embed the session id. Build the correspondence once; nested
-    // usage-by-message hashing made an unchanged long chat quadratic on every rescan.
-    let mut events = HashMap::new();
-    for message in &session.messages {
-        let old_event = armillary_model::normalized_usage_id(
-            old,
-            message.native_id.as_deref(),
-            source_key,
-            generation,
-            message.seq,
-        );
-        let new_event = armillary_model::normalized_usage_id(
-            new,
-            message.native_id.as_deref(),
-            source_key,
-            generation,
-            message.seq,
-        );
-        events.insert(old_event, new_event);
-    }
-    for observation in &mut session.session.usage.observations {
-        if observation.event_id == old_summary {
-            observation.event_id.clone_from(&new_summary);
-        } else if let Some(new_event) = events.get(&observation.event_id) {
-            observation.event_id.clone_from(new_event);
-        }
-    }
-}
-
-/// The agents whose own documentation names a folder-moving variable. Native-id unification is
-/// deliberately limited to them: synthetic profiles and adapters without that feature keep the
-/// contract's ordinary rule that native ids in different stores are different chats.
-fn moved_home_agent(agent_id: &str) -> bool {
-    matches!(
-        agent_id,
-        "claude-code"
-            | "codex-cli"
-            | "gemini-cli"
-            | "qwen-code"
-            | "opencode"
-            | "kilo-code"
-            | "goose"
-            | "crush"
-            | "kimi-code-cli"
-            | "hermes-agent-cli"
-            | "pi-go"
-            | "open-interpreter"
-            | "qoder-cli"
-    )
-}
-
-/// Members of a batch of session ids that already exist. One `IN` query per chunk replaces a
-/// native-id lookup for every unchanged session, while every id that is absent still takes the
-/// ordered cross-store path below.
-fn existing_session_ids(tx: &Transaction<'_>, ids: &[String]) -> Result<HashSet<String>> {
-    let mut found = HashSet::new();
-    for chunk in ids.chunks(500) {
-        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let mut rows = tx.prepare(&format!("SELECT id FROM sessions WHERE id IN ({marks})"))?;
-        let rows = rows.query_map(params_from_iter(chunk.iter().map(String::as_str)), |r| r.get::<_, String>(0))?;
-        for id in rows {
-            found.insert(id?);
-        }
-    }
-    Ok(found)
-}
-
-/// Sessions with one native id, newest first. The ordered id-only lookup is cheap enough to run
-/// for every unchanged session; payloads are read only when a cross-store adoption is possible.
-fn native_ids_ordered(tx: &Transaction<'_>, agent_id: &str, native_id: &str) -> Result<Vec<String>> {
-    let mut rows = tx.prepare_cached("SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC")?;
-    let ids = rows
-        .query_map(params![agent_id, native_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ids)
-}
-
-fn same_profile_ids(tx: &Transaction<'_>, ids: Vec<String>, profile_id: &str) -> Result<Vec<String>> {
-    let mut same = Vec::new();
-    for id in ids {
-        if let Some(stored) = stored_session(tx, &id)? {
-            if stored.provenance.store.profile_id == profile_id {
-                same.push(id);
-            }
-        }
-    }
-    Ok(same)
-}
-
-/// Accepted session links in one source, keyed by the chat identity the reading carries. The
-/// first row in newest-first order wins, matching the one-row lookup this batch version replaces.
-fn source_session_links(tx: &Transaction<'_>, source_key: &str) -> Result<HashMap<(String, String), String>> {
-    let mut rows = tx.prepare_cached(
-        "SELECT s.agent_id,s.native_id,ss.session_id FROM source_sessions ss
-         JOIN sessions s ON s.id=ss.session_id
-         WHERE ss.source_key=?1 AND s.native_id IS NOT NULL
-         ORDER BY s.started_at DESC",
-    )?;
-    let links = rows
-        .query_map(params![source_key], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = HashMap::new();
-    for (agent, native, session) in links {
-        out.entry((agent, native)).or_insert(session);
-    }
-    Ok(out)
-}
-
-/// Sessions with one native id in one profile, newest first. Profile isolation is stronger than
-/// moved-home similarity, even when two profiles use the same folder root.
-fn same_profile_native_ids(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str) -> Result<Vec<String>> {
-    same_profile_ids(tx, native_ids_ordered(tx, agent_id, native_id)?, profile_id)
-}
-
-/// Whether the source row already accepted exactly this reading. Only then may an existing
-/// source-to-session link stand in for a fresh content proof; a copy that later diverges must be
-/// compared again and become its own chat.
-fn accepted_source_unchanged(tx: &Transaction<'_>, key: &str, source: &SourceProvenance) -> Result<bool> {
-    let payload: Option<String> = tx
-        .one("SELECT provenance FROM sources WHERE source_key=?1", params![key], |r| r.get(0))
-        .optional()?;
-    let Some(payload) = payload else {
-        return Ok(false);
-    };
-    let old: SourceProvenance = serde_json::from_str(&payload)?;
-    Ok(old.generation == source.generation
-        && old.checkpoint == source.checkpoint
-        && old.file_identity == source.file_identity)
-}
-
-/// Rewrite content-proven copies to the session id already archived under another store. This is
-/// deliberately inside the archive transaction: outside it the rewritten id is not the valid
-/// store-scoped id of the reading, while here the ordinary same-session file reconciliation can
-/// decide which copy is longer and fill gaps. A session already archived under its own id always
-/// keeps that id.
-fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_source: bool) -> Result<Option<ImportBatch>> {
-    let mut unified: Option<ImportBatch> = None;
-    let mut renamed = HashMap::new();
-    let wanted: Vec<String> = batch
-        .sessions
-        .iter()
-        .filter(|n| moved_home_agent(&n.session.agent_id) && n.session.native_id.is_some())
-        .map(|n| n.session.id.clone())
-        .collect();
-    let existing_natural = existing_session_ids(tx, &wanted)?;
-    let source_links = if unchanged_source {
-        source_session_links(tx, &batch.source.key())?
-    } else {
-        HashMap::new()
-    };
-    for index in 0..batch.sessions.len() {
-        let candidate = &batch.sessions[index];
-        if !moved_home_agent(&candidate.session.agent_id) {
-            continue;
-        }
-        let Some(native) = candidate.session.native_id.as_deref() else {
-            continue;
-        };
-        if existing_natural.contains(&candidate.session.id) {
-            continue;
-        }
-        // An unchanged reading can reuse the link made when it was first proven. Profile isolation
-        // was enforced when that link was made, and the checkpoint test above proves that this is
-        // still the same reading. Anything newer must prove lineage again, because two formerly
-        // equal copies can continue differently.
-        let mut adopt = None;
-        if unchanged_source {
-            let key = (candidate.session.agent_id.clone(), native.to_owned());
-            if let Some(linked) = source_links.get(&key) {
-                if linked == &candidate.session.id {
-                    continue;
-                }
-                adopt = Some(linked.clone());
-            }
-        }
-        if adopt.is_none() {
-            let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
-            if native_ids.iter().any(|id| id == &candidate.session.id) {
-                continue;
-            }
-            let ids = same_profile_ids(tx, native_ids, &candidate.session.provenance.store.profile_id)?;
-            for existing in ids {
-                let stored = load_messages(tx, &existing)?;
-                if one_message_lineage(&stored, &candidate.messages) {
-                    adopt = Some(existing);
-                    break;
-                }
-            }
-        }
-        let Some(existing) = adopt else {
-            continue;
-        };
-        let out = unified.get_or_insert_with(|| batch.clone());
-        let session = &mut out.sessions[index];
-        let old = std::mem::replace(&mut session.session.id, existing.clone());
-        rewrite_usage_session_id(session, &old, &existing, &batch.source.key(), batch.source.generation);
-        renamed.insert(old, existing.clone());
-        for message in &mut session.messages {
-            message.session_id.clone_from(&existing);
-            message.id = armillary_model::normalized_message_id(
-                &existing,
-                message.native_id.as_deref(),
-                &batch.source.key(),
-                batch.source.generation,
-                message.seq,
-            );
-        }
-    }
-    if let Some(out) = unified.as_mut() {
-        // Parent ids are stable session ids too. A taken-back part in the same reading must point
-        // at the adopted parent id, not at the parent id of the copy's original store.
-        for session in &mut out.sessions {
-            if let Some(parent) = session.session.parent_id.as_ref().and_then(|id| renamed.get(id)) {
-                session.session.parent_id = Some(parent.clone());
-            }
-        }
-        for update in &mut out.live_updates {
-            if let Some(existing) = renamed.get(&update.session_id) {
-                update.session_id.clone_from(existing);
-            }
-        }
-    }
-    // Children can arrive in a different source file from their parent. If the parent copy was
-    // adopted under another store's id, the child still carries the id of its own copy. Repair it
-    // when exactly one same-profile parent exists; an ambiguous collision is left untouched.
-    for index in 0..batch.sessions.len() {
-        let (agent, native_parent, profile, current) = {
-            let session = unified.as_ref().map_or(&batch.sessions[index].session, |out| &out.sessions[index].session);
-            (
-                session.agent_id.clone(),
-                session.native_parent_id.clone(),
-                session.provenance.store.profile_id.clone(),
-                session.parent_id.clone(),
-            )
-        };
-        let Some(native_parent) = native_parent else {
-            continue;
-        };
-        if !moved_home_agent(&agent) {
-            continue;
-        }
-        let parents = same_profile_native_ids(tx, &agent, &native_parent, &profile)?;
-        if parents.len() == 1 && current.as_deref() != Some(parents[0].as_str()) {
-            let out = unified.get_or_insert_with(|| batch.clone());
-            out.sessions[index].session.parent_id = Some(parents[0].clone());
-        }
-    }
-    Ok(unified)
-}
-
 /// Sessions in this reading whose content-free ids are remembered as removed.
 fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
     let mut removed = BTreeSet::new();
-    let mut exact_rows = tx.prepare_cached("SELECT session_id FROM removed_sessions")?;
-    let exact: BTreeSet<String> = exact_rows
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    // Every removal writes an exact store-scoped marker. When there are none, the native and
-    // legacy fallbacks cannot match either, so an ordinary import does not scan the archive.
-    if exact.is_empty() {
-        return Ok(removed);
-    }
-    let mut stores: Option<(Vec<(String, Option<String>)>, BTreeSet<String>)> = None;
+    let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
     for n in &batch.sessions {
-        if exact.contains(&n.session.id) {
+        if stmt.exists(params![n.session.id.as_str()])? {
             removed.insert(n.session.id.clone());
-            continue;
-        }
-        if let Some(native) = n.session.native_id.as_deref() {
-            let profile = &n.session.provenance.store.profile_id;
-            if removed_native_matches(tx, &n.session.agent_id, native, profile, &n.session.provenance.key(), &n.messages)? {
-                removed.insert(n.session.id.clone());
-                continue;
-            }
-            // Before native lineages existed, a removal knew only its original store id. Apply that
-            // legacy marker across the stores this archive knows. It stays independent of newer
-            // native markers: those markers must not switch off protection for a 0.1.12 removal.
-            if stores.is_none() {
-                stores = Some((known_store_profiles(tx)?, removed_native_origin_ids(tx)?));
-            }
-            let (stores, native_origins) = stores
-                .as_ref()
-                .map(|(stores, origins)| (stores.as_slice(), origins))
-                .unwrap_or((&[], &exact));
-            if removed_in_a_known_store(&exact, native_origins, stores, &n.session.agent_id, native, profile) {
-                removed.insert(n.session.id.clone());
-            }
         }
     }
     Ok(removed)
 }
+
 /// The same reading without removed sessions and their live updates. The adapter's diagnostics stay
 /// apart from `copies_shown`, just as when a conflict splits a reading.
 fn without_removed(batch: &ImportBatch, removed: &BTreeSet<String>) -> ImportBatch {
@@ -3757,17 +3150,6 @@ enum OtherFile {
     Restore { common: usize },
     Conflict(u32),
 }
-/// Whether this reading naturally owns its store-scoped session id. A cross-store copy that was
-/// adopted under another store's id fails this check; the copy in the store that the id came from passes it.
-fn owns_store_scoped_id(session: &Session) -> bool {
-    session.id
-        == normalized_session_id(
-            &session.provenance.store.id,
-            session.native_id.as_deref(),
-            &session.provenance.source_path,
-        )
-}
-
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
 /// the two went different ways, and then neither can stand for the other.
 fn against_other_file(
@@ -3829,19 +3211,7 @@ fn against_other_file(
         }
         // Recovered rows only fill gaps. A copy that goes on in another way there is
         // compared with what the owner itself has, as if nothing had been recovered.
-        let another_way = || {
-            // If a moved copy took over the natural owner's id while the two copies still agreed,
-            // and the natural owner has now gone another way, the moved branch is the one that must
-            // move out. Otherwise the owner's new messages would be refused as a conflict forever.
-            if owns_store_scoped_id(&normalized.session)
-                && normalized.session.native_id.is_some()
-                && moved_home_agent(&normalized.session.agent_id)
-                && stored.provenance.store.id != normalized.session.provenance.store.id
-            {
-                return Ok(Some(OtherFile::Fork));
-            }
-            Ok(branches.then_some(OtherFile::Branch))
-        };
+        let another_way = || Ok(branches.then_some(OtherFile::Branch));
         if recovering || !tx.prepare_cached(
             "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
         )?.exists(params![stored.id, accepted[at].seq])? {
@@ -4038,9 +3408,7 @@ fn removed_turns(
 fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<()> {
     let native = taken_back_id(s.native_id.as_deref().unwrap());
     let id = stable_session_id(&s.provenance.store.id, &native);
-    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0
-        || removed_native_matches(tx, &s.agent_id, &native, &s.provenance.store.profile_id, &s.provenance.key(), &gone)?
-    {
+    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0 {
         // The person removed this session alone and kept the conversation. It stays away.
         return Ok(());
     }
@@ -4091,9 +3459,7 @@ fn set_taken_back_apart<'a>(
     let key = key.as_str();
     let (mut changed, mut other_words) = (BTreeSet::new(), Vec::new());
     for back in sessions {
-        let Some(now) = taken_back_parent_in_batch(&back.session, sessions) else {
-            continue;
-        };
+        let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
         let id = &now.session.id;
         let Some(mut stored) = stored_session(tx, id)? else { continue };
         let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
@@ -4155,19 +3521,6 @@ fn is_taken_back_in(back: &Session, conversation: &Session) -> bool {
         && back.native_parent_id == conversation.native_id
         && back.native_id == conversation.native_id.as_deref().map(taken_back_id)
 }
-
-/// The parent of a structural taken-back row inside the same reading. An exact parent id wins. The
-/// native relationship is a fallback only when it names one unambiguous conversation in this batch.
-fn taken_back_parent_in_batch<'a>(back: &Session, sessions: &'a [NormalizedSession]) -> Option<&'a NormalizedSession> {
-    if let Some(parent) = back.parent_id.as_deref() {
-        if let Some(found) = sessions.iter().find(|n| n.session.id == parent) {
-            return Some(found);
-        }
-    }
-    let mut matches = sessions.iter().filter(|n| is_taken_back_in(back, &n.session));
-    let first = matches.next()?;
-    (matches.next().is_none()).then_some(first)
-}
 /// Whether this is an older copy of a conversation: all it has beyond the other file was taken back there since.
 fn has_only_what_was_taken_back(
     tx: &Transaction<'_>,
@@ -4176,64 +3529,20 @@ fn has_only_what_was_taken_back(
     sessions: &[NormalizedSession],
 ) -> Result<bool> {
     let session = &copy.session;
-    if session.native_id.is_none() { return Ok(false) }
-    if sessions.iter().any(|n| {
-        is_taken_back_in(&n.session, session)
-            && taken_back_parent_in_batch(&n.session, sessions).is_some_and(|parent| parent.session.id == session.id)
-    }) {
+    let Some(native_id) = &session.native_id else { return Ok(false) };
+    if sessions.iter().any(|n| is_taken_back_in(&n.session, session)) {
         return Ok(false);
     }
-    let backs = related_taken_back_sessions(tx, session)?;
-    if backs.is_empty() || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
+    let id = stable_session_id(&session.provenance.store.id, &taken_back_id(native_id));
+    if !tx.prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?.exists(params![id])?
+        || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
         return Ok(false);
     }
-    let mut apart = Vec::new();
-    for back in backs {
-        apart.extend(load_messages(tx, &back.id)?);
-    }
-    let taken_back = is_in(&apart);
+    let back = load_messages(tx, &id)?;
+    let taken_back = is_in(&back);
     let left: Vec<_> = copy.messages.iter().filter(|m| !taken_back(m)).cloned().collect();
     let accepted = load_messages(tx, &session.id)?;
     Ok(left.len() < copy.messages.len() && left.len() <= accepted.len() && same_start(&accepted, &left).is_ok())
-}
-
-/// Move a diverged moved-home branch back to the session id of its own store, keeping its native
-/// identity so that copy can continue to grow. If that id is already occupied, fall back to the
-/// archive's file-named fork rather than overwriting another chat.
-fn save_diverged_branch(tx: &Transaction<'_>, copy: Session) -> Result<()> {
-    if moved_home_agent(&copy.agent_id) && copy.native_id.is_some() && !owns_store_scoped_id(&copy) {
-        let target = stable_session_id(&copy.provenance.store.id, copy.native_id.as_deref().unwrap_or_default());
-        if target != copy.id && stored_session(tx, &target)?.is_none() {
-            return save_moved_home_branch(tx, copy, target);
-        }
-    }
-    save_fork(tx, copy)
-}
-
-/// The native-preserving form of `save_fork` for a copy that was adopted under another store's id
-/// while the two copies still agreed. Only the owner file's source link moves; links that belong to
-/// the natural owner's file stay with the id that owner is about to reclaim.
-fn save_moved_home_branch(tx: &Transaction<'_>, mut copy: Session, target: String) -> Result<()> {
-    let key = copy.provenance.key();
-    let original = copy.id.clone();
-    copy.id = target;
-    let mut messages = load_messages(tx, &original)?;
-    let mut usage_owner = NormalizedSession { session: copy.clone(), messages: messages.clone() };
-    rewrite_usage_session_id(&mut usage_owner, &original, &copy.id, &key, copy.provenance.generation);
-    copy.usage = usage_owner.session.usage;
-    write_session(tx, &copy)?;
-    copy_session_pin(tx, &original, &copy.id)?;
-    tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
-        params![copy.id, key, original])?;
-    tx.run("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
-    for m in &mut messages {
-        let old = m.id.clone();
-        m.session_id.clone_from(&copy.id);
-        m.id = normalized_message_id(&copy.id, m.native_id.as_deref(), &key, copy.provenance.generation, m.seq);
-        tx.run("UPDATE messages SET id=?1,session_id=?2,payload=?3 WHERE id=?4",
-            params![m.id, copy.id, serde_json::to_string(m)?, old])?;
-    }
-    index_session(tx, &copy, &messages)
 }
 
 /// Keep the old branch as a document identified by its original file. Its

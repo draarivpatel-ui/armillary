@@ -157,6 +157,39 @@ fn a_stop_leaves_the_sweep_for_the_next_start() {
     assert_eq!(found(d.path(), &words), Vec::<String>::new());
 }
 
+/// The services can stop and start again while a sweep ends. What the stopped one left is not forgotten.
+#[test]
+fn a_sweep_waits_for_a_stopped_one_and_goes_on() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("archive.db");
+    let gone = grown(&path, 6, 12);
+    let words = words("gone", 72);
+    let a = Archive::open(&path).unwrap();
+    assert!(a.remove_session(&gone).unwrap());
+    let (begun, end) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (seen, go) = (begun.clone(), end.clone());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            a.sweep_removed(move || {
+                seen.store(true, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                true
+            })
+            .unwrap();
+        });
+        while !begun.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let second = s.spawn(|| a.sweep_removed(|| false).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        end.store(true, Ordering::SeqCst);
+        second.join().unwrap();
+    });
+    assert_eq!(found(d.path(), &words), Vec::<String>::new());
+}
+
 /// Reads, imports, pins and a second removal go on while the file is swept again and again.
 #[test]
 fn the_archive_stays_in_use_during_a_sweep() {

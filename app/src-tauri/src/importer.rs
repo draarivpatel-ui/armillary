@@ -3,7 +3,7 @@
 //! Debounced notify watcher re-imports on data folder changes.
 //! Emits `import:progress` payloads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -634,6 +634,8 @@ pub struct Importer {
     archive: Arc<Archive>,
     /// The cancel epoch this run started in; a later `cancel_running_imports` ends it.
     epoch: u64,
+    /// `Archive::emptied` when this importer was made. Its batches do not come into an archive emptied later.
+    emptied: usize,
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
@@ -699,6 +701,7 @@ impl Importer {
         #[cfg(test)]
         let _cancel_guard = cancel_test_guard();
         Self {
+            emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
             #[cfg(test)]
@@ -710,6 +713,7 @@ impl Importer {
     /// first file event arrives, so a stop during its debounce wait still cancels the run.
     pub(crate) fn with_epoch(archive: Arc<Archive>, epoch: u64) -> Self {
         Self {
+            emptied: archive.emptied(),
             archive,
             epoch,
             #[cfg(test)]
@@ -997,6 +1001,28 @@ impl Importer {
                 }
 
                 let store = store_identity(&target.adapter, data_dir);
+                let current_moved = inside_moved_home_value(data_dir, env);
+                let mut copy_partner_ids = BTreeSet::new();
+                let copy_partners: Vec<armillary_model::StoreIdentity> = target
+                    .data_dirs
+                    .iter()
+                    .filter_map(|other_dir| {
+                        let other_store = store_identity(&target.adapter, other_dir);
+                        let paired = other_store.id != store.id
+                            && (current_moved || inside_moved_home_value(other_dir, env));
+                        paired.then_some(other_store)
+                    })
+                    .filter(|other_store| copy_partner_ids.insert(other_store.id.clone()))
+                    .collect();
+                let copy_removed_ids: BTreeSet<String> = if copy_partners.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    self.archive
+                        .removed_sessions()
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .collect()
+                };
                 let canonical_root = PathBuf::from(&store.canonical_root);
                 let codex = keeps_rollouts(&target.adapter.id);
                 let approved_roots = if codex {
@@ -1194,6 +1220,14 @@ impl Importer {
                                 continue;
                             }
 
+                            orrery_archive::suppress_moved_home_copies(
+                                self.archive.as_ref(),
+                                &mut batch,
+                                &copy_partners,
+                                &copy_removed_ids,
+                            )
+                            .map_err(|e| e.to_string())?;
+
                             // A program that runs other agents files their sessions under the real agent.
                             for id in batch.sessions.iter().map(|s| &s.session.agent_id) {
                                 if *id != target.adapter.id && named.insert(id.clone()) {
@@ -1211,7 +1245,7 @@ impl Importer {
                                 Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
                                     .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
                             };
-                            let outcome = match self.archive.import_batch(&batch) {
+                            let outcome = match self.archive.import_batch_since(&batch, self.emptied) {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
@@ -1325,7 +1359,7 @@ impl Importer {
                         seen.push(source_key.clone());
                         // The rows for a source describe its latest read only (R-3).
                         let _ = self.archive.clear_diagnostics(&source_key);
-                        let _ = self.archive.import_batch(&ImportBatch {
+                        let _ = self.archive.import_batch_since(&ImportBatch {
                             source: provenance,
                             mode: armillary_model::ImportMode::Snapshot,
                             read_status: ReadStatus::Failed,
@@ -1337,7 +1371,7 @@ impl Importer {
                                 retryable: false,
                             }],
                             live_updates: vec![],
-                        });
+                        }, self.emptied);
                         observe(progress_for(agent_known, agent_imported, Some(e.to_string())));
                     }
                 }
@@ -2430,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_moved_copy_continues_the_same_archived_chat() {
+    fn a_longer_moved_copy_is_stored_whole_beside_the_old_chat() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
@@ -2449,7 +2483,7 @@ mod tests {
         );
         collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
         let stats = archive.stats().unwrap();
-        assert_eq!((stats.sessions, stats.messages), (1, 2), "the moved copy continues the one chat");
+        assert_eq!((stats.sessions, stats.messages), (2, 3), "the continued moved copy is its own whole chat beside the old one");
     }
 
     #[test]

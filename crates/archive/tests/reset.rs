@@ -41,3 +41,19 @@ fn reset_to_empty_deletes_the_files_and_keeps_the_handle_usable() {
         }
     }
 }
+
+/// An import can wait for its turn to write while the archive is emptied.
+#[test]
+fn what_was_read_before_a_reset_does_not_come_into_the_new_archive() {
+    let d = tempfile::Builder::new().prefix("armillary-r2fix-").tempdir_in("/tmp").unwrap();
+    let p = d.path().join("armillary-archive.sqlite3");
+    let a = Archive::open(&p).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    let before = a.emptied();
+    assert!(a.import_batch_since(&batch(4, 1, "p"), before).unwrap().applied);
+    a.reset_to_empty(&p).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    assert!(a.import_batch_since(&batch(4, 1, "p"), before).is_err());
+    assert_eq!(a.stats().unwrap().sessions, 0);
+    assert!(a.import_batch_since(&batch(4, 1, "p"), a.emptied()).unwrap().applied);
+}

@@ -117,10 +117,18 @@ static SERVICES: ServiceSlot = ServiceSlot::new();
 
 /// The slow work on the archive file, off the launch and import paths. Failure is local to it, and what is left
 /// is tried again at the next launch.
-fn search_upkeep(archive: &orrery_archive::Archive, stopped: impl Fn() -> bool + Clone + Send + 'static) {
+fn search_upkeep(
+    archive: Arc<orrery_archive::Archive>,
+    stopped: impl Fn() -> bool + Clone + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     let _ = archive.refresh_search(&stopped);
-    // What a removal could not finish before the app was closed, or what 0.1.11 left of a removed chat.
-    let _ = archive.sweep_removed(stopped);
+    // What a removal could not finish before the app was closed, or what 0.1.11 left of a removed chat. On a thread
+    // that nobody joins: the last part of it, the copy back and the cut of the log, does not look at `stopped`, and
+    // took 14 seconds in an archive of 1 GB. A quit must not wait for that. The end of the app does the archive no
+    // harm, and a reset waits for the sweep inside `reset_to_empty`.
+    std::thread::spawn(move || {
+        let _ = archive.sweep_removed(stopped);
+    })
 }
 
 /// Start everything that reads the user's agent folders: discovery, the file watcher, the live
@@ -187,7 +195,7 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
     let search_archive = archive.clone();
     let Some(stop) = SERVICES.install(watcher, epoch, move |stop| {
         let stopped = move || stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch;
-        search_upkeep(&search_archive, stopped);
+        search_upkeep(search_archive, stopped);
     }) else {
         return;
     };
@@ -270,6 +278,7 @@ pub fn services_start(
 #[tauri::command]
 pub fn archive_delete(app: tauri::AppHandle, state: tauri::State<'_, CoreState>) -> Result<(), ApiError> {
     let result = crate::archive_api::app_data_dir_of(&app).and_then(|data_dir| {
+        let _start = crate::archive_api::START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
         stop_background_services(&app);
         crate::archive_api::delete_data_in(&data_dir, &std::env::temp_dir(), &state.archive)
     });
@@ -524,9 +533,42 @@ mod tests {
         assert!(words() > 0, "the removal alone does not reach every part of the file");
         drop((importer, archive));
 
-        search_upkeep(&Archive::open(&path).unwrap(), || false);
+        search_upkeep(Arc::new(Archive::open(&path).unwrap()), || false).join().unwrap();
 
         assert_eq!(words(), 0);
+    }
+
+    /// The last part of a sweep does not look at the stop flag. Here another writer holds it up in the same way.
+    #[test]
+    fn a_stop_does_not_wait_for_a_sweep_that_cannot_stop() {
+        let (home, data) = (crate::archive_api::testkit::tmp(), crate::archive_api::testkit::tmp());
+        let path = data.path().join("archive.db");
+        let archive = Arc::new(Archive::open(&path).unwrap());
+        crate::importer::Importer::new(archive.clone())
+            .run_reporting_inferred(&staged_targets(home.path())[..1], None, &|_| {})
+            .unwrap();
+        let id = archive.sessions_query(&Default::default()).unwrap().items[0].id.clone();
+        archive.refresh_search(|| false).unwrap();
+        assert!(archive.remove_session(&id).unwrap());
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let slot = ServiceSlot::new();
+        assert!(slot.claim());
+        let worker = archive.clone();
+        slot.install(None, crate::importer::current_epoch(), move |stop| {
+            search_upkeep(worker, move || stop.load(Ordering::SeqCst));
+        })
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let asked = std::time::Instant::now();
+        assert!(slot.stop());
+        let waited = asked.elapsed();
+
+        assert!(waited < std::time::Duration::from_secs(2), "the stop waited {waited:?}");
+        other.execute_batch("ROLLBACK").unwrap();
+        archive.reset_to_empty(&path).unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 0);
     }
 
     #[test]

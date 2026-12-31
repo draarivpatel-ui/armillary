@@ -245,18 +245,6 @@ pub const REMOVED_SESSIONS: &str = "
 CREATE TABLE IF NOT EXISTS removed_sessions (session_id TEXT PRIMARY KEY);
 ";
 
-/// Content-free native removal evidence for a chat that can move between store roots. The
-/// fingerprint column holds message digests and source ids, never the messages themselves.
-pub const REMOVED_NATIVE_SESSIONS: &str = "
-CREATE TABLE IF NOT EXISTS removed_native_sessions (
-    agent_id TEXT NOT NULL,
-    native_id TEXT NOT NULL,
-    profile_id TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,
-    PRIMARY KEY(agent_id,native_id,profile_id,fingerprint)
-);
-";
-
 pub const HAS_LIST_INDEXES: &str =
     "SELECT count(*)=2 FROM sqlite_master WHERE type='index' AND name IN ('idx_sessions_list','idx_messages_time')";
 /// The first holds every column that the list filters and sorts by, so that only the records of one page are read.
