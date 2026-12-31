@@ -131,16 +131,17 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if !SERVICES.claim() {
         return;
     }
+    let epoch = crate::importer::current_epoch();
     let app = app.clone();
     let worker = std::thread::Builder::new()
         .name("agent-discovery".into())
-        .spawn(move || start_background_services_worker(&app));
+        .spawn(move || start_background_services_worker(&app, epoch));
     if worker.is_err() {
         SERVICES.stop();
     }
 }
 
-fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>, epoch: u64) {
     use tauri::{Emitter, Manager};
     let Some(state) = app.try_state::<CoreState>() else {
         // The archive state is registered in setup; without it there is nothing to start.
@@ -148,17 +149,20 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
         SERVICES.stop();
         return;
     };
+    if crate::importer::current_epoch() != epoch {
+        return;
+    }
     let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
     if !crate::archive_api::scope::home_scope_from(scope.as_deref()) {
         orrery_adapters::shell_env::prepare();
     }
-    // Read first: a stop from here on cancels the initial import below (R2P-2).
-    let epoch = crate::importer::current_epoch();
+    // The epoch came from the claiming thread: a stop before this worker woke cannot start
+    // the shell or discovery after consent was withdrawn. A stale worker does not call
+    // SERVICES.stop(), because that slot may already belong to a later consent.
     let archive = state.archive.clone();
     let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
     let targets = crate::importer::discover_targets(detect_env.as_ref(), detect_fs.as_ref());
     if crate::importer::current_epoch() != epoch {
-        SERVICES.stop();
         return;
     }
     state.set_targets(targets.clone());
@@ -227,6 +231,7 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
 pub fn stop_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
     crate::importer::cancel_running_imports();
+    crate::live::clear_cached_live_scan();
     let stopped = SERVICES.stop();
     if let Some(state) = app.try_state::<CoreState>() {
         state.set_targets(Vec::new());

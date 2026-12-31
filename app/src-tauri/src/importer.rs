@@ -738,83 +738,6 @@ impl Importer {
     }
 
 
-    /// Give a copy in another root of this same adapter the archived id of the chat it continues.
-    /// The archive already knows how to compare several files of one session, keep the longer
-    /// reading, fill gaps and honour a removal. Those rules only run when the session id is the
-    /// same. The native id alone is not proof: two independently started homes can use it too,
-    /// so the words themselves must form one lineage before an id is adopted.
-    fn unify_duplicate_native_sessions(&self, batches: &mut [ImportBatch]) -> Result<(), String> {
-        fn same_message(a: &Message, b: &Message) -> bool {
-            a.seq == b.seq
-                && a.role == b.role
-                && a.native_id == b.native_id
-                && a.at == b.at
-                && a.blocks == b.blocks
-        }
-        fn one_lineage(stored: &[Message], candidate: &[Message]) -> bool {
-            if stored.is_empty() || candidate.is_empty() {
-                return false;
-            }
-            let shared = stored
-                .iter()
-                .zip(candidate.iter())
-                .take_while(|(a, b)| same_message(a, b))
-                .count();
-            shared > 0 && (shared == stored.len() || shared == candidate.len())
-        }
-        for batch in batches.iter_mut() {
-            let source_key = batch.source.key();
-            let generation = batch.source.generation;
-            let mut renamed = HashMap::new();
-            for session in &mut batch.sessions {
-                let Some(native) = session.session.native_id.as_deref() else {
-                    continue;
-                };
-                let existing_ids = self
-                    .archive
-                    .session_ids_for_native(&session.session.agent_id, native)
-                    .map_err(|e| e.to_string())?;
-                let mut adopt = None;
-                for existing in existing_ids {
-                    if existing == session.session.id {
-                        break;
-                    }
-                    let stored = self
-                        .archive
-                        .session_messages(&existing)
-                        .map_err(|e| e.to_string())?;
-                    if one_lineage(&stored, &session.messages) {
-                        adopt = Some(existing);
-                        break;
-                    }
-                }
-                let Some(existing) = adopt else {
-                    continue;
-                };
-                let old = std::mem::replace(&mut session.session.id, existing.clone());
-                renamed.insert(old, existing.clone());
-                for message in &mut session.messages {
-                    message.session_id.clone_from(&existing);
-                    message.id = armillary_model::normalized_message_id(
-                        &existing,
-                        message.native_id.as_deref(),
-                        &source_key,
-                        generation,
-                        message.seq,
-                    );
-                }
-            }
-            if !renamed.is_empty() {
-                for update in &mut batch.live_updates {
-                    if let Some(existing) = renamed.get(&update.session_id) {
-                        update.session_id.clone_from(existing);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Run (a subset of) the targets and write their batches into the archive.
     /// `agent_filter` limits the run to one adapter id when set.
     pub fn run(
@@ -1151,12 +1074,6 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
-                            let moved_home_in_use = orrery_adapters::path_expansion::MOVED_HOME_VARS
-                                .iter()
-                                .any(|name| env.var(name).is_some());
-                            if target.data_dirs.len() > 1 || moved_home_in_use {
-                                self.unify_duplicate_native_sessions(&mut batches)?;
-                            }
                             // What an earlier version read of a file is brought up to date before other files
                             // are compared with it. A rollout that gets a session of its own only now comes first:
                             // its messages can still be in the session of the thread that started it.
@@ -2492,9 +2409,8 @@ mod tests {
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
-        let summary = result.expect("import copied Claude chat");
-        assert_eq!(summary.sessions, 1, "one native session in both homes is imported once");
-        assert_eq!(archive.stats().unwrap().sessions, 1);
+        result.expect("import copied Claude chat");
+        assert_eq!(archive.stats().unwrap().sessions, 1, "one native session in both homes is archived once");
     }
 
 

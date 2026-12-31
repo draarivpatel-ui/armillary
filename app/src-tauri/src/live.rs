@@ -1957,6 +1957,10 @@ fn cached_live_scan() -> Vec<Live> {
     last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub(crate) fn clear_cached_live_scan() {
+    last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 pub fn get_global_detector() -> &'static Mutex<LiveDetector> {
     GLOBAL_DETECTOR.get_or_init(|| {
         let scan_on = process_scan_enabled(std::env::var("ARMILLARY_PROCESS_SCAN").ok().as_deref());

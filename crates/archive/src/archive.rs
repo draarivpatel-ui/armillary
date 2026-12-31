@@ -507,6 +507,11 @@ impl Archive {
             return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
         }
         validate_batch(batch)?;
+        // Cross-store copies cannot be rewritten before validation: their own store-scoped id is
+        // the valid id for this reading. Inside the transaction, after validation, content-proven
+        // copies adopt the archived chat id and then use the ordinary other-file merge below.
+        let mut unified_storage = unify_moved_home_copies(tx, batch)?;
+        let batch = unified_storage.as_ref().unwrap_or(batch);
         let dated = with_task_times(tx, batch)?;
         // A growing fork child read without its parent is merged with what is stored, see the guard below.
         let merged_batch: ImportBatch;
@@ -2930,6 +2935,88 @@ struct Pass<'a> {
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
 }
+/// Messages count as the same message for copy comparison even though their archive id and
+/// session id differ. The native id, time, order, role and content all have to agree.
+fn same_copy_message(a: &Message, b: &Message) -> bool {
+    a.seq == b.seq
+        && a.role == b.role
+        && a.native_id == b.native_id
+        && a.at == b.at
+        && a.blocks == b.blocks
+}
+
+/// True when one reading is exactly the start of the other. A divergence is not proof of a copy:
+/// two agents can reuse a native id, so an ambiguous reading stays separate.
+fn one_message_lineage(stored: &[Message], candidate: &[Message]) -> bool {
+    if stored.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    let shared = stored
+        .iter()
+        .zip(candidate.iter())
+        .take_while(|(a, b)| same_copy_message(a, b))
+        .count();
+    shared > 0 && (shared == stored.len() || shared == candidate.len())
+}
+
+/// Rewrite content-proven copies to the session id already archived under another store. This is
+/// deliberately inside the archive transaction: outside it the rewritten id is not the valid
+/// store-scoped id of the reading, while here the ordinary same-session file reconciliation can
+/// decide which copy is longer and fill gaps. A session already archived under its own id always
+/// keeps that id.
+fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<ImportBatch>> {
+    let mut unified: Option<ImportBatch> = None;
+    let mut renamed = HashMap::new();
+    let mut ids_stmt = tx.prepare_cached(
+        "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC",
+    )?;
+    for index in 0..batch.sessions.len() {
+        let candidate = &batch.sessions[index];
+        let Some(native) = candidate.session.native_id.as_deref() else {
+            continue;
+        };
+        let ids = ids_stmt
+            .query_map(params![candidate.session.agent_id.as_str(), native], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.iter().any(|id| id == &candidate.session.id) {
+            continue;
+        }
+        let mut adopt = None;
+        for existing in ids {
+            let stored = load_messages(tx, &existing)?;
+            if one_message_lineage(&stored, &candidate.messages) {
+                adopt = Some(existing);
+                break;
+            }
+        }
+        let Some(existing) = adopt else {
+            continue;
+        };
+        let out = unified.get_or_insert_with(|| batch.clone());
+        let session = &mut out.sessions[index];
+        let old = std::mem::replace(&mut session.session.id, existing.clone());
+        renamed.insert(old, existing.clone());
+        for message in &mut session.messages {
+            message.session_id.clone_from(&existing);
+            message.id = armillary_model::normalized_message_id(
+                &existing,
+                message.native_id.as_deref(),
+                &batch.source.key(),
+                batch.source.generation,
+                message.seq,
+            );
+        }
+    }
+    if let Some(out) = unified.as_mut() {
+        for update in &mut out.live_updates {
+            if let Some(existing) = renamed.get(&update.session_id) {
+                update.session_id.clone_from(existing);
+            }
+        }
+    }
+    Ok(unified)
+}
+
 /// Sessions in this reading whose content-free ids are remembered as removed.
 fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
     let mut removed = BTreeSet::new();
