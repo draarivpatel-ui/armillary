@@ -2819,9 +2819,10 @@ fn known_store_profiles(tx: &Transaction<'_>) -> Result<Vec<(String, Option<Stri
          UNION
          SELECT DISTINCT store_id, json_extract(payload,'$.provenance.store.profile_id') FROM sessions",
     )?;
-    Ok(stores
+    let known = stores
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(known)
 }
 
 fn removed_in_a_known_store(
@@ -4123,13 +4124,16 @@ fn save_moved_home_branch(tx: &Transaction<'_>, mut copy: Session, target: Strin
     let key = copy.provenance.key();
     let original = copy.id.clone();
     copy.id = target;
+    let mut messages = load_messages(tx, &original)?;
+    let mut usage_owner = NormalizedSession { session: copy.clone(), messages: messages.clone() };
+    rewrite_usage_session_id(&mut usage_owner, &original, &copy.id, &key, copy.provenance.generation);
+    copy.usage = usage_owner.session.usage;
     write_session(tx, &copy)?;
     copy_session_pin(tx, &original, &copy.id)?;
     tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
         params![copy.id, key, original])?;
     tx.run("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
     tx.run("UPDATE live SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
-    let mut messages = load_messages(tx, &original)?;
     for m in &mut messages {
         let old = m.id.clone();
         m.session_id.clone_from(&copy.id);
