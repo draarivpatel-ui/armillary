@@ -360,7 +360,7 @@ jobs:
           git worktree add /tmp/arm-upgrade/v0111 v0.1.11
           cp /tmp/arm-upgrade/upgrade_probe.rs /tmp/arm-upgrade/v0111/app/src-tauri/tests/upgrade_probe.rs
           cd /tmp/arm-upgrade/v0111/app/src-tauri
-          cargo test --test upgrade_probe -- --nocapture
+          cargo test --test upgrade_probe upgrade_probe -- --nocapture
       - name: Upgrade the archive with this head and verify it twice
         env:
           UPGRADE_MODE: verify
@@ -368,7 +368,7 @@ jobs:
         run: |
           cp /tmp/arm-upgrade/upgrade_probe.rs app/src-tauri/tests/upgrade_probe.rs
           cd app/src-tauri
-          cargo test --test upgrade_probe -- --nocapture 2>&1 | tee /tmp/arm-upgrade/verify.log
+          cargo test --test upgrade_probe upgrade_probe -- --nocapture 2>&1 | tee /tmp/arm-upgrade/verify.log
 
   # One name to look at, and to require, however many jobs there are.
   test:
