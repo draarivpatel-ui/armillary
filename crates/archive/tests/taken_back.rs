@@ -63,12 +63,21 @@ fn held(archive: &Archive) -> Vec<(bool, Vec<u32>, Option<u64>)> {
 }
 
 
+fn as_goose(batch: &mut ImportBatch) {
+    batch.source.adapter_id = "goose".into();
+    for part in &mut batch.sessions {
+        part.session.agent_id = "goose".into();
+        part.session.provenance = batch.source.clone();
+    }
+}
+
 /// Approval bookkeeping rows can have no content at all. When a newer reading no longer writes
 /// them into its taken-back session, the stored rows must still not be deleted into nothing.
 #[test]
 fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
     let archive = archive();
     let mut before = read("a", 4, &[3, 4], (1, 1), true);
+    as_goose(&mut before);
     for m in &mut before.sessions[1].messages {
         m.blocks = vec![ContentBlock::Text { text: String::new() }];
     }
@@ -77,6 +86,7 @@ fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
     assert_eq!(archive.session_messages(&taken).unwrap().len(), 2);
 
     let mut now = read("a", 4, &[3, 4], (2, 1), true);
+    as_goose(&mut now);
     now.sessions[1].messages.clear();
     now.sessions[1].session.turns = 0;
     let outcome = archive.import_batch(&now).unwrap();
