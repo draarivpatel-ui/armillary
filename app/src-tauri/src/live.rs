@@ -2588,11 +2588,15 @@ mod tests {
         assert!(list.is_ok());
     }
 
-    fn archive_with_removed_session(id: &str) -> orrery_archive::Archive {
+    fn archive_with_removed_session(root: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
         use armillary_model::{
             Agent, Checkpoint, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession,
             ReadStatus, Session, SourceProvenance, StoreIdentity, Usage,
         };
+        let canonical = root.canonicalize().unwrap();
+        let store = StoreIdentity::new("claude-history", &canonical.to_string_lossy(), "default");
+        let id = armillary_model::stable_session_id(&store.id, native_id);
+        assert_eq!(id, expected_id, "the test archive must use the live detector's store identity");
         let archive = orrery_archive::Archive::in_memory().unwrap();
         archive
             .register_agent(&Agent {
@@ -2604,18 +2608,18 @@ mod tests {
             })
             .unwrap();
         let source = SourceProvenance {
-            store: StoreIdentity::new("test-history", "fixture://removed-live", "profile"),
+            store,
             source_id: "history".into(),
             adapter_id: "claude-code".into(),
             adapter_version: "1".into(),
             source_path: "removed.jsonl".into(),
             file_identity: "synthetic:removed-live".into(),
             generation: 1,
-            checkpoint: Checkpoint { revision: 1, offset: 1, records: 1, digest: "d".into() },
+            checkpoint: Checkpoint { revision: 1, offset: 1, records: 1, digest: "0".repeat(64) },
         };
         let message = Message {
-            id: armillary_model::stable_message_id(id, "m1"),
-            session_id: id.into(),
+            id: armillary_model::stable_message_id(&id, "m1"),
+            session_id: id.clone(),
             native_id: Some("m1".into()),
             seq: 1,
             role: "user".into(),
@@ -2623,10 +2627,10 @@ mod tests {
             blocks: vec![ContentBlock::Text { text: "removed words".into() }],
         };
         let session = Session {
-            id: id.into(),
+            id: id.clone(),
             agent_id: "claude-code".into(),
             installation_id: None,
-            native_id: Some("removed-live".into()),
+            native_id: Some(native_id.into()),
             provenance: source.clone(),
             project_root: Some("/proj".into()),
             title: Some("removed words".into()),
@@ -2649,7 +2653,7 @@ mod tests {
             live_updates: vec![],
         };
         assert!(archive.import_batch(&batch).unwrap().applied);
-        assert!(archive.remove_session(id).unwrap());
+        assert!(archive.remove_session(&id).unwrap());
         archive
     }
 
@@ -2676,13 +2680,13 @@ mod tests {
             false,
             now - Duration::from_secs(30),
         );
-        let mut detector = claim_detector(
+        let detector = claim_detector(
             dir.path(),
             vec![claude_proc(6100, "/proj"), claude_proc(6101, "/other")],
         );
         let removed_id = expected_session_id(&detector, &removed_path, "removed-live");
         let kept_id = expected_session_id(&detector, &kept_path, "kept-live");
-        let archive = archive_with_removed_session(&removed_id);
+        let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
         let detector = Mutex::new(detector);
 
         let list = live_list_in(data.path(), &detector).unwrap();
@@ -2698,6 +2702,7 @@ mod tests {
         let kept = list.iter().find(|live| live.session_id == kept_id).expect("kept chat stays live");
         assert!(!kept.evidence.iter().any(|e| e.kind == "removed_from_archive"));
     }
+
 
     #[test]
     fn test_process_without_cwd_is_never_evidence() {
