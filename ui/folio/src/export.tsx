@@ -295,7 +295,7 @@ function blockHtml(block: FolioBlock): string {
   if (block.kind === "system") {
     return `<div class="folio-system" data-block-kind="system" id="${id}"><div data-folio-body="">${body}</div></div>`;
   }
-  return `<div class="folio-reply" data-block-kind="reply" data-error="${block.isError ? "true" : "false"}" id="${id}"><div data-folio-body="">${body}</div></div>`;
+  return `<div class="folio-reply${block.isError ? " folio-reply--error" : ""}" data-block-kind="reply" data-error="${block.isError ? "true" : "false"}" id="${id}"><div data-folio-body="">${body}</div></div>`;
 }
 
 function rowHtml(prepared: PreparedHtml, block: FolioBlock): string {
