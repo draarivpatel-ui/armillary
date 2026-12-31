@@ -872,9 +872,10 @@ impl Importer {
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
-            // A session can occur in several files. None until the first accepted
-            // copy, then the message count already included in the run total.
-            let mut counted = HashMap::<String, Option<u32>>::new();
+            // A stored document can occur in several files. The value is the message
+            // count already included in the run total.
+            let mut counted = HashMap::<String, u32>::new();
+            let mut known_ids = std::collections::HashSet::new();
             let progress_for = |known: u32, imported: u32, error: Option<String>| BatchProgress {
                 agent_id: target.adapter.id.clone(),
                 sessions_known: known,
@@ -980,11 +981,11 @@ impl Importer {
                                     known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
                                 )
                             });
-                            let before = counted.len();
+                            let before = known_ids.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {
-                                counted.entry(session.session.id.clone()).or_default();
+                                known_ids.insert(session.session.id.clone());
                             }
-                            agent_known += (counted.len() - before) as u32;
+                            agent_known += (known_ids.len() - before) as u32;
                         }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
@@ -1129,25 +1130,18 @@ impl Importer {
                             }
                             let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
                             if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
-                                for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {
-                                    let id = &session.session.id;
-                                    let stored = if partly {
-                                        Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)
-                                    } else {
-                                        None
-                                    };
-                                    let count = counted.get_mut(id).expect("listed session");
-                                    if let Some(previous) = count {
+                                for id in outcome.stored_sessions.iter().filter(|id| !outcome.refused.contains(id)) {
+                                    let messages = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
+                                    if let Some(previous) = counted.get_mut(id) {
                                         // The archive may have kept either copy or combined them.
                                         total_messages -= *previous;
-                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
-                                        total_messages += *previous;
+                                        *previous = messages;
+                                        total_messages += messages;
                                     } else {
                                         total_sessions += 1;
                                         agent_imported += 1;
-                                        let messages = stored.unwrap_or(session.messages.len() as u32);
                                         total_messages += messages;
-                                        *count = Some(messages);
+                                        counted.insert(id.clone(), messages);
                                     }
                                 }
                             }

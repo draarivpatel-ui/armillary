@@ -107,6 +107,8 @@ pub struct ImportOutcome {
     pub reason: Option<String>,
     /// The sessions that did not come in, when the reason is `conflicting_sequence`.
     pub refused: Vec<String>,
+    /// The ids under which the sessions of this reading are really stored, after any copy split.
+    pub stored_sessions: Vec<String>,
 }
 pub struct Archive {
     conn: Mutex<Connection>,
@@ -588,7 +590,8 @@ impl Archive {
                         applied: rest.applied || tried.applied,
                         sessions: rest.sessions + tried.sessions,
                         reason: if refused(&rest) { rest.reason } else { tried.reason },
-                        refused: [rest.refused, tried.refused].concat(),
+                        refused: [rest.refused.clone(), tried.refused.clone()].concat(),
+                        stored_sessions: [rest.stored_sessions, tried.stored_sessions].concat(),
                     });
                 }
                 if !pass.waiting {
@@ -610,7 +613,11 @@ impl Archive {
                             }
                         }
                     }
-                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
+                    return Ok(ImportOutcome {
+                        reason: Some("replay".into()),
+                        stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
+                        ..Default::default()
+                    });
                 }
                 replay = !pass.waiting;
             }
@@ -1083,6 +1090,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
+                stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
                 ..Default::default()
             });
         }
@@ -1092,6 +1100,7 @@ impl Archive {
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
+            stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
             ..Default::default()
         })
     }
