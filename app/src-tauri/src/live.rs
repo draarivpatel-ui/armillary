@@ -4228,7 +4228,9 @@ mod tests {
         let versions = dir.path().join("home/.local/share/claude/versions");
         fs::create_dir(&project).unwrap();
         fs::create_dir_all(&versions).unwrap();
-        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let built = compile_sleep_program(dir.path(), "versioned-claude");
+        let versioned = versions.join("2.1.358");
+        fs::rename(built, &versioned).unwrap();
         let child = std::process::Command::new(versioned)
             .arg("30")
             .current_dir(&project)
