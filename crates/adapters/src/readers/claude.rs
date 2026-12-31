@@ -1,8 +1,10 @@
 //! Claude Code JSONL helpers.
+use crate::mapping::parse_timestamp;
 use serde_json::Value;
 
 fn at(v: &Value) -> Option<i64> {
-    crate::core::time::parse_timestamp(v.get("timestamp")?, None)
+    v.get("timestamp")
+        .and_then(|v| parse_timestamp(v, Some("iso8601")))
 }
 
 /// Yes or no: does this file's head look like a Claude Code resume copy? In that copy the

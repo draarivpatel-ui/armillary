@@ -386,7 +386,7 @@ describe("Almanac view", () => {
             row.output_tokens = (row.output_tokens ?? 0) + output;
             row.sessions += 1;
           } else {
-            rows.push({ agent_id: s.agent_id, model: s.model, input_tokens: input, output_tokens: output, sessions: 1, approximate: false });
+            rows.push({ agent_id: s.agent_id, model: s.model ?? null, input_tokens: input, output_tokens: output, sessions: 1, approximate: false });
           }
         }
         return { rows, sessions_with_usage: counted, sessions_total: matching.length };
