@@ -20,7 +20,7 @@ docs_url = "https://geminicli.com/docs/"
 # message's own rows: a checkpoint gives the order and the membership and brings new messages, but
 # its entry never overwrites the words, tool results or tokens the message already has, because the
 # writer can mask a long tool output with a short stand-in (updateMessagesFromHistory).
-adapter_version = "0.8.0-unverified"
+adapter_version = "0.9.0-unverified"
 
 [detection]
 binaries = ["gemini"]
@@ -106,6 +106,7 @@ timestamp_format = "iso8601"
 [history_sources.mapping.records.messages.role_map]
 user = "user"
 gemini = "assistant"
+system = "system"
 
 [history_sources.mapping.records.tool_calls]
 content_array_pointer = "/toolCalls"

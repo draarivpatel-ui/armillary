@@ -28,6 +28,43 @@ struct Said {
     nothing: bool,
 }
 
+
+/// The program's context and interruptions are written as user rows, but they are not what the person typed.
+fn generated_user_row(row: &Value) -> bool {
+    let content = &row["content"];
+    let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
+    parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).any(|text| {
+        text.starts_with("<session_context>")
+            || text.starts_with("<hook_context>")
+            || text.starts_with("You have stopped calling tools without finishing.")
+    })
+}
+
+fn row_text(row: &Value) -> String {
+    let content = &row["content"];
+    let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
+    parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).collect()
+}
+
+/// Give generated user rows the system role. The summary is the user-role row immediately before
+/// Gemini's fixed compaction acknowledgement.
+fn mark_generated_rows(rows: &mut [Value]) {
+    for i in 0..rows.len() {
+        if rows[i]["type"] == "user" && generated_user_row(&rows[i]) {
+            rows[i]["type"] = "system".into();
+        }
+        if rows[i]["type"] == "gemini" && row_text(&rows[i]) == SUMMARY_TAKEN {
+            let mut before = i;
+            while before > 0 && rows[before - 1].is_null() {
+                before -= 1;
+            }
+            if before > 0 && rows[before - 1]["type"] == "user" {
+                rows[before - 1]["type"] = "system".into();
+            }
+        }
+    }
+}
+
 /// Names the parent of a subagent's chat, and tells which records were taken back.
 pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     name_parent(rows, path);
@@ -228,7 +265,35 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
             turn.since = new_place.get(&turn.since).copied().unwrap_or(turn.since);
         }
     }
+    mark_generated_rows(rows);
     gone
+}
+
+
+/// Read Gemini's project-root marker beside the chats folder. Subagent chats sit one folder lower.
+/// Returns the path and the sidecar digest so a title-only sidecar change is a new source revision.
+pub(crate) fn project_root(
+    file: &std::path::Path,
+    boundary: &crate::boundary::ReadBoundary,
+) -> Result<Option<(String, String)>, crate::readers::jsonl::ReaderError> {
+    let mut dir = file.parent();
+    // chats/<session>.jsonl: two folders up; chats/<parent>/<session>.jsonl: three.
+    for _ in 0..3 {
+        let Some(parent) = dir else { break };
+        let sidecar = parent.join(".project_root");
+        match boundary.read(&sidecar) {
+            Ok(bytes) => {
+                let root = String::from_utf8_lossy(&bytes.bytes).trim().to_string();
+                if !root.is_empty() && std::path::Path::new(&root).is_absolute() {
+                    return Ok(Some((root, crate::boundary::digest(&bytes.bytes))));
+                }
+            }
+            Err(crate::readers::jsonl::ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        dir = parent.parent();
+    }
+    Ok(None)
 }
 
 /// A subagent's chat is in a folder named after the session that started it, and does not name it itself.
