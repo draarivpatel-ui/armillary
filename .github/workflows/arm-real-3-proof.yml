@@ -30,6 +30,7 @@ jobs:
       - name: Run the adapter regression tests
         run: |
           cargo test -p orrery-adapters --lib readers::codex::tests::
+          cargo test -p orrery-archive --test taken_back contentless_rows_already_taken_back_survive_a_reading_that_omits_them
           cargo test -p orrery-adapters --no-fail-fast             --test gemini_current --test qwen_current --test kimi_current_format             --test crush_current --test real_databases --test kilo_current             --test claude_code_current --test codex_current --test open_interpreter_current
       - name: Run the Crush discovery regression tests
         run: |
