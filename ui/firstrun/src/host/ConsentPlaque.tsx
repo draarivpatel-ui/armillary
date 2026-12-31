@@ -19,7 +19,7 @@ const READS = [
 
 const NEVER = [
   "Opens credential files, keys or tokens",
-  "Changes your agents' files without asking",
+  "Changes your agents' files",
   "Sends anything off this machine",
 ];
 
