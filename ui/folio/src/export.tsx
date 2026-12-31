@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildBlocks, type BlockPlan, type FolioBlock, type MarginalNote } from "./blockify";
-import { Row } from "./components/Row";
 import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
+import { escapeHtmlText, renderBlocksStaticHtml } from "./markdown/staticHtml";
 import { REDACTED, redact, redactionSummary, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
 import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
@@ -274,43 +274,42 @@ function prepareHtml(session: NormalizedSession, options: ExportOptions): Prepar
   };
 }
 
+function noteHtml(note: MarginalNote): string {
+  return renderToStaticMarkup(
+    <Marginalia note={note} find={EMPTY_FIND} diffDefaultOpen interactiveDiffs={false} />,
+  );
+}
+
 function renderUnanchoredHtml(unanchored: MarginalNote[]): string {
   if (unanchored.length === 0) return "";
-  return renderToStaticMarkup(
-    <div className="folio-row" id="row-0">
-      <div className="folio-body" />
-      <div className="folio-margin">
-        {unanchored.map((note) => (
-          <Marginalia
-            key={note.id}
-            note={note}
-            find={EMPTY_FIND}
-            diffDefaultOpen
-            interactiveDiffs={false}
-          />
-        ))}
-      </div>
-    </div>,
-  );
+  const notes = unanchored.map(noteHtml).join("");
+  return `<div class="folio-row" id="row-0"><div class="folio-body"></div><div class="folio-margin">${notes}</div></div>`;
+}
+
+function blockHtml(block: FolioBlock): string {
+  const body = renderBlocksStaticHtml(block.blocks);
+  const id = escapeHtmlText(block.id);
+  if (block.kind === "prompt") {
+    return `<div class="folio-prompt" data-block-kind="prompt" id="${id}"><h2 class="folio-prompt__title">${escapeHtmlText(block.title ?? "")}</h2><div class="folio-prompt__body" data-folio-body="">${body}</div></div>`;
+  }
+  if (block.kind === "system") {
+    return `<div class="folio-system" data-block-kind="system" id="${id}"><div data-folio-body="">${body}</div></div>`;
+  }
+  return `<div class="folio-reply" data-block-kind="reply" data-error="${block.isError ? "true" : "false"}" id="${id}"><div data-folio-body="">${body}</div></div>`;
+}
+
+function rowHtml(prepared: PreparedHtml, block: FolioBlock): string {
+  const notes = (prepared.notes.get(block.index) ?? []).map(noteHtml).join("");
+  return `<div id="row-${block.index}" class="folio-row" data-message-index="${block.index}" data-seq="${block.seq}" data-block-kind="${block.kind}" data-current="false"><div class="folio-body">${blockHtml(block)}</div><div class="folio-margin">${notes}</div></div>`;
 }
 
 const EXPORT_ROW_CHUNK = 25;
 
 function renderRowChunk(prepared: PreparedHtml, first: number): string {
-  return renderToStaticMarkup(
-    <>
-      {prepared.plan.blocks.slice(first, first + EXPORT_ROW_CHUNK).map((block) => (
-        <Row
-          key={block.id}
-          block={block}
-          notes={prepared.notes.get(block.index) ?? []}
-          find={EMPTY_FIND}
-          diffDefaultOpen
-          interactiveDiffs={false}
-        />
-      ))}
-    </>,
-  );
+  return prepared.plan.blocks
+    .slice(first, first + EXPORT_ROW_CHUNK)
+    .map((block) => rowHtml(prepared, block))
+    .join("");
 }
 
 function renderArticleHtml(prepared: PreparedHtml): string {
@@ -348,28 +347,9 @@ async function renderArticleHtmlProgressively(prepared: PreparedHtml): Promise<s
 
 function renderPageHtml(prepared: PreparedHtml, articleHtml: string): string {
   const { source, theme } = prepared;
-  return renderToStaticMarkup(
-    <div className="folio-shell folio-shell--no-rail" data-theme={theme}>
-      <header className="folio-head">
-        <div>
-          <h1 className="folio-head__title">{titleLabel(source.session)}</h1>
-          <p className="folio-head__meta">{`${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`}</p>
-        </div>
-      </header>
-      <article
-        className="folio-page folio-page--static"
-        data-surface="parchment"
-        data-type-scale="folio"
-        dangerouslySetInnerHTML={{ __html: articleHtml }}
-      />
-      <footer className="folio-foot" role="contentinfo">
-        <span className="folio-foot__model">{modelLabel(source.session)}</span>
-        <span className="folio-foot__count">{tokensLabel(source.session)}</span>
-        <span className="folio-foot__item">{`${source.session.turns} turns`}</span>
-        <span className="folio-foot__item">{formatDuration(source.session.started_at, source.session.ended_at, source.session.status)}</span>
-      </footer>
-    </div>,
-  );
+  const meta = `${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`;
+  const duration = formatDuration(source.session.started_at, source.session.ended_at, source.session.status);
+  return `<div class="folio-shell folio-shell--no-rail" data-theme="${theme}"><header class="folio-head"><div><h1 class="folio-head__title">${escapeHtmlText(titleLabel(source.session))}</h1><p class="folio-head__meta">${escapeHtmlText(meta)}</p></div></header><article class="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">${articleHtml}</article><footer class="folio-foot" role="contentinfo"><span class="folio-foot__model">${escapeHtmlText(modelLabel(source.session))}</span><span class="folio-foot__count">${escapeHtmlText(tokensLabel(source.session))}</span><span class="folio-foot__item">${escapeHtmlText(`${source.session.turns} turns`)}</span><span class="folio-foot__item">${escapeHtmlText(duration)}</span></footer></div>`;
 }
 
 function htmlDocument(prepared: PreparedHtml, page: string): string {
