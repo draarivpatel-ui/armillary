@@ -40,21 +40,9 @@ fn exact_block(text: &str, tag: &str) -> bool {
     !inside.contains(&open) && !inside.contains(&close)
 }
 
-/// One fixed machine text. The shorter form appears in older files; the newer form adds the
-/// instruction not to call other tools. A longer typed message that starts the same way is not this.
-fn stopped_tools(text: &str) -> bool {
-    matches!(
-        text.trim(),
-        "You have stopped calling tools without finishing."
-            | "You have stopped calling tools without finishing. Do not call any other tools."
-    )
-}
-
+/// The only exact machine wrapper the captured real files prove without a machine field.
 fn machine_text(text: &str) -> bool {
     exact_block(text, "session_context")
-        || exact_block(text, "hook_context")
-        || exact_block(text, "state_snapshot")
-        || stopped_tools(text)
 }
 
 /// The program's context and interruptions are written as user rows, but they are not what the person typed.
@@ -63,8 +51,19 @@ fn machine_text(text: &str) -> bool {
 fn generated_user_row(row: &Value) -> bool {
     let content = &row["content"];
     let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
-    let texts: Vec<_> = parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).collect();
-    !texts.is_empty() && texts.iter().all(|text| machine_text(text))
+    let mut texts = 0;
+    for part in parts {
+        let Some(text) = part.as_str().or_else(|| part["text"].as_str()) else {
+            // A picture or any other sibling part is visible content of its own. Machine-shaped
+            // text never decides for the whole row beside it.
+            return false;
+        };
+        texts += 1;
+        if !machine_text(text) {
+            return false;
+        }
+    }
+    texts > 0
 }
 
 fn row_text(row: &Value) -> String {

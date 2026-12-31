@@ -21,9 +21,9 @@ fn exact_wrapper(text: &str, tag: &str) -> bool {
 /// True only for text whose whole shape is one wrapper Claude Code writes itself. The text is
 /// never cut or rewritten: a person can quote or paste the same tags, and those words stay intact.
 fn machine_text(text: &str) -> bool {
-    exact_wrapper(text, "system-reminder")
-        || exact_wrapper(text, "local-command-stdout")
-        || exact_wrapper(text, "local-command-caveat")
+    // Of the exact wrappers, only local command output occurs without a machine field in the
+    // captured real files. Rows with machine metadata are already handled above.
+    exact_wrapper(text, "local-command-stdout")
 }
 
 /// Whether the content consists only of whole machine wrappers. A mixed content array never

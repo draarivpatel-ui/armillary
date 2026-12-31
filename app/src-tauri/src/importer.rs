@@ -216,6 +216,7 @@ struct CrushProjects {
 /// malformed entry never decides about the others.
 fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> CrushProjects {
     let mut found = CrushProjects::default();
+    let mut outside = Vec::new();
     for dir in data_dirs {
         let list_path = dir.join("projects.json");
         if !fs.exists(&list_path) {
@@ -249,10 +250,22 @@ fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> CrushProjects {
         for entry in entries {
             let Some(data_dir) = entry["data_dir"].as_str() else { continue };
             let dir = PathBuf::from(data_dir);
-            if dir.is_absolute() && fs.is_file(&dir.join("crush.db")) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            if !fs.allows(&dir) {
+                if !outside.contains(&dir) {
+                    outside.push(dir);
+                }
+                continue;
+            }
+            if fs.is_file(&dir.join("crush.db")) {
                 found.dirs.push(canonical_or_same(dir));
             }
         }
+    }
+    if !outside.is_empty() {
+        found.notes.push(format!("{} Crush projects outside the allowed folders were not read", outside.len()));
     }
     found
 }

@@ -38,6 +38,11 @@ pub trait Environment: Send + Sync {
 pub const DISCOVERY_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 pub trait FileSystem: Send + Sync {
+    /// Whether this file system may answer about the path at all. Unscoped implementations allow everything.
+    fn allows(&self, path: &Path) -> bool {
+        let _ = path;
+        true
+    }
     fn exists(&self, path: &Path) -> bool;
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;

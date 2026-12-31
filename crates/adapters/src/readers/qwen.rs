@@ -85,22 +85,26 @@ pub(crate) struct Sidecars {
 }
 
 /// Read `<chat>.title.json` and `<chat>.telemetry.json` when they exist. Missing sidecars are normal
-/// for older versions and for archived chats; unreadable ones fail the chat rather than hiding a change.
+/// for older versions and for archived chats; unreadable or damaged ones are left out with a note.
 pub(crate) fn sidecars(
     file: &std::path::Path,
     boundary: &crate::boundary::ReadBoundary,
 ) -> Result<Sidecars, ReaderError> {
-    let read = |suffix: &str| -> Result<Option<crate::boundary::SourceBytes>, ReaderError> {
+    let mut digests = Vec::new();
+    let mut problems = Vec::new();
+    let read = |suffix: &str, problems: &mut Vec<String>| -> Result<Option<crate::boundary::SourceBytes>, ReaderError> {
         let path = file.with_extension(suffix);
         match boundary.read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(err) => {
+                let kind = suffix.strip_suffix(".json").unwrap_or(suffix);
+                problems.push(format!("Qwen {kind} sidecar could not be read and was left out: {err}"));
+                Ok(None)
+            }
         }
     };
-    let mut digests = Vec::new();
-    let mut problems = Vec::new();
-    let title = if let Some(bytes) = read("title.json")? {
+    let title = if let Some(bytes) = read("title.json", &mut problems)? {
         digests.push(crate::boundary::digest(&bytes.bytes));
         match serde_json::from_slice::<Value>(&bytes.bytes) {
             Ok(title) => title
@@ -116,7 +120,7 @@ pub(crate) fn sidecars(
     } else {
         None
     };
-    let telemetry = if let Some(bytes) = read("telemetry.json")? {
+    let telemetry = if let Some(bytes) = read("telemetry.json", &mut problems)? {
         digests.push(crate::boundary::digest(&bytes.bytes));
         match parse_jsonl(&bytes.bytes[..]) {
             Ok(rows) => rows,

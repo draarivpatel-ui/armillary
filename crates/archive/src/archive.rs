@@ -3373,7 +3373,7 @@ fn removed_turns(
                     m.at.is_some() && m.at == new.at && still_says(&m, new, false)
                 }));
                 returned |= same;
-                if same || !live.contains_key(mid) || (other && reading.is_some()) {
+                if (same || !live.contains_key(mid) || (other && reading.is_some())) && has_visible_content(&m) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
                     if !renumbered && (!same || other) && !hidden(&m) { gone.push(m); }
                 }

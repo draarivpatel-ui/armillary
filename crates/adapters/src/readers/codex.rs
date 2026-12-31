@@ -126,8 +126,12 @@ struct JoinedRollout {
     bytes: Vec<u8>,
     taken_back: Vec<bool>,
     shortened: bool,
-    /// The continuation copies whose plaintext became part of `bytes`, with their content digests.
-    continuation_reads: Vec<(PathBuf, String)>,
+    /// The continuation copies whose plaintext became part of `bytes`, with the length and digest
+    /// of exactly the bytes that were used. Rollouts grow only at the end; later bytes belong to
+    /// the next import.
+    continuation_reads: Vec<(PathBuf, usize, String)>,
+    /// The parent-history prefixes that became part of the first rollout, in the same form.
+    history_reads: Vec<(PathBuf, usize, String)>,
 }
 
 fn with_reverts_indexed(
@@ -157,7 +161,7 @@ fn with_reverts_indexed(
             break;
         }
         let (id, plain, first, file) = chosen?;
-        continuation_reads.push((file, crate::boundary::digest(&plain)));
+        continuation_reads.push((file.clone(), plain.len(), crate::boundary::digest(&plain)));
         parts.push((id, plain, first));
     }
     // The last one is the conversation. Follow it back to see how much of the others is still in it.
@@ -178,6 +182,7 @@ fn with_reverts_indexed(
         at = before;
     }
     let (mut joined, mut taken_back, mut shortened) = (Vec::new(), Vec::new(), false);
+    let mut history_reads = Vec::new();
     for (i, (_, mut part, _)) in parts.into_iter().enumerate() {
         let mut counts = counts[i];
         if i < last {
@@ -186,7 +191,10 @@ fn with_reverts_indexed(
         }
         if i == 0 {
             let own = part.len();
-            (part, shortened) = with_history_indexed(part, index, boundary).ok()?;
+            let history = with_history_indexed(part, index, boundary).ok()?;
+            part = history.0;
+            shortened = history.1;
+            history_reads = history.2;
             if counts > 0 {
                 counts += part.len() - own;
             }
@@ -200,12 +208,14 @@ fn with_reverts_indexed(
             return None;
         }
     }
-    Some(JoinedRollout { bytes: joined, taken_back, shortened, continuation_reads })
+    Some(JoinedRollout { bytes: joined, taken_back, shortened, continuation_reads, history_reads })
 }
 
 struct RolloutPlan {
+    first_len: usize,
     first_digest: String,
-    continuation_reads: Vec<(PathBuf, String)>,
+    continuation_reads: Vec<(PathBuf, usize, String)>,
+    history_reads: Vec<(PathBuf, usize, String)>,
     joined: Option<Rc<JoinedRollout>>,
 }
 
@@ -231,13 +241,16 @@ fn plan_for(thread: &str, files: &[PathBuf], boundary: &ReadBoundary) -> Option<
     let mut plan: Option<RolloutPlan> = None;
     for first in first_copies(thread, &index) {
         let Ok(bytes) = plain_file(first, boundary) else { continue };
+        let first_len = bytes.len();
         let first_digest = crate::boundary::digest(&bytes);
         let joined = with_reverts_indexed(first, &bytes, &index, boundary);
         // A copy that cannot make the join may be damaged; try the next copy before deciding.
         if joined.is_some() || plan.is_none() {
             plan = Some(RolloutPlan {
+                first_len,
                 first_digest,
                 continuation_reads: joined.as_ref().map_or_else(Vec::new, |j| j.continuation_reads.clone()),
+                history_reads: joined.as_ref().map_or_else(Vec::new, |j| j.history_reads.clone()),
                 joined: joined.map(Rc::new),
             });
         }
@@ -250,8 +263,11 @@ fn plan_for(thread: &str, files: &[PathBuf], boundary: &ReadBoundary) -> Option<
     Some(plan)
 }
 
-fn planned_digest(file: &Path, boundary: &ReadBoundary) -> Result<String, ReaderError> {
-    plain_file(file, boundary).map(|bytes| crate::boundary::digest(&bytes))
+/// Whether the bytes that went into the plan are still the beginning of the file now. Anything
+/// behind them is newer writing and belongs to the next import, never to this checkpoint.
+fn planned_prefix(file: &Path, len: usize, digest: &str, boundary: &ReadBoundary) -> Result<bool, ReaderError> {
+    let bytes = plain_file(file, boundary)?;
+    Ok(bytes.len() >= len && crate::boundary::digest(&bytes[..len]) == digest)
 }
 
 /// The joined rollout decided for this import. A change in any file of the thread since the
@@ -276,13 +292,14 @@ pub(crate) fn planned_with_reverts(
     // Copies of one rollout are alternate representations of the same bytes. Whatever copy the
     // source reader opened, compare its plaintext with the one validated plan instead of making a
     // second independent join decision for an active, archived or compressed copy.
-    if plan.first_digest != crate::boundary::digest(bytes) {
+    if bytes.len() < plan.first_len || crate::boundary::digest(&bytes[..plan.first_len]) != plan.first_digest {
         return Err(changed());
     }
-    // Length and time are not evidence of the same content. Re-read the continuation copies that
-    // were inputs to the plan and compare their plaintext digests before using the cached join.
-    for (file, digest) in &plan.continuation_reads {
-        if planned_digest(file, boundary).map_err(|_| changed())? != *digest {
+    // Length and time are not evidence of the same content. Re-read every input of the plan and
+    // compare the exact prefix that was used. Appended bytes are fine: the cached join ends before
+    // them, and the next import plans again with them.
+    for (file, len, digest) in plan.continuation_reads.iter().chain(&plan.history_reads) {
+        if !planned_prefix(file, *len, digest, boundary).map_err(|_| changed())? {
             return Err(changed());
         }
     }
@@ -324,17 +341,18 @@ pub(crate) fn with_history(
     boundary: &ReadBoundary,
 ) -> Result<(Vec<u8>, bool), ReaderError> {
     let index = index_for(files);
-    with_history_indexed(bytes, &index, boundary)
+    with_history_indexed(bytes, &index, boundary).map(|(bytes, shortened, _)| (bytes, shortened))
 }
 
 fn with_history_indexed(
     bytes: Vec<u8>,
     index: &RolloutIndex,
     boundary: &ReadBoundary,
-) -> Result<(Vec<u8>, bool), ReaderError> {
+) -> Result<(Vec<u8>, bool, Vec<(PathBuf, usize, String)>), ReaderError> {
     let header = bytes.split_inclusive(|b| *b == b'\n').next().unwrap_or_default();
     let mut current = serde_json::from_slice::<Value>(header).unwrap_or_default();
     let mut prefixes = Vec::new();
+    let mut reads = Vec::new();
     let mut seen = HashSet::new();
     let mut size = bytes.len();
     let mut shortened = false;
@@ -397,10 +415,10 @@ fn with_history_indexed(
             {
                 continue;
             }
-            resolved = Some((parent, first.clone()));
+            resolved = Some((parent, first.clone(), file.to_path_buf()));
             break;
         }
-        let Some((parent, first)) = resolved else {
+        let Some((parent, first, file)) = resolved else {
             // No copy of the parent can be used right now. Read the child
             // alone; a later scan retries and repairs when the parent appears.
             shortened = true;
@@ -408,10 +426,11 @@ fn with_history_indexed(
         };
         size += parent.len();
         current = first;
+        reads.push((file, parent.len(), crate::boundary::digest(&parent)));
         prefixes.push(parent);
     }
     if prefixes.is_empty() {
-        return Ok((bytes, shortened));
+        return Ok((bytes, shortened, reads));
     }
     // The child's metadata must still be the first header, as for copied forks.
     let mut joined = Vec::with_capacity(size);
@@ -420,7 +439,7 @@ fn with_history_indexed(
         joined.extend_from_slice(prefix);
     }
     joined.extend_from_slice(&bytes[header.len()..]);
-    Ok((joined, shortened))
+    Ok((joined, shortened, reads))
 }
 
 /// Paginated history also stores completed turn items. Prefer the original
@@ -481,8 +500,10 @@ pub(crate) fn project(rows: &mut [Value]) {
             }
         }
     }
-    let mut visible: HashMap<(String, String), usize> = HashMap::new();
-    for row in rows.iter().filter(|row| row["type"] == "event_msg") {
+    let visible_message = |row: &Value| -> Option<(String, String)> {
+        if row["type"] != "event_msg" {
+            return None;
+        }
         let payload = &row["payload"];
         let (role, text) = match payload["type"].as_str() {
             Some("user_message") => ("user", payload["message"].as_str().unwrap_or_default().to_string()),
@@ -492,18 +513,46 @@ pub(crate) fn project(rows: &mut [Value]) {
                 match item["type"].as_str() {
                     Some("UserMessage") => ("user", text_of(&item["content"])),
                     Some("AgentMessage") => ("assistant", text_of(&item["content"])),
-                    _ => continue,
+                    _ => return None,
                 }
             }
-            _ => continue,
+            _ => return None,
         };
-        if text.is_empty() {
+        (!text.trim().is_empty()).then(|| (role.to_string(), text))
+    };
+    // When the same words stand in both lists more than once, position decides first: a response
+    // item directly behind a visible message is the provider copy of that one. Only the remaining
+    // visible messages are counted for response items elsewhere in the file.
+    let mut paired_visible = vec![false; rows.len()];
+    let mut paired_response = vec![false; rows.len()];
+    for i in 1..rows.len() {
+        if rows[i]["type"] != "response_item" || rows[i]["payload"]["type"] != "message" {
             continue;
         }
-        *visible.entry((role.to_string(), text)).or_insert(0) += 1;
+        let payload = &rows[i]["payload"];
+        let role = payload["role"].as_str().unwrap_or_default();
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let text = text_of(&payload["content"]);
+        if visible_message(&rows[i - 1]).is_some_and(|(visible_role, visible_text)| {
+            visible_role == role && visible_text.trim() == text.trim()
+        }) {
+            paired_visible[i - 1] = true;
+            paired_response[i] = true;
+        }
     }
-    for row in rows.iter_mut() {
-        if row["type"] != "response_item" || row["payload"]["type"] != "message" {
+    let mut visible: HashMap<(String, String), usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if paired_visible[i] {
+            continue;
+        }
+        let Some((role, text)) = visible_message(row) else { continue };
+        *visible.entry((role, text.trim().to_string())).or_insert(0) += 1;
+    }
+    for index in 0..rows.len() {
+        let row = &mut rows[index];
+        if paired_response[index] || row["type"] != "response_item" || row["payload"]["type"] != "message" {
             continue;
         }
         let payload = row["payload"].clone();
@@ -512,13 +561,13 @@ pub(crate) fn project(rows: &mut [Value]) {
             continue;
         }
         let text = text_of(&payload["content"]);
-        if text.is_empty() {
+        if text.trim().is_empty() {
             continue;
         }
         // Turn ids are provenance, not part of the visible message's identity: either side can
-        // omit them or name another compacted turn. Match visible messages by their role and exact
-        // words, with a count so two real equal prompts remain two and only the unmatched rest fills in.
-        let key = (role.to_string(), text.clone());
+        // omit them or name another compacted turn. Compare the words trimmed at both ends, with
+        // a count so two real equal prompts remain two and only the unmatched rest fills in.
+        let key = (role.to_string(), text.trim().to_string());
         if let Some(count) = visible.get_mut(&key) {
             *count -= 1;
             if *count == 0 {
