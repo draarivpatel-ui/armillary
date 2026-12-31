@@ -615,7 +615,7 @@ impl Archive {
                     }
                     return Ok(ImportOutcome {
                         reason: Some("replay".into()),
-                        stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
+                        stored_sessions: replay_stored_ids(tx, &key, batch)?,
                         ..Default::default()
                     });
                 }
@@ -1090,7 +1090,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
-                stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
+                stored_sessions: replay_stored_ids(tx, &key, batch)?,
                 ..Default::default()
             });
         }
@@ -2964,6 +2964,26 @@ fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> 
         "SELECT 1 FROM source_sessions JOIN sessions ON sessions.id=source_sessions.session_id
          WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL",
     )?.exists(params![key, copy])?)
+}
+/// The stored documents an unchanged reading stands for. A copy that went another way keeps that
+/// identity in a replay, before the copy split is considered again for a changed reading.
+fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    for n in &batch.sessions {
+        let copy = copy_id(&n.session);
+        if n.session.native_id.is_some() && copy != n.session.id {
+            if removed.exists(params![copy])? {
+                continue;
+            }
+            if source_has_saved_copy(tx, key, &n.session)? {
+                ids.push(copy);
+                continue;
+            }
+        }
+        ids.push(n.session.id.clone());
+    }
+    Ok(ids)
 }
 /// Sessions in this reading whose content-free ids are remembered as removed.
 fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
