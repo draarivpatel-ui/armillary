@@ -744,6 +744,12 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                           </p>
                         )}
 
+                        {agent.id === "pi" && (
+                          <p className="fg-entry__note">
+                            Reads only `~/.pi/agent/sessions`, the sessions folder of `PI_CODING_AGENT_DIR`, or `PI_CODING_AGENT_SESSION_DIR`. Pi is not in the live Orrery. Folders chosen only with flags or project settings are not found.
+                          </p>
+                        )}
+
                         {location && (
                           <p className="fg-entry__where">
                             <span className="obs-visually-hidden">

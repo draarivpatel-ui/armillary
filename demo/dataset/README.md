@@ -109,11 +109,12 @@ should keep only the sessions it wants to show.
 | Cursor CLI | `~/.cursor/chats/<md5 of project path>/<id>/{meta.json,store.db}` | blobs of message arrays |
 | OpenCode | `~/.local/share/opencode/opencode.db` | `session`, `message`, `part` tables |
 | Goose | `~/.local/share/goose/sessions/sessions.sqlite` | `sessions`, `messages` |
-| Aider | `~/.aider/.aider.chat.history.md` | one Markdown file, `#### ` prompts, `> ` tool lines (banner, Tokens), SEARCH/REPLACE blocks, `/run` commands |
+| Aider | `<project>/.aider.chat.history.md`, legacy `~/.aider/.aider.chat.history.md` | one Markdown file, `#### ` prompts, `> ` tool lines (banner, Tokens), SEARCH/REPLACE blocks, `/run` commands |
 | Qwen Code | `~/.qwen/projects/<slug>/chats/<id>.jsonl` | |
 | GitHub Copilot CLI | `~/.copilot/session-state/<id>/events.jsonl` | |
 | Cline | `~/.cline/data/sessions/<id>/<id>.json` + `.messages.json` | |
 | Amp | `~/.local/share/amp/threads/T-<id>.json` | |
+| Pi | `~/.pi/agent/sessions/<encoded cwd>/<time>_<session id>.jsonl` | append-only JSONL entry tree, versions 1 to 3 |
 
 ## Adapter limits found while building this (data is not faked around them)
 
@@ -135,11 +136,19 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
 - **Time.** Cursor CLI stamps every message with the chat's creation time (duration 0). Aider and Amp keep a time on the first
   message only (Amp also an end time from its usage ledger). Aider's history has no per-message times at all,
   and the time a session starts is the local time of the computer, so that part of the dataset depends on its time zone.
-- **Project root.** Aider and Amp sessions carry no project root, so they appear unassigned (decision: left as is; real aider
-  history has no cwd).
-- **Aider format.** Fixed by RV-ADP (adapter 1.1.0): the module and this renderer follow aider's real history (`#### ` is the user,
-  `> ` is tool output, `Tokens:` lines are per-message usage). `/run` output never reaches the real file, so the dataset writes only the
-  command and the `Added N lines of output` note. A session's native id is now `<file>#<start time>`.
+- **Project root.** Amp sessions carry no project root, so they appear unassigned. Aider's Markdown has no cwd either. For a
+  project-local file the containing folder is used as inferred evidence; the legacy home file stays unassigned.
+- **Aider format.** The module and this renderer follow aider 0.86.2's real history (`#### ` is the user,
+  `> ` is tool output, `Tokens:` lines are rounded per-message usage). `/run` output never reaches the real file, so the dataset writes only the
+  command and the `Added N lines of output` note. A session's native id is `<file>#<start time>`. The format has no ids or escaping:
+  assistant text that exactly looks like a session header or user marker can still be split or classified wrongly. A custom
+  `--chat-history-file` is not discovered. Project folders in macOS-protected locations are skipped in background imports.
+- **Pi.** Versions 1 to 3 are read. Pi does not persist its current leaf, so the first written path keeps the unqualified session id
+  for stable identity and every other leaf path becomes a branch session. Shared prefix messages and their token counts are repeated
+  in those branch copies. Assistant thinking blocks and inline image data are not copied. Cache-read, cache-write, reasoning-token and
+  cost fields have no input/output contract slot. Compaction and branch-summary `details`, extension `custom` entries, labels,
+  `context_edit` entries and `thinking_level_change` entries are not archived as messages. Completion stays unknown. Project
+  `sessionDir` settings and folders chosen only with `--agent-dir` or `--session-dir` cannot be discovered. Pi does not appear in the live Orrery.
 - **Goose.** The dataset writes times with an offset (`...Z`); real Goose writes `YYYY-MM-DD HH:MM:SS` in UTC, which imports too.
 - **Codex, Open Interpreter.** A fork in the paged format that takes back or changes its own messages is not updated while its first
   chat is cut or gone, and its token count then grows only with a new message. Compressed files count with their unpacked size.
