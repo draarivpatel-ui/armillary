@@ -80,6 +80,8 @@ pub(crate) struct Sidecars {
     telemetry: Vec<Value>,
     /// Digests in a fixed order. They belong in the source checkpoint: a new title or error must be read again.
     pub(crate) digests: Vec<String>,
+    /// Damaged sidecars that were left out without failing the chat itself.
+    pub(crate) problems: Vec<String>,
 }
 
 /// Read `<chat>.title.json` and `<chat>.telemetry.json` when they exist. Missing sidecars are normal
@@ -97,22 +99,36 @@ pub(crate) fn sidecars(
         }
     };
     let mut digests = Vec::new();
+    let mut problems = Vec::new();
     let title = if let Some(bytes) = read("title.json")? {
         digests.push(crate::boundary::digest(&bytes.bytes));
-        serde_json::from_slice::<Value>(&bytes.bytes)
-            .ok()
-            .and_then(|title| title.get("displayName").and_then(Value::as_str).map(str::to_owned))
-            .filter(|title| !title.trim().is_empty())
+        match serde_json::from_slice::<Value>(&bytes.bytes) {
+            Ok(title) => title
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|title| !title.trim().is_empty()),
+            Err(err) => {
+                problems.push(format!("Qwen title sidecar is damaged and was left out: {err}"));
+                None
+            }
+        }
     } else {
         None
     };
     let telemetry = if let Some(bytes) = read("telemetry.json")? {
         digests.push(crate::boundary::digest(&bytes.bytes));
-        parse_jsonl(&bytes.bytes[..])?
+        match parse_jsonl(&bytes.bytes[..]) {
+            Ok(rows) => rows,
+            Err(err) => {
+                problems.push(format!("Qwen telemetry sidecar is damaged and was left out: {err}"));
+                Vec::new()
+            }
+        }
     } else {
         Vec::new()
     };
-    Ok(Sidecars { title, telemetry, digests })
+    Ok(Sidecars { title, telemetry, digests, problems })
 }
 
 /// Put the sidecar title where the session mapping can read it, and attach a failed request's reason

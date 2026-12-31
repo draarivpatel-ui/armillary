@@ -585,7 +585,7 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
 }
 
 /// Plain file notices retained for the Field Guide until the source is repaired or removed.
-pub(crate) const NOTICES: [&str; 5] = ["limit", "damaged_line", "left_out", "conflict", "discovery"];
+pub(crate) const NOTICES: [&str; 6] = ["limit", "damaged_line", "left_out", "conflict", "discovery", "damaged_sidecar"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {

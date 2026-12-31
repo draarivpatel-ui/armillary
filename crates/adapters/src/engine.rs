@@ -312,6 +312,14 @@ impl AdapterEngine {
                     for sidecar_digest in &sidecars.digests {
                         crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, sidecar_digest);
                     }
+                    for problem in &sidecars.problems {
+                        notices.push(ImportDiagnostic {
+                            source_key: provenance.key(),
+                            code: "damaged_sidecar".into(),
+                            message: problem.clone(),
+                            retryable: true,
+                        });
+                    }
                     qwen_sidecars = Some(sidecars);
                 }
                 match source.format.as_str() {
