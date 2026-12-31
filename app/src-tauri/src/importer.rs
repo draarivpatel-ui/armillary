@@ -992,7 +992,9 @@ impl Importer {
             };
 
             let mut visited_codex = std::collections::HashSet::new();
-            for data_dir in &target.data_dirs {
+            let mut data_dirs_in_order: Vec<&PathBuf> = target.data_dirs.iter().collect();
+            data_dirs_in_order.sort_by_key(|dir| inside_moved_home_value(dir, env));
+            for data_dir in data_dirs_in_order {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
                 }
@@ -1009,7 +1011,8 @@ impl Importer {
                     .filter_map(|other_dir| {
                         let other_store = store_identity(&target.adapter, other_dir);
                         let paired = other_store.id != store.id
-                            && (current_moved || inside_moved_home_value(other_dir, env));
+                            && other_dir.exists()
+                            && (current_moved != inside_moved_home_value(other_dir, env));
                         paired.then_some(other_store)
                     })
                     .filter(|other_store| copy_partner_ids.insert(other_store.id.clone()))
@@ -2461,6 +2464,23 @@ mod tests {
             data_dirs: vec![default_projects.clone(), moved_projects.clone()],
         }];
         (targets, env, default_projects, moved_projects)
+    }
+
+    #[test]
+    fn an_exact_copy_stays_one_when_the_moved_root_is_listed_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (mut targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}
+")).unwrap();
+        }
+        targets[0].data_dirs.reverse();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 1, "the default home is read before the moved copy");
     }
 
     #[test]

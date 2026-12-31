@@ -37,8 +37,13 @@ fn main() {
     let home = tmp.path().canonicalize().unwrap();
     let (_default, moved) = write_copies(&home, count);
     let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap())
-        .with_var("CLAUDE_CONFIG_DIR", home.join("moved-claude").to_str().unwrap());
+        .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
     let targets = discover_targets(&env, &SystemFileSystem);
+    let claude_dirs = targets
+        .iter()
+        .find(|target| target.adapter.id == "claude-code")
+        .map(|target| target.data_dirs.len())
+        .unwrap_or(0);
     let archive = Arc::new(Archive::in_memory().unwrap());
     let importer = Importer::new(archive.clone());
 
@@ -54,9 +59,8 @@ fn main() {
             .unwrap();
         let millis = started.elapsed().as_millis();
         println!(
-            "PERF {label} round{round} unchanged_ms={millis} sessions={} messages={}",
+            "PERF {label} round{round} unchanged_ms={millis} dirs={claude_dirs} sessions={} messages={}",
             summary.sessions, summary.messages
         );
     }
-    drop(moved);
 }
