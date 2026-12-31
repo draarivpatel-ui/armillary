@@ -196,6 +196,33 @@ fn qwen_sidecars_are_part_of_the_checkpoint() {
     assert_eq!(second.sessions[0].session.title.as_deref(), Some("New title"));
 }
 
+
+/// A half-written sidecar is left out with a diagnostic; the chat itself still comes in, and the
+/// sidecar's bytes remain part of the checkpoint so fixing or changing it causes another read.
+#[test]
+fn damaged_qwen_sidecars_do_not_stop_the_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/proj/chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("s.jsonl"), format!("{}
+", user("u1", None, "hello"))).unwrap();
+    std::fs::write(dir.join("s.title.json"), "{ not json").unwrap();
+    std::fs::write(dir.join("s.telemetry.json"), "{"type":"system"
+").unwrap();
+    let adapter = get_builtin_adapter("qwen-code").unwrap();
+    let batch = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    assert_eq!(batch.sessions.len(), 1);
+    assert_eq!(batch.sessions[0].messages.len(), 1);
+    let codes: Vec<_> = batch.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes.iter().filter(|code| **code == "damaged_sidecar").count(), 2, "{:?}", batch.diagnostics);
+    let first_digest = batch.sessions[0].session.provenance.checkpoint.digest.clone();
+
+    std::fs::write(dir.join("s.telemetry.json"), "{"type":"system"}
+").unwrap();
+    let second = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    assert_ne!(first_digest, second.sessions[0].session.provenance.checkpoint.digest);
+}
+
 /// A fork copies the parent's records and marks each copy with `forkedFrom.sessionId`.
 /// That field, not timing or a title, names the parent for certain.
 #[test]
