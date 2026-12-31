@@ -2,6 +2,7 @@
 
 - **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
+- **A removed chat leaves the archive file, too.** Remove from archive took the chat out of every list and out of search, but words of it could stay in unused parts of the file and in old parts of the search index. Now Armillary writes the file anew in the background after a removal. You can go on reading meanwhile. Chats that 0.1.11 removed are cleaned out at the first start. It needs free disk space of a bit more than twice the archive's size; with less, it tries again at a later start. The session id and the path of the agent's file are kept.
 
 # Armillary 0.1.11: release notes
 
