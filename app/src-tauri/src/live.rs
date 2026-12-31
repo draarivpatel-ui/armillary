@@ -361,8 +361,6 @@ fn option_takes_separate_value(text: &str) -> bool {
             | "--import"
             | "--loader"
             | "--experimental-loader"
-            | "--inspect"
-            | "--inspect-brk"
             | "--inspect-port"
             | "--cpu-prof-name"
             | "--cpu-prof-dir"
@@ -5388,6 +5386,18 @@ fn main() {
         );
         assert_eq!(
             interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"]), "node"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "--inspect", "/tmp/claude"]), "node"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "--inspect-brk", "/tmp/claude"]), "node"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "--inspect-port", "9229", "/tmp/claude"]), "node"),
             Some(OsStr::new("/tmp/claude")),
         );
         assert_eq!(

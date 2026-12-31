@@ -1,5 +1,6 @@
 # Unreleased
 
+- **An agent started through `node --inspect` or `node --inspect-brk` is recognized.**
 - **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
 - **A chat resumed through npx is shown as idle, not as done.** npm's own process no longer hides the agent that it started.
