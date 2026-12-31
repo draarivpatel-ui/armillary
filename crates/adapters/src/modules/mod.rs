@@ -62,8 +62,20 @@ pub fn read_source_module(
     provenance.checkpoint.records = 1;
     provenance.checkpoint.offset = snapshot.main_len;
 
+    // Crush puts a project's database in `<project>/.crush/crush.db`. The relative source path is
+    // only `crush.db` because that folder is the approved root, so the project can be named only
+    // from the file's absolute place. A database in Crush's central data folder has no such parent.
+    let crush_project = (module_name == "crush")
+        .then(|| file.parent().filter(|dir| dir.file_name().is_some_and(|name| name == ".crush")))
+        .flatten()
+        .and_then(Path::parent)
+        .map(|project| project.to_string_lossy().into_owned());
+
     // Ensure all sessions have the updated provenance and correct session id
     for s in &mut sessions {
+        if s.session.project_root.as_deref().is_none_or(str::is_empty) {
+            s.session.project_root = crush_project.clone();
+        }
         s.session.provenance = provenance.clone();
         s.session.id = normalized_session_id(
             &provenance.store.id,

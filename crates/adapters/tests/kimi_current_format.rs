@@ -244,3 +244,46 @@ fn a_fork_with_the_id_of_its_origin_goes_by_its_folder() {
     let ids: Vec<_> = read(dir.path()).into_iter().map(|b| b.sessions[0].session.native_id.clone().unwrap()).collect();
     assert_eq!(ids, ["session_b", "session_a"], "the fork first, see drop_fork_under_another_id in the archive");
 }
+
+/// A fork's `forkedFrom` is the native id of the session it came from, not part of its own id.
+#[test]
+fn a_forked_session_names_its_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = "session_11111111-2222-4333-8444-555555555555";
+    let child = "session_99999999-2222-4333-8444-555555555555";
+    let state = |id: &str| json!({"id": id, "version": 2, "cwd": "/work/app", "createdAt": 1, "updatedAt": 1});
+    write_session(dir.path(), parent, &state(parent), &[message(2, json!({"kind":"user"}), "hello")]);
+    let mut child_state = state(child);
+    child_state["forkedFrom"] = json!(parent);
+    write_session(dir.path(), child, &child_state, &[message(3, json!({"kind":"user"}), "fork")]);
+    let sessions: Vec<_> = read(dir.path()).into_iter().flat_map(|batch| batch.sessions).collect();
+    let parent_session = sessions.iter().find(|s| s.session.native_id.as_deref() == Some(parent)).unwrap();
+    let child_session = sessions.iter().find(|s| s.session.native_id.as_deref() == Some(child)).unwrap();
+    assert_eq!(child_session.session.native_parent_id.as_deref(), Some(parent));
+    assert_eq!(child_session.session.parent_id.as_ref(), Some(&parent_session.session.id));
+}
+
+/// `turn.ended` carries why the request failed. It belongs to the prompt of that turn, not to the
+/// last machine reminder that happened to be written after it.
+#[test]
+fn a_failed_turn_says_why_on_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "session_11111111-2222-4333-8444-555555555555";
+    let state = json!({"id": id, "version": 2, "cwd": "/work/app", "createdAt": 1, "updatedAt": 1});
+    let mut prompt_message = message(2, json!({"kind":"user"}), "U-err1 will fail");
+    prompt_message["message"]["id"] = json!("msg_prompt");
+    let wire = [
+        json!({"type":"turn.prompt","agentId":"main","promptId":"msg_prompt","turnId":0,"time":1}),
+        prompt_message,
+        message(3, json!({"kind":"injection","variant":"environment"}), "<system-reminder>machine</system-reminder>"),
+        json!({"type":"turn.ended","agentId":"main","turnId":0,"reason":"failed","time":4,
+            "error":{"code":"provider.api_error","message":"X-118 scripted error"}}),
+    ];
+    write_session(dir.path(), id, &state, &wire);
+    let session = only(read(dir.path()));
+    let prompt = session.messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "U-err1 will fail"))).unwrap();
+    assert!(prompt.blocks.iter().any(|b| matches!(b, ContentBlock::Error { message, code }
+        if message == "X-118 scripted error" && code.as_deref() == Some("provider.api_error"))));
+    let reminder = session.messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("machine")))).unwrap();
+    assert!(!reminder.blocks.iter().any(|b| matches!(b, ContentBlock::Error { .. })));
+}

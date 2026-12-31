@@ -9,7 +9,7 @@ name = "Qwen Code"
 vendor = "Alibaba"
 family = "Chinese labs"
 kind = "cli"
-adapter_version = "0.4.0-unverified"
+adapter_version = "0.7.0-unverified"
 homepage = "https://qwenlm.github.io/qwen-code-docs/"
 docs_url = "https://qwenlm.github.io/qwen-code-docs/"
 
@@ -72,9 +72,11 @@ windows = [
 
 [history_sources.mapping.session]
 id = "/sessionId"
+title = "/title"
 project_root = "/cwd"
 timestamp = "/timestamp"
 model = "/model"
+parent_id = "/forkedFrom/sessionId"
 
 [history_sources.mapping.records]
 type_pointer = "/type"

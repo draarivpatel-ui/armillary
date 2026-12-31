@@ -378,6 +378,9 @@ fn the_path_hit_is_never_executed_or_probed() {
         fn read_dir(&self, p: &std::path::Path) -> Result<Vec<PathBuf>, std::io::Error> {
             self.0.read_dir(p)
         }
+        fn read_file(&self, p: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
+            self.0.read_file(p)
+        }
         fn which(&self, b: &str) -> Option<PathBuf> {
             self.0.which(b)
         }

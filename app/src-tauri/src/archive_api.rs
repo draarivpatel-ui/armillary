@@ -147,6 +147,13 @@ pub mod testkit {
                 Err(std::io::ErrorKind::NotFound.into())
             }
         }
+        fn read_file(&self, p: &Path) -> Result<Vec<u8>, std::io::Error> {
+            if self.hit(p) {
+                SystemFileSystem.read_file(p)
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        }
         fn which(&self, _b: &str) -> Option<PathBuf> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             None
@@ -2132,7 +2139,7 @@ mod tests {
             }
             let data_dirs = stage_history_adapter_to_home(&home, &adapter.id);
             if !data_dirs.is_empty() {
-                targets.push(ImportTarget { adapter, data_dirs });
+                targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
             }
         }
         let state = CoreState::new(archive, targets);

@@ -3,7 +3,7 @@ name = "Claude Code"
 vendor = "Anthropic"
 family = "Anthropic"
 kind = "cli"
-adapter_version = "1.4.0"
+adapter_version = "1.8.0"
 store_namespace = "claude-history"
 homepage = "https://code.claude.com"
 docs_url = "https://docs.anthropic.com/en/docs/agents-and-tools/claude-code"
@@ -49,26 +49,31 @@ config_files = [
 id = "claude-code-projects"
 format = "jsonl"
 source_unit = "file_per_session"
-fixture_paths = ["projects/*/*.jsonl"]
+fixture_paths = ["projects/*/*.jsonl", "projects/*/*/subagents/agent-*.jsonl"]
 
 [history_sources.paths]
-macos = ["~/.claude/projects/*/*.jsonl"]
-linux = ["~/.claude/projects/*/*.jsonl"]
-windows = ["%USERPROFILE%\\.claude\\projects\\*\\*.jsonl"]
+macos = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+linux = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+windows = ["%USERPROFILE%\\.claude\\projects\\*\\*.jsonl", "%USERPROFILE%\\.claude\\projects\\*\\*\\subagents\\agent-*.jsonl"]
 
 [history_sources.mapping.session]
 id = "/sessionId"
 # Version 2.0 kept the transcript of a subagent beside the session's (agent-<id>.jsonl), under the same id.
+# Now it is in a folder of the session: <session>/subagents/agent-<id>.jsonl.
 subagent_pointer = "/isSidechain"
 subagent_id = "/agentId"
 project_root = "/cwd"
+title = "/sessionTitle"
 timestamp = "/timestamp"
 model = "/message/model"
 
 [history_sources.mapping.records]
 type_pointer = "/type"
 
+# Only these two types are messages. A transcript also has records of the requests
+# to the model ("api-request-blob"): the same messages again, with the instructions around them.
 [history_sources.mapping.records.messages]
+match_type = "user"
 native_id_pointer = "/uuid"
 role_pointer = "/message/role"
 text_pointer = "/message/content"
@@ -77,6 +82,7 @@ timestamp_pointer = "/timestamp"
 timestamp_format = "iso8601"
 
 [history_sources.mapping.records.tool_calls]
+match_type = "user"
 call_id_pointer = "/id"
 content_array_pointer = "/message/content"
 filter_type = "tool_use"
@@ -88,6 +94,29 @@ input_pointer = "/input"
 # Real Claude Code tool inputs (Claude Agent SDK docs, "Tool Input Types",
 # https://code.claude.com/docs/en/agent-sdk/typescript): Read, Edit, Write (and MultiEdit) take
 # file_path, NotebookEdit takes notebook_path, Glob and Grep take an optional path search root.
+files_pointers = ["/input/file_path", "/input/notebook_path", "/input/path"]
+
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.messages]
+match_type = "assistant"
+native_id_pointer = "/uuid"
+role_pointer = "/message/role"
+text_pointer = "/message/content"
+text_transform = "content_array"
+timestamp_pointer = "/timestamp"
+timestamp_format = "iso8601"
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "assistant"
+call_id_pointer = "/id"
+content_array_pointer = "/message/content"
+filter_type = "tool_use"
+result_filter_type = "tool_result"
+result_call_id_pointer = "/tool_use_id"
+result_output_pointer = "/content"
+name_pointer = "/name"
+input_pointer = "/input"
 files_pointers = ["/input/file_path", "/input/notebook_path", "/input/path"]
 
 [history_sources.mapping.records.usage]
