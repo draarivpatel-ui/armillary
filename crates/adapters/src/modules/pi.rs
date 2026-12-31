@@ -1,0 +1,984 @@
+// Pi history module.
+//
+// Verification sources:
+// - Session format: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
+// - SessionManager implementation: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts
+// - Message types: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/messages.ts
+// - Base message types: https://github.com/earendil-works/pi/blob/main/packages/ai/src/types.ts
+// Versions 1 to 3 are read. Version 1 is a linear sequence. Versions 2 and 3 form a tree with
+// id/parentId. Every leaf path is kept as a conversation. Branch identity follows the first child
+// that left its parent path, so it stays stable as either side of the branch grows. Thinking blocks
+// are not part of the reply and are not stored.
+
+use super::shared::{failed_file_batch, make_provenance, parse_timestamp_val};
+use crate::adapter_spec::{AdapterDef, HistorySourceDef};
+use crate::boundary::{ReadBoundary, digest};
+use crate::credentials::is_credential_file;
+use crate::engine::SourceContext;
+use crate::model::{
+    ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
+    SourceProvenance, Usage, UsageObservation, UsageSemantics, normalized_message_id,
+    normalized_session_id, normalized_usage_id, stable_id, stable_session_id,
+};
+use crate::readers::jsonl::{ReaderError, parse_jsonl};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use walkdir::WalkDir;
+
+const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
+const BRANCH_SUMMARY_PREFIX: &str =
+    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
+
+pub fn parse_batches(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    boundary: &ReadBoundary,
+    root: &Path,
+) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
+    let mut batches = Vec::new();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                let relative = err
+                    .path()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "sessions".into());
+                let io = ReaderError::Io(std::io::Error::other(err.to_string()));
+                batches.push(failed_file_batch(adapter, source, context, &relative, &io));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if entry.file_type().is_dir() || is_credential_file(path) {
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        files.push((relative, path.to_path_buf()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (relative, path) in files {
+        let bytes = match boundary.read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                batches.push(failed_file_batch(
+                    adapter, source, context, &relative, &error,
+                ));
+                continue;
+            }
+        };
+        let rows = match parse_jsonl(&bytes.bytes[..]) {
+            Ok(rows) => rows,
+            Err(error) => {
+                batches.push(failed_file_batch(
+                    adapter, source, context, &relative, &error,
+                ));
+                continue;
+            }
+        };
+        let provenance = make_provenance(
+            context,
+            adapter,
+            source,
+            &relative,
+            bytes.bytes.len() as u64,
+            rows.len() as u64,
+            &digest(&bytes.bytes),
+        );
+        match parse_pi_file(adapter, &provenance, &rows, root) {
+            Ok(sessions) => batches.push(ImportBatch {
+                source: provenance,
+                mode: ImportMode::Snapshot,
+                read_status: ReadStatus::Complete,
+                sessions,
+                diagnostics: vec![],
+                live_updates: vec![],
+            }),
+            Err(error) => {
+                batches.push(failed_file_batch(
+                    adapter, source, context, &relative, &error,
+                ));
+            }
+        }
+    }
+    Ok(batches)
+}
+
+struct PiEntry<'a> {
+    line: u32,
+    value: &'a Value,
+    id: Option<String>,
+    parent_id: Option<String>,
+    kind: &'a str,
+    timestamp: Option<i64>,
+}
+
+struct PendingUsage {
+    native_event_id: Option<String>,
+    record: u32,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    at: Option<i64>,
+}
+
+fn parse_pi_file(
+    adapter: &AdapterDef,
+    provenance: &SourceProvenance,
+    rows: &[Value],
+    root: &Path,
+) -> Result<Vec<NormalizedSession>, ReaderError> {
+    let Some(header) = rows.first() else {
+        return Err(ReaderError::Parse("pi session file is empty".into()));
+    };
+    if header.get("type").and_then(Value::as_str) != Some("session") {
+        return Err(ReaderError::Parse(
+            "first JSONL record is not a pi session header".into(),
+        ));
+    }
+    let version = header.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if !(1..=3).contains(&version) {
+        return Err(ReaderError::Parse(format!(
+            "unsupported pi session version {version}"
+        )));
+    }
+    let session_native_id = required_string(header, "id", 1)?.to_string();
+    let started_at = header.get("timestamp").and_then(parse_timestamp_val);
+    let project_root = header.get("cwd").and_then(Value::as_str).map(str::to_owned);
+    let title = session_title(rows);
+
+    let entries = parse_entries(rows, version)?;
+    if entries.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut by_id = HashMap::new();
+    if version >= 2 {
+        for (index, entry) in entries.iter().enumerate() {
+            let id = entry.id.as_deref().expect("version 2 entries have ids");
+            if by_id.insert(id, index).is_some() {
+                return Err(ReaderError::Parse(format!("duplicate pi entry id {id}")));
+            }
+        }
+    }
+
+    let mut children = vec![Vec::<usize>::new(); entries.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        if version == 1 {
+            if index > 0 {
+                children[index - 1].push(index);
+            }
+            continue;
+        }
+        if let Some(parent) = entry.parent_id.as_deref() {
+            if let Some(&parent_index) = by_id.get(parent) {
+                if parent_index != index {
+                    children[parent_index].push(index);
+                }
+            }
+        }
+    }
+
+    let main_root = first_root(&entries, &by_id, version);
+    let main_leaf = canonical_leaf(&entries, &children, main_root, version)?;
+    let mut leaves: Vec<usize> = (0..entries.len())
+        .filter(|&index| children[index].is_empty() && index != main_leaf)
+        .collect();
+    leaves.sort_unstable();
+    let mut leaf_order = vec![main_leaf];
+    leaf_order.extend(leaves);
+
+    let file_parent = header
+        .get("parentSession")
+        .or_else(|| header.get("branchedFrom"))
+        .and_then(Value::as_str)
+        .and_then(|path| parent_native_id(path, root));
+
+    let mut sessions = Vec::new();
+    for leaf in leaf_order {
+        let path = entry_path(&entries, leaf, &by_id, version)?;
+        let branch_key = branch_key(&entries, &children, &path, main_root, version);
+        let is_main = branch_key.is_empty();
+        let native_id = branch_native_id(&session_native_id, &branch_key);
+        let built = build_path_session(
+            adapter,
+            provenance,
+            &entries,
+            &path,
+            native_id,
+            project_root.clone(),
+            title.clone(),
+            started_at,
+        )?;
+        let Some(mut session) = built else {
+            continue;
+        };
+        if is_main {
+            if let Some(native_parent) = &file_parent {
+                session.session.native_parent_id = Some(native_parent.clone());
+                session.session.parent_id =
+                    Some(stable_session_id(&provenance.store.id, native_parent));
+            }
+        } else {
+            let parent_key = &branch_key[..branch_key.len() - 1];
+            let parent_native = branch_native_id(&session_native_id, parent_key);
+            session.session.native_parent_id = Some(parent_native.clone());
+            session.session.parent_id =
+                Some(stable_session_id(&provenance.store.id, &parent_native));
+        }
+        sessions.push(session);
+    }
+    Ok(sessions)
+}
+
+fn parse_entries(rows: &[Value], version: u64) -> Result<Vec<PiEntry<'_>>, ReaderError> {
+    let mut entries = Vec::new();
+    for (row_index, value) in rows.iter().enumerate().skip(1) {
+        let line = row_index + 1;
+        let kind = required_string(value, "type", line as u32)?;
+        let id = match value.get("id") {
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            Some(Value::String(_)) => {
+                return Err(ReaderError::Parse(format!(
+                    "line {line}: pi entry id is empty"
+                )));
+            }
+            Some(_) => {
+                return Err(ReaderError::Parse(format!(
+                    "line {line}: pi entry id is not a string"
+                )));
+            }
+            None => None,
+        };
+        if version >= 2 && id.is_none() {
+            return Err(ReaderError::Parse(format!(
+                "line {line}: pi tree entry has no id"
+            )));
+        }
+        let parent_id = match value.get("parentId") {
+            Some(Value::String(parent)) => Some(parent.clone()),
+            None | Some(Value::Null) => None,
+            Some(_) => {
+                return Err(ReaderError::Parse(format!(
+                    "line {line}: pi parentId is not a string or null"
+                )));
+            }
+        };
+        let timestamp = value.get("timestamp").and_then(parse_timestamp_val);
+        entries.push(PiEntry {
+            line: line as u32,
+            value,
+            id: if version >= 2 { id } else { None },
+            parent_id: if version >= 2 { parent_id } else { None },
+            kind,
+            timestamp,
+        });
+    }
+    Ok(entries)
+}
+
+fn first_root(entries: &[PiEntry<'_>], by_id: &HashMap<&str, usize>, version: u64) -> usize {
+    if version == 1 {
+        return 0;
+    }
+    entries
+        .iter()
+        .enumerate()
+        .find(|(index, entry)| {
+            entry.parent_id.as_deref().is_none_or(|parent| {
+                by_id
+                    .get(parent)
+                    .is_none_or(|&parent_index| parent_index == *index)
+            })
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn canonical_leaf(
+    entries: &[PiEntry<'_>],
+    children: &[Vec<usize>],
+    root: usize,
+    version: u64,
+) -> Result<usize, ReaderError> {
+    if version == 1 {
+        return Ok(entries.len() - 1);
+    }
+    let mut index = root;
+    let mut seen = Vec::new();
+    while let Some(&next) = children[index].first() {
+        if seen.contains(&index) {
+            return Err(ReaderError::Parse(
+                "pi entry tree has a parent cycle".into(),
+            ));
+        }
+        seen.push(index);
+        index = next;
+    }
+    Ok(index)
+}
+
+fn branch_key(
+    entries: &[PiEntry<'_>],
+    children: &[Vec<usize>],
+    path: &[usize],
+    main_root: usize,
+    version: u64,
+) -> Vec<String> {
+    if version == 1 || path.is_empty() {
+        return Vec::new();
+    }
+    let mut key = Vec::new();
+    if path[0] != main_root {
+        if let Some(id) = &entries[path[0]].id {
+            key.push(id.clone());
+        }
+    }
+    for position in 1..path.len() {
+        let parent = path[position - 1];
+        let child = path[position];
+        if children[parent].len() > 1 && children[parent].first() != Some(&child) {
+            if let Some(id) = &entries[child].id {
+                key.push(id.clone());
+            }
+        }
+    }
+    key
+}
+
+fn branch_native_id(session_native_id: &str, branch_key: &[String]) -> String {
+    if branch_key.is_empty() {
+        session_native_id.to_string()
+    } else {
+        format!("{session_native_id}#branch-{}", branch_key.join("+"))
+    }
+}
+
+fn entry_path(
+    entries: &[PiEntry<'_>],
+    leaf: usize,
+    by_id: &HashMap<&str, usize>,
+    version: u64,
+) -> Result<Vec<usize>, ReaderError> {
+    let mut path = Vec::new();
+    let mut current = Some(leaf);
+    while let Some(index) = current {
+        if path.contains(&index) {
+            return Err(ReaderError::Parse(
+                "pi entry tree has a parent cycle".into(),
+            ));
+        }
+        path.push(index);
+        if version == 1 {
+            current = index.checked_sub(1);
+        } else {
+            current = entries[index]
+                .parent_id
+                .as_deref()
+                .and_then(|parent| by_id.get(parent).copied());
+        }
+    }
+    path.reverse();
+    Ok(path)
+}
+
+fn build_path_session(
+    adapter: &AdapterDef,
+    provenance: &SourceProvenance,
+    entries: &[PiEntry<'_>],
+    path: &[usize],
+    native_id: String,
+    project_root: Option<String>,
+    title: Option<String>,
+    started_at: Option<i64>,
+) -> Result<Option<NormalizedSession>, ReaderError> {
+    let session_id = normalized_session_id(
+        &provenance.store.id,
+        Some(&native_id),
+        &provenance.source_path,
+    );
+    let source_key = provenance.key();
+    let mut messages = Vec::new();
+    let mut pending_usage = Vec::new();
+    let mut model = None;
+
+    for &index in path {
+        let entry = &entries[index];
+        match entry.kind {
+            "message" => {
+                let parsed = parse_agent_message(entry, provenance)?;
+                let (message, usage, message_model) = parsed;
+                if let Some(usage) = usage {
+                    pending_usage.push(usage);
+                }
+                if message_model.is_some() {
+                    model = message_model;
+                }
+                messages.push(message);
+            }
+            "custom_message" => {
+                messages.push(parse_custom_message_entry(entry)?);
+            }
+            "compaction" => {
+                let summary = required_string(entry.value, "summary", entry.line)?;
+                if let Some(usage) = entry_usage(entry) {
+                    pending_usage.push(usage);
+                }
+                let mut blocks = Vec::new();
+                if let Some(system_message) = entry.value.get("systemMessage") {
+                    blocks.extend(system_message_blocks(system_message, entry.line)?);
+                }
+                blocks.push(ContentBlock::Text {
+                    text: format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"),
+                });
+                let mut message = metadata_message(entry, String::new());
+                message.blocks = blocks;
+                messages.push(message);
+            }
+            "branch_summary" => {
+                let summary = required_string(entry.value, "summary", entry.line)?;
+                let text = format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}");
+                if let Some(usage) = entry_usage(entry) {
+                    pending_usage.push(usage);
+                }
+                messages.push(metadata_message(entry, text));
+            }
+            "usage" => {
+                if let Some(usage) = entry_usage(entry) {
+                    pending_usage.push(usage);
+                }
+            }
+            "model_change" => {
+                if let Some(model_id) = entry.value.get("modelId").and_then(Value::as_str) {
+                    model = Some(model_id.to_string());
+                }
+            }
+            "thinking_level_change" | "custom" | "context_edit" | "label" | "session_info" => {}
+            other => {
+                return Err(ReaderError::Parse(format!(
+                    "line {}: unsupported pi entry type {other}",
+                    entry.line
+                )));
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        return Ok(None);
+    }
+
+    let mut usage_observations = Vec::new();
+    for usage in pending_usage {
+        usage_observations.push(UsageObservation {
+            event_id: normalized_usage_id(
+                &session_id,
+                usage.native_event_id.as_deref(),
+                &source_key,
+                provenance.generation,
+                usage.record,
+            ),
+            semantics: UsageSemantics::Delta,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            at: usage.at,
+        });
+    }
+    let usage = Usage::from_observations(usage_observations).map_err(ReaderError::Parse)?;
+
+    let mut fixed_messages = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        message.session_id = session_id.clone();
+        message.id = normalized_message_id(
+            &session_id,
+            message.native_id.as_deref(),
+            &source_key,
+            provenance.generation,
+            message.seq,
+        );
+        fixed_messages.push(message);
+    }
+    let turns = fixed_messages
+        .iter()
+        .filter(|message| {
+            message.role == "user"
+                && message.blocks.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { .. } | ContentBlock::Code { .. })
+                })
+        })
+        .count() as u32;
+
+    Ok(Some(NormalizedSession {
+        session: Session {
+            id: session_id,
+            agent_id: adapter.id.clone(),
+            installation_id: None,
+            native_id: Some(native_id),
+            provenance: provenance.clone(),
+            project_root,
+            title,
+            started_at,
+            ended_at: None,
+            model,
+            status: "unknown".into(),
+            completion: None,
+            turns,
+            usage,
+            parent_id: None,
+            native_parent_id: None,
+        },
+        messages: fixed_messages,
+    }))
+}
+
+fn parse_agent_message(
+    entry: &PiEntry<'_>,
+    provenance: &SourceProvenance,
+) -> Result<(Message, Option<PendingUsage>, Option<String>), ReaderError> {
+    let message_value = entry.value.get("message").ok_or_else(|| {
+        ReaderError::Parse(format!(
+            "line {}: pi message entry has no message",
+            entry.line
+        ))
+    })?;
+    let role = required_string(message_value, "role", entry.line)?;
+    let at = message_value
+        .get("timestamp")
+        .and_then(parse_timestamp_val)
+        .or(entry.timestamp);
+    let mut usage = None;
+    let mut model = None;
+
+    let (role, blocks) = match role {
+        "system" => ("system", system_message_blocks(message_value, entry.line)?),
+        "user" => {
+            let blocks = match message_value.get("content") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(content) => text_and_image_blocks(content, entry.line)?,
+            };
+            ("user", blocks)
+        },
+        "assistant" => {
+            let empty_content = Vec::new();
+            let content = match message_value.get("content") {
+                None | Some(Value::Null) => &empty_content,
+                Some(Value::Array(items)) => items,
+                Some(_) => {
+                    return Err(ReaderError::Parse(format!(
+                        "line {}: pi assistant content is not an array",
+                        entry.line
+                    )));
+                }
+            };
+            let mut blocks = Vec::new();
+            for block in content {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let text = required_string(block, "text", entry.line)?;
+                        blocks.push(ContentBlock::Text {
+                            text: text.to_string(),
+                        });
+                    }
+                    Some("thinking") => {}
+                    Some("toolCall") => {
+                        let call_id = required_string(block, "id", entry.line)?.to_string();
+                        let name = required_string(block, "name", entry.line)?.to_string();
+                        let input = block.get("arguments").cloned().ok_or_else(|| {
+                            ReaderError::Parse(format!(
+                                "line {}: pi tool call has no arguments",
+                                entry.line
+                            ))
+                        })?;
+                        let mut files = Vec::new();
+                        super::extract_files_from_value(&input, &mut files);
+                        blocks.push(ContentBlock::ToolCall {
+                            native_id: Some(call_id.clone()),
+                            call_id,
+                            name,
+                            input,
+                            files,
+                        });
+                    }
+                    Some(other) => {
+                        return Err(ReaderError::Parse(format!(
+                            "line {}: unsupported pi assistant content block {other}",
+                            entry.line
+                        )));
+                    }
+                    None => {
+                        return Err(ReaderError::Parse(format!(
+                            "line {}: pi assistant content block has no type",
+                            entry.line
+                        )));
+                    }
+                }
+            }
+            let stop_reason = required_string(message_value, "stopReason", entry.line)?;
+            if !matches!(
+                stop_reason,
+                "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred"
+            ) {
+                return Err(ReaderError::Parse(format!(
+                    "line {}: unsupported pi assistant stopReason {stop_reason}",
+                    entry.line
+                )));
+            }
+            if matches!(stop_reason, "error" | "aborted") {
+                let message = message_value
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or(stop_reason)
+                    .to_string();
+                blocks.push(ContentBlock::Error {
+                    message,
+                    code: Some(stop_reason.to_string()),
+                });
+            }
+            if let Some(usage_value) = message_value.get("usage") {
+                let input_tokens = usage_value.get("input").and_then(Value::as_u64);
+                let output_tokens = usage_value.get("output").and_then(Value::as_u64);
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    usage = Some(PendingUsage {
+                        native_event_id: entry.id.clone(),
+                        record: entry.line,
+                        input_tokens,
+                        output_tokens,
+                        at,
+                    });
+                }
+            }
+            model = message_value
+                .get("responseModel")
+                .and_then(Value::as_str)
+                .or_else(|| message_value.get("model").and_then(Value::as_str))
+                .map(str::to_owned);
+            ("assistant", blocks)
+        }
+        "toolResult" => {
+            let call_id = required_string(message_value, "toolCallId", entry.line)?.to_string();
+            let empty_content = Value::Array(Vec::new());
+            let content = match message_value.get("content") {
+                None | Some(Value::Null) => &empty_content,
+                Some(content) => content,
+            };
+            let output = without_image_data(content);
+            let is_error = message_value
+                .get("isError")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    ReaderError::Parse(format!(
+                        "line {}: pi tool result isError is not a boolean",
+                        entry.line
+                    ))
+                })?;
+            (
+                "tool",
+                vec![ContentBlock::ToolResult {
+                    call_id,
+                    output,
+                    is_error: Some(is_error),
+                }],
+            )
+        }
+        "bashExecution" => {
+            let command = required_string(message_value, "command", entry.line)?.to_string();
+            let mut input = Map::new();
+            input.insert("command".into(), Value::String(command.clone()));
+            let event_key = entry.id.clone().unwrap_or_else(|| {
+                format!(
+                    "{}:{}:{}",
+                    provenance.key(),
+                    provenance.generation,
+                    entry.line
+                )
+            });
+            let call_id = stable_id("tool", &[&format!("{event_key}:bash")]);
+            let exit_code = message_value.get("exitCode").and_then(Value::as_i64);
+            let cancelled = message_value
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let truncated = message_value
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut output = Map::new();
+            output.insert(
+                "output".into(),
+                message_value
+                    .get("output")
+                    .cloned()
+                    .unwrap_or(Value::String(String::new())),
+            );
+            if let Some(exit_code) = exit_code {
+                output.insert("exitCode".into(), exit_code.into());
+            }
+            output.insert("cancelled".into(), cancelled.into());
+            output.insert("truncated".into(), truncated.into());
+            if let Some(path) = message_value.get("fullOutputPath").and_then(Value::as_str) {
+                output.insert("fullOutputPath".into(), path.into());
+            }
+            if let Some(error) = message_value.get("fullOutputError").and_then(Value::as_str) {
+                output.insert("fullOutputError".into(), error.into());
+            }
+            let is_error = cancelled || exit_code.is_some_and(|code| code != 0);
+            (
+                "tool",
+                vec![
+                    ContentBlock::ToolCall {
+                        call_id: call_id.clone(),
+                        native_id: None,
+                        name: "bash".into(),
+                        input: Value::Object(input),
+                        files: vec![],
+                    },
+                    ContentBlock::ToolResult {
+                        call_id,
+                        output: Value::Object(output),
+                        is_error: Some(is_error),
+                    },
+                ],
+            )
+        }
+        "custom" | "hookMessage" => {
+            let content = message_value.get("content").ok_or_else(|| {
+                ReaderError::Parse(format!(
+                    "line {}: pi custom message has no content",
+                    entry.line
+                ))
+            })?;
+            ("system", text_and_image_blocks(content, entry.line)?)
+        }
+        "branchSummary" => {
+            let summary = required_string(message_value, "summary", entry.line)?;
+            (
+                "system",
+                vec![ContentBlock::Text {
+                    text: format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"),
+                }],
+            )
+        }
+        "compactionSummary" => {
+            let summary = required_string(message_value, "summary", entry.line)?;
+            (
+                "system",
+                vec![ContentBlock::Text {
+                    text: format!(
+                        "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
+                    ),
+                }],
+            )
+        }
+        other => {
+            return Err(ReaderError::Parse(format!(
+                "line {}: unsupported pi message role {other}",
+                entry.line
+            )));
+        }
+    };
+
+    Ok((
+        Message {
+            id: String::new(),
+            session_id: String::new(),
+            native_id: entry.id.clone(),
+            seq: entry.line,
+            role: role.into(),
+            at,
+            blocks,
+        },
+        usage,
+        model,
+    ))
+}
+
+fn entry_usage(entry: &PiEntry<'_>) -> Option<PendingUsage> {
+    let usage_value = entry.value.get("usage")?;
+    let input_tokens = usage_value.get("input").and_then(Value::as_u64);
+    let output_tokens = usage_value.get("output").and_then(Value::as_u64);
+    if input_tokens.is_none() && output_tokens.is_none() {
+        return None;
+    }
+    Some(PendingUsage {
+        native_event_id: entry.id.clone(),
+        record: entry.line,
+        input_tokens,
+        output_tokens,
+        at: entry.timestamp,
+    })
+}
+
+fn system_message_blocks(message: &Value, line: u32) -> Result<Vec<ContentBlock>, ReaderError> {
+    let mut blocks = Vec::new();
+    if let Some(content) = message.get("content") {
+        // Pi writes an empty string here when the prompt is carried by `sections`.
+        if !content.is_null() && content.as_str() != Some("") {
+            blocks.extend(text_and_image_blocks(content, line)?);
+        }
+    }
+    if let Some(sections) = message.get("sections").and_then(Value::as_object) {
+        for section in sections.values() {
+            if let Some(text) = section.as_str() {
+                blocks.push(ContentBlock::Text {
+                    text: text.to_string(),
+                });
+            }
+        }
+    }
+    let mut tools = Map::new();
+    for key in ["toolsAdded", "toolsRemoved"] {
+        if let Some(value) = message.get(key) {
+            if !value.is_null() {
+                tools.insert(key.into(), value.clone());
+            }
+        }
+    }
+    if !tools.is_empty() {
+        blocks.push(ContentBlock::Code {
+            code: serde_json::to_string_pretty(&Value::Object(tools))
+                .unwrap_or_else(|_| "{}".into()),
+            language: Some("json".into()),
+        });
+    }
+    Ok(blocks)
+}
+
+fn parse_custom_message_entry(entry: &PiEntry<'_>) -> Result<Message, ReaderError> {
+    let content = entry.value.get("content").ok_or_else(|| {
+        ReaderError::Parse(format!(
+            "line {}: pi custom_message has no content",
+            entry.line
+        ))
+    })?;
+    Ok(Message {
+        id: String::new(),
+        session_id: String::new(),
+        native_id: entry.id.clone(),
+        seq: entry.line,
+        role: "system".into(),
+        at: entry.timestamp,
+        blocks: text_and_image_blocks(content, entry.line)?,
+    })
+}
+
+fn metadata_message(entry: &PiEntry<'_>, text: String) -> Message {
+    Message {
+        id: String::new(),
+        session_id: String::new(),
+        native_id: entry.id.clone(),
+        seq: entry.line,
+        role: "system".into(),
+        at: entry.timestamp,
+        blocks: vec![ContentBlock::Text { text }],
+    }
+}
+
+fn text_and_image_blocks(content: &Value, line: u32) -> Result<Vec<ContentBlock>, ReaderError> {
+    if let Some(text) = content.as_str() {
+        return Ok(vec![ContentBlock::Text {
+            text: text.to_string(),
+        }]);
+    }
+    let Some(items) = content.as_array() else {
+        return Err(ReaderError::Parse(format!(
+            "line {line}: pi message content is neither a string nor an array"
+        )));
+    };
+    let mut blocks = Vec::new();
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                blocks.push(ContentBlock::Text {
+                    text: required_string(item, "text", line)?.to_string(),
+                });
+            }
+            Some("image") => {
+                blocks.push(ContentBlock::Attachment {
+                    reference: "inline image".into(),
+                    mime_type: item
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    label: Some("image".into()),
+                });
+            }
+            Some(other) => {
+                return Err(ReaderError::Parse(format!(
+                    "line {line}: unsupported pi content block {other}"
+                )));
+            }
+            None => {
+                return Err(ReaderError::Parse(format!(
+                    "line {line}: pi content block has no type"
+                )));
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+fn without_image_data(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(without_image_data).collect()),
+        Value::Object(fields) => {
+            let mut out = Map::new();
+            let is_image = fields.get("type").and_then(Value::as_str) == Some("image");
+            for (key, inner) in fields {
+                if is_image && key == "data" {
+                    continue;
+                }
+                out.insert(key.clone(), without_image_data(inner));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn required_string<'a>(value: &'a Value, field: &str, line: u32) -> Result<&'a str, ReaderError> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReaderError::Parse(format!("line {line}: pi field {field} is not a string")))
+}
+
+fn session_title(rows: &[Value]) -> Option<String> {
+    for row in rows.iter().skip(1).rev() {
+        if row.get("type").and_then(Value::as_str) != Some("session_info") {
+            continue;
+        }
+        return row
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+fn parent_native_id(parent_session: &str, root: &Path) -> Option<String> {
+    let raw = Path::new(parent_session);
+    let full = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    if !full.starts_with(root) {
+        return None;
+    }
+    let stem = full.file_stem()?.to_str()?;
+    Some(stem.rsplit('_').next().unwrap_or(stem).to_string())
+}

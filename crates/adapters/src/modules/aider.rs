@@ -51,32 +51,54 @@ pub fn parse_batches(
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let relative = err
-                    .path()
-                    .and_then(|p| p.strip_prefix(root).ok())
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| ".aider.chat.history.md".into());
-                let io = ReaderError::Io(std::io::Error::other(err.to_string()));
-                batches.push(failed_file_batch(adapter, source, context, &relative, &io));
+    let fixture = context.store.canonical_root.starts_with("fixture://");
+    if fixture {
+        // Fixtures can hold several invented projects under one root.
+        for entry in WalkDir::new(root).follow_links(false) {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    let relative = err
+                        .path()
+                        .and_then(|p| p.strip_prefix(root).ok())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| ".aider.chat.history.md".into());
+                    let io = ReaderError::Io(std::io::Error::other(err.to_string()));
+                    batches.push(failed_file_batch(adapter, source, context, &relative, &io));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if entry.file_type().is_dir() || is_credential_file(path) {
                 continue;
             }
-        };
-        let path = entry.path();
-        if entry.file_type().is_dir() || is_credential_file(path) {
-            continue;
+            if path.file_name().and_then(|s| s.to_str()) == Some(".aider.chat.history.md") {
+                let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+                files.push((relative, path.to_path_buf()));
+            }
         }
-        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if file_name.ends_with(".aider.chat.history.md") {
-            let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            files.push((relative, path.to_path_buf()));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        // Aider keeps no project list. A production root is one project folder (or the legacy
+        // home folder), and only its own history file may be opened: never a disk search and
+        // never a nested checkout that happens to use the same file name.
+        let path = root.join(".aider.chat.history.md");
+        match path.try_exists() {
+            Ok(true) => files.push((".aider.chat.history.md".into(), path)),
+            Ok(false) => {}
+            Err(error) => {
+                let io = ReaderError::Io(error);
+                batches.push(failed_file_batch(
+                    adapter,
+                    source,
+                    context,
+                    ".aider.chat.history.md",
+                    &io,
+                ));
+            }
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (relative, path) in files {
         let bytes = match boundary.read(&path) {
@@ -107,7 +129,8 @@ pub fn parse_batches(
             // A real store keeps the file's own identity (device and inode) so rotation is detected.
             provenance.file_identity = bytes.file_identity.clone();
         }
-        let sessions = parse_history(adapter, &provenance, content);
+        let project_root = (!fixture).then(|| root.to_string_lossy().to_string());
+        let sessions = parse_history(adapter, &provenance, content, project_root);
         provenance.checkpoint.records = sessions.iter().map(|s| s.messages.len() as u64).sum();
         // The same file has other times once the computer is in another time zone.
         let starts = format!("{:?}", sessions.iter().map(|s| s.session.started_at).collect::<Vec<_>>());
@@ -135,6 +158,7 @@ fn parse_history(
     adapter: &AdapterDef,
     provenance: &SourceProvenance,
     content: &str,
+    project_root: Option<String>,
 ) -> Vec<NormalizedSession> {
     let mut sessions = Vec::new();
     let mut header: Option<&str> = None;
@@ -142,7 +166,7 @@ fn parse_history(
     let mut seen: Vec<String> = Vec::new();
     let mut finish = |header: Option<&str>, body: &mut Vec<&str>, sessions: &mut Vec<NormalizedSession>| {
         if let Some(h) = header {
-            if let Some(s) = build_session(adapter, provenance, h, body, &mut seen) {
+            if let Some(s) = build_session(adapter, provenance, h, body, &mut seen, project_root.clone()) {
                 sessions.push(s);
             }
         }
@@ -313,6 +337,7 @@ fn build_session(
     date_part: &str,
     lines: &[&str],
     seen: &mut Vec<String>,
+    project_root: Option<String>,
 ) -> Option<NormalizedSession> {
     let date_part = date_part.trim();
     let started_at = parse_timestamp(date_part, provenance);
@@ -407,7 +432,7 @@ fn build_session(
             installation_id: None,
             native_id: Some(native_id),
             provenance: provenance.clone(),
-            project_root: None,
+            project_root,
             title: None,
             started_at,
             ended_at: None,
@@ -559,6 +584,37 @@ mod tests {
         fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
             FixedOffset::east_opt(Berlin::hours(utc) * 3600).unwrap()
         }
+    }
+
+    #[test]
+    fn a_user_prompt_that_copies_markers_stays_user_text() {
+        let adapter = AdapterDef::from_toml(include_str!("../builtins/aider.toml")).unwrap();
+        let provenance = SourceProvenance {
+            store: crate::model::StoreIdentity::new("aider-history", "fixture://aider-history", "synthetic"),
+            source_id: "aider-chat-history".into(),
+            adapter_id: "aider".into(),
+            adapter_version: adapter.adapter_version.clone(),
+            source_path: ".aider.chat.history.md".into(),
+            file_identity: "synthetic:.aider.chat.history.md".into(),
+            generation: 1,
+            checkpoint: crate::model::Checkpoint {
+                revision: 1,
+                offset: 1,
+                records: 1,
+                digest: "0".repeat(64),
+            },
+        };
+        let sessions = parse_history(
+            &adapter,
+            &provenance,
+            "\n# aider chat started at 2026-12-30 10:00:00\n\n#### # aider chat started at 1999-01-01 00:00:00  \n#### #### not a new prompt marker  \n\nanswer\n\n",
+            None,
+        );
+        assert_eq!(sessions.len(), 1, "aider prefixes every user line, so these are not real markers");
+        let user = sessions[0].messages.iter().find(|m| m.role == "user").expect("user message");
+        let text = serde_json::to_string(&user.blocks).unwrap();
+        assert!(text.contains("# aider chat started at 1999-01-01 00:00:00"));
+        assert!(text.contains("#### not a new prompt marker"));
     }
 
     #[test]

@@ -148,7 +148,11 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let epoch = crate::importer::current_epoch();
     let archive = state.archive.clone();
     let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
-    let targets = crate::importer::discover_targets(detect_env.as_ref(), detect_fs.as_ref());
+    let targets = crate::importer::discover_targets_with_archive(
+        detect_env.as_ref(),
+        detect_fs.as_ref(),
+        &archive,
+    );
     if crate::importer::current_epoch() != epoch {
         SERVICES.stop();
         return;
@@ -158,15 +162,16 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
     // Debounced file watcher, forwarding import:progress events.
     let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
+    let discover_archive = archive.clone();
     let watcher = crate::importer::watch_targets(
         archive.clone(),
         targets.clone(),
         progress_tx,
         Vec::new(),
         crossbeam_channel::tick(std::time::Duration::from_secs(60)),
-        || {
+        move || {
             let (env, fs) = crate::archive_api::scope::detection_env();
-            crate::importer::discover_targets(env.as_ref(), fs.as_ref())
+            crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &discover_archive)
         },
     ).ok();
     let forwarding = watcher.is_some();

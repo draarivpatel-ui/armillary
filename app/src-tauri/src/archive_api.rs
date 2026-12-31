@@ -1350,7 +1350,7 @@ pub fn import_now(
             &state,
             || {
                 let (env, fs) = scope::detection_env();
-                crate::importer::discover_targets(env.as_ref(), fs.as_ref())
+                crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &state.archive)
             },
             agent_id.as_deref(),
             &|p| {

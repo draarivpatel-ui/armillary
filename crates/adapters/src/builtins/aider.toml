@@ -12,13 +12,18 @@
 # other line is the assistant's reply (aider's utils.split_chat_history_markdown). The dedicated
 # Rust module reads each history file as its own batch, walks the headers, parses prompts,
 # SEARCH/REPLACE edit blocks and token reports, and synthesizes per-session records.
+# Aider keeps no list of projects. Armillary reads exactly <project>/.aider.chat.history.md
+# in project folders already known from other imported chats; it never searches the disk.
+# The Markdown file has no ids or escaping. User input lines are prefixed by Aider, but an
+# assistant reply can contain text indistinguishable from a session header or marker, so such a
+# reply can still be split or classified wrongly; that limitation is inherent in the format.
 # 1.1.0 (RV-ADP): roles corrected (they were reversed), one batch per history file.
 id = "aider"
 name = "Aider"
 vendor = "Paul Gauthier (Aider-AI)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.2.0"
+adapter_version = "1.3.0"
 store_namespace = "aider-history"
 coverage = "history"
 homepage = "https://aider.chat"

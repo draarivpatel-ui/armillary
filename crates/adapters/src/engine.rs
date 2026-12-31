@@ -26,6 +26,16 @@ pub struct SourceContext {
     pub generation: u64,
     pub revision: u64,
 }
+fn history_boundary(adapter: &AdapterDef, approved_roots: &[PathBuf]) -> Result<ReadBoundary, ReaderError> {
+    if adapter.id == "aider" {
+        // Aider's history lives in project folders. Their names are user data, not agent
+        // credential-store names; the exact file below the root still gets the full check.
+        ReadBoundary::new_for_project_roots(approved_roots)
+    } else {
+        ReadBoundary::new(approved_roots)
+    }
+}
+
 impl AdapterEngine {
     pub fn process_fixture_dir(
         adapter: &AdapterDef,
@@ -57,7 +67,7 @@ impl AdapterEngine {
             generation: 1,
             revision: 1,
         };
-        let boundary = ReadBoundary::new(&context.approved_roots)?;
+        let boundary = history_boundary(adapter, &context.approved_roots)?;
         let mut batches = vec![];
         for source in &adapter.history_sources {
             if let Some(module_name) = &source.module {
@@ -109,7 +119,7 @@ impl AdapterEngine {
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if let Some(module_name) = &source.module {
-            let boundary = ReadBoundary::new(&context.approved_roots)?;
+            let boundary = history_boundary(adapter, &context.approved_roots)?;
             let root = Path::new(&context.store.canonical_root).canonicalize()?;
             return crate::modules::dispatch_module_batches(
                 module_name,
@@ -178,7 +188,7 @@ impl AdapterEngine {
         if !context.store.valid() {
             return Err("invalid store identity".into());
         }
-        let boundary = ReadBoundary::new(&context.approved_roots)?;
+        let boundary = history_boundary(adapter, &context.approved_roots)?;
         let store_root = Path::new(&context.store.canonical_root);
         let archive = context.approved_roots.iter().find(|path| {
             codex::keeps_rollouts(&adapter.id) && path.ends_with("archived_sessions")
