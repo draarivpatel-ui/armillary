@@ -246,7 +246,7 @@ jobs:
               for n in 0..3 {
                   conn.execute(
                       "INSERT INTO messages(message_id,session_id,id,role,content_json,created_at)
-                       SELECT ?1,id,(SELECT max(id) FROM messages WHERE session_id=sessions.id)+1,'user','[]','2026-10-12T14:10:05Z'
+                       SELECT ?1,id,COALESCE((SELECT max(id) FROM messages WHERE session_id=sessions.id),0)+1,'user','[]','2026-10-12T14:10:05Z'
                        FROM sessions ORDER BY id LIMIT 1",
                       [format!("empty-approval-{n}")],
                   ).unwrap();
