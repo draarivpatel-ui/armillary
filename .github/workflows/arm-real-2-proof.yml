@@ -12,7 +12,7 @@ env:
 jobs:
   regression:
     name: real-file regression tests
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
       contents: read
@@ -53,7 +53,7 @@ jobs:
   crates:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: crate tests
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -68,7 +68,7 @@ jobs:
   app:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -81,6 +81,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the Linux application libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       - name: Name the compiler for the cache
         id: rust
         run: echo "version=$(rustc -V | tr -d '() ' )" >> "$GITHUB_OUTPUT"
@@ -182,7 +186,7 @@ jobs:
   upgrade_0_1_11:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: direct upgrade from released 0.1.11
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -191,6 +195,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the Linux application libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       - name: Write the shared upgrade probe
         run: |
           mkdir -p /tmp/arm-upgrade
