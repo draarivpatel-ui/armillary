@@ -394,3 +394,103 @@ fn removing_the_current_chat_does_not_block_its_saved_copy() {
     assert!(a.get_session(&current).unwrap().is_none());
     assert!(a.get_session(&copy).unwrap().is_some());
 }
+
+fn synthetic_copy_reading(path: &str, native: &str, text: &str, revision: u64) -> ImportBatch {
+    let mut batch = common::batch(1, revision, "copy-store");
+    batch.source.adapter_id = "cline".into();
+    batch.source.source_path = path.into();
+    batch.source.file_identity = format!("synthetic:{path}");
+    batch.source.checkpoint.revision = revision;
+    batch.source.checkpoint.offset = revision * 100;
+    batch.source.checkpoint.records = 1;
+    batch.source.checkpoint.digest = stable_id("checkpoint", &[path, text, &revision.to_string()]);
+    let session = &mut batch.sessions[0];
+    session.session.provenance = batch.source.clone();
+    session.session.agent_id = "cline".into();
+    session.session.native_id = Some(native.into());
+    session.session.id = stable_session_id(&batch.source.store.id, native);
+    session.session.title = Some(format!("synthetic {text}"));
+    session.session.turns = 1;
+    session.messages.truncate(1);
+    let session_id = session.session.id.clone();
+    let message = &mut session.messages[0];
+    message.session_id = session_id.clone();
+    message.native_id = Some(format!("event-{text}"));
+    message.id = stable_message_id(&session_id, message.native_id.as_deref().unwrap());
+    message.seq = 1;
+    message.blocks = vec![ContentBlock::Text { text: text.into() }];
+    batch
+}
+
+#[test]
+fn a_removed_taken_back_part_does_not_return_as_a_saved_copy() {
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    let live_path = "sessions/s/s.json";
+    let copy_path = "tasks-backup/s/api_conversation_history.json";
+    let store = synthetic_copy_reading(live_path, "s", "live words", 1).source.store.id;
+    a.import_batch(&synthetic_copy_reading(live_path, "s", "live words", 1)).unwrap();
+    a.import_batch(&synthetic_copy_reading(copy_path, "s", "copy words", 1)).unwrap();
+    let copy = normalized_session_id(&store, None, copy_path);
+    assert!(a.get_session(&copy).unwrap().is_some(), "test setup needs the saved copy");
+    let live = stable_session_id(&store, "s");
+    assert!(a.remove_session(&live).unwrap());
+
+    let mut taken = synthetic_copy_reading(copy_path, &taken_back_id("s"), "removed derived words", 2);
+    taken.sessions[0].session.native_parent_id = Some("s".into());
+    a.import_batch(&taken).unwrap();
+    assert!(a.search("derived", &Default::default()).unwrap().is_empty());
+    let copy_now = a.get_session(&copy).unwrap().unwrap();
+    assert_eq!(copy_now.title.as_deref().unwrap_or_default().contains("copy words"), true);
+}
+
+fn add_named_second(batch: &mut ImportBatch) -> String {
+    let mut other = batch.sessions[0].clone();
+    other.session.native_id = Some("2".into());
+    other.session.id = stable_session_id(&batch.source.store.id, "2");
+    other.session.title = Some("beta-chat".into());
+    for message in &mut other.messages {
+        message.session_id = other.session.id.clone();
+        message.id = stable_message_id(&message.session_id, message.native_id.as_deref().unwrap());
+    }
+    let id = other.session.id.clone();
+    batch.sessions.push(other);
+    id
+}
+
+#[test]
+fn a_conflict_notice_stays_while_another_chat_in_the_file_conflicts() {
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    let mut initial = common::batch(2, 1, "conflict-store");
+    initial.sessions[0].session.title = Some("alpha-chat".into());
+    let first = initial.sessions[0].session.id.clone();
+    let second = add_named_second(&mut initial);
+    a.import_batch(&initial).unwrap();
+
+    let mut replaced = initial.clone();
+    replaced.source.generation = 2;
+    replaced.source.file_identity = "synthetic:inode:2".into();
+    replaced.source.checkpoint.revision = 1;
+    replaced.source.checkpoint.digest = stable_id("checkpoint", &["replaced"]);
+    for n in &mut replaced.sessions {
+        n.session.provenance = replaced.source.clone();
+        let title = n.session.title.clone().unwrap_or_default();
+        n.messages[0].blocks = vec![ContentBlock::Text { text: format!("changed {title}") }];
+    }
+    let outcome = a.import_batch(&replaced).unwrap();
+    assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"), "{outcome:?}");
+    let counts = || {
+        let rows = a.recent_diagnostics(100).unwrap();
+        (
+            rows.iter().filter(|d| d.code == "conflicting_sequence").count(),
+            rows.iter().filter(|d| d.code == "conflict").count(),
+        )
+    };
+    assert_eq!(counts(), (2, 1));
+    assert!(a.remove_session(&first).unwrap());
+    let rows = a.recent_diagnostics(100).unwrap();
+    assert!(rows.iter().any(|d| d.code == "conflict"), "the file notice stays for the other chat: {rows:?}");
+    assert!(!rows.iter().any(|d| d.code == "conflicting_sequence" && d.message.contains(&first)), "removed first technical notice: {rows:?}");
+    assert!(rows.iter().any(|d| d.code == "conflicting_sequence" && d.message.contains(&second)), "other technical notice stays: {rows:?}");
+}

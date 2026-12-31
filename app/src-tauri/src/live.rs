@@ -2158,6 +2158,41 @@ mod tests {
         assert_eq!(next, expected, "before={before:?} after={after:?}");
     }
 
+    fn explicit_resume_follows_the_newer_chat(native: &str) {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let old_path = write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                                            now - Duration::from_secs(30));
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", native, "/proj", false,
+                                                 now - Duration::from_secs(5));
+        let process = process_with_resume(
+            41,
+            "/proj",
+            now - Duration::from_secs(600),
+            Some(ResumeTarget::Session("old".into())),
+        );
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let old_id = expected_session_id(&detector, &old_path, "old");
+        let follower_id = expected_session_id(&detector, &follower_path, native);
+        let old = list.iter().find(|live| live.session_id == old_id).unwrap_or_else(|| panic!("old missing: {list:?}"));
+        let follower = list.iter().find(|live| live.session_id == follower_id).unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+        assert_eq!(old.process.as_ref().map(|p| p.pid), None, "{list:?}");
+        assert_eq!(old.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn explicit_resume_follows_clear_into_the_running_chat() {
+        explicit_resume_follows_the_newer_chat("new-after-clear");
+    }
+
+    #[test]
+    fn explicit_resume_follows_fork_into_the_running_chat() {
+        explicit_resume_follows_the_newer_chat("fork-of-old");
+    }
+
     #[test]
     fn clock_correction_cannot_make_wait_start_in_future() {
         let dir = tempdir().unwrap();
