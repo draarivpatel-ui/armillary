@@ -2959,6 +2959,39 @@ fn one_message_lineage(stored: &[Message], candidate: &[Message]) -> bool {
     shared > 0 && (shared == stored.len() || shared == candidate.len())
 }
 
+/// Usage event ids contain the session id. Give them the same new home as the messages, using the
+/// message native id (or its path fallback) that made the event. Unknown event ids are left alone:
+/// inventing a new identity for them would risk double-counting.
+fn rewrite_usage_session_id(session: &mut NormalizedSession, old: &str, new: &str, source_key: &str, generation: u64) {
+    let old_summary = armillary_model::stable_id("usage-summary", &[old]);
+    let new_summary = armillary_model::stable_id("usage-summary", &[new]);
+    for observation in &mut session.usage.observations {
+        if observation.event_id == old_summary {
+            observation.event_id.clone_from(&new_summary);
+            continue;
+        }
+        for message in &session.messages {
+            let old_event = armillary_model::normalized_usage_id(
+                old,
+                message.native_id.as_deref(),
+                source_key,
+                generation,
+                message.seq,
+            );
+            if observation.event_id == old_event {
+                observation.event_id = armillary_model::normalized_usage_id(
+                    new,
+                    message.native_id.as_deref(),
+                    source_key,
+                    generation,
+                    message.seq,
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Rewrite content-proven copies to the session id already archived under another store. This is
 /// deliberately inside the archive transaction: outside it the rewritten id is not the valid
 /// store-scoped id of the reading, while here the ordinary same-session file reconciliation can
@@ -2995,6 +3028,7 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
         let out = unified.get_or_insert_with(|| batch.clone());
         let session = &mut out.sessions[index];
         let old = std::mem::replace(&mut session.session.id, existing.clone());
+        rewrite_usage_session_id(session, &old, &existing, &batch.source.key(), batch.source.generation);
         renamed.insert(old, existing.clone());
         for message in &mut session.messages {
             message.session_id.clone_from(&existing);
