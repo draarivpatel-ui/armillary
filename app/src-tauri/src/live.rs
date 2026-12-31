@@ -3877,18 +3877,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn copy_first_binary(dir: &Path, name: &str, candidates: &[&str]) -> PathBuf {
-        let source = candidates
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("none of these system binaries exists: {candidates:?}"));
-        let target = dir.join(name);
-        fs::copy(&source, &target).unwrap();
-        target
-    }
-
-    #[cfg(unix)]
     fn scan_for_pid_with_rule(
         scanner: &SysinfoProcessScanner,
         rule: &ProcessMatchRule,
@@ -3920,8 +3908,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn spawn_copied_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
-        let binary = copy_first_binary(dir, binary_name, &["/bin/sleep", "/usr/bin/sleep"]);
+    fn spawn_compiled_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
+        let binary = compile_sleep_program(dir, binary_name);
         let child = std::process::Command::new(binary)
             .arg("30")
             .current_dir(cwd)
@@ -3937,6 +3925,7 @@ mod tests {
     #[cfg(unix)]
     fn compile_sleep_program(dir: &Path, binary_name: &str) -> PathBuf {
         let source = dir.join(format!("{binary_name}.rs"));
+        let built = dir.join(format!("{binary_name}.build"));
         let binary = dir.join(binary_name);
         fs::write(
             &source,
@@ -3946,7 +3935,7 @@ mod tests {
         let output = std::process::Command::new(rustc)
             .arg("--edition=2021")
             .arg("-o")
-            .arg(&binary)
+            .arg(&built)
             .arg(&source)
             .output()
             .unwrap();
@@ -3955,6 +3944,7 @@ mod tests {
             "test sleeper did not compile: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::rename(built, &binary).unwrap();
         binary
     }
 
@@ -4009,7 +3999,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
         fs::create_dir(&project).unwrap();
-        let child = spawn_copied_sleep(dir.path(), "claude", &project);
+        let child = spawn_compiled_sleep(dir.path(), "claude", &project);
         let scanner = SysinfoProcessScanner::new();
         let found = scan_for_pid(&scanner, "claude", child.id())
             .expect("the copied agent process must appear in the scan");
@@ -4251,11 +4241,7 @@ mod tests {
         );
         fs::create_dir(&project).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
-        let platform_binary = copy_first_binary(
-            &bin_dir,
-            "codex-aarch64-apple-darwin",
-            &["/bin/sleep", "/usr/bin/sleep"],
-        );
+        let platform_binary = compile_sleep_program(&bin_dir, "codex-aarch64-apple-darwin");
         let child = std::process::Command::new(platform_binary)
             .arg("30")
             .current_dir(&project)
@@ -4312,7 +4298,7 @@ mod tests {
         let bin_dir = dir.path().join("node_modules/@openai/codex/vendor/bin");
         fs::create_dir(&project).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
-        let tool = copy_first_binary(&bin_dir, "rg", &["/bin/sleep", "/usr/bin/sleep"]);
+        let tool = compile_sleep_program(&bin_dir, "rg");
         let child = std::process::Command::new(tool)
             .arg("30")
             .current_dir(&project)
@@ -4407,7 +4393,7 @@ mod tests {
         let versions = dir.path().join("versions");
         fs::create_dir(&project).unwrap();
         fs::create_dir(&versions).unwrap();
-        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let versioned = compile_sleep_program(&versions, "2.1.358");
         let link = dir.path().join("claude");
         std::os::unix::fs::symlink(&versioned, &link).unwrap();
         let child = std::process::Command::new(&link)
@@ -4786,7 +4772,7 @@ mod tests {
         fs::create_dir(&project).unwrap();
         fs::create_dir(&parent_dir).unwrap();
         fs::create_dir(&child_dir).unwrap();
-        let child_bin = copy_first_binary(&child_dir, "claude", &["/bin/sleep", "/usr/bin/sleep"]);
+        let child_bin = compile_sleep_program(&child_dir, "claude");
         let parent_bin = parent_dir.join("claude");
         let parent_source = dir.path().join("parent.rs");
         let pid_file = dir.path().join("helper.pid");
