@@ -1272,7 +1272,7 @@ impl LiveDetector {
         &mut self,
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
-        archive: &orrery_archive::Archive,
+        removed: &[String],
     ) -> Result<bool, String> {
         let now = Instant::now();
         if !self.rate_limiter.can_emit(now) {
@@ -1280,7 +1280,7 @@ impl LiveDetector {
         }
 
         let mut list = self.scan(now_ms);
-        mark_removed_sessions(&mut list, || archive.removed_sessions()).map_err(|e| e.to_string())?;
+        mark_removed_sessions(&mut list, removed);
         app_handle
             .emit("live:update", &list)
             .map_err(|e| e.to_string())?;
@@ -1295,10 +1295,10 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
-        archive: &orrery_archive::Archive,
+        removed: &[String],
     ) -> Result<bool, String> {
         let never = std::sync::atomic::AtomicBool::new(false);
-        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, archive, &never)
+        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, removed, &never)
     }
 
     pub fn maybe_emit_if_changed_until<R: tauri::Runtime>(
@@ -1306,7 +1306,7 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
-        archive: &orrery_archive::Archive,
+        removed: &[String],
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, String> {
         let now = Instant::now();
@@ -1317,7 +1317,7 @@ impl LiveDetector {
         let Some(mut list) = self.scan_until(now_ms, stop) else {
             return Ok(false);
         };
-        mark_removed_sessions(&mut list, || archive.removed_sessions()).map_err(|e| e.to_string())?;
+        mark_removed_sessions(&mut list, removed);
         if !gate.should_emit(&list) {
             return Ok(false);
         }
@@ -1986,18 +1986,12 @@ impl EmitGate {
     }
 }
 
-/// Add content-free removal evidence to a scan. The caller passes the archive read as a
-/// one-shot closure so one scan can never reread the marker table by accident.
-fn mark_removed_sessions(
-    list: &mut [Live],
-    read_removed: impl FnOnce() -> orrery_archive::Result<Vec<String>>,
-) -> Result<(), crate::archive_api::ApiError> {
-    let removed: BTreeSet<String> = read_removed()
-        .map_err(|e| crate::archive_api::ApiError::archive_failed(e.to_string()))?
-        .into_iter()
-        .collect();
+/// Add content-free removal evidence to a scan. The caller reads the marker snapshot outside the
+/// detector lock, so archive work can never hold up process detection.
+fn mark_removed_sessions(list: &mut [Live], removed_ids: &[String]) {
+    let removed: BTreeSet<&str> = removed_ids.iter().map(String::as_str).collect();
     for live in list {
-        if removed.contains(&live.session_id) {
+        if removed.contains(live.session_id.as_str()) {
             live.evidence.push(Evidence {
                 kind: REMOVED_FROM_ARCHIVE.into(),
                 detail: "Session was removed from the archive".into(),
@@ -2006,12 +2000,11 @@ fn mark_removed_sessions(
             });
         }
     }
-    Ok(())
 }
 
 fn live_list_from_reading(
     detector: &Mutex<LiveDetector>,
-    read_removed: impl FnOnce() -> orrery_archive::Result<Vec<String>>,
+    removed: &[String],
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let mut list = {
         let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
@@ -2020,7 +2013,7 @@ fn live_list_from_reading(
         })?;
         d.get_live_list()
     };
-    mark_removed_sessions(&mut list, read_removed)?;
+    mark_removed_sessions(&mut list, removed);
     Ok(list)
 }
 
@@ -2030,7 +2023,8 @@ pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
     archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
-    live_list_from_reading(detector, || archive.removed_sessions())
+    let removed = archive.removed_sessions_nonblocking();
+    live_list_from_reading(detector, &removed)
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -2048,8 +2042,9 @@ pub fn start_background_detector<R: tauri::Runtime>(
                 break;
             }
             let now_ms = now_unix_ms();
+            let removed = archive.removed_sessions_nonblocking();
             if let Ok(mut detector) = get_global_detector().lock() {
-                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &archive, &stop);
+                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
             }
         }
     });
@@ -2764,23 +2759,16 @@ mod tests {
     }
 
     #[test]
-    fn live_list_reads_removed_markers_once_per_scan() {
+    fn live_list_marks_a_supplied_removed_chat() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         let path = write_claude_session(dir.path(), "one.jsonl", "one", "/proj", false, now - Duration::from_secs(30));
         let detector = scan_disabled_detector(dir.path(), 600);
         let id = expected_session_id(&detector, &path, "one");
         let detector = Mutex::new(detector);
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = reads.clone();
-        let list = live_list_from_reading(&detector, move || {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(vec![id])
-        })
-        .unwrap();
+        let list = live_list_from_reading(&detector, &[id]).unwrap();
         assert_eq!(list.len(), 1);
         assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn file_archive_with_session(root: &Path, path: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {

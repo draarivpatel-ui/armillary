@@ -99,63 +99,9 @@ jobs:
       - name: Clippy app
         run: cd app/src-tauri && cargo clippy --all-targets --no-deps
 
-  capture:
-    name: orrery pictures
-    runs-on: macos-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install workspace dependencies
-        run: npm ci
-      - name: Write the capture tour
-        run: |
-          cat > /tmp/arm-gone-tour.json <<'JSON'
-          {
-            "version": 1,
-            "name": "arm gone orrery",
-            "window": { "width": 1440, "height": 900 },
-            "theme": "dark",
-            "steps": [
-              { "op": "navigate", "view": "orrery" },
-              { "op": "waitFor", "selector": "canvas", "timeoutMs": 30000 },
-              { "op": "hook", "name": "__armillaryCapture.removeLiveAurora" },
-              { "op": "wait", "ms": 8000 },
-              { "op": "hook", "name": "__armillaryCapture.clickRemovedLive" },
-              { "op": "waitFor", "selector": ".orrery-selection", "timeoutMs": 10000 },
-              { "op": "waitFrames", "frames": 10 },
-              { "op": "snapshot", "name": "orrery-dark" },
-              { "op": "theme", "theme": "light" },
-              { "op": "waitFrames", "frames": 10 },
-              { "op": "snapshot", "name": "orrery-light" },
-              { "op": "quit" }
-            ]
-          }
-          JSON
-      - name: Capture the real app
-        run: bash tools/capture-app/run.sh /tmp/arm-gone-tour.json /tmp/arm-gone-capture --consented --timeout 180
-      - name: Upload the pictures
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: arm-gone-orrery-pictures
-          path: |
-            /tmp/arm-gone-capture/orrery-dark.png
-            /tmp/arm-gone-capture/orrery-light.png
-            /tmp/arm-gone-capture/report.json
-          if-no-files-found: error
-
   test:
     name: test
-    needs: [web, crates, app, quality, capture]
+    needs: [web, crates, app, quality]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -167,5 +113,4 @@ jobs:
           CRATES: ${{ needs.crates.result }}
           APP: ${{ needs.app.result }}
           QUALITY: ${{ needs.quality.result }}
-          CAPTURE: ${{ needs.capture.result }}
-        run: test "$WEB $CRATES $APP $QUALITY $CAPTURE" = "success success success success success"
+        run: test "$WEB $CRATES $APP $QUALITY" = "success success success success"

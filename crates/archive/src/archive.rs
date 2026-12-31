@@ -12,7 +12,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
-    sync::{atomic::AtomicUsize, Mutex},
+    sync::{atomic::AtomicUsize, Mutex, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -107,6 +107,7 @@ pub struct ImportOutcome {
 pub struct Archive {
     conn: Mutex<Connection>,
     imports: AtomicUsize,
+    removed_sessions_cache: Mutex<Vec<String>>,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -149,6 +150,7 @@ impl Archive {
             return invalid("the archive is already open");
         }
         let reopened = Self::open_file(path, false)?;
+        self.clear_removed_sessions_cache();
         *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
         Ok(())
     }
@@ -158,6 +160,7 @@ impl Archive {
     /// none of the old content survives on disk.
     pub fn reset_to_empty(&self, path: &Path) -> Result<()> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_removed_sessions_cache();
         let placeholder = Connection::open_in_memory()?;
         let old = std::mem::replace(&mut *guard, placeholder);
         // Checkpoint first so closing cannot leave a -wal behind; a failure here is not fatal
@@ -269,6 +272,7 @@ impl Archive {
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
+            removed_sessions_cache: Mutex::new(Vec::new()),
         })
     }
     pub fn schema_version(&self) -> Result<u32> {
@@ -1297,9 +1301,34 @@ impl Archive {
     /// these markers without reading the removed conversation back.
     pub fn removed_sessions(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut s = conn.prepare_cached("SELECT session_id FROM removed_sessions ORDER BY session_id")?;
-        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = read_removed_sessions(&conn)?;
+        self.store_removed_sessions_cache(&rows);
         Ok(rows)
+    }
+    /// Latest removal markers without waiting for the archive connection. A busy or failed read
+    /// returns the last successful read, which is empty before the first one.
+    pub fn removed_sessions_nonblocking(&self) -> Vec<String> {
+        let read = |conn: &Connection| match read_removed_sessions(conn) {
+            Ok(rows) => {
+                self.store_removed_sessions_cache(&rows);
+                rows
+            }
+            Err(_) => self.cached_removed_sessions(),
+        };
+        match self.conn.try_lock() {
+            Ok(conn) => read(&conn),
+            Err(TryLockError::WouldBlock) => self.cached_removed_sessions(),
+            Err(TryLockError::Poisoned(err)) => read(&err.into_inner()),
+        }
+    }
+    fn cached_removed_sessions(&self) -> Vec<String> {
+        self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn store_removed_sessions_cache(&self, rows: &[String]) {
+        *self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()) = rows.to_vec();
+    }
+    fn clear_removed_sessions_cache(&self) {
+        self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
         load_messages(&self.conn.lock().unwrap(), id)
@@ -2697,6 +2726,12 @@ fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+fn read_removed_sessions(conn: &Connection) -> Result<Vec<String>> {
+    let mut s = conn.prepare_cached("SELECT session_id FROM removed_sessions ORDER BY session_id")?;
+    let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
