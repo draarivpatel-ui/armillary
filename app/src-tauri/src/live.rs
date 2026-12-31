@@ -2946,7 +2946,7 @@ mod tests {
                     other.busy_timeout(Duration::ZERO).unwrap();
                     if other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() && paused.try_send(()).is_ok() {
                         // Not for ever: if the live list waited for the archive, it has to fail here and not hang.
-                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                        let _ = wait.recv_timeout(Duration::from_secs(10));
                     }
                     false
                 })
@@ -2969,6 +2969,15 @@ mod tests {
             write.join().unwrap().unwrap();
             sweep.join().unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn arm_small_cleanup_hold_outlasts_live_list_worst_case() {
+        let source = include_str!("live.rs");
+        assert!(
+            source.contains("recv_timeout(Duration::from_secs(10))"),
+            "the clean-up hold must outlast five worst-case one-second live lists plus their start"
+        );
     }
 
     #[test]

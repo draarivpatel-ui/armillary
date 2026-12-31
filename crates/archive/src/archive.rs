@@ -324,7 +324,7 @@ impl Archive {
     }
     fn to_write(&self) -> Writer<'_> {
         let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        // A write that panicked was rolled back when its transaction was dropped.
+        // A write inside its transaction was rolled back when the transaction was dropped after a panic.
         Writer { conn: self.conn.lock().unwrap_or_else(|e| e.into_inner()), _turn: turn }
     }
     /// Like `to_write`, for something a person just asked for.
