@@ -170,9 +170,12 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
         // chance to answer before the first discovery instead of waiting for the minute refresh.
         orrery_adapters::shell_env::wait_ready(std::time::Duration::from_secs(5));
     }
-    // The epoch came from the claiming thread: a stop before this worker woke cannot start
-    // the shell or discovery after consent was withdrawn. A stale worker does not call
-    // SERVICES.stop(), because that slot may already belong to a later consent.
+    // The epoch came from the claiming thread: a stop before this worker woke or while the
+    // shell answer was waited for cannot start discovery after consent was withdrawn. A stale
+    // worker does not call SERVICES.stop(), because that slot may already belong to a later consent.
+    if crate::importer::current_epoch() != epoch {
+        return;
+    }
     let archive = state.archive.clone();
     let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
     let targets = crate::importer::discover_targets(detect_env.as_ref(), detect_fs.as_ref());
