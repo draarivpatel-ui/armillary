@@ -29,15 +29,42 @@ struct Said {
 }
 
 
+/// Whether the whole trimmed text is exactly one XML-ish block, not typed words that only begin
+/// the same way or quote the block in a longer prompt.
+fn exact_block(text: &str, tag: &str) -> bool {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(inside) = text.trim().strip_prefix(&open).and_then(|rest| rest.strip_suffix(&close)) else {
+        return false;
+    };
+    !inside.contains(&open) && !inside.contains(&close)
+}
+
+/// One fixed machine text. The shorter form appears in older files; the newer form adds the
+/// instruction not to call other tools. A longer typed message that starts the same way is not this.
+fn stopped_tools(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "You have stopped calling tools without finishing."
+            | "You have stopped calling tools without finishing. Do not call any other tools."
+    )
+}
+
+fn machine_text(text: &str) -> bool {
+    exact_block(text, "session_context")
+        || exact_block(text, "hook_context")
+        || exact_block(text, "state_snapshot")
+        || stopped_tools(text)
+}
+
 /// The program's context and interruptions are written as user rows, but they are not what the person typed.
+/// Only a row whose text parts all have the whole machine shape is machine data: one machine-shaped
+/// part must not relabel typed words beside it.
 fn generated_user_row(row: &Value) -> bool {
     let content = &row["content"];
     let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
-    parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).any(|text| {
-        text.starts_with("<session_context>")
-            || text.starts_with("<hook_context>")
-            || text.starts_with("You have stopped calling tools without finishing.")
-    })
+    let texts: Vec<_> = parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).collect();
+    !texts.is_empty() && texts.iter().all(|text| machine_text(text))
 }
 
 fn row_text(row: &Value) -> String {
@@ -47,7 +74,7 @@ fn row_text(row: &Value) -> String {
 }
 
 /// Give generated user rows the system role. The summary is the user-role row immediately before
-/// Gemini's fixed compaction acknowledgement.
+/// Gemini's fixed compaction acknowledgement only when its own whole shape is a state snapshot.
 fn mark_generated_rows(rows: &mut [Value]) {
     for i in 0..rows.len() {
         if rows[i]["type"] == "user" && generated_user_row(&rows[i]) {
@@ -58,7 +85,7 @@ fn mark_generated_rows(rows: &mut [Value]) {
             while before > 0 && rows[before - 1].is_null() {
                 before -= 1;
             }
-            if before > 0 && rows[before - 1]["type"] == "user" {
+            if before > 0 && rows[before - 1]["type"] == "user" && generated_user_row(&rows[before - 1]) {
                 rows[before - 1]["type"] = "system".into();
             }
         }

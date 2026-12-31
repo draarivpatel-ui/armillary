@@ -1,5 +1,5 @@
 //! Claude Code writes harness rows beside what the person typed. This pass gives those rows their
-//! role and takes the wrappers off slash commands before the declarative mapping reads them.
+//! role before the declarative mapping reads them. Typed and pasted text is never rewritten.
 use serde_json::Value;
 
 /// True for a row Claude Code wrote itself as context or command output, not something the person typed.
@@ -7,49 +7,42 @@ fn machine_row(row: &Value) -> bool {
     row["isMeta"] == true || row["isCompactSummary"] == true || row["isVisibleInTranscriptOnly"] == true
 }
 
-/// The inside of one XML-ish tag, once. These tags are Claude Code's own simple wrappers.
-fn tag_inside<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+/// Whether the whole trimmed text is exactly one XML-ish wrapper. Only this whole-block
+/// shape is evidence enough for a harness row; the same tags inside typed or pasted prose are not.
+fn exact_wrapper(text: &str, tag: &str) -> bool {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let (_, rest) = text.split_once(&open)?;
-    let (inside, _) = rest.split_once(&close)?;
-    Some(inside)
+    let Some(inside) = text.trim().strip_prefix(&open).and_then(|rest| rest.strip_suffix(&close)) else {
+        return false;
+    };
+    !inside.contains(&open) && !inside.contains(&close)
 }
 
-/// Remove every `<system-reminder>...</system-reminder>` span. A reminder can itself contain `<` and `>`,
-/// but not another system-reminder close tag.
-fn without_system_reminders(mut text: String) -> String {
-    while let Some(start) = text.find("<system-reminder>") {
-        let Some(end) = text[start..].find("</system-reminder>") else { break };
-        let end = start + end + "</system-reminder>".len();
-        text.replace_range(start..end, "");
-    }
-    text
+/// True only for text whose whole shape is one wrapper Claude Code writes itself. The text is
+/// never cut or rewritten: a person can quote or paste the same tags, and those words stay intact.
+fn machine_text(text: &str) -> bool {
+    exact_wrapper(text, "system-reminder")
+        || exact_wrapper(text, "local-command-stdout")
+        || exact_wrapper(text, "local-command-caveat")
 }
 
-/// What a user-content string really says. Slash commands keep the command and arguments, without
-/// command-name/message/args wrappers. Command output keeps its text but is marked as a system row.
-fn clean_user_text(text: &str) -> (String, bool) {
-    if let Some(output) = tag_inside(text, "local-command-stdout") {
-        return (output.trim().to_string(), true);
+/// Whether the content consists only of whole machine wrappers. A mixed content array never
+/// decides row-wide: one machine-looking part must not relabel typed text or an image beside it.
+fn machine_content(content: &Value) -> bool {
+    match content {
+        Value::String(text) => machine_text(text),
+        Value::Array(parts) => {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    part["type"] == "text" && part["text"].as_str().is_some_and(machine_text)
+                })
+        }
+        _ => false,
     }
-    if let Some(caveat) = tag_inside(text, "local-command-caveat") {
-        return (caveat.trim().to_string(), true);
-    }
-    if tag_inside(text, "command-name").is_some() {
-        let name = tag_inside(text, "command-name").unwrap_or_default().trim();
-        let args = tag_inside(text, "command-args").unwrap_or_default().trim();
-        let command = if args.is_empty() { name.to_string() } else { format!("{name} {args}") };
-        return (command, false);
-    }
-    let machine = text.contains("<local-command-caveat>");
-    let text = without_system_reminders(text.to_string()).trim().to_string();
-    let empty = text.is_empty();
-    (text, machine || empty)
 }
 
-/// Clean Claude Code rows in place: machine rows get their role, slash commands lose their
-/// wrappers, generated or renamed titles are lifted onto the first row, and a placeholder model
+/// Clean Claude Code rows in place: machine rows get their role,
+/// generated or renamed titles are lifted onto the first row, and a placeholder model
 /// is replaced when the transcript names the real one.
 pub(crate) fn project(rows: &mut [Value]) {
     let mut generated_title = None;
@@ -101,39 +94,8 @@ pub(crate) fn project(rows: &mut [Value]) {
         if row["type"] != "user" {
             continue;
         }
-        let mut machine = machine_row(row);
-        if let Some(content) = row.pointer_mut("/message/content") {
-            match content {
-                Value::String(text) => {
-                    let (clean, made) = clean_user_text(text);
-                    machine |= made;
-                    *content = Value::String(clean);
-                }
-                Value::Array(parts) => {
-                    let mut all_machine_text = true;
-                    for part in parts.iter_mut() {
-                        if part["type"] != "text" {
-                            all_machine_text = false;
-                            continue;
-                        }
-                        let Some(text) = part["text"].as_str() else { continue };
-                        let (clean, made) = clean_user_text(text);
-                        if !made && !clean.is_empty() {
-                            all_machine_text = false;
-                        }
-                        machine |= made;
-                        part["text"] = clean.into();
-                    }
-                    parts.retain(|part| {
-                        part["type"] != "text" || part["text"].as_str().is_some_and(|text| !text.is_empty())
-                    });
-                    if parts.is_empty() || all_machine_text {
-                        machine = true;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let machine = machine_row(row)
+            || row.pointer("/message/content").is_some_and(machine_content);
         if machine {
             row["message"]["role"] = "system".into();
         }
