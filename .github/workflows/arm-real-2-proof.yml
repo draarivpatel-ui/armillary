@@ -74,7 +74,7 @@ jobs:
   app:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
-    runs-on: ubuntu-24.04
+    runs-on: macos-latest
     timeout-minutes: 45
     permissions:
       contents: read
@@ -88,10 +88,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the Linux application libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       - name: Enable the Linux dialog backend for the probe build
+        if: runner.os == 'Linux'
         run: sed -i 's/^tauri-plugin-dialog = { version = "=2.9.0", default-features = false }$/tauri-plugin-dialog = { version = "=2.9.0", default-features = false, features = ["gtk3"] }/' app/src-tauri/Cargo.toml
       - name: Name the compiler for the cache
         id: rust
