@@ -1,14 +1,8 @@
 name: arm-real-2 proof
 
 on:
-  workflow_dispatch:
-    inputs:
-      suite:
-        description: regression for the red proof, all for the final tree
-        required: true
-        default: regression
-        type: choice
-        options: [regression, all]
+  push:
+    branches: [proof/arm-real-2-red, proof/arm-real-2-final]
 
 permissions: {}
 
@@ -35,7 +29,7 @@ jobs:
         run: cargo test --manifest-path app/src-tauri/Cargo.toml --test crush_projects
 
   web:
-    if: github.event.inputs.suite == 'all'
+    if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: web tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -57,7 +51,7 @@ jobs:
         run: bash tools/test-all.sh test-logs web || { status=$?; cat test-logs/*.txt; exit $status; }
 
   crates:
-    if: github.event.inputs.suite == 'all'
+    if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: crate tests
     runs-on: macos-latest
     timeout-minutes: 30
@@ -72,7 +66,7 @@ jobs:
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
 
   app:
-    if: github.event.inputs.suite == 'all'
+    if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
     runs-on: macos-latest
     timeout-minutes: 45
@@ -121,7 +115,7 @@ jobs:
   test:
     name: test
     needs: [regression, web, crates, app]
-    if: github.event.inputs.suite == 'all'
+    if: github.ref == 'refs/heads/proof/arm-real-2-final'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
