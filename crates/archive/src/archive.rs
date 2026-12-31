@@ -2825,7 +2825,9 @@ fn related_taken_back_sessions(tx: &Transaction<'_>, session: &Session) -> Resul
     let mut out = Vec::new();
     for payload in payloads {
         let back: Session = serde_json::from_str(&payload)?;
-        if is_taken_back_in(&back, session) || back.parent_id.as_deref() == Some(session.id.as_str()) {
+        if back.provenance.store.profile_id == session.provenance.store.profile_id
+            && (is_taken_back_in(&back, session) || back.parent_id.as_deref() == Some(session.id.as_str()))
+        {
             out.push(back);
         }
     }
