@@ -556,6 +556,37 @@ fn response_item_dedupe_counts_equal_visible_text_without_turn_ids() {
     assert_eq!(session.messages.iter().filter(|m| m.role == "assistant").count(), 1, "{:?}", session.messages);
 }
 
+
+/// Equal words can stand in both lists more than once. A response item directly behind its visible
+/// message is that message's provider copy; it must not consume the count of an earlier real prompt.
+#[test]
+fn a_response_item_behind_equal_visible_words_belongs_to_that_message() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let response_user = |id: &str, text: &str| json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+        "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}});
+    let event_user = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","item":{"type":"UserMessage","id":"e2","content":[{"type":"text","text":"continue"}]}}});
+    let rows = [
+        header.to_string(),
+        response_user("r1", "continue").to_string(),
+        event_user.to_string(),
+        // The surrounding whitespace is not part of the comparison. This copy belongs to e2.
+        response_user("r2", " continue
+").to_string(),
+    ];
+    fs::write(dir.join(NAME), rows.join("
+") + "
+").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let ids: Vec<_> = session.messages.iter().filter(|m| m.role == "user").map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(ids, [Some("r1"), Some("e2")], "{:?}", session.messages);
+}
+
 /// When a turn cannot be answered, `task_complete.error` is the only place that says why.
 /// Show that machine notice as a system row instead of leaving a blank turn.
 #[test]

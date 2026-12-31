@@ -220,6 +220,29 @@ fn damaged_qwen_sidecars_do_not_stop_the_chat() {
     assert_ne!(first_digest, second.sessions[0].session.provenance.checkpoint.digest);
 }
 
+
+/// An unreadable sidecar is damage in the same way as half-written JSON: the chat still comes in,
+/// one note says the sidecar was left out, and fixing it is picked up on the next read.
+#[test]
+fn an_unreadable_qwen_sidecar_does_not_stop_the_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/proj/chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("s.jsonl"), format!("{}\n", user("u1", None, "hello"))).unwrap();
+    // A directory in the sidecar's place cannot be read as the sidecar file on any platform.
+    std::fs::create_dir(dir.join("s.title.json")).unwrap();
+    let adapter = get_builtin_adapter("qwen-code").unwrap();
+    let batch = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    assert_eq!(batch.sessions.len(), 1, "{:?}", batch.diagnostics);
+    assert_eq!(batch.sessions[0].messages.len(), 1);
+    assert_eq!(batch.diagnostics.iter().filter(|d| d.code == "damaged_sidecar").count(), 1, "{:?}", batch.diagnostics);
+
+    std::fs::remove_dir(dir.join("s.title.json")).unwrap();
+    std::fs::write(dir.join("s.title.json"), r#"{"displayName":"Fixed title"}"#).unwrap();
+    let second = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    assert_eq!(second.sessions[0].session.title.as_deref(), Some("Fixed title"));
+}
+
 /// A fork copies the parent's records and marks each copy with `forkedFrom.sessionId`.
 /// That field, not timing or a title, names the parent for certain.
 #[test]

@@ -64,6 +64,33 @@ fn the_project_list_is_read_through_the_discovery_file_system() {
     assert!(crush.data_dirs.contains(&data), "the listed project is read from the mock file system: {:?}", crush.data_dirs);
 }
 
+
+/// Entries outside the detection scope are skipped without probing them. Discovery says only how
+/// many there were, never where they point.
+#[test]
+fn projects_outside_the_scope_leave_one_count_note_without_paths() {
+    let lab = Lab::new("crush-scope");
+    let outside = tempfile::tempdir().unwrap();
+    let data = outside.path().join("work/away/.crush");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("crush.db"), b"sqlite").unwrap();
+    let data = data.canonicalize().unwrap();
+    lab.write(".local/share/crush/projects.json", &[json!({"projects":[{"data_dir": data}]})]);
+
+    let scoped = archive_api::scope::HomeScopedFileSystem::new(
+        lab.home.clone(),
+        Vec::new(),
+        orrery_adapters::env::SystemFileSystem,
+    );
+    let targets = importer::discover_targets(&lab.env(), &scoped);
+    let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
+    let notes: Vec<_> = crush.notes.iter().filter(|note| note.contains("outside the allowed folders")).collect();
+    assert_eq!(notes.len(), 1, "{:?}", crush.notes);
+    assert!(notes[0].contains('1'), "{:?}", notes);
+    assert!(!notes[0].contains(data.to_str().unwrap()), "{:?}", notes);
+    assert!(!crush.data_dirs.contains(&data), "{:?}", crush.data_dirs);
+}
+
 /// A damaged or hostile project list cannot make discovery unbounded.
 #[test]
 fn the_project_list_is_capped() {

@@ -138,9 +138,13 @@ fn claude_typed_wrapper_text_is_preserved_as_the_persons_words() {
     let start = "<system-reminder>x</system-reminder> is what I pasted";
     let log = "log: <local-command-stdout>failed</local-command-stdout> and <command-name>/compact</command-name> in one paste";
     let command = "<command-name>/compact</command-name><command-message>compact</command-message><command-args>focus on tests</command-args>";
+    let exact_reminder = "<system-reminder>x</system-reminder>";
+    let exact_caveat = "<local-command-caveat>careful</local-command-caveat>";
     let rows = [
         message("user", "u1", "2026-12-31T10:00:00.000Z", json!(middle)),
         message("user", "u2", "2026-12-31T10:00:01.000Z", json!(start)),
+        message("user", "u_exact_reminder", "2026-12-31T10:00:01.500Z", json!(exact_reminder)),
+        message("user", "u_exact_caveat", "2026-12-31T10:00:01.600Z", json!(exact_caveat)),
         message("user", "u3", "2026-12-31T10:00:02.000Z", json!(log)),
         message("user", "u4", "2026-12-31T10:00:03.000Z", json!(command)),
         message("user", "u5", "2026-12-31T10:00:04.000Z", json!([
@@ -152,7 +156,7 @@ fn claude_typed_wrapper_text_is_preserved_as_the_persons_words() {
     ];
     let read = sessions(&[("chat.jsonl", &rows)]);
     let got = words(&read[0]);
-    for expected in [middle, start, log, command, "but these typed words stay mine"] {
+    for expected in [middle, start, exact_reminder, exact_caveat, log, command, "but these typed words stay mine"] {
         assert!(got.iter().any(|(role, text)| role == "user" && text == expected), "missing user text {expected:?}: {got:?}");
     }
     assert!(got.iter().all(|(role, text)| role != "system" || !text.contains("typed words")), "{got:?}");

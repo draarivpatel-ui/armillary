@@ -262,10 +262,10 @@ fn a_subagent_chat_names_the_session_that_started_it() {
     assert_eq!(texts(one), ["Find blue", "Found."]);
 }
 
-/// Real chats start with Gemini's environment block, can hold its stopped-tools notice, and keep a
-/// compressed state snapshot. None of these is something the person typed.
+/// Real chats start with Gemini's environment block. Other machine-looking rows without a machine
+/// field are not relabelled unless the captured files prove their exact shape.
 #[test]
-fn gemini_context_notices_and_the_state_snapshot_are_not_the_persons_words() {
+fn gemini_context_is_system_and_unproven_machine_shapes_stay_the_persons_words() {
     let dir = tempfile::tempdir().unwrap();
     let hash = "realroles";
     std::fs::create_dir_all(dir.path().join(format!("tmp/{hash}/chats"))).unwrap();
@@ -296,11 +296,11 @@ fn gemini_context_notices_and_the_state_snapshot_are_not_the_persons_words() {
             .map(|message| message.role.as_str())
     };
     assert_eq!(role_for("session_context"), Some("system"));
-    assert_eq!(role_for("stopped calling tools"), Some("system"));
-    assert_eq!(role_for("state_snapshot"), Some("system"));
+    assert_eq!(role_for("stopped calling tools"), Some("user"));
+    assert_eq!(role_for("state_snapshot"), Some("user"));
     assert_eq!(role_for("U-short1"), Some("user"));
     assert_eq!(role_for("U-short2"), Some("user"));
-    assert_eq!(sessions[0].session.turns, 2);
+    assert_eq!(sessions[0].session.turns, 4);
 }
 
 
@@ -340,6 +340,22 @@ project files
     ]});
     let sessions = read_at("tmp/abc/chats/session-mixed.jsonl", &[header("s", "main"), row, reply("a1", "answer")]);
     let mixed = sessions[0].messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "and these typed words stay mine"))).unwrap();
+    assert_eq!(mixed.role, "user");
+}
+
+
+/// A picture or any other sibling part protects the row: machine-shaped text alone never decides
+/// for the whole row.
+#[test]
+fn gemini_machine_text_beside_a_picture_stays_the_persons_row() {
+    let row = json!({"id":"u_pic","type":"user","content":[
+        {"text":"<session_context>
+project files
+</session_context>"},
+        {"inlineData":{"mimeType":"image/png","data":"aa"}}
+    ]});
+    let sessions = read_at("tmp/abc/chats/session-picture.jsonl", &[header("s", "main"), row, reply("a1", "answer")]);
+    let mixed = sessions[0].messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { .. }))).unwrap();
     assert_eq!(mixed.role, "user");
 }
 

@@ -700,4 +700,56 @@ mod tests {
         let err = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap_err();
         assert!(matches!(err, ReaderError::Changed(_)), "{err}");
     }
+
+    #[test]
+    fn a_continuation_that_grows_after_the_import_decision_uses_the_planned_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
+        let first_text = first_rollout();
+        std::fs::write(&first, &first_text).unwrap();
+        std::fs::write(&second, second_rollout(&first_text)).unwrap();
+        let files = vec![first.clone(), second.clone()];
+        let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
+        begin_import();
+        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
+        let extra = format!("{}\n", serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"after the plan"}}));
+        std::fs::write(&second, format!("{}{extra}", second_rollout(&first_text))).unwrap();
+        let planned = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap().unwrap();
+        let joined = String::from_utf8(planned.0).unwrap();
+        assert!(!joined.contains("after the plan"), "{joined}");
+
+        begin_import();
+        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
+        let next = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap().unwrap();
+        let joined = String::from_utf8(next.0).unwrap();
+        assert_eq!(joined.matches("after the plan").count(), 1, "{joined}");
+    }
+
+    #[test]
+    fn the_first_rollout_can_grow_after_the_import_decision() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
+        let first_text = first_rollout();
+        std::fs::write(&first, &first_text).unwrap();
+        std::fs::write(&second, second_rollout(&first_text)).unwrap();
+        let files = vec![first.clone(), second.clone()];
+        let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
+        begin_import();
+        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
+        let extra = format!("{}\n", serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"first grew"}}));
+        let grown = format!("{first_text}{extra}");
+        std::fs::write(&first, &grown).unwrap();
+        let planned = planned_with_reverts(&first, grown.as_bytes(), &files, &boundary).unwrap().unwrap();
+        let joined = String::from_utf8(planned.0).unwrap();
+        assert!(!joined.contains("first grew"), "{joined}");
+
+        begin_import();
+        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
+        let next = planned_with_reverts(&first, grown.as_bytes(), &files, &boundary).unwrap().unwrap();
+        let joined = String::from_utf8(next.0).unwrap();
+        assert_eq!(joined.matches("first grew").count(), 1, "{joined}");
+    }
+
 }
