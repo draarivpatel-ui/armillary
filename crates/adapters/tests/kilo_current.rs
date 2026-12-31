@@ -509,3 +509,32 @@ fn kilo_compaction_reads_kilo_summary_when_summary_is_missing() {
         texts
     );
 }
+
+/// Kilo's compaction and shell events can have no message sequence. They still happened between the
+/// turns their timestamps name and must not fall behind the conversation.
+#[test]
+fn unsequenced_compaction_and_shell_rows_keep_their_time_order() {
+    let root = tempfile::tempdir().unwrap();
+    let db = database(root.path());
+    db.execute_batch(r#"
+        INSERT INTO session VALUES ('ses_order','global',NULL,'ord','/work','Order','7.11.3',NULL,
+            1796126400000,1796126404000,NULL,0,0);
+        INSERT INTO session_message VALUES ('ord_u1','ses_order','user',1,1796126400000,1796126400000,
+            '{"time":{"created":1796126400000},"text":"first","files":[],"agents":[]}');
+        INSERT INTO session_message VALUES ('ord_a1','ses_order','assistant',2,1796126401000,1796126401000,
+            '{"time":{"created":1796126401000},"content":[{"type":"text","text":"answer"}]}');
+        INSERT INTO session_message VALUES ('ord_compact','ses_order','compaction',NULL,1796126402000,1796126402000,
+            '{"time":{"created":1796126402000},"summary":"summary in the middle"}');
+        INSERT INTO session_message VALUES ('ord_shell','ses_order','shell',NULL,1796126403000,1796126403000,
+            '{"time":{"created":1796126403000},"callID":"sh_order","command":"pwd","output":"/work"}');
+        INSERT INTO session_message VALUES ('ord_u2','ses_order','user',3,1796126404000,1796126404000,
+            '{"time":{"created":1796126404000},"text":"after","files":[],"agents":[]}');
+    "#).unwrap();
+    drop(db);
+    let all = AdapterEngine::process_fixture_dir(&get_builtin_adapter("kilo-code").unwrap(), root.path()).unwrap();
+    let session = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_order")).unwrap();
+    assert_eq!(
+        session.messages.iter().map(|m| m.native_id.as_deref().unwrap()).collect::<Vec<_>>(),
+        ["ord_u1", "ord_a1", "ord_compact", "ord_shell", "ord_u2"]
+    );
+}

@@ -125,3 +125,96 @@ fn an_archived_chat_is_read() {
     ids.sort();
     assert_eq!(ids, ["s", "t"]);
 }
+
+/// Qwen writes the shown title and the request log beside a chat. A request error belongs to the
+/// prompt it could not answer, unless a retry of the same prompt later succeeded.
+#[test]
+fn qwen_title_and_failed_request_sidecars_are_read() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/proj/chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut prompt = user("u1", None, "U-err1 will fail");
+    prompt["promptId"] = json!("s########0");
+    let mut retry = user("u2", Some("u1"), "U-retry1 busy");
+    retry["promptId"] = json!("s########2");
+    let answer = reply("a2", "u2", "R-145 answer");
+    std::fs::write(
+        dir.join("s.jsonl"),
+        [&prompt, &retry, &answer].iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("s.title.json"), r#"{"displayName":"T-140 A real title"}"#).unwrap();
+    let lifecycle = |execution: &str, prompt: &str, phase: &str, outcome: Option<&str>| {
+        let mut event = json!({"event.name":"request_lifecycle","executionId":execution,"promptId":prompt,"phase":phase});
+        if let Some(outcome) = outcome {
+            event["outcome"] = json!(outcome);
+        }
+        json!({"type":"system","systemPayload":{"uiEvent":event}})
+    };
+    let error = |execution: &str, prompt: &str, message: &str| json!({"type":"system","systemPayload":{"uiEvent":{
+        "event.name":"qwen-code.api_error","execution_id":execution,"prompt_id":prompt,"error_type":"ApiError","error_message":message}}});
+    let telemetry = [
+        lifecycle("e1", "s########0", "started", None),
+        lifecycle("e1", "s########0", "ended", Some("error")),
+        error("e1", "s########0", "X-132 scripted error"),
+        lifecycle("e2", "s########2", "started", None),
+        lifecycle("e2", "s########2", "ended", Some("error")),
+        error("e2", "s########2", "busy once"),
+        lifecycle("e3", "s########2", "started", None),
+        lifecycle("e3", "s########2", "ended", Some("success")),
+    ];
+    std::fs::write(
+        dir.join("s.telemetry.json"),
+        telemetry.iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("qwen-code").unwrap(), home.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session = &sessions[0];
+    assert_eq!(session.session.title.as_deref(), Some("T-140 A real title"));
+    let errors: Vec<_> = session.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        ContentBlock::Error { message, code } => Some((message.as_str(), code.as_deref())),
+        _ => None,
+    }).collect();
+    assert_eq!(errors, [("X-132 scripted error", Some("ApiError"))], "a retry that succeeded is not a failed turn");
+    assert!(session.messages.iter().any(|m| m.role == "user" && m.blocks.iter().any(|b| matches!(b, ContentBlock::Error { .. }))));
+}
+
+/// A changed title or telemetry sidecar is part of the source checkpoint, so it is read again.
+#[test]
+fn qwen_sidecars_are_part_of_the_checkpoint() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/proj/chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("s.jsonl"), format!("{}\n", user("u1", None, "hello"))).unwrap();
+    let adapter = get_builtin_adapter("qwen-code").unwrap();
+    let first = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    std::fs::write(dir.join("s.title.json"), r#"{"displayName":"New title"}"#).unwrap();
+    let second = AdapterEngine::fixture_batches(&adapter, home.path()).unwrap().remove(0);
+    assert_ne!(first.sessions[0].session.provenance.checkpoint.digest, second.sessions[0].session.provenance.checkpoint.digest);
+    assert_eq!(second.sessions[0].session.title.as_deref(), Some("New title"));
+}
+
+/// A fork copies the parent's records and marks each copy with `forkedFrom.sessionId`.
+/// That field, not timing or a title, names the parent for certain.
+#[test]
+fn qwen_forked_from_marks_the_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/proj/chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parent_prompt = user("u1", None, "before the fork");
+    parent_prompt["sessionId"] = json!("parent");
+    let mut child_prompt = parent_prompt.clone();
+    child_prompt["sessionId"] = json!("child");
+    child_prompt["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"u1"});
+    let mut child_new = user("u2", Some("u1"), "after the fork");
+    child_new["sessionId"] = json!("child");
+    std::fs::write(dir.join("parent.jsonl"), format!("{parent_prompt}\n")).unwrap();
+    std::fs::write(dir.join("child.jsonl"), format!("{child_prompt}\n{child_new}\n")).unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("qwen-code").unwrap(), home.path()).unwrap();
+    let parent = sessions.iter().find(|s| s.session.native_id.as_deref() == Some("parent")).unwrap();
+    let child = sessions.iter().find(|s| s.session.native_id.as_deref() == Some("child")).unwrap();
+    assert_eq!(child.session.native_parent_id.as_deref(), Some("parent"));
+    assert_eq!(child.session.parent_id.as_ref(), Some(&parent.session.id));
+}

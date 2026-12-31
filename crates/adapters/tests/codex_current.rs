@@ -445,3 +445,64 @@ fn a_rollout_that_does_not_fit_the_first_one_is_read_by_itself() {
     assert_eq!(batches.len(), 2);
     assert_eq!(told(&batches)[0].1, "Amber Amber!");
 }
+
+/// In a paginated history the provider's response items can be the only complete copy of a visible
+/// message. Use them only when no turn item already carries the same words, and never use harness
+/// context as a prompt.
+#[test]
+fn response_item_text_fills_only_missing_visible_messages() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let user_response = |id: &str, text: &str, provenance: &str| json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+        "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":provenance}}]}}});
+    let event_user = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","item":{"type":"UserMessage","id":"visible","content":[{"type":"text","text":"already shown"}]}}});
+    let assistant_response = json!({"timestamp":"2026-12-01T12:00:03.000Z","type":"response_item",
+        "payload":{"type":"message","id":"msg_answer","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"missing answer"}]}});
+    fs::write(dir.join(NAME), [
+        header.to_string(),
+        user_response("msg_context", "<environment_context>machine</environment_context>", "harness").to_string(),
+        user_response("msg_dup", "already shown", "user").to_string(),
+        event_user.to_string(),
+        user_response("msg_missing", "missing prompt", "user").to_string(),
+        assistant_response.to_string(),
+    ].join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let shown: Vec<_> = session.messages.iter().map(|m| {
+        let text = m.blocks.iter().filter_map(|b| match b { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
+        (m.role.as_str(), text)
+    }).collect();
+    assert_eq!(shown, [
+        ("user", "already shown".to_string()),
+        ("user", "missing prompt".to_string()),
+        ("assistant", "missing answer".to_string()),
+    ]);
+}
+
+/// When a turn cannot be answered, `task_complete.error` is the only place that says why.
+/// Show that machine notice as a system row instead of leaving a blank turn.
+#[test]
+fn a_failed_task_says_why_as_a_system_row() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let inner = json!({"error":{"message":"X-102 scripted error","type":"invalid_request_error"}}).to_string();
+    let rows = [
+        header.to_string(),
+        json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"U-err1 will fail"}}).to_string(),
+        json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn1",
+            "last_agent_message":null,"error":{"message":inner,"codex_error_info":"other"}}}).to_string(),
+    ];
+    fs::write(dir.join(NAME), rows.join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let system = session.messages.iter().find(|m| m.role == "system").expect("the failure is visible");
+    assert!(system.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("X-102 scripted error"))));
+    assert_eq!(session.session.turns, 1);
+}

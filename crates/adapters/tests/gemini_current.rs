@@ -261,3 +261,69 @@ fn a_subagent_chat_names_the_session_that_started_it() {
     assert_eq!(one.session.native_parent_id.as_deref(), Some(parent));
     assert_eq!(texts(one), ["Find blue", "Found."]);
 }
+
+/// Real chats start with Gemini's environment block, can hold its stopped-tools notice, and keep a
+/// compressed state snapshot. None of these is something the person typed.
+#[test]
+fn gemini_context_notices_and_the_state_snapshot_are_not_the_persons_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = "realroles";
+    std::fs::create_dir_all(dir.path().join(format!("tmp/{hash}/chats"))).unwrap();
+    let lines = [
+        &[header("real", "main")][..],
+        &[
+            user("u_ctx", "<session_context>\nproject files\n</session_context>"),
+            user("u_stop", "You have stopped calling tools without finishing."),
+            user("u_real", "U-short1"),
+            reply("a1", "R-101 answer"),
+        ][..],
+        &compressed(&[], &["u_ctx", "u_stop", "u_real", "a1"])[..],
+        &[user("u_after", "U-short2")][..],
+    ]
+    .concat();
+    std::fs::write(
+        dir.path().join(format!("tmp/{hash}/chats/session-real.jsonl")),
+        lines.iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("gemini-cli").unwrap(), dir.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let role_for = |needle: &str| {
+        sessions[0]
+            .messages
+            .iter()
+            .find(|message| message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(needle))))
+            .map(|message| message.role.as_str())
+    };
+    assert_eq!(role_for("session_context"), Some("system"));
+    assert_eq!(role_for("stopped calling tools"), Some("system"));
+    assert_eq!(role_for("state_snapshot"), Some("system"));
+    assert_eq!(role_for("U-short1"), Some("user"));
+    assert_eq!(role_for("U-short2"), Some("user"));
+    assert_eq!(sessions[0].session.turns, 2);
+}
+
+/// Gemini writes the project folder in `.project_root` beside the chat folder. A new sidecar must
+/// make the chat a new reading, and its folder must reach the session.
+#[test]
+fn gemini_project_root_sidecar_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = "rootedproj";
+    let root = dir.path().join(format!("tmp/{hash}"));
+    std::fs::create_dir_all(root.join("chats")).unwrap();
+    std::fs::write(root.join(".project_root"), "/work/real-project\n").unwrap();
+    let lines = [header("root", "main"), user("u1", "hello")];
+    std::fs::write(
+        root.join("chats/session-root.jsonl"),
+        lines.iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let adapter = get_builtin_adapter("gemini-cli").unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
+    assert_eq!(sessions[0].session.project_root.as_deref(), Some("/work/real-project"));
+    let first = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    std::fs::write(root.join(".project_root"), "/work/moved-project\n").unwrap();
+    let second = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    assert_ne!(first.sessions[0].session.provenance.checkpoint.digest, second.sessions[0].session.provenance.checkpoint.digest);
+    assert_eq!(second.sessions[0].session.project_root.as_deref(), Some("/work/moved-project"));
+}

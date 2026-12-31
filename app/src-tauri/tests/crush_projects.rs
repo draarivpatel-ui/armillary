@@ -43,3 +43,44 @@ fn the_chats_of_every_listed_project_are_read() {
         assert_eq!(page.items.len(), 2 * each);
     }
 }
+
+/// The project list itself is discovery input. It must come through the same file system the
+/// discovery was given, never directly from disk outside that scope.
+#[test]
+fn the_project_list_is_read_through_the_discovery_file_system() {
+    use orrery_adapters::env::{MockEnvironment, MockFileSystem, TargetOs};
+    use std::path::PathBuf;
+
+    let env = MockEnvironment::new(TargetOs::Macos, "/fakehome");
+    let mut fs = MockFileSystem::new();
+    fs.add_dir("/fakehome/.local/share/crush");
+    let data = PathBuf::from("/fakehome/work/moon/.crush");
+    let projects = json!({"projects":[{"path":"/fakehome/work/moon","data_dir":data}]});
+    fs.add_file("/fakehome/.local/share/crush/projects.json", projects.to_string().as_bytes());
+    fs.add_file(data.join("crush.db"), b"sqlite");
+
+    let targets = importer::discover_targets(&env, &fs);
+    let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
+    assert!(crush.data_dirs.contains(&data), "the listed project is read from the mock file system: {:?}", crush.data_dirs);
+}
+
+/// A damaged or hostile project list cannot make discovery unbounded.
+#[test]
+fn the_project_list_is_capped() {
+    use orrery_adapters::env::{MockEnvironment, MockFileSystem, TargetOs};
+    use std::path::PathBuf;
+
+    let env = MockEnvironment::new(TargetOs::Macos, "/fakehome");
+    let mut fs = MockFileSystem::new();
+    fs.add_dir("/fakehome/.local/share/crush");
+    let projects: Vec<_> = (0..501).map(|n| {
+        let data = format!("/fakehome/work/p{n}/.crush");
+        fs.add_file(format!("{data}/crush.db"), b"sqlite");
+        json!({"path":format!("/fakehome/work/p{n}"),"data_dir":data})
+    }).collect();
+    fs.add_file("/fakehome/.local/share/crush/projects.json", json!({"projects":projects}).to_string().as_bytes());
+
+    let targets = importer::discover_targets(&env, &fs);
+    let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
+    assert_eq!(crush.data_dirs.iter().filter(|d| d.starts_with("/fakehome/work")).count(), 500);
+}

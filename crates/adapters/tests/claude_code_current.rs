@@ -99,3 +99,58 @@ fn the_chat_of_a_subagent_is_read_from_the_folder_of_its_session() {
     assert_eq!(main.messages.len(), 1);
     assert_eq!(words(child), [("user", "Count the stars."), ("assistant", "Seven.")].map(|(r, t)| (r.to_string(), t.to_string())));
 }
+
+/// Compact summaries, local-command caveats and command output are written by Claude Code itself.
+/// A slash command stays a user action, but its XML wrappers come off; neither may become the chat title.
+#[test]
+fn claude_machine_rows_and_commands_are_separated() {
+    let text = |t: &str| json!([{"type": "text", "text": t}]);
+    let mut compact = message("user", "u1", "2026-12-31T10:00:00.000Z", text("<system-reminder>\nsummary for the model\n</system-reminder>"));
+    compact["isCompactSummary"] = json!(true);
+    let mut caveat = message("user", "u2", "2026-12-31T10:00:01.000Z", text("<local-command-caveat>The command below was run directly in Claude Code</local-command-caveat>"));
+    caveat["isMeta"] = json!(true);
+    let command = message("user", "u3", "2026-12-31T10:00:02.000Z", json!(
+        "<command-name>/compact</command-name><command-message>compact</command-message><command-args>focus</command-args>"));
+    let stdout = message("user", "u4", "2026-12-31T10:00:03.000Z", json!("<local-command-stdout>Compacted.</local-command-stdout>"));
+    let real = message("user", "u5", "2026-12-31T10:00:04.000Z", json!("U-short1 typed"));
+    let answer = message("assistant", "a1", "2026-12-31T10:00:05.000Z", text("R-101 answer"));
+    let read = sessions(&[("chat.jsonl", &[compact, caveat, command, stdout, real, answer])]);
+    assert_eq!(read.len(), 1);
+    assert_eq!(words(&read[0]), [
+        ("system", "The command below was run directly in Claude Code"),
+        ("user", "/compact focus"),
+        ("system", "Compacted."),
+        ("user", "U-short1 typed"),
+        ("assistant", "R-101 answer"),
+    ].map(|(r, t)| (r.to_string(), t.to_string())));
+    assert_eq!(read[0].session.title, None);
+    assert_eq!(read[0].session.turns, 2);
+}
+
+/// Claude Code writes its generated title as `ai-title`; an explicit `/rename` is a
+/// `custom-title` and always wins. Neither title row is a message.
+#[test]
+fn claude_titles_come_from_title_records_and_a_rename_wins() {
+    let prompt = message("user", "u1", "2026-12-31T10:00:00.000Z", json!("U-short1 typed"));
+    let answer = message("assistant", "a1", "2026-12-31T10:00:01.000Z", json!([{"type":"text","text":"R-101 answer"}]));
+    let ai = json!({"type":"ai-title","aiTitle":"T-101 generated"});
+    let custom = json!({"type":"custom-title","customTitle":"T-102 renamed"});
+    let read = sessions(&[("chat.jsonl", &[ai.clone(), prompt.clone(), answer.clone(), custom])]);
+    assert_eq!(read[0].session.title.as_deref(), Some("T-102 renamed"));
+    assert_eq!(read[0].messages.len(), 2);
+    let generated = sessions(&[("chat.jsonl", &[ai, prompt, answer])]);
+    assert_eq!(generated[0].session.title.as_deref(), Some("T-101 generated"));
+}
+
+/// An API failure is written with the placeholder model `<synthetic>`. The transcript's model
+/// attachment names the real model, so the placeholder never becomes the session model.
+#[test]
+fn claude_synthetic_error_model_uses_the_real_model_attachment() {
+    let attachment = json!({"type":"attachment","timestamp":"2026-12-31T10:00:00.000Z","cwd":"/work/app","sessionId":CHAT,
+        "attachment":{"type":"model","identity":{"modelId":"claude-opus-5-6"}}});
+    let prompt = message("user", "u1", "2026-12-31T10:00:01.000Z", json!("U-err1 will fail"));
+    let mut error = message("assistant", "a1", "2026-12-31T10:00:02.000Z", json!([{"type":"text","text":"API Error: 400 X-101 scripted error"}]));
+    error["message"]["model"] = json!("<synthetic>");
+    let read = sessions(&[("chat.jsonl", &[attachment, prompt, error])]);
+    assert_eq!(read[0].session.model.as_deref(), Some("claude-opus-5-6"));
+}
