@@ -2974,8 +2974,16 @@ mod tests {
     #[test]
     fn arm_small_cleanup_hold_outlasts_live_list_worst_case() {
         let source = include_str!("live.rs");
+        let start = source
+            .find("fn a_running_clean_up_does_not_delay_live_list()")
+            .expect("the clean-up live-list test exists");
+        let end = source[start..]
+            .find("fn arm_small_cleanup_hold_outlasts_live_list_worst_case()")
+            .map(|at| start + at)
+            .expect("the budget test follows the clean-up live-list test");
+        let clean_up_test = &source[start..end];
         assert!(
-            source.contains("recv_timeout(Duration::from_secs(10))"),
+            clean_up_test.contains("recv_timeout(Duration::from_secs(10))"),
             "the clean-up hold must outlast five worst-case one-second live lists plus their start"
         );
     }
