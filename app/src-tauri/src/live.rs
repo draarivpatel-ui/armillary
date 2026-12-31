@@ -2588,6 +2588,117 @@ mod tests {
         assert!(list.is_ok());
     }
 
+    fn archive_with_removed_session(id: &str) -> orrery_archive::Archive {
+        use armillary_model::{
+            Agent, Checkpoint, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession,
+            ReadStatus, Session, SourceProvenance, StoreIdentity, Usage,
+        };
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        archive
+            .register_agent(&Agent {
+                id: "claude-code".into(),
+                name: "Claude Code".into(),
+                vendor: "Anthropic".into(),
+                family: "anthropic".into(),
+                kind: "cli".into(),
+            })
+            .unwrap();
+        let source = SourceProvenance {
+            store: StoreIdentity::new("test-history", "fixture://removed-live", "profile"),
+            source_id: "history".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: "removed.jsonl".into(),
+            file_identity: "synthetic:removed-live".into(),
+            generation: 1,
+            checkpoint: Checkpoint { revision: 1, offset: 1, records: 1, digest: "d".into() },
+        };
+        let message = Message {
+            id: armillary_model::stable_message_id(id, "m1"),
+            session_id: id.into(),
+            native_id: Some("m1".into()),
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "removed words".into() }],
+        };
+        let session = Session {
+            id: id.into(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some("removed-live".into()),
+            provenance: source.clone(),
+            project_root: Some("/proj".into()),
+            title: Some("removed words".into()),
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let batch = ImportBatch {
+            source,
+            mode: ImportMode::Snapshot,
+            read_status: ReadStatus::Complete,
+            sessions: vec![NormalizedSession { session, messages: vec![message] }],
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        assert!(archive.import_batch(&batch).unwrap().applied);
+        assert!(archive.remove_session(id).unwrap());
+        archive
+    }
+
+    #[test]
+    fn live_list_marks_only_a_removed_running_chat() {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let removed_path = write_claude_session(
+            dir.path(),
+            "removed.jsonl",
+            "removed-live",
+            "/proj",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let kept_path = write_claude_session(
+            dir.path(),
+            "kept.jsonl",
+            "kept-live",
+            "/other",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let mut detector = claim_detector(
+            dir.path(),
+            vec![claude_proc(6100, "/proj"), claude_proc(6101, "/other")],
+        );
+        let removed_id = expected_session_id(&detector, &removed_path, "removed-live");
+        let kept_id = expected_session_id(&detector, &kept_path, "kept-live");
+        let archive = archive_with_removed_session(&removed_id);
+        let detector = Mutex::new(detector);
+
+        let list = live_list_in(data.path(), &detector).unwrap();
+
+        let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
+        assert_eq!(removed.state, LiveState::Working);
+        assert!(removed.process.is_some(), "the running agent is not hidden");
+        assert!(removed.evidence.iter().any(|e| e.kind == "process_and_activity"));
+        assert!(
+            removed.evidence.iter().any(|e| e.kind == "removed_from_archive"),
+            "the live answer must say that this chat was removed: {removed:?}"
+        );
+        let kept = list.iter().find(|live| live.session_id == kept_id).expect("kept chat stays live");
+        assert!(!kept.evidence.iter().any(|e| e.kind == "removed_from_archive"));
+    }
+
     #[test]
     fn test_process_without_cwd_is_never_evidence() {
         let dir = tempdir().unwrap();
