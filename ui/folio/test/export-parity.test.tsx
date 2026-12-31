@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { version as reactVersion } from "react";
+import { version as reactDomVersion } from "react-dom";
 import { renderToStaticMarkup } from "react-dom/server";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { buildBlocks, type MarginalNote } from "../src/blockify";
 import { Marginalia } from "../src/components/Marginalia";
 import { Row } from "../src/components/Row";
 import { EMPTY_FIND } from "../src/find";
-import { exportHtml, formatDuration, modelLabel, titleLabel, tokensLabel, type ExportOptions } from "../src/export";
+import { exportHtml, exportHtmlAsync, formatDuration, modelLabel, titleLabel, tokensLabel, type ExportOptions } from "../src/export";
 import { Folio } from "../src/Folio";
 import { REDACTED, redact } from "../src/redact";
 import { FOLIO_CSS } from "../src/styles/stylesheet";
@@ -220,6 +222,16 @@ function canonicalSession(): NormalizedSession {
     "- unordered one",
     "- unordered two",
     "",
+    "- parent unordered",
+    "  1. child ordered in unordered",
+    "  2. second child ordered in unordered",
+    "- after unordered",
+    "",
+    "1. parent ordered",
+    "   - child unordered in ordered",
+    "   - second child unordered in ordered",
+    "2. after ordered",
+    "",
     "> quoted **bold**",
     "> - [x] quoted task",
     "",
@@ -376,6 +388,14 @@ function generatedMarkdown(random: () => number): string {
   return parts.join("\n\n");
 }
 
+function rowsSession(count: number, id = `rows-${count}`): NormalizedSession {
+  const messages: Message[] = [];
+  for (let seq = 1; seq <= count; seq += 1) {
+    messages.push({ ...message(seq, "assistant", `chunk border row ${seq} with **bold**`), session_id: id });
+  }
+  return sessionFor(messages, [], id);
+}
+
 function generatedSessions(): NormalizedSession[] {
   const random = mulberry32(0x5eed1234);
   const sessions: NormalizedSession[] = [];
@@ -393,15 +413,21 @@ function generatedSessions(): NormalizedSession[] {
 }
 
 describe("HTML export byte parity", () => {
-  it("matches the base React row renderer byte for byte across canonical and seeded inputs", () => {
+  it("matches the base React row renderer byte for byte across canonical, chunk-border and seeded inputs", async () => {
+    console.log(`FOLIO_TEST_REACT_VERSION react=${reactVersion} react-dom=${reactDomVersion}`);
     const fixed: [NormalizedSession, ExportOptions][] = [
       [canonicalSession(), { redact: false, theme: "dark" }],
       [canonicalSession(), { redact: true, theme: "light" }],
       [toolOnlySession(), { redact: false, theme: "dark" }],
     ];
+    for (const count of [24, 25, 26, 49, 50, 51, 74, 75, 76]) {
+      fixed.push([rowsSession(count), { redact: false, theme: "dark" }]);
+    }
     for (const session of generatedSessions()) fixed.push([session, { redact: false, theme: "dark" }]);
     for (const [session, options] of fixed) {
-      expect(exportHtml(session, options)).toBe(baseExportHtml(session, options));
+      const expected = baseExportHtml(session, options);
+      expect(exportHtml(session, options)).toBe(expected);
+      await expect(exportHtmlAsync(session, options)).resolves.toBe(expected);
     }
   });
 
@@ -444,5 +470,106 @@ describe("HTML export byte parity", () => {
 
     await screen.findByText("nothing exported yet");
     expect(onExport).not.toHaveBeenCalled();
+  });
+
+  it("cancels the save when the reader moves to another chat while the rows render", async () => {
+    let deliverYield: (() => void) | null = null;
+    class HeldMessageChannel {
+      port1: { onmessage: ((event: MessageEvent) => void) | null; close: () => void };
+      port2: { close: () => void; postMessage: () => void };
+      constructor() {
+        this.port1 = { onmessage: null, close: () => {} };
+        this.port2 = {
+          close: () => {},
+          postMessage: () => {
+            deliverYield = () => this.port1.onmessage?.({} as MessageEvent);
+          },
+        };
+      }
+    }
+    vi.stubGlobal("MessageChannel", HeldMessageChannel);
+    try {
+      const first = mockSessions.refactor;
+      const second = mockSessions.debugging;
+      const exportRows = rowsSession(30, first.session.id);
+      const exportSource = vi.fn(async () => exportRows);
+      const onExport = vi.fn(async () => ({ status: "written" as const, name: "old.html" }));
+      const props = {
+        theme: "dark" as const,
+        virtualize: "auto" as const,
+        height: 900,
+        showContents: true,
+        marginalia: true,
+        itemEstimateHeight: 120,
+        overscan: 5,
+        defaultViewportHeight: 800,
+        exportEnabled: true,
+        onExport,
+        exportSource,
+      };
+      const view = render(
+        <Folio session={first.session} messages={first.messages} toolCalls={first.toolCalls} {...props} />,
+      );
+
+      await user.click(screen.getByRole("button", { name: /export html/i }));
+      await waitFor(() => {
+        if (deliverYield === null) throw new Error("the export has not reached its row yield");
+      });
+      expect(exportSource).toHaveBeenCalledTimes(1);
+
+      view.rerender(<Folio session={second.session} messages={second.messages} toolCalls={second.toolCalls} {...props} />);
+      await act(async () => {
+        deliverYield?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await screen.findByText("nothing exported yet");
+      expect(onExport).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not write the old save result into another chat", async () => {
+    let finishSave: (value: { status: "written"; name: string }) => void = () => {};
+    const saveHeld = new Promise<{ status: "written"; name: string }>((resolve) => {
+      finishSave = resolve;
+    });
+    const first = mockSessions.refactor;
+    const second = mockSessions.debugging;
+    const exportRows = rowsSession(3, first.session.id);
+    const exportSource = vi.fn(async () => exportRows);
+    const onExport = vi.fn(() => saveHeld);
+    const props = {
+      theme: "dark" as const,
+      virtualize: "auto" as const,
+      height: 900,
+      showContents: true,
+      marginalia: true,
+      itemEstimateHeight: 120,
+      overscan: 5,
+      defaultViewportHeight: 800,
+      exportEnabled: true,
+      onExport,
+      exportSource,
+    };
+    const view = render(
+      <Folio session={first.session} messages={first.messages} toolCalls={first.toolCalls} {...props} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /export html/i }));
+    await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+
+    view.rerender(<Folio session={second.session} messages={second.messages} toolCalls={second.toolCalls} {...props} />);
+    await act(async () => {
+      finishSave({ status: "written", name: "old.html" });
+      await saveHeld;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText(/old\.html written as html/)).toBeNull();
+    expect(screen.queryByText(/written as html/)).toBeNull();
   });
 });

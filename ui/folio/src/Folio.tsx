@@ -261,6 +261,7 @@ export function Folio(props: FolioProps) {
         }
         const name = exportFileName(complete.session, format);
         const answer = await props.onExport({ format, name, contents });
+        if (!stillShown()) return;
         if (answer?.status === "cancelled") {
           setExportNote("nothing exported yet");
           return;
