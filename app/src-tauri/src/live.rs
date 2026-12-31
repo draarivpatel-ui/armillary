@@ -2876,6 +2876,54 @@ mod tests {
         });
     }
 
+    /// The clean-up after a removal rewrites the archive file, for a large one in many seconds. It is held in the
+    /// middle of that here: a write waits, the live view does not.
+    #[test]
+    fn a_running_clean_up_does_not_delay_live_list() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let path = fixture.archive_path.clone();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE filler AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+                 SELECT i FROM n",
+            )
+            .unwrap();
+        let (paused, ready) = crossbeam_channel::bounded(1);
+        let (go, wait) = crossbeam_channel::bounded::<()>(0);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| {
+                fixture.archive.sweep_removed(move || {
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    other.busy_timeout(Duration::ZERO).unwrap();
+                    if other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() && paused.try_send(()).is_ok() {
+                        // Not for ever: if the live list waited for the archive, it has to fail here and not hang.
+                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                    }
+                    false
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(20)).expect("the clean-up never held the archive");
+            let write = scope.spawn(|| fixture.archive.clear_diagnostics("synthetic"));
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..5 {
+                let started = Instant::now();
+                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive);
+                let took = started.elapsed();
+                let still_held = !write.is_finished();
+                if took > Duration::from_secs(1) || !still_held {
+                    drop(go);
+                    panic!("the live list took {took:?}, the archive was still held: {still_held}");
+                }
+                assert!(list.unwrap()[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+            }
+            drop(go);
+            write.join().unwrap().unwrap();
+            sweep.join().unwrap().unwrap();
+        });
+    }
+
     #[test]
     fn test_process_without_cwd_is_never_evidence() {
         let dir = tempdir().unwrap();

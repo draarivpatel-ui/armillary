@@ -9,7 +9,10 @@
 //! holding the connection that the reads use, and a write that a person asked for ends the VACUUM, which starts
 //! again later. VACUUM is one transaction, so a crash, a kill or a full disk leaves the archive as it was, and
 //! what is still to do is noted in the archive.
-use super::{search_refresh::free_space, Archive};
+use super::{
+    search_refresh::{free_space, free_space_at},
+    Archive,
+};
 use crate::Result;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::sync::{atomic::Ordering, TryLockError};
@@ -21,7 +24,8 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS removed_sweep (
     id INTEGER PRIMARY KEY CHECK (id=1), asked INTEGER NOT NULL, done INTEGER NOT NULL, ids INTEGER NOT NULL)";
 /// Pages of the search index merged between two looks at whether somebody waits.
 const MERGE_PAGES: i64 = 500;
-/// Left free beside the two copies that VACUUM needs for a moment: its temporary file and the log.
+/// Left free beside the two copies of the archive that VACUUM needs for a moment: the log next to the archive, and its
+/// temporary file, which can be on another disk.
 const SPARE: u64 = 256 << 20;
 
 #[derive(PartialEq)]
@@ -83,7 +87,7 @@ impl Archive {
 
     /// Whether a removal still waits for its sweep, and there is room for one.
     fn sweep_is_due(&self) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn.path().is_some_and(|p| !p.is_empty()) && unswept(&conn)?.is_some() && has_room(&conn)?)
     }
 
@@ -168,5 +172,75 @@ impl Archive {
 
 fn has_room(db: &Connection) -> Result<bool> {
     let size: i64 = db.query_row("SELECT page_count*page_size FROM pragma_page_count, pragma_page_size", [], |r| r.get(0))?;
-    Ok(free_space(db).is_none_or(|free| free > 2 * size as u64 + SPARE))
+    Ok(fits(size as u64, free_space(db), temporary_folder().and_then(|folder| free_space_at(&folder))))
+}
+
+/// Usually both are the same disk, and then the first condition is the one that counts.
+fn fits(size: u64, beside_archive: Option<u64>, temporary: Option<u64>) -> bool {
+    beside_archive.is_none_or(|free| free > 2 * size + SPARE) && temporary.is_none_or(|free| free > size + SPARE)
+}
+
+/// Where SQLite makes the temporary file of VACUUM: the first of these folders that it can write to.
+fn temporary_folder() -> Option<String> {
+    let set = ["SQLITE_TMPDIR", "TMPDIR"].into_iter().filter_map(|name| std::env::var(name).ok());
+    set.chain(["/var/tmp", "/usr/tmp", "/tmp", "."].map(str::to_owned)).find(|folder| can_write_to(folder))
+}
+
+#[cfg(unix)]
+fn can_write_to(folder: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(folder) else { return false };
+    // SAFETY: the name ends with a zero byte.
+    std::path::Path::new(folder).is_dir() && unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) } == 0
+}
+
+#[cfg(not(unix))]
+fn can_write_to(_: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::Urgent;
+
+    #[test]
+    fn a_panic_during_a_write_stops_neither_later_writes_nor_the_sweep() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Archive::open(&d.path().join("archive.db")).unwrap();
+        ask(&a.conn.lock().unwrap()).unwrap();
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _writer = a.to_write_now();
+                panic!("a synthetic fault in the middle of a write");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        a.pin_session("synthetic").unwrap();
+        a.sweep_removed(|| false).unwrap();
+
+        assert_eq!(a.urgent.load(Ordering::SeqCst), 0);
+        assert_eq!(unswept(&a.to_write()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_panic_while_a_person_waits_does_not_keep_the_sweep_away() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let waits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _waiting = Urgent::new(&count);
+            panic!("a synthetic fault while waiting");
+        }));
+        assert!(waits.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn both_disks_need_room_for_the_vacuum() {
+        let size = 1 << 30;
+        let (two, one) = (Some(2 * size + SPARE + 1), Some(size + SPARE + 1));
+        assert!(fits(size, two, two) && fits(size, two, one) && fits(size, None, None));
+        assert!(!fits(size, one, two), "no room beside the archive");
+        assert!(!fits(size, two, Some(size + SPARE)), "no room for the temporary file");
+    }
 }

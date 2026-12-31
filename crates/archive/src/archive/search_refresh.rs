@@ -124,6 +124,8 @@ impl Archive {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
+            // Never waits for a writer, so it needs no `turn`: during the VACUUM of a sweep a write here is
+            // refused at once and tried again later. A reset stops and joins this worker first.
             db.busy_timeout(Duration::ZERO)?;
             db.pragma_update(None, "synchronous", "NORMAL")?;
             db.pragma_update(None, "secure_delete", true)?;
@@ -187,8 +189,13 @@ struct Page {
 
 /// What the disk of the archive has left, if the system says so.
 pub(super) fn free_space(db: &Connection) -> Option<u64> {
+    free_space_at(db.path().filter(|p| !p.is_empty())?)
+}
+
+/// What the disk of a file or folder has left.
+pub(super) fn free_space_at(path: &str) -> Option<u64> {
     #[cfg(unix)]
-    if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+    {
         let path = std::ffi::CString::new(path).ok()?;
         let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: the path ends with a zero byte, and `disk` is only read after statvfs filled it.

@@ -119,6 +119,19 @@ pub struct Archive {
     /// One sweep at a time.
     sweeping: Mutex<()>,
 }
+/// Counts a person's write in `urgent` while it waits, also when the code in between panics.
+struct Urgent<'a>(&'a AtomicUsize);
+impl<'a> Urgent<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+impl Drop for Urgent<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// The connection, for a write. Waiting for the turn first leaves `conn` free for the reads.
 struct Writer<'a> {
     conn: MutexGuard<'a, Connection>,
@@ -171,6 +184,7 @@ impl Archive {
     }
     /// Replace the in-memory fallback only after the existing file opens successfully.
     pub fn retry_open(&self, path: &Path) -> Result<()> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if guard.path().is_some_and(|p| !p.is_empty()) {
             return invalid("the archive is already open");
@@ -185,9 +199,9 @@ impl Archive {
     /// connection lock, so every holder of this handle sees either the old or the new archive and
     /// none of the old content survives on disk.
     pub fn reset_to_empty(&self, path: &Path) -> Result<()> {
-        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let waiting = Urgent::new(&self.urgent);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        drop(waiting);
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_removed_sessions_cache();
         let placeholder = Connection::open_in_memory()?;
@@ -310,14 +324,13 @@ impl Archive {
     }
     fn to_write(&self) -> Writer<'_> {
         let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        Writer { conn: self.conn.lock().unwrap(), _turn: turn }
+        // A write that panicked was rolled back when its transaction was dropped.
+        Writer { conn: self.conn.lock().unwrap_or_else(|e| e.into_inner()), _turn: turn }
     }
     /// Like `to_write`, for something a person just asked for.
     fn to_write_now(&self) -> Writer<'_> {
-        self.urgent.fetch_add(1, Ordering::SeqCst);
-        let writer = self.to_write();
-        self.urgent.fetch_sub(1, Ordering::SeqCst);
-        writer
+        let _waiting = Urgent::new(&self.urgent);
+        self.to_write()
     }
     pub fn schema_version(&self) -> Result<u32> {
         Ok(self
@@ -332,7 +345,7 @@ impl Archive {
     pub fn path(&self) -> Option<std::path::PathBuf> {
         self.conn
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .path()
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from)
@@ -1489,6 +1502,8 @@ impl Archive {
         let mut s = conn.prepare("SELECT payload FROM live ORDER BY observed_at DESC")?;
         decode_rows(&mut s, [])
     }
+    /// Waits its turn like an import. The app's live view does not call it: that keeps its states in memory and
+    /// reads only the removal marks here, with `removed_sessions_nonblocking`.
     pub fn live_update(&self, mutation: &LiveMutation) -> Result<()> {
         let mut conn = self.to_write();
         let tx = writing(&mut conn)?;
