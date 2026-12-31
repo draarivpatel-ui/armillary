@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { usageReport, type UsageFilter, type UsageReport } from "../../api/archive";
 
 interface UsageTableProps {
@@ -71,7 +71,8 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
 
   const report = load.state === "ready" ? load.report : null;
   const days = useMemo(() => (report ? daysOf(report) : []), [report]);
-  const maxTotal = Math.max(1, ...days.map((d) => (d.inputTokens ?? 0) + (d.outputTokens ?? 0)));
+  const dayTotal = (day: DayUsage) => (day.inputTokens != null && day.outputTokens != null ? day.inputTokens + day.outputTokens : null);
+  const maxTotal = Math.max(1, ...days.map((d) => dayTotal(d) ?? 0));
 
   return (
     <section className="almanac-usage" aria-labelledby="almanac-usage-title" data-testid="almanac-usage">
@@ -125,7 +126,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
             </thead>
             <tbody>
               {days.map((day) => {
-                const total = (day.inputTokens ?? 0) + (day.outputTokens ?? 0);
+                const total = dayTotal(day);
                 return (
                   <tr key={day.day} data-testid="almanac-usage-day">
                     <th scope="row">
@@ -138,7 +139,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
                     <td className="almanac-usage__numeric">{day.sessions.toLocaleString()}</td>
                     <td className="almanac-usage__bar-cell" aria-hidden="true">
                       <span className="almanac-usage__bar">
-                        <span className="almanac-usage__bar-fill" style={{ width: `${Math.max(2, (total / maxTotal) * 100)}%` }} />
+                        {total != null && <span className="almanac-usage__bar-fill" style={{ width: `${(total / maxTotal) * 100}%` }} />}
                       </span>
                     </td>
                   </tr>

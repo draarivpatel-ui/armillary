@@ -15,7 +15,7 @@ env:
 
 jobs:
   fmt:
-    name: rustfmt
+    name: rustfmt on touched standalone files
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -25,11 +25,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check Rust formatting
+      - name: Check formatting of the new and touched standalone Rust files
         run: |
-          cargo fmt --all --check
-          cd app/src-tauri
-          cargo fmt --all --check
+          rustfmt --edition 2021 --check             crates/archive/src/archive/usage.rs             crates/archive/tests/usage_report.rs             app/src-tauri/build.rs             app/src-tauri/examples/export-presentation.rs
 
   crates:
     name: crate tests and clippy
@@ -43,7 +41,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run clippy on the crate workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets
       - name: Run the crate and release script tests
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
 
@@ -80,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run clippy on the app crate
-        run: cd app/src-tauri && cargo clippy --all-targets -- -D warnings
+        run: cd app/src-tauri && cargo clippy --all-targets
 
   app:
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}

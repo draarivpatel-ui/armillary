@@ -394,7 +394,7 @@ fn parent_baselines(sessions: &HashMap<String, SessionRows>) -> HashMap<String, 
 }
 
 fn first_usage_time(session: &SessionRows) -> Option<i64> {
-    session.observations.iter().filter_map(|o| o.at).next()
+    session.observations.iter().find_map(|o| o.at)
 }
 
 fn baseline_at(parent: &SessionRows, fork_at: i64) -> Baseline {

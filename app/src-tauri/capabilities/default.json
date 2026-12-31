@@ -21,6 +21,7 @@
     "allow-session-get",
     "allow-session-pin-set",
     "allow-session-remove",
+    "allow-usage-report",
     "allow-messages-page",
     "allow-import-diagnostics",
     "allow-search",
