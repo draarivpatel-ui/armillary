@@ -727,23 +727,7 @@ export class MockArchiveClient implements ArchiveClient {
 
   async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
     const page = await this.sessions_query({ ...filter, limit: this.sessions.length, offset: 0 });
-    const sessions_with_usage = page.items.filter(
-      (s) => s.usage.input_tokens != null || s.usage.output_tokens != null,
-    ).length;
-    return {
-      rows: sessions_with_usage
-        ? [{
-            agent_id: "claude-code",
-            model: "claude-sonnet-4.5",
-            input_tokens: 371040,
-            output_tokens: 43150,
-            sessions: sessions_with_usage,
-            approximate: false,
-          }]
-        : [],
-      sessions_with_usage,
-      sessions_total: page.total,
-    };
+    return { rows: [], sessions_with_usage: 0, sessions_total: page.total };
   }
 
   async projects_list(): Promise<ProjectCount[]> {

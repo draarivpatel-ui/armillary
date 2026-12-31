@@ -1,7 +1,7 @@
 # Unreleased
 
-- **The Almanac counts token use by agent.** It covers exactly the chats in the same view, counts a chat only when both input and output are known, marks Aider as approximate, and leaves Amp chats read by adapter 1.1.0 or older unknown.
-- **Chats that go on from another one.** A chat that goes on from another one is left out when its count could hold the other's part. Claude Code and Gemini CLI subagents count their own records, and copied records in a Claude Code fork do not count again.
+- **The Almanac counts token use by agent.** It covers all chats that match your filters, also chats beyond the limit of the list beside it. A chat counts only when both input and output are known, and if a running count falls, that side stays unknown for the chat. Aider is marked as approximate, and Amp chats read by adapter 1.1.0 or older are unknown.
+- **Chats that go on from another one.** A chat that goes on from another one is left out when its count could hold the other's part. Claude Code and Gemini CLI subagents count their own records when the importing adapter version proves that they hold only their own records. Copied records with Claude Code's own pointer do not count again, and a Claude Code file whose head looks like a resume copy is left out of token counting.
 - **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
 

@@ -72,7 +72,7 @@ export interface UsageReportRow {
   approximate: boolean;
 }
 
-/** Token use for exactly the chats in the same filter. There is no total across agents. */
+/** Token use for all chats that match the filter, independent of list paging. There is no total across agents. */
 export interface UsageReport {
   rows: UsageReportRow[];
   sessions_with_usage: number;

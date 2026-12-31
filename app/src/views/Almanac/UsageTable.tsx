@@ -25,8 +25,11 @@ function tokenText(value: number | null, approximate = false): string {
   return value == null ? "unknown" : `${approximate ? "about " : ""}${value.toLocaleString()}`;
 }
 
-function addToken(total: number | null, value: number | null): number | null {
-  return value == null ? total : (total ?? 0) + value;
+function addToken(total: number | null, value: number | null, first: boolean): number | null {
+  if (value == null || !Number.isSafeInteger(value)) return null;
+  if (total == null) return first ? value : null;
+  const sum = total + value;
+  return Number.isSafeInteger(sum) ? sum : null;
 }
 
 /** Rows arrive by agent and model. The visible agent row is the sum of exactly those rows; input is
@@ -42,8 +45,9 @@ function agentsOf(report: UsageReport): AgentUsage[] {
       approximate: row.approximate,
       models: [],
     };
-    agent.inputTokens = addToken(agent.inputTokens, row.input_tokens);
-    agent.outputTokens = addToken(agent.outputTokens, row.output_tokens);
+    const first = agent.models.length === 0;
+    agent.inputTokens = addToken(agent.inputTokens, row.input_tokens, first);
+    agent.outputTokens = addToken(agent.outputTokens, row.output_tokens, first);
     agent.sessions += row.sessions;
     agent.models.push(row);
     agents.set(row.agent_id, agent);
@@ -82,6 +86,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
 
   const report = load.state === "ready" ? load.report : null;
   const agents = useMemo(() => (report ? agentsOf(report) : []), [report]);
+  const leftOut = report ? Math.max(0, report.sessions_total - report.sessions_with_usage) : 0;
 
   return (
     <section className="almanac-usage" aria-labelledby="almanac-usage-title" data-testid="almanac-usage">
@@ -91,7 +96,10 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
         </h3>
         {report && (
           <p className="almanac-usage__coverage" data-testid="almanac-usage-coverage">
-            from {report.sessions_with_usage.toLocaleString()} of {report.sessions_total.toLocaleString()} chats
+            {report.sessions_with_usage.toLocaleString()} of {report.sessions_total.toLocaleString()} chats counted, all chats
+            that match your filters.
+            {leftOut > 0 &&
+              ` ${leftOut.toLocaleString()} ${leftOut === 1 ? "chat is" : "chats are"} left out because a complete count of their own tokens is not certain.`}
           </p>
         )}
       </div>
@@ -108,7 +116,9 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
       )}
       {report && agents.length === 0 && (
         <p className="almanac-usage__note">
-          {report.sessions_total === 0 ? "No sessions in this view." : "No usable token counts in this view."}
+          {report.sessions_total === 0
+            ? "No sessions match your filters."
+            : "Token use is unknown for the chats that match your filters."}
         </p>
       )}
 

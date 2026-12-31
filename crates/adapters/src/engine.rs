@@ -265,6 +265,7 @@ impl AdapterEngine {
             }
             // Which records hold turns that were taken back, as the agent's own file says.
             let mut taken_back = Vec::<bool>::new();
+            let mut suppress_usage = false;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -307,7 +308,7 @@ impl AdapterEngine {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
                         if adapter.id == "claude-code" {
-                            claude::mark_resume_fork_copies(&mut rows);
+                            suppress_usage = claude::copy_looking_head(&rows);
                         }
                         if codex::keeps_rollouts(&adapter.id) {
                             codex::project(&mut rows);
@@ -358,6 +359,7 @@ impl AdapterEngine {
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
+                suppress_usage,
             )
         })();
         match result {
@@ -531,11 +533,21 @@ fn normalize(
     installation_id: Option<String>,
     raw: Raw,
     taken_back: &[bool],
+    suppress_usage: bool,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
-    let mapping = source
+    let mut mapping = source
         .mapping
         .clone()
         .unwrap_or_else(|| default_mapping(&source.format));
+    if suppress_usage {
+        if let Some(session) = mapping.session.as_mut() {
+            session.tokens_in = None;
+            session.tokens_out = None;
+        }
+        if let Some(records) = mapping.records.as_mut() {
+            records.usage = None;
+        }
+    }
     match raw {
         Raw::Document(doc) => {
             let pointer = mapping

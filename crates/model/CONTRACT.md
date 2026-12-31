@@ -99,7 +99,9 @@ reply, usage event or item completion with the session ending.
 
 Every UsageObservation states `cumulative`, `delta` or `unknown` and has an event ID.
 Repeated identical event IDs are deduplicated. Conflicting repeats are rejected.
-Cumulative totals take the last known value per metric. Inside one file the order of its
+Cumulative totals take the last known value per metric while that running count never falls.
+A fall makes that metric unknown for the chat, and it stays unknown when later values rise again.
+Inside one file the order of its
 records counts, not their times, because a clock can be set back. Of two files, one that
 holds the last count of the other and more after it is the later one, also when it wrote that
 total at another time. Otherwise the file
@@ -128,8 +130,8 @@ Session-level mapped token fields are cumulative summaries. Do not also configur
 them alongside delta usage without a dedicated reconciliation policy: mixed
 semantics intentionally produce unknown totals.
 
-Archive usage reports read stored session usage sums and aggregate them by agent and model for exactly
-the sessions selected by the sessions query filter. A sum counts when its stream has one known shape and
+Archive usage reports read stored session usage sums and aggregate them by agent and model for all
+chats that match the sessions query filter, independent of any list paging. A sum counts when its stream has one known shape and
 both input and output are known; mixed or unknown semantics are unknown. Amp's published CLI appends one
 usage ledger event for each completed inference, so adapter 1.1.1 reads those events as per-request
 deltas. Chats imported by Amp adapter 1.1.0 or older are unknown and are never remapped. A chat that goes
@@ -334,7 +336,7 @@ with a diagnostic rather than disappear from a supposedly complete snapshot.
 
 Usage mappings support event match type, filter pointer/value, input/output pointers,
 native event-ID pointer, explicit semantics and `copied_record_pointer`. A record with a non-null
-value at that pointer is a copy: its message is kept, but its usage is not counted again. Claude Code resume copies without that pointer are recognized from the fork's own head and treated the same way. Version every
+value at that pointer is a copy: its message is kept, but its usage is not counted again. A Claude Code file whose head looks like a resume copy without that pointer is left out of usage counting entirely. Version every
 history adapter before claiming compatibility with an actual release. The reference version is `1.0.0`;
 unversioned existing adapters are labelled `0.1.0-unverified` in provenance.
 

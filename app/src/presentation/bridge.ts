@@ -217,7 +217,7 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         return countProjects(sessions);
       case "usage_report": {
         const query = (args.query as Args) ?? {};
-        const filtered = ["agent", "project", "from", "to", "status", "model", "pinned"].some((key) => query[key] !== undefined);
+        const filtered = ["agent", "project", "from", "to", "status", "statuses", "model", "pinned"].some((key) => query[key] !== undefined);
         if (filtered) return fail("not_in_snapshot", "the presentation snapshot has only the unfiltered usage report");
         return snapshot.usage_report ?? fail("not_in_snapshot", "the presentation snapshot has no usage report");
       }
