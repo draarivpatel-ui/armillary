@@ -60,35 +60,19 @@ fn unswept(db: &Connection) -> Result<Option<(i64, i64)>> {
 
 impl Archive {
     /// Sweep the file if a removal asked for it. Returns when that is done, when `stopped`, or when it has to wait
-    /// for the next start (too little free space). One call at a time works; another one returns at once, because the
-    /// first looks again before it ends.
+    /// for the next start (too little free space). One call at a time works; the next one waits for it, because a
+    /// stopped call can leave work, and then finds nothing to do or goes on. So call it on a thread of its own.
     pub fn sweep_removed(&self, stopped: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
-        loop {
-            let mine = match self.sweeping.try_lock() {
-                Ok(mine) => mine,
-                Err(TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(TryLockError::WouldBlock) => return Ok(()),
-            };
-            let mut delay = Duration::from_millis(5);
-            while !stopped() {
-                if self.sweep_once(&stopped)? == Step::Done {
-                    break;
-                }
-                std::thread::park_timeout(delay);
-                delay = (delay * 2).min(Duration::from_millis(500));
+        let _mine = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
+        let mut delay = Duration::from_millis(5);
+        while !stopped() {
+            if self.sweep_once(&stopped)? == Step::Done {
+                break;
             }
-            drop(mine);
-            // A removal that came after the last look, and whose own call returned at once.
-            if stopped() || !self.sweep_is_due()? {
-                return Ok(());
-            }
+            std::thread::park_timeout(delay);
+            delay = (delay * 2).min(Duration::from_millis(500));
         }
-    }
-
-    /// Whether a removal still waits for its sweep, and there is room for one.
-    fn sweep_is_due(&self) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(conn.path().is_some_and(|p| !p.is_empty()) && unswept(&conn)?.is_some() && has_room(&conn)?)
+        Ok(())
     }
 
     fn sweep_once(&self, stopped: &(impl Fn() -> bool + Clone + Send + 'static)) -> Result<Step> {

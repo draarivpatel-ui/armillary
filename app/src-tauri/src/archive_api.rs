@@ -1321,8 +1321,9 @@ pub fn import_now_in(
     agent_id: Option<&str>,
     emit: &dyn Fn(ImportPayload),
 ) -> Result<ImportSummary, ApiError> {
-    consent::require(data_dir)?;
+    // First: a "Delete archive and reset" from here on ends this import, also before it has begun.
     let importer = Importer::new(state.archive.clone());
+    consent::require(data_dir)?;
     // Discover on every Import now: an agent installed, or a history folder created, since launch
     // is imported without a restart (and after consent discovery may never have run at all).
     state.set_targets(discover());

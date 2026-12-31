@@ -118,6 +118,8 @@ pub struct Archive {
     urgent: Arc<AtomicUsize>,
     /// One sweep at a time.
     sweeping: Mutex<()>,
+    /// How often this handle emptied the archive. Changed only while `turn` is held.
+    emptied: AtomicUsize,
 }
 /// Counts a person's write in `urgent` while it waits, also when the code in between panics.
 struct Urgent<'a>(&'a AtomicUsize);
@@ -202,6 +204,7 @@ impl Archive {
         let waiting = Urgent::new(&self.urgent);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         drop(waiting);
+        self.emptied.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_removed_sessions_cache();
         let placeholder = Connection::open_in_memory()?;
@@ -320,6 +323,7 @@ impl Archive {
             turn: Mutex::new(()),
             urgent: Arc::default(),
             sweeping: Mutex::new(()),
+            emptied: AtomicUsize::new(0),
         })
     }
     fn to_write(&self) -> Writer<'_> {
@@ -406,9 +410,24 @@ impl Archive {
         let rows = stmt.query_map(params_from_iter(session_ids.iter().map(|id| id.as_ref())), |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    /// Changes when `reset_to_empty` empties the archive. For `import_batch_since`.
+    pub fn emptied(&self) -> usize {
+        self.emptied.load(Ordering::SeqCst)
+    }
+    /// `import_batch`, unless the archive was emptied after `emptied` was read. A batch can wait for seconds for
+    /// its turn to write, and what was read before a reset must not come into the new archive.
+    pub fn import_batch_since(&self, batch: &ImportBatch, emptied: usize) -> Result<ImportOutcome> {
+        self.write_batch(batch, Some(emptied))
+    }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
+        self.write_batch(batch, None)
+    }
+    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.to_write();
+        if since.is_some_and(|since| since != self.emptied()) {
+            return invalid("the archive was emptied after this was read");
+        }
         let tx = writing(&mut conn)?;
         tx.execute_batch(schema::SESSION_PINS)?;
         // An older version can write while this archive is open. Act on its notes
