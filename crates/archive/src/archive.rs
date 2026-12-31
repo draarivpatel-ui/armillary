@@ -2748,21 +2748,27 @@ fn removed_message_digest(message: &Message) -> String {
 /// The hashes of a removed conversation, in order, together with the exact store-scoped removal
 /// row they belong to. The id is already present in `removed_sessions`; the association keeps a
 /// newer unrelated removal from switching off a legacy store-scoped one.
-fn removed_lineage(session_id: &str, messages: &[Message]) -> String {
+fn removed_lineage(session_id: &str, messages: &[Message], sources: &BTreeSet<String>) -> String {
     let digests: Vec<String> = messages.iter().map(removed_message_digest).collect();
-    serde_json::json!({ "session": session_id, "lineage": digests }).to_string()
+    let sources: Vec<_> = sources.iter().collect();
+    serde_json::json!({ "session": session_id, "lineage": digests, "sources": sources }).to_string()
 }
 
-fn parse_removed_lineage(marker: &str) -> Option<(Option<String>, Vec<String>)> {
+fn parse_removed_lineage(marker: &str) -> Option<(Option<String>, Vec<String>, BTreeSet<String>)> {
     let value: serde_json::Value = serde_json::from_str(marker).ok()?;
     if let Some(lineage) = value.as_array() {
         let lineage = lineage.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-        return Some((None, lineage));
+        return Some((None, lineage, BTreeSet::new()));
     }
     let object = value.as_object()?;
     let lineage = object.get("lineage")?.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
     let session = object.get("session").and_then(|v| v.as_str()).map(str::to_owned);
-    Some((session, lineage))
+    let sources: BTreeSet<String> = object
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|rows| rows.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    Some((session, lineage, sources))
 }
 
 fn contiguous_part(part: &[String], whole: &[String]) -> bool {
@@ -2772,7 +2778,7 @@ fn contiguous_part(part: &[String], whole: &[String]) -> bool {
 /// Main copies prove removal by a prefix of the removed lineage. A structural taken-back copy is
 /// different: its rows are a contiguous piece cut out of that lineage, and it can later gain rows.
 fn removed_lineage_matches_for(native_id: &str, marker: &str, messages: &[Message]) -> bool {
-    let Some((_, removed)) = parse_removed_lineage(marker) else {
+    let Some((_, removed, _)) = parse_removed_lineage(marker) else {
         return false;
     };
     let now: Vec<String> = messages.iter().map(removed_message_digest).collect();
@@ -2796,7 +2802,14 @@ fn insert_removed_native(tx: &Transaction<'_>, agent_id: &str, native_id: &str, 
     Ok(())
 }
 
-fn removed_native_matches(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str, messages: &[Message]) -> Result<bool> {
+fn removed_native_matches(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    native_id: &str,
+    profile_id: &str,
+    source_key: &str,
+    messages: &[Message],
+) -> Result<bool> {
     if !moved_home_agent(agent_id) {
         return Ok(false);
     }
@@ -2806,7 +2819,10 @@ fn removed_native_matches(tx: &Transaction<'_>, agent_id: &str, native_id: &str,
     let markers = rows
         .query_map(params![agent_id, native_id, profile_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(markers.iter().any(|marker| removed_lineage_matches_for(native_id, marker, messages)))
+    Ok(markers.iter().any(|marker| {
+        removed_lineage_matches_for(native_id, marker, messages)
+            || parse_removed_lineage(marker).is_some_and(|(_, _, sources)| sources.contains(source_key))
+    }))
 }
 
 /// Compatibility with removals written by 0.1.11/0.1.12. Those archives know only the exact
@@ -2849,7 +2865,7 @@ fn removed_native_origin_ids(tx: &Transaction<'_>) -> Result<BTreeSet<String>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(markers
         .iter()
-        .filter_map(|marker| parse_removed_lineage(marker).and_then(|(session, _)| session))
+        .filter_map(|marker| parse_removed_lineage(marker).and_then(|(session, _, _)| session))
         .collect())
 }
 
@@ -2915,6 +2931,16 @@ fn related_taken_back_sessions(tx: &Transaction<'_>, session: &Session) -> Resul
     Ok(out)
 }
 
+/// Source files that proved this session before it was removed. A later reading of one of those files is
+/// part of the same chat even when the agent rewound or edited every message in it.
+fn linked_source_keys(tx: &Transaction<'_>, session_id: &str) -> Result<BTreeSet<String>> {
+    let mut rows = tx.prepare_cached("SELECT source_key FROM source_sessions WHERE session_id=?1")?;
+    let keys = rows
+        .query_map(params![session_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(keys)
+}
+
 /// The removal write. The search index only notes that the rows are gone; the sweep that this asks for takes their
 /// words out. FTS5 could do that here (`secure-delete`), but it needed 34 seconds for a chat of 200 long messages in
 /// an archive of 1.2 GB, and nothing could be read meanwhile.
@@ -2951,18 +2977,26 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
             .map(|(_, messages)| messages.as_slice())
             .unwrap_or(&[]);
         let profile = &session.provenance.store.profile_id;
-        let lineage = removed_lineage(&session.id, primary_messages);
+        let sources = linked_source_keys(&tx, &session.id)?;
+        let lineage = removed_lineage(&session.id, primary_messages, &sources);
         insert_removed_native(&tx, &session.agent_id, native, profile, &lineage)?;
         if !native.ends_with("#taken-back") {
             // A rewind after the removal makes a structural native#taken-back session out of rows
             // that are still in this main copy now. Remember the same lineage under that structural
             // id. It is not a wildcard: an unrelated collision, or a diverged sibling, does not match.
             let back_id = stable_session_id(&session.provenance.store.id, &taken_back_id(native));
-            let back_lineage = removed_lineage(&back_id, primary_messages);
+            let back_lineage = removed_lineage(&back_id, primary_messages, &sources);
             insert_removed_native(&tx, &session.agent_id, &taken_back_id(native), profile, &back_lineage)?;
             for (back, messages) in &session_rows {
                 if back.id != session.id && is_taken_back_in(back, &session) {
-                    insert_removed_native(&tx, &back.agent_id, back.native_id.as_deref().unwrap_or(""), profile, &removed_lineage(&back.id, messages))?;
+                    let back_sources = linked_source_keys(&tx, &back.id)?;
+                    insert_removed_native(
+                        &tx,
+                        &back.agent_id,
+                        back.native_id.as_deref().unwrap_or(""),
+                        profile,
+                        &removed_lineage(&back.id, messages, &back_sources),
+                    )?;
                 }
             }
         }
@@ -3424,7 +3458,7 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSe
         }
         if let Some(native) = n.session.native_id.as_deref() {
             let profile = &n.session.provenance.store.profile_id;
-            if removed_native_matches(tx, &n.session.agent_id, native, profile, &n.messages)? {
+            if removed_native_matches(tx, &n.session.agent_id, native, profile, &n.session.provenance.key(), &n.messages)? {
                 removed.insert(n.session.id.clone());
                 continue;
             }
@@ -3953,7 +3987,7 @@ fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<(
     let native = taken_back_id(s.native_id.as_deref().unwrap());
     let id = stable_session_id(&s.provenance.store.id, &native);
     if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0
-        || removed_native_matches(tx, &s.agent_id, &native, &s.provenance.store.profile_id, &gone)?
+        || removed_native_matches(tx, &s.agent_id, &native, &s.provenance.store.profile_id, &s.provenance.key(), &gone)?
     {
         // The person removed this session alone and kept the conversation. It stays away.
         return Ok(());

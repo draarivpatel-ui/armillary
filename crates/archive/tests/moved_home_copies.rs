@@ -625,3 +625,23 @@ fn a_child_in_another_source_points_at_the_adopted_parent_id() {
         Some(default_parent.as_str())
     );
 }
+
+#[test]
+fn an_edited_reading_from_the_removed_chats_own_copy_stays_removed() {
+    let a = archive();
+    put(&a, df(1), &[(NATIVE, &["1", "2"])]);
+    put(&a, mv(1), &[(NATIVE, &["1", "2"])]);
+    assert!(a.remove_session(&did(NATIVE)).unwrap());
+
+    // The same moved file can be rewound or edited until no message digest matches. Its source was
+    // part of the removed chat, so privacy still wins over proof by content.
+    put(&a, mv(2), &[(NATIVE, &["1 edited", "2b"])]);
+    assert!(a.get_session(&did(NATIVE)).unwrap().is_none());
+    assert!(a.get_session(&mid(NATIVE)).unwrap().is_none());
+
+    // A different source that merely reuses the native id is not caught by that source lineage.
+    let third = source("fixture://third", 1);
+    put(&a, &third, &[(NATIVE, &["other"])]);
+    let third_id = stable_session_id(&third.store.id, NATIVE);
+    assert!(a.get_session(&third_id).unwrap().is_some());
+}
