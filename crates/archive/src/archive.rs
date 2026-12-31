@@ -283,7 +283,14 @@ impl Archive {
             }
             tx.commit()?;
         }
-        conn.execute_batch(schema::REMOVED_NATIVE_SESSIONS)?;
+        let has_native_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_native_sessions'";
+        if !conn.query_row(has_native_removed, [], |r| r.get::<_, bool>(0))? {
+            let tx = writing(&mut conn)?;
+            if !tx.query_row(has_native_removed, [], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(schema::REMOVED_NATIVE_SESSIONS)?;
+            }
+            tx.commit()?;
+        }
         // If a released build (which cannot know the additive marker) was used in between and read the
         // agent's file again, upgrading must not make the removed conversation visible once more.
         purge_removed_sessions(&mut conn)?;
