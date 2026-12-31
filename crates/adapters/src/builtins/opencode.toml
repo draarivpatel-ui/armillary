@@ -42,6 +42,7 @@ windows = [
 
 [detection]
 binaries = ["opencode"]
+process_npm_packages = ["@opencode/cli"]
 app_bundles = ["ai.opencode.desktop", "OpenCode"]
 version_args = ["--version"]
 

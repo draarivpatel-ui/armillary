@@ -30,6 +30,8 @@ pub struct DetectionDef {
     #[serde(default)]
     pub binaries: Vec<String>,
     #[serde(default)]
+    pub process_npm_packages: Vec<String>,
+    #[serde(default)]
     pub app_bundles: Vec<String>,
     /// Entries of `binaries` whose name is a common word or collides with an unrelated
     /// program. A PATH hit on one of these only counts with corroborating evidence.

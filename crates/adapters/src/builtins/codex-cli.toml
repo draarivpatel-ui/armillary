@@ -10,6 +10,7 @@ docs_url = "https://github.com/openai/codex"
 
 [detection]
 binaries = ["codex"]
+process_npm_packages = ["@openai/codex"]
 app_bundles = []
 version_args = ["--version"]
 

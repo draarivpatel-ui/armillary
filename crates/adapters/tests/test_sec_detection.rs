@@ -123,6 +123,22 @@ fn the_generic_list_is_exactly_the_reviewed_one() {
 }
 
 #[test]
+fn process_npm_packages_are_exact_package_names() {
+    for spec in builtin_adapters() {
+        for package in &spec.detection.process_npm_packages {
+            let parts = package.split('/').collect::<Vec<_>>();
+            assert!(
+                matches!(parts.len(), 1 | 2)
+                    && parts.iter().all(|part| !part.is_empty() && *part == part.to_lowercase())
+                    && ((parts.len() == 2) == package.starts_with('@')),
+                "{}: process_npm_packages entry {package} is not an exact lowercase npm package name",
+                spec.id
+            );
+        }
+    }
+}
+
+#[test]
 fn every_generic_name_is_one_of_the_specs_binaries() {
     for (spec, bin) in generic_entries() {
         assert!(

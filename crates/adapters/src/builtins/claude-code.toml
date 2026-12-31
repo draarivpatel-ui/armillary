@@ -10,6 +10,7 @@ docs_url = "https://docs.anthropic.com/en/docs/agents-and-tools/claude-code"
 
 [detection]
 binaries = ["claude"]
+process_npm_packages = ["@anthropic-ai/claude-code"]
 app_bundles = ["Claude", "Claude Code"]
 version_args = ["--version"]
 
