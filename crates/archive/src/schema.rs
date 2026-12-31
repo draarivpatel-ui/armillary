@@ -246,8 +246,7 @@ CREATE TABLE IF NOT EXISTS removed_sessions (session_id TEXT PRIMARY KEY);
 ";
 
 /// Content-free native removal evidence for a chat that can move between store roots. The
-/// fingerprint is a digest of the first message's stable identity, never the message itself. An
-/// empty fingerprint is a deliberately conservative wildcard (used for future taken-back parts).
+/// fingerprint column holds message digests and source ids, never the messages themselves.
 pub const REMOVED_NATIVE_SESSIONS: &str = "
 CREATE TABLE IF NOT EXISTS removed_native_sessions (
     agent_id TEXT NOT NULL,
