@@ -4005,7 +4005,7 @@ mod tests {
         let project = dir.path().join("project");
         fs::create_dir(&project).unwrap();
         let cases = [
-            ("claude", "@anthropic-ai/claude-code", "cli.js"),
+            ("claude", "@anthropic-ai/claude-code", "cli-wrapper.cjs"),
             ("codex", "@openai/codex", "bin/codex.js"),
             ("gemini", "@google/gemini-cli", "bundle/gemini.js"),
         ];
@@ -4125,7 +4125,7 @@ mod tests {
             let dir = tempdir().unwrap();
             let project = dir.path().join("project");
             fs::create_dir(&project).unwrap();
-            let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli.js");
+            let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli-wrapper.cjs");
             let program = compile_sleep_program(dir.path(), runtime);
             let child = std::process::Command::new(program)
                 .arg("run")
@@ -4306,7 +4306,7 @@ mod tests {
         assert_eq!(found.resume, Some(ResumeTarget::Session("target-id".to_string())));
         child.end();
 
-        let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli.js");
+        let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli-wrapper.cjs");
         let node = compile_sleep_program(dir.path(), "node");
         let child = std::process::Command::new(node)
             .arg(&entry)
@@ -4865,7 +4865,7 @@ fn main() {
             "@openai/codex",
         ));
         assert!(path_inside_npm_package(
-            OsStr::new("/Users/runner/work/_temp/arm-next-claude/npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            OsStr::new("/Users/runner/work/_temp/arm-next-claude/npm-global/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs"),
             "@anthropic-ai/claude-code",
         ));
 
