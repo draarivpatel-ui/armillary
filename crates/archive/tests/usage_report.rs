@@ -274,7 +274,7 @@ fn empty_and_one_chat_reports_are_explicit() {
 }
 
 #[test]
-fn legacy_amp_cumulative_labels_are_counted_as_steps() {
+fn must2_legacy_amp_cumulative_labels_are_unknown_not_remapped() {
     let archive = Archive::in_memory().unwrap();
     archive.register_agent(&agent("amp")).unwrap();
     let at = 1_791_504_000_000_i64;
@@ -293,10 +293,18 @@ fn legacy_amp_cumulative_labels_are_counted_as_steps() {
     });
     import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
     let report = archive.usage_report(&UsageFilter::default()).unwrap();
-    assert_eq!(
-        (report.input_tokens, report.output_tokens),
-        (Some(250), Some(25)),
-        "the mislabeled archive values are per-request steps, not a running total"
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(
+        json.get("input_tokens").is_none(),
+        "the smaller report has no exact total across agents"
+    );
+    assert!(
+        json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["input_tokens"].is_null() && row["output_tokens"].is_null()),
+        "adapter 1.1.0 or older Amp archives are unknown, never remapped: {json}"
     );
 }
 
@@ -401,4 +409,172 @@ fn fifty_thousand_chats_scan_once_without_payload_rows() {
     // The Tauri command is asynchronous either way. This guard only catches an accidental scan of
     // payload rows or quadratic grouping; it is loose enough for a shared debug runner.
     assert!(elapsed.as_secs() < 10, "50k usage scan took {elapsed:?}");
+}
+
+fn large_usage_batch(store: &StoreIdentity, path: &str, first: usize, count: usize) -> ImportBatch {
+    let source = SourceProvenance {
+        store: store.clone(),
+        source_id: "large".into(),
+        adapter_id: "test".into(),
+        adapter_version: "1".into(),
+        source_path: path.into(),
+        file_identity: format!("synthetic:{path}"),
+        generation: 1,
+        checkpoint: Checkpoint {
+            revision: 1,
+            offset: count as u64,
+            records: count as u64,
+            digest: stable_id("checkpoint", &[path]),
+        },
+    };
+    let mut sessions = Vec::with_capacity(count);
+    for n in first..first + count {
+        let native = format!("s{n}");
+        let id = normalized_session_id(&store.id, Some(&native), &source.source_path);
+        let at = 1_791_504_000_000_i64 + (n % 72) as i64 * 3_600_000;
+        let usage = Usage::from_observations(vec![UsageObservation {
+            event_id: format!("u{n}"),
+            semantics: UsageSemantics::Delta,
+            input_tokens: Some(10 + n as u64 % 7),
+            output_tokens: Some(2),
+            at: Some(at),
+        }])
+        .unwrap();
+        sessions.push(NormalizedSession {
+            session: Session {
+                id: id.clone(),
+                agent_id: "test-a".into(),
+                installation_id: None,
+                native_id: Some(native.clone()),
+                provenance: source.clone(),
+                project_root: Some("/p/large".into()),
+                title: Some("large".into()),
+                started_at: Some(at),
+                ended_at: None,
+                model: Some("model-x".into()),
+                status: "working".into(),
+                completion: None,
+                turns: 1,
+                usage,
+                parent_id: None,
+                native_parent_id: None,
+            },
+            messages: vec![Message {
+                id: normalized_message_id(&id, Some(&native), &source.key(), 1, 1),
+                session_id: id,
+                native_id: Some(native),
+                seq: 1,
+                role: "user".into(),
+                at: Some(at),
+                blocks: vec![ContentBlock::Text {
+                    text: "large synthetic".into(),
+                }],
+            }],
+        });
+    }
+    ImportBatch {
+        source,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions,
+        diagnostics: vec![],
+        live_updates: vec![],
+    }
+}
+
+#[test]
+fn must1_file_scan_leaves_import_and_live_list_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
+    archive.register_agent(&agent("test-a")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "locking");
+    assert!(
+        archive
+            .import_batch(&large_usage_batch(&store, "large-main.jsonl", 0, 30_000))
+            .unwrap()
+            .applied
+    );
+
+    let start = Instant::now();
+    let scanning = archive.clone();
+    let scan_clock = start;
+    let scan = std::thread::spawn(move || {
+        for _ in 0..4 {
+            scanning.usage_report(&UsageFilter::default()).unwrap();
+        }
+        scan_clock.elapsed()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    archive
+        .import_batch(&large_usage_batch(&store, "large-extra.jsonl", 30_000, 1))
+        .unwrap();
+    archive.live_list().unwrap();
+    let archive_work_end = start.elapsed();
+    let scan_end = scan.join().unwrap();
+    assert!(
+        archive_work_end < scan_end,
+        "import and live_list waited for the usage scan: archive work ended at {archive_work_end:?}, scan at {scan_end:?}"
+    );
+}
+
+#[test]
+fn must3_a_chat_over_midnight_is_not_placed_on_a_day() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("test-a")).unwrap();
+    let start = 1_791_590_400_000_i64 - 3_600_000;
+    let end = 1_791_590_400_000_i64 + 3_600_000;
+    let s = serde_json::json!({
+        "native_id": "midnight", "agent_id": "test-a", "project_root": "/p", "model": "m",
+        "status": "done", "started_at": start, "ended_at": end,
+        "parent_native": null, "rewrite_prefix": 0,
+        "messages": [
+            {"id":"m0","at":start,"role":"user","text":"before midnight"},
+            {"id":"m1","at":end,"role":"assistant","text":"after midnight"}
+        ],
+        "observations": [{"id":"u0","semantics":"cumulative","input_tokens":150,"output_tokens":20,"at":start}]
+    });
+    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    let rows = json["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one chat makes one agent/model row: {json}");
+    assert!(
+        rows[0].get("day").is_none(),
+        "the smaller report must not place tokens on a day: {json}"
+    );
+    assert_eq!(rows[0]["input_tokens"].as_u64(), Some(150));
+}
+
+#[test]
+fn usage_filter_is_the_sessions_query_filter() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("test-a")).unwrap();
+    let started = 1_000_i64;
+    let inside = 10_000_i64;
+    let s = serde_json::json!({
+        "native_id": "spanning", "agent_id": "test-a", "project_root": "/p", "model": "m",
+        "status": "done", "started_at": started, "ended_at": inside,
+        "parent_native": null, "rewrite_prefix": 0,
+        "messages": [{"id":"m0","at":inside,"role":"assistant","text":"inside"}],
+        "observations": [{"id":"u0","semantics":"delta","input_tokens":10,"output_tokens":2,"at":inside}]
+    });
+    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
+    let filter = UsageFilter {
+        from: Some(5_000),
+        to: Some(20_000),
+        ..UsageFilter::default()
+    };
+    let session_filter = SessionFilter {
+        from: Some(5_000),
+        to: Some(20_000),
+        ..SessionFilter::default()
+    };
+    assert_eq!(archive.sessions_query(&session_filter).unwrap().total, 0);
+    let report = archive.usage_report(&filter).unwrap();
+    assert_eq!(
+        report.sessions_total, 0,
+        "usage coverage must count exactly the chats sessions_query returns, not usage overlapping the range"
+    );
 }
