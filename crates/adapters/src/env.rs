@@ -38,6 +38,8 @@ pub trait FileSystem: Send + Sync {
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error>;
+    /// Read one small metadata file. Discovery implementations decide whether the path is in scope.
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error>;
     fn which(&self, binary: &str) -> Option<PathBuf>;
     fn version_of(&self, binary_path: &Path, args: &[String]) -> Option<String>;
 }
@@ -83,6 +85,10 @@ impl FileSystem for SystemFileSystem {
             entries.push(entry.path());
         }
         Ok(entries)
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
+        std::fs::read(path)
     }
 
     fn which(&self, binary: &str) -> Option<PathBuf> {
@@ -221,6 +227,12 @@ impl FileSystem for MockFileSystem {
             }
         }
         Ok(results)
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
+        self.files.get(path).cloned().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} is not in the mock file system", path.display()))
+        })
     }
 
     fn which(&self, binary: &str) -> Option<PathBuf> {

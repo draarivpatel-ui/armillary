@@ -147,6 +147,13 @@ pub mod testkit {
                 Err(std::io::ErrorKind::NotFound.into())
             }
         }
+        fn read_file(&self, p: &Path) -> Result<Vec<u8>, std::io::Error> {
+            if self.hit(p) {
+                SystemFileSystem.read_file(p)
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        }
         fn which(&self, _b: &str) -> Option<PathBuf> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             None

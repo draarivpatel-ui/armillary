@@ -3,7 +3,7 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
-    codex, gemini,
+    claude, codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     qwen,
@@ -47,6 +47,7 @@ impl AdapterEngine {
         root: &Path,
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
+        crate::readers::codex::begin_import();
         let root = root.canonicalize()?;
         let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
         // Synthetic identity is portable across worktrees, never the user's HOME.
@@ -175,6 +176,7 @@ impl AdapterEngine {
         files: &[PathBuf],
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
+        crate::readers::codex::begin_import();
         if !context.store.valid() {
             return Err("invalid store identity".into());
         }
@@ -255,6 +257,8 @@ impl AdapterEngine {
             }
             // Which records hold turns that were taken back, as the agent's own file says.
             let mut taken_back = Vec::<bool>::new();
+            let mut sidecar_project_root = None;
+            let mut qwen_sidecars = None;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -275,7 +279,7 @@ impl AdapterEngine {
                 }
                 if codex::keeps_rollouts(&adapter.id) {
                     let shortened;
-                    if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary) {
+                    if let Some(whole) = codex::planned_with_reverts(file, &bytes.bytes, files, boundary)? {
                         (bytes.bytes, taken_back, shortened) = whole;
                     } else {
                         (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
@@ -297,15 +301,34 @@ impl AdapterEngine {
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
                 provenance.checkpoint.digest = digest(&bytes.bytes);
+                if adapter.id == "gemini-cli" {
+                    if let Some((root, sidecar_digest)) = gemini::project_root(file, boundary)? {
+                        sidecar_project_root = Some(root);
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, &sidecar_digest);
+                    }
+                }
+                if adapter.id == "qwen-code" {
+                    let sidecars = qwen::sidecars(file, boundary)?;
+                    for sidecar_digest in &sidecars.digests {
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, sidecar_digest);
+                    }
+                    qwen_sidecars = Some(sidecars);
+                }
                 match source.format.as_str() {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
+                        if let Some(sidecars) = &qwen_sidecars {
+                            qwen::apply_sidecars(&mut rows, sidecars);
+                        }
                         if codex::keeps_rollouts(&adapter.id) {
                             taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
                         }
                         if adapter.id == "gemini-cli" {
                             taken_back = gemini::project(&mut rows, relative);
+                        }
+                        if adapter.id == "claude-code" {
+                            claude::project(&mut rows);
                         }
                         Raw::Rows(rows)
                     }
@@ -343,14 +366,22 @@ impl AdapterEngine {
             if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
                 taken_back = qwen::taken_back(rows);
             }
-            normalize(
+            let mut sessions = normalize(
                 adapter,
                 source,
                 &provenance,
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
-            )
+            )?;
+            if let Some(root) = sidecar_project_root {
+                for session in &mut sessions {
+                    if session.session.project_root.as_deref().is_none_or(str::is_empty) {
+                        session.session.project_root = Some(root.clone());
+                    }
+                }
+            }
+            Ok(sessions)
         })();
         match result {
             Ok(sessions) => ImportBatch {

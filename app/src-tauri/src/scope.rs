@@ -166,6 +166,17 @@ impl<F: FileSystem> FileSystem for HomeScopedFileSystem<F> {
         }
     }
 
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, io::Error> {
+        if self.inside(path) {
+            self.inner.read_file(path)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path is outside the home scope",
+            ))
+        }
+    }
+
     fn which(&self, binary: &str) -> Option<PathBuf> {
         // A binary name is one plain path segment; anything else could leave the search folders.
         let mut parts = Path::new(binary).components();

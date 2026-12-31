@@ -180,9 +180,10 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
 /// own. Without the list only the project that Armillary was started in would be read.
 fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
     let read = |dir: &PathBuf| {
-        let boundary = orrery_adapters::boundary::ReadBoundary::new(std::slice::from_ref(dir)).ok()?;
-        let file = boundary.read(&dir.join("projects.json")).ok()?;
-        let list: serde_json::Value = serde_json::from_slice(&file.bytes).ok()?;
+        // The discovery file system is the scope boundary here: under ARMILLARY_DETECT_SCOPE=home it
+        // refuses paths outside home, and in tests it never touches a real file by accident.
+        let bytes = fs.read_file(&dir.join("projects.json")).ok()?;
+        let list: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let dirs = list["projects"].as_array()?.iter().filter_map(|p| p["data_dir"].as_str());
         Some(dirs.map(PathBuf::from).collect::<Vec<_>>())
     };
@@ -194,6 +195,8 @@ fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
         .filter(|dir| dir.is_absolute() && fs.is_file(&dir.join("crush.db")))
         .map(canonical_or_same)
         .filter(|dir| !known.contains(dir))
+        // The file is only a discovery hint: never let it make a scan unbounded.
+        .take(500)
         .collect()
 }
 
