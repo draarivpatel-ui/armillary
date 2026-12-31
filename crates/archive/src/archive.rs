@@ -1269,17 +1269,14 @@ impl Archive {
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
-        // retain_diagnostics drops rows one at a time. Until that write is atomic, a poisoned
-        // lock stays an error here rather than showing that cleanup half done.
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare_cached("SELECT payload FROM import_diagnostics WHERE source_key=?1 ORDER BY id")?;
         decode_rows(&mut s, params![key])
     }
     /// Newest diagnostics first across all sources; `limit` is clamped to 1..=500.
     pub fn recent_diagnostics(&self, limit: u32) -> Result<Vec<ImportDiagnostic>> {
-        // See diagnostics: a partially finished retain_diagnostics must not become visible here.
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC LIMIT ?1")?;
         decode_rows(&mut s, params![limit.clamp(1, 500)])
@@ -1300,8 +1297,9 @@ impl Archive {
         keep: &std::collections::HashSet<String>,
         was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
-        let conn = self.to_write();
-        let rows: Vec<(i64, String, Option<String>, String)> = conn
+        let mut conn = self.to_write();
+        let tx = writing(&mut conn)?;
+        let rows: Vec<(i64, String, Option<String>, String)> = tx
             .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1309,18 +1307,18 @@ impl Archive {
         for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
             if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
-                conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
+                tx.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
         }
+        tx.commit()?;
         Ok(dropped)
     }
     /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
     /// Guide's notices never fall out of its list behind newer diagnostics.
     pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
-        // See diagnostics: a partially finished retain_diagnostics must not become visible here.
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
         let all: Vec<ImportDiagnostic> = decode_rows(&mut s, [])?;
         Ok(all
@@ -4296,5 +4294,50 @@ mod tests {
         assert!(a.messages_page("missing", 1, 0).unwrap().items.is_empty());
         assert!(a.session_heads(&["missing"]).unwrap().is_empty());
         assert!(a.search("needle", &SearchFilter::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fault_while_retaining_diagnostics_shows_no_half_finished_cleanup() {
+        let a = Archive::in_memory().unwrap();
+        {
+            let mut conn = a.to_write();
+            let tx = writing(&mut conn).unwrap();
+            for message in ["first notice", "second notice"] {
+                diagnostic(
+                    &tx,
+                    "test",
+                    &ImportDiagnostic {
+                        source_key: "gone".into(),
+                        code: "stale".into(),
+                        message: message.into(),
+                        retryable: false,
+                    },
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+
+        let calls = AtomicUsize::new(0);
+        let was_read = |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("a synthetic fault while diagnostic retention holds the archive lock");
+            }
+            true
+        };
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _ = a.retain_diagnostics(&["stale"], &HashSet::new(), &was_read);
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics(10).unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics_keeping(1, &["stale"]).unwrap().len(), 2);
+        assert_eq!(a.retain_diagnostics(&["stale"], &HashSet::new(), &|_| true).unwrap(), 2);
+        assert!(a.diagnostics("gone").unwrap().is_empty());
     }
 }
