@@ -65,8 +65,12 @@ def one_case(i):
     elif k == 20:
         sessions = fork_pair(True)
         sessions[1]["observations"] = [obs(2, "delta", 30, 5)]
-    elif k == 12: sessions = [session(n, agent="amp", version="1.1.0")]
-    elif k == 13: sessions = [session(n, agent="amp", version="1.1.1")]
+    elif k == 12:
+        sessions = [session(n, agent="test-a", version="1.1.0")]
+        sessions[0]["adapter_id"] = "amp"
+    elif k == 13:
+        sessions = [session(n, agent="amp", version="1.1.1")]
+        sessions[0]["adapter_id"] = "amp"
     elif k == 14: sessions = [session(n, agent="aider")]
     elif k == 15:
         sessions, filt = [session("a-one"), session("b-one", agent="test-b")], {"agent": "test-a"}
@@ -117,7 +121,7 @@ def stream_metrics(observations):
 
 def clear_totals(s):
     sem, inp, out = stream_metrics(s["observations"])
-    if s["agent_id"] == "amp" and not version_at_least(s.get("adapter_version", "1")): return "unknown", None, None
+    if s.get("adapter_id") == "amp" and not version_at_least(s.get("adapter_version", "1")): return "unknown", None, None
     return sem, inp, out
 
 def own_usage_adapter(s):

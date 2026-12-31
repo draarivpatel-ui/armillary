@@ -52,7 +52,6 @@ fn gemini_reply_that_is_saved_again_is_one_message() {
     assert_eq!(session.session.model.as_deref(), Some("gemini-3-pro"));
 }
 
-
 /// google-gemini/gemini-cli, packages/core/src/services/chatRecordingService.ts (read 2026-12-31):
 /// a subagent recording is its own file below the parent session's folder. The reader uses that
 /// folder only for the parent name; it does not join or copy the parent's records.

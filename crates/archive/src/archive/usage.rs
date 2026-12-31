@@ -9,7 +9,7 @@ use crate::{
     error::{ArchiveError, Result},
     model::{UsageSemantics, MAX_SAFE_INTEGER},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -72,7 +72,7 @@ impl Archive {
                 "adapter id or version is empty".into(),
             ));
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.to_write();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS adapter_usage_rules(
                 adapter_id TEXT NOT NULL,
@@ -103,8 +103,7 @@ impl Archive {
             }
         }
         if let Some(path) = self.path() {
-            let conn = read_only_connection(&path)?;
-            return usage_report_on(&conn, filter);
+            return usage_report_file(&path, filter);
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         usage_report_on(&conn, filter)
@@ -122,11 +121,34 @@ fn read_only_connection(path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn usage_report_file(path: &std::path::Path, filter: &UsageFilter) -> Result<UsageReport> {
+    // VACUUM can keep a new read out for longer than the connection's short busy timeout. The scan
+    // is background work, so it waits and tries again instead of surfacing that passing lock.
+    let mut wait = Duration::from_millis(20);
+    loop {
+        let result = read_only_connection(path).and_then(|conn| usage_report_on(&conn, filter));
+        match result {
+            Err(e) if lock_error(&e) => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn lock_error(error: &ArchiveError) -> bool {
+    matches!(
+        error,
+        ArchiveError::Sqlite(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::OperationInterrupted)
+            )
+    )
+}
+
 fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageReport> {
-    // One deferred read transaction gives the scan one SQLite snapshot. In WAL mode a writer can
-    // still commit while this snapshot is open.
-    let tx = conn.unchecked_transaction()?;
-    let conn = &tx;
     let rules = usage_rules(conn)?;
     let where_sql = session_filter_where(conn, filter)?;
     let sessions = read_usage_summaries(conn, filter, &where_sql)?;
@@ -163,23 +185,18 @@ fn usage_rules(conn: &Connection) -> Result<UsageRules> {
 }
 
 /// The few fields the report needs, read only for rows selected by the session filter itself.
+/// First take the matching row ids without their payloads. The payload reads then end every few
+/// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
+/// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
 fn read_usage_summaries(
     conn: &Connection,
     filter: &UsageFilter,
     where_sql: &str,
 ) -> Result<Vec<SessionUsage>> {
-    let sql = format!(
-        "SELECT sessions.agent_id, sessions.model,
-                json_extract(sessions.payload,'$.parent_id'),
-                json_extract(sessions.payload,'$.provenance.adapter_id'),
-                json_extract(sessions.payload,'$.provenance.adapter_version'),
-                json_extract(sessions.payload,'$.usage.semantics'),
-                json_extract(sessions.payload,'$.usage.input_tokens'),
-                json_extract(sessions.payload,'$.usage.output_tokens')
-         FROM sessions {where_sql}"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
+    const CHUNK: usize = 500;
+    let id_sql = format!("SELECT sessions.rowid FROM sessions {where_sql} ORDER BY sessions.rowid");
+    let mut id_stmt = conn.prepare(&id_sql)?;
+    let rowids = id_stmt.query_map(
         rusqlite::params![
             filter.agent,
             filter.project,
@@ -189,20 +206,46 @@ fn read_usage_summaries(
             filter.model,
             statuses_json(filter)
         ],
-        |r| {
-            Ok(SessionUsage {
-                agent_id: r.get(0)?,
-                model: r.get(1)?,
-                parent_id: r.get(2)?,
-                adapter_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                adapter_version: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                semantics: parse_semantics(r.get::<_, Option<String>>(5)?.as_deref()),
-                input_tokens: r.get::<_, Option<i64>>(6)?.and_then(nonnegative_u64),
-                output_tokens: r.get::<_, Option<i64>>(7)?.and_then(nonnegative_u64),
-            })
-        },
+        |r| r.get::<_, i64>(0),
     )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let rowids = rowids.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(id_stmt);
+
+    let mut out = Vec::with_capacity(rowids.len());
+    for (index, ids) in rowids.chunks(CHUNK).enumerate() {
+        let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT sessions.agent_id, sessions.model,
+                    json_extract(sessions.payload,'$.parent_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_version'),
+                    json_extract(sessions.payload,'$.usage.semantics'),
+                    json_extract(sessions.payload,'$.usage.input_tokens'),
+                    json_extract(sessions.payload,'$.usage.output_tokens')
+             FROM sessions WHERE sessions.rowid IN ({marks})"
+        );
+        let chunk = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                Ok(SessionUsage {
+                    agent_id: r.get(0)?,
+                    model: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    adapter_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    adapter_version: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    semantics: parse_semantics(r.get::<_, Option<String>>(5)?.as_deref()),
+                    input_tokens: r.get::<_, Option<i64>>(6)?.and_then(nonnegative_u64),
+                    output_tokens: r.get::<_, Option<i64>>(7)?.and_then(nonnegative_u64),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        out.extend(chunk);
+        if (index + 1) * CHUNK < rowids.len() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(out)
 }
 
 fn nonnegative_u64(v: i64) -> Option<u64> {
@@ -221,7 +264,7 @@ fn parse_semantics(s: Option<&str>) -> UsageSemantics {
 /// (`@sourcegraph/amp` 0.0.1767211275-g453f32, dist/main.js). Adapter 1.1.1 writes those events as
 /// deltas. Archives written by 1.1.0 or older carry the opposite label and are never remapped.
 fn amp_is_trusted(row: &SessionUsage) -> bool {
-    row.agent_id != "amp" || version_at_least(&row.adapter_version, [1, 1, 1])
+    row.adapter_id != "amp" || version_at_least(&row.adapter_version, [1, 1, 1])
 }
 
 fn version_at_least(version: &str, want: [u64; 3]) -> bool {

@@ -6,7 +6,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { runTour, type TourHost } from "./runner";
-import { removeProbe, textScale, webglProbe } from "./probes";
+import { removeProbe, webglProbe } from "./probes";
 import { validateTour, type Tour } from "./tour";
 
 const tauriHost: TourHost = {
@@ -36,6 +36,6 @@ export async function startCapture(): Promise<void> {
     await tauriHost.quit?.(2);
     return;
   }
-  (window as unknown as Record<string, unknown>).__armillaryCapture = { webglProbe, removeProbe, textScale };
+  (window as unknown as Record<string, unknown>).__armillaryCapture = { webglProbe, removeProbe };
   await runTour(tour, tauriHost);
 }

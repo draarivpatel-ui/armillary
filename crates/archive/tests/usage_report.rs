@@ -237,7 +237,6 @@ fn register_agents(archive: &Archive) {
         .unwrap();
 }
 
-
 #[test]
 fn the_amp_version_guard_uses_the_provenance_adapter_id() {
     let archive = Archive::in_memory().unwrap();
@@ -261,7 +260,12 @@ fn the_amp_version_guard_uses_the_provenance_adapter_id() {
     };
     for (native, version) in [("old-amp", "1.1.0"), ("new-amp", "1.1.1")] {
         let s = session(native, version);
-        assert!(archive.import_batch(&batch_for(&s, &store, None, None, 1)).unwrap().applied);
+        assert!(
+            archive
+                .import_batch(&batch_for(&s, &store, None, None, 1))
+                .unwrap()
+                .applied
+        );
     }
 
     let report = archive.usage_report(&UsageFilter::default()).unwrap();
@@ -478,5 +482,64 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
         (50_000..=50_001).contains(&report.sessions_total),
         "the scan snapshot is before or after the one extra import: {}",
         report.sessions_total
+    );
+}
+
+#[test]
+fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = std::sync::Arc::new(Archive::open(&path).unwrap());
+    archive.register_agent(&agent("test-a")).unwrap();
+    archive
+        .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "sweep-scan");
+    for first in (0..20_000).step_by(5_000) {
+        let source_path = format!("large-sweep-{first}.jsonl");
+        assert!(
+            archive
+                .import_batch(&large_usage_batch(&store, &source_path, first, 5_000))
+                .unwrap()
+                .applied
+        );
+    }
+    let first = normalized_session_id(&store.id, Some("s0"), "large-sweep-0.jsonl");
+    assert!(archive.remove_session(&first).unwrap());
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scanner_stop = stop.clone();
+    let scanner_archive = archive.clone();
+    let (started, scanner_started) = std::sync::mpsc::channel();
+    let scan = std::thread::spawn(move || {
+        let mut scans = 0_u32;
+        started.send(()).unwrap();
+        while !scanner_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            scanner_archive
+                .usage_report(&UsageFilter::default())
+                .unwrap();
+            scans += 1;
+        }
+        scans
+    });
+    scanner_started.recv().unwrap();
+    let sweep_started = Instant::now();
+    archive.sweep_removed(|| false).unwrap();
+    let sweep_time = sweep_started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let scans = scan.join().unwrap();
+    assert!(scans > 0, "the scan thread never ran");
+
+    let mut wal_name = path.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal_size = std::fs::metadata(std::path::PathBuf::from(wal_name))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    println!(
+        "usage scans during archive rewrite: {scans}; sweep {sweep_time:?}; wal afterwards {wal_size} bytes"
+    );
+    assert!(
+        wal_size < 1_000_000,
+        "the scan pinned the archive rewrite log: {wal_size} bytes"
     );
 }
