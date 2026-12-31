@@ -321,22 +321,24 @@ fn package_spec_matches(token: &str, package: &str) -> bool {
             .is_some_and(|tail| tail.len() > 1 && tail.starts_with('@'))
 }
 
-fn package_runner_title_matches(arg0: &OsStr, package: &str) -> bool {
+fn package_runner_package_word(arg0: &OsStr) -> Option<String> {
     if package_manager_title_is_runner(arg0) != Some(true) {
-        return false;
+        return None;
     }
-    let Some((program, args)) = package_manager_command_title(arg0) else {
-        return false;
-    };
+    let (program, args) = package_manager_command_title(arg0)?;
     let mut package_at = match program.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" => 1,
         "npx" | "bunx" => 0,
-        _ => return false,
+        _ => return None,
     };
     if args.get(package_at).is_some_and(|word| word == "--") {
         package_at += 1;
     }
-    args.get(package_at).is_some_and(|word| package_spec_matches(word, package))
+    args.get(package_at).cloned()
+}
+
+fn package_runner_title_matches(arg0: &OsStr, package: &str) -> bool {
+    package_runner_package_word(arg0).is_some_and(|word| package_spec_matches(&word, package))
 }
 
 fn joined_npm_script_path<'a>(
@@ -655,8 +657,16 @@ impl ProcessScanner for SysinfoProcessScanner {
                     .cmd()
                     .first()
                     .is_some_and(|arg0| {
-                        path_tail_matches_agent(arg0, &known_lower)
-                            && package_manager_title_is_runner(arg0) != Some(false)
+                        if !path_tail_matches_agent(arg0, &known_lower) {
+                            return false;
+                        }
+                        match package_manager_title_is_runner(arg0) {
+                            None => true,
+                            Some(false) => false,
+                            Some(true) => package_runner_package_word(arg0).is_some_and(|word| {
+                                path_tail_matches_agent(OsStr::new(&word), &known_lower)
+                            }),
+                        }
                     });
                 // Only an interpreter may use its script path as evidence, and only the script
                 // itself counts. For node, bun and deno that script must be inside the agent's
