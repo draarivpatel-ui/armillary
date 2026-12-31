@@ -3289,6 +3289,16 @@ fn moved_home_agent(agent_id: &str) -> bool {
     )
 }
 
+/// Store roots that already hold sessions of one agent. An empty answer, or only the store of the
+/// file being read, proves that no archived cross-store copy can exist for that agent.
+fn stores_with_sessions(tx: &Transaction<'_>, agent_id: &str) -> Result<Vec<String>> {
+    let mut rows = tx.prepare_cached("SELECT DISTINCT store_id FROM sessions WHERE agent_id=?1")?;
+    let stores = rows
+        .query_map(params![agent_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(stores)
+}
+
 /// Sessions with one native id, newest first. The ordered id-only lookup is cheap enough to run
 /// for every unchanged session; payloads are read only when a cross-store adoption is possible.
 fn native_ids_ordered(tx: &Transaction<'_>, agent_id: &str, native_id: &str) -> Result<Vec<String>> {
@@ -3341,6 +3351,7 @@ fn accepted_source_unchanged(tx: &Transaction<'_>, key: &str, source: &SourcePro
 fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_source: bool) -> Result<Option<ImportBatch>> {
     let mut unified: Option<ImportBatch> = None;
     let mut renamed = HashMap::new();
+    let mut stores_for_agent: HashMap<String, Vec<String>> = HashMap::new();
     for index in 0..batch.sessions.len() {
         let candidate = &batch.sessions[index];
         if !moved_home_agent(&candidate.session.agent_id) {
@@ -3349,6 +3360,14 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_
         let Some(native) = candidate.session.native_id.as_deref() else {
             continue;
         };
+        let agent = candidate.session.agent_id.clone();
+        if !stores_for_agent.contains_key(&agent) {
+            stores_for_agent.insert(agent.clone(), stores_with_sessions(tx, &agent)?);
+        }
+        let stores = stores_for_agent.get(&agent).map_or(&[][..], Vec::as_slice);
+        if stores.iter().all(|store| store == &candidate.session.provenance.store.id) {
+            continue;
+        }
         let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
         if native_ids.iter().any(|id| id == &candidate.session.id) {
             continue;
