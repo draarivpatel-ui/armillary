@@ -177,6 +177,16 @@ fn path_tail_matches_packaged_agent(arg: &OsStr, known_lower: &str) -> bool {
         || tail.starts_with(&format!("{known_lower}_"))
 }
 
+fn path_tail_matches_native_install(arg: &OsStr, known_lower: &str) -> bool {
+    if path_tail_matches_packaged_agent(arg, known_lower) {
+        return true;
+    }
+    let tail = path_tail_lower(arg);
+    let tail = strip_exe_suffix(&tail).strip_prefix('v').unwrap_or(strip_exe_suffix(&tail));
+    let parts = tail.split('.').collect::<Vec<_>>();
+    parts.len() >= 2 && parts.iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn normalized_path_parts(path: &OsStr) -> Vec<String> {
     let text = path.to_string_lossy().replace('\\', "/");
     let absolute = text.starts_with('/') || (text.len() > 2 && text.as_bytes()[1] == b':');
@@ -597,9 +607,11 @@ impl ProcessScanner for SysinfoProcessScanner {
                 let matches_install_executable = !interpreter
                     && !known.install_paths.is_empty()
                     && (process.exe().is_some_and(|exe| {
-                        path_inside_any_install_path(exe.as_os_str(), &known.install_paths)
+                        path_tail_matches_native_install(exe.as_os_str(), &known_lower)
+                            && path_inside_any_install_path(exe.as_os_str(), &known.install_paths)
                     }) || process.cmd().first().is_some_and(|arg0| {
-                        path_inside_any_install_path(arg0, &known.install_paths)
+                        path_tail_matches_native_install(arg0, &known_lower)
+                            && path_inside_any_install_path(arg0, &known.install_paths)
                     }));
 
                 if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
@@ -4185,6 +4197,37 @@ mod tests {
             }
             child.end();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_executable_in_the_native_install_folder() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&versions).unwrap();
+        let helper = compile_sleep_program(&versions, "helper");
+        let child = std::process::Command::new(helper)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "an executable in the install folder without a Claude or version name is not the agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
     }
 
     #[cfg(unix)]
