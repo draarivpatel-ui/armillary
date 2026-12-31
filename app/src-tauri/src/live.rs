@@ -372,6 +372,12 @@ fn option_takes_separate_value(text: &str) -> bool {
     )
 }
 
+/// Claude's own binary is also its bfs, ugrep and rg, and it starts itself under those names for
+/// each search. Such a run is a search, not a second chat, and its options are no resume command.
+fn is_search_tool_run(cmd: &[OsString]) -> bool {
+    cmd.first().is_some_and(|arg0| matches!(path_tail_lower(arg0).as_str(), "bfs" | "ugrep" | "rg"))
+}
+
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
 fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
@@ -564,6 +570,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                 .unwrap_or_default();
             let interpreter = is_interpreter_name(&proc_name) || is_interpreter_name(&exe_name);
             if (inside_app_bundle(process.exe()) && !interpreter) || !process_belongs_to_current_user(process) {
+                continue;
+            }
+            if is_search_tool_run(process.cmd()) {
                 continue;
             }
             let javascript_interpreter = is_javascript_interpreter_name(&proc_name)
@@ -4431,6 +4440,46 @@ mod tests {
         assert_eq!(found.len(), 1, "npm and the agent it started are one agent: {found:?}");
         assert_eq!(found[0].resume, Some(ResumeTarget::Session("abc".into())), "{found:?}");
         npm.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_the_search_tools_inside_claude() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir_all(&versions).unwrap();
+        let versioned = versions.join("2.1.358");
+        fs::rename(compile_sleep_program(dir.path(), "versioned-claude"), &versioned).unwrap();
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink(&versioned, &link).unwrap();
+        let mut children = Vec::new();
+        for program in [&versioned, &link] {
+            for tool in ["ugrep", "bfs", "rg"] {
+                let child = std::process::Command::new(program)
+                    .arg0(tool)
+                    .args(["-c", "word"])
+                    .current_dir(dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                children.push(ChildGuard(child));
+            }
+        }
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let found = scanner.scan(std::slice::from_ref(&rule));
+            assert!(
+                found.iter().all(|p| children.iter().all(|c| c.id() != p.pid)),
+                "a search that Claude runs from its own binary is not a second Claude: {found:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[cfg(unix)]
