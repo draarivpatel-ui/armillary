@@ -3391,7 +3391,7 @@ fn removed_turns(
             let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
                 AND restored=0 AND source_generation=?4 AND id NOT IN (SELECT value FROM json_each(?3)) ORDER BY seq")?;
             for m in decode_rows::<Message, _>(&mut rows, params![s.id, key, serde_json::to_string(&ids)?, batch.source.generation as i64])? {
-                if m.native_id.is_some() && !hidden(&m) {
+                if m.native_id.is_some() && !hidden(&m) && has_visible_content(&m) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
                     gone.push(m);
                 }
@@ -3402,6 +3402,22 @@ fn removed_turns(
         }
     }
     Ok(removed)
+}
+
+
+/// Whether a row shows anything a person can read. A database can hold approval bookkeeping rows
+/// with no content at all; omitting them in a newer reader must never create an empty chat.
+fn has_visible_content(message: &Message) -> bool {
+    message.blocks.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        ContentBlock::Code { code, .. } => !code.trim().is_empty(),
+        ContentBlock::Checklist { items } => items.iter().any(|item| !item.text.trim().is_empty()),
+        ContentBlock::ToolCall { .. }
+        | ContentBlock::ToolResult { .. }
+        | ContentBlock::Edit { .. }
+        | ContentBlock::Error { .. }
+        | ContentBlock::Attachment { .. } => true,
+    })
 }
 
 /// All three databases count tokens per conversation, without a count for the removed part.
@@ -3420,6 +3436,10 @@ fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<(
     if !is_taken_back_in(&back, s) || back.provenance.key() != key {
         // Another live file owns the session for these rows. Without it this import
         // behaves as it did before taken back rows were kept apart.
+        return Ok(());
+    }
+    let gone: Vec<Message> = gone.into_iter().filter(has_visible_content).collect();
+    if gone.is_empty() {
         return Ok(());
     }
     write_session(tx, &back)?;
