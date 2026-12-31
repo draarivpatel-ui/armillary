@@ -140,7 +140,9 @@ even when the parent itself is outside the report's agent, project, model, statu
 A parent link without that message witness is treated as independent, which also covers subagents.
 Rows keep the finest
 grouping (local day, project, agent and model), and report coverage counts chats with no
-usable dated number instead of treating them as zero.
+usable dated number instead of treating them as zero. Amp usage ledger events are per-request
+deltas; archives imported before that correction can carry the old cumulative label, which the
+report reads as the delta shape the source always had.
 
 ## Source provenance and import batches
 

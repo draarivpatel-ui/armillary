@@ -274,6 +274,33 @@ fn empty_and_one_chat_reports_are_explicit() {
 }
 
 #[test]
+fn legacy_amp_cumulative_labels_are_counted_as_steps() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("amp")).unwrap();
+    let at = 1_791_504_000_000_i64;
+    let s = serde_json::json!({
+        "native_id": "amp-legacy", "agent_id": "amp", "project_root": "/p", "model": "amp-model",
+        "status": "done", "started_at": at, "ended_at": at + 3_600_000,
+        "parent_native": null, "rewrite_prefix": 0,
+        "messages": [
+            {"id":"m0","at":at,"role":"user","text":"one"},
+            {"id":"m1","at":at + 3_600_000,"role":"assistant","text":"two"}
+        ],
+        "observations": [
+            {"id":"u0","semantics":"cumulative","input_tokens":100,"output_tokens":10,"at":at},
+            {"id":"u1","semantics":"cumulative","input_tokens":150,"output_tokens":15,"at":at + 3_600_000}
+        ]
+    });
+    import_case(&archive, &serde_json::json!({"sessions":[s],"removed":[]}));
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!(
+        (report.input_tokens, report.output_tokens),
+        (Some(250), Some(25)),
+        "the mislabeled archive values are per-request steps, not a running total"
+    );
+}
+
+#[test]
 fn a_bad_time_range_is_refused() {
     let archive = Archive::in_memory().unwrap();
     let filter = UsageFilter {

@@ -44,6 +44,8 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: Run the crate and release script tests
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
+      - name: Check the usage oracle in a non-UTC local zone
+        run: TZ=America/Chicago cargo test -p orrery-archive --test usage_report
 
   web:
     name: web tests
@@ -137,8 +139,23 @@ jobs:
           cache: npm
       - name: Install workspace dependencies
         run: npm ci
+      - name: Make the capture tour wait for imported rows
+        run: |
+          python3 - <<'PY'
+          import json
+          source = "tools/capture-app/proof-tour.json"
+          tour = json.load(open(source))
+          steps = []
+          for step in tour["steps"]:
+              steps.append(step)
+              if step.get("op") == "navigate" and step.get("view") == "almanac":
+                  steps.append({"op": "waitFor", "selector": "[data-testid='almanac-session-item']", "timeoutMs": 30000})
+                  steps.append({"op": "waitFor", "selector": "[data-testid='almanac-usage-day']", "timeoutMs": 30000})
+          tour["steps"] = steps
+          json.dump(tour, open("/tmp/arm-usage-tour.json", "w"))
+          PY
       - name: Capture Almanac in both themes from the real app
-        run: bash tools/capture-app/run.sh tools/capture-app/proof-tour.json /tmp/arm-usage-capture --consented --timeout 420
+        run: bash tools/capture-app/run.sh /tmp/arm-usage-tour.json /tmp/arm-usage-capture --consented --timeout 420
       - name: Upload capture frames
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

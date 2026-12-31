@@ -212,6 +212,9 @@ fn read_usage_rows(conn: &Connection) -> Result<HashMap<String, SessionRows>> {
             shares_parent_messages,
             pinned,
         ) = row?;
+        let session_semantics = stored_semantics(&agent_id, parse_semantics(semantics.as_deref()));
+        let observation_semantics =
+            stored_semantics(&agent_id, parse_semantics(obs_semantics.as_deref()));
         let entry = out.entry(id).or_insert_with(|| SessionRows {
             agent_id,
             project_root,
@@ -220,14 +223,14 @@ fn read_usage_rows(conn: &Connection) -> Result<HashMap<String, SessionRows>> {
             started_at,
             ended_at,
             parent_id,
-            semantics: parse_semantics(semantics.as_deref()),
+            semantics: session_semantics,
             shares_parent_messages,
             pinned,
             ..SessionRows::default()
         });
         if obs_index.is_some() {
             entry.observations.push(UsageObservationLite {
-                semantics: parse_semantics(obs_semantics.as_deref()),
+                semantics: observation_semantics,
                 input_tokens: input_tokens.and_then(nonnegative_u64),
                 output_tokens: output_tokens.and_then(nonnegative_u64),
                 at,
@@ -239,6 +242,17 @@ fn read_usage_rows(conn: &Connection) -> Result<HashMap<String, SessionRows>> {
 
 fn nonnegative_u64(v: i64) -> Option<u64> {
     u64::try_from(v).ok()
+}
+
+/// Amp ledger events are one record per request. Adapter versions through 1.1.0 mislabeled them
+/// cumulative; the archive cannot rewrite every old payload here, so the report reads that one
+/// stored form as the delta it always was. New Amp imports write delta directly.
+fn stored_semantics(agent_id: &str, semantics: UsageSemantics) -> UsageSemantics {
+    if agent_id == "amp" && semantics == UsageSemantics::Cumulative {
+        UsageSemantics::Delta
+    } else {
+        semantics
+    }
 }
 
 fn parse_semantics(s: Option<&str>) -> UsageSemantics {
@@ -381,13 +395,31 @@ fn session_in_view(session: &SessionRows, filter: &UsageFilter) -> bool {
     }
 }
 
+/// The semantics of one observation stream. The session field is a stored summary; when old and
+/// new reader versions meet it can say unknown even though every corrected observation now agrees.
+/// Truly mixed delta and cumulative records still have no single meaning and stay unknown.
+fn stream_semantics(session: &SessionRows) -> UsageSemantics {
+    if session.semantics != UsageSemantics::Unknown {
+        return session.semantics;
+    }
+    let Some(first) = session.observations.first().map(|o| o.semantics) else {
+        return UsageSemantics::Unknown;
+    };
+    if first != UsageSemantics::Unknown && session.observations.iter().all(|o| o.semantics == first)
+    {
+        first
+    } else {
+        UsageSemantics::Unknown
+    }
+}
+
 /// Baselines of cumulative children whose messages really continue a parent. The native-message
 /// overlap is read in the one archive query as a first-message witness; without it a parent link is
 /// a subagent or another independent child, whose cumulative count begins at its own first value.
 fn parent_baselines(sessions: &HashMap<String, SessionRows>) -> HashMap<String, Baseline> {
     let mut out = HashMap::new();
     for (id, child) in sessions {
-        if !child.shares_parent_messages || child.semantics != UsageSemantics::Cumulative {
+        if !child.shares_parent_messages || stream_semantics(child) != UsageSemantics::Cumulative {
             continue;
         }
         let Some(parent_id) = child.parent_id.as_deref() else {
@@ -396,7 +428,7 @@ fn parent_baselines(sessions: &HashMap<String, SessionRows>) -> HashMap<String, 
         let Some(parent) = sessions.get(parent_id) else {
             continue;
         };
-        if parent.semantics != UsageSemantics::Cumulative {
+        if stream_semantics(parent) != UsageSemantics::Cumulative {
             continue;
         }
         let Some(fork_at) = first_usage_time(child) else {
@@ -429,19 +461,20 @@ fn baseline_at(parent: &SessionRows, fork_at: i64) -> Baseline {
 /// The dated increments of one session, or an empty list when anything needed for a truthful
 /// per-day sum is unknown. A metric with inconsistent presence is left null in every increment.
 fn increments_for(session: &SessionRows, baseline: Baseline) -> Vec<UsageIncrement> {
-    if session.observations.is_empty() || session.semantics == UsageSemantics::Unknown {
+    let semantics = stream_semantics(session);
+    if session.observations.is_empty() || semantics == UsageSemantics::Unknown {
         return Vec::new();
     }
     if session
         .observations
         .iter()
-        .any(|o| o.semantics != session.semantics || o.at.is_none())
+        .any(|o| o.semantics != semantics || o.at.is_none())
     {
         return Vec::new();
     }
     let input_known = consistent_presence(&session.observations, true);
     let output_known = consistent_presence(&session.observations, false);
-    match session.semantics {
+    match semantics {
         UsageSemantics::Delta => session
             .observations
             .iter()
