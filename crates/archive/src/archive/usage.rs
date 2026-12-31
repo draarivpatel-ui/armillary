@@ -137,7 +137,7 @@ fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsag
                (SELECT json_extract(child.payload,'$.native_id') FROM messages child WHERE child.session_id=s.id ORDER BY child.seq LIMIT 1)
                = (SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1), 0) END,
              COALESCE(a.observation_count,0), COALESCE(a.input_present,0), COALESCE(a.output_present,0), COALESCE(a.input_decreases,0), COALESCE(a.output_decreases,0)
-      FROM sessions s LEFT JOIN aggregates a ON a.session_id=s.id ORDER BY s.id";
+      FROM sessions s LEFT JOIN aggregates a ON a.session_id=s.id";
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -202,11 +202,6 @@ fn parse_semantics(s: Option<&str>) -> UsageSemantics {
     }
 }
 
-fn stream_semantics(row: &SessionUsage) -> UsageSemantics {
-    // Usage::from_observations already makes mixed streams unknown.
-    row.semantics
-}
-
 fn metric_clear(row: &SessionUsage, semantics: UsageSemantics, input: bool) -> bool {
     if row.observation_count == 0 {
         return true;
@@ -246,7 +241,7 @@ fn version_at_least(version: &str, want: [u64; 3]) -> bool {
 }
 
 fn clear_totals(row: &SessionUsage) -> Totals {
-    let semantics = stream_semantics(row);
+    let semantics = row.semantics;
     if semantics == UsageSemantics::Unknown || !amp_is_trusted(row) {
         return Totals::default();
     }
@@ -277,8 +272,8 @@ fn continuation_totals(
     totals: Totals,
 ) -> Result<Totals> {
     if !child.shares_parent_messages
-        || stream_semantics(child) != UsageSemantics::Cumulative
-        || stream_semantics(parent) != UsageSemantics::Cumulative
+        || child.semantics != UsageSemantics::Cumulative
+        || parent.semantics != UsageSemantics::Cumulative
         || !amp_is_trusted(parent)
         || !metric_clear(parent, UsageSemantics::Cumulative, true)
         || !metric_clear(parent, UsageSemantics::Cumulative, false)

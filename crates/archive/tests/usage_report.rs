@@ -350,7 +350,7 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let scan_clock = start.clone();
     let scan = std::thread::spawn(move || {
         let mut last = None;
-        for _ in 0..2 {
+        for _ in 0..4 {
             last = Some(
                 scanning
                     .usage_report(&UsageFilter {
@@ -375,7 +375,7 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     );
     assert!(
         scan_elapsed.as_secs() < 20,
-        "two 50k-chat scans took {scan_elapsed:?}"
+        "four 50k-chat scans took {scan_elapsed:?}"
     );
     assert_eq!(
         (report.sessions_total, report.sessions_with_usage),

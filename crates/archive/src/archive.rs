@@ -3145,7 +3145,7 @@ fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
 fn session_filter_where(conn: &Connection, f: &SessionFilter) -> Result<String> {
-    const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
+    const WHERE:&str="WHERE (?1 IS NULL OR sessions.agent_id=?1) AND (?2 IS NULL OR sessions.project_root=?2) AND (?3 IS NULL OR sessions.started_at>=?3) AND (?4 IS NULL OR sessions.started_at<=?4) AND (?5 IS NULL OR sessions.status=?5) AND (?6 IS NULL OR sessions.model=?6)";
     let pin = match f.pinned {
         None => "",
         Some(wanted) if !has_pins(conn)? => if wanted { " AND 0" } else { "" },

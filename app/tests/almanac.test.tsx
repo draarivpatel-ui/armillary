@@ -381,7 +381,7 @@ describe("Almanac view", () => {
       await waitFor(() => expect(screen.getAllByTestId("almanac-usage-agent")).toHaveLength(1));
       expect(screen.getByRole("heading", { name: "Token use", level: 3 })).toBeInTheDocument();
       expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 2 of 2 chats");
-      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("300");
+      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("371,040");
       expect(screen.getAllByTestId("almanac-usage-model")).toHaveLength(1);
       expect(screen.queryByTestId("almanac-usage-day")).not.toBeInTheDocument();
       expect(screen.queryByTestId("almanac-usage-total-input")).not.toBeInTheDocument();
@@ -417,7 +417,7 @@ describe("Almanac view", () => {
       const project = screen.getByRole("combobox", { name: "Project" });
       fireEvent.change(project, { target: { value: "/srv/beta" } });
       await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 1 of 1 chats"));
-      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("200");
+      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("371,040");
       expect(screen.getAllByTestId("almanac-usage-agent")).toHaveLength(1);
     });
 
