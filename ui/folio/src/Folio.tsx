@@ -107,6 +107,14 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const exportBusy = useRef(false);
   const [exporting, setExporting] = useState(false);
+  const exportVisible = useRef({ mounted: true, sessionId: session.id });
+  exportVisible.current.sessionId = session.id;
+  useEffect(() => {
+    exportVisible.current.mounted = true;
+    return () => {
+      exportVisible.current.mounted = false;
+    };
+  }, []);
   const [pinning, setPinning] = useState(false);
   const [pinNote, setPinNote] = useState<string | null>(null);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
@@ -238,10 +246,19 @@ export function Folio(props: FolioProps) {
       try {
         if (!props.onExport) throw new Error("no saver is connected");
         const complete = props.exportSource ? await props.exportSource() : normalized;
+        const stillShown = () => exportVisible.current.mounted && exportVisible.current.sessionId === complete.session.id;
+        if (!stillShown()) {
+          if (exportVisible.current.mounted) setExportNote("nothing exported yet");
+          return;
+        }
         const contents =
           format === "markdown"
             ? exportMarkdown(complete, { redact: redactExport })
             : await exportHtmlAsync(complete, { redact: redactExport, theme });
+        if (!stillShown()) {
+          if (exportVisible.current.mounted) setExportNote("nothing exported yet");
+          return;
+        }
         const name = exportFileName(complete.session, format);
         const answer = await props.onExport({ format, name, contents });
         if (answer?.status === "cancelled") {
@@ -251,11 +268,13 @@ export function Folio(props: FolioProps) {
         const written = answer?.name ?? name;
         setExportNote(`${written} written as ${format}, ${redactExport ? "redacted" : "unredacted"}`);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        setExportNote(`Export failed: ${message}`);
+        if (exportVisible.current.mounted) {
+          const message = error instanceof Error ? error.message : String(error);
+          setExportNote(`Export failed: ${message}`);
+        }
       } finally {
         exportBusy.current = false;
-        setExporting(false);
+        if (exportVisible.current.mounted) setExporting(false);
       }
     })();
   };
