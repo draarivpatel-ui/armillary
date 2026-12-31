@@ -144,11 +144,13 @@ jobs:
         if: hashFiles('tools/moved_home_perf.rs') != ''
         env:
           ARMILLARY_PERF_LABEL: base
+          ARMILLARY_PERF_DIRS: "1"
         run: cd base/app/src-tauri && cargo run --example moved_home_perf
       - name: Measure the proof head
         if: hashFiles('tools/moved_home_perf.rs') != ''
         env:
           ARMILLARY_PERF_LABEL: head
+          ARMILLARY_PERF_DIRS: "2"
         run: cd app/src-tauri && cargo run --example moved_home_perf
 
   # One name to look at, and to require, however many jobs there are.

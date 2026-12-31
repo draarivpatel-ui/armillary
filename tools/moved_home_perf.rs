@@ -35,15 +35,20 @@ fn main() {
     let count = 2_000;
     let tmp = tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
-    let (_default, moved) = write_copies(&home, count);
+    let (_default, _moved) = write_copies(&home, count);
     let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap())
-        .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        .with_var("CLAUDE_CONFIG_DIR", home.join("moved-claude").to_str().unwrap());
     let targets = discover_targets(&env, &SystemFileSystem);
     let claude_dirs = targets
         .iter()
         .find(|target| target.adapter.id == "claude-code")
         .map(|target| target.data_dirs.len())
         .unwrap_or(0);
+    let expected_dirs: usize = std::env::var("ARMILLARY_PERF_DIRS")
+        .expect("ARMILLARY_PERF_DIRS")
+        .parse()
+        .unwrap();
+    assert_eq!(claude_dirs, expected_dirs, "the copied homes were not discovered");
     let archive = Arc::new(Archive::in_memory().unwrap());
     let importer = Importer::new(archive.clone());
 
