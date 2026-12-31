@@ -1399,6 +1399,29 @@ mod tests {
     }
 
     #[test]
+    fn glob_metacharacters_in_a_moved_home_value_stay_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved[1]/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", root.join("moved[1]").to_str().unwrap());
+        let ctx = context(&root);
+        assert!(
+            matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "the bracket in the real folder name must not become glob syntax"
+        );
+    }
+
+    #[test]
     fn a_pattern_whose_prefix_does_not_exist_is_left_as_given() {
         let missing = Path::new("/definitely/not/here/*.jsonl");
         assert_eq!(canonical_pattern(missing), missing);

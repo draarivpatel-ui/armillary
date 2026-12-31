@@ -2259,6 +2259,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_documented_moved_home_does_not_become_the_real_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let real_home = base.join("real-home");
+        let moved = base.join("external-claude");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(moved.join("projects")).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, real_home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let targets = vec![ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![moved.join("projects")],
+        }];
+        assert_eq!(infer_home_dir(&targets, &env), Some(real_home));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discover_targets_merges_aliases_of_one_data_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
