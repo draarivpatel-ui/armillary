@@ -1634,7 +1634,7 @@ fn process_exactly_in_root(
 }
 
 /// Whether the transcript named in a mismatched resume argument was not written after this one.
-/// An unknown target gives no positive evidence, so it does not qualify.
+/// A target absent from this scan was not written later here, so it qualifies.
 fn resume_target_not_written_later(
     target: &ResumeTarget,
     this_mtime: i64,
@@ -1644,10 +1644,16 @@ fn resume_target_not_written_later(
     cache: &RefCell<CanonicalPathCache>,
 ) -> bool {
     match target {
-        ResumeTarget::Session(id) => native_mtimes.get(id).is_some_and(|mtime| *mtime <= this_mtime),
-        ResumeTarget::TranscriptPath(path) => transcript_paths.iter().any(|(transcript, mtime)| {
-            *mtime <= this_mtime && same_path_text_or_real_cached(path, transcript, now_ms, cache)
-        }),
+        ResumeTarget::Session(id) => native_mtimes.get(id).is_none_or(|mtime| *mtime <= this_mtime),
+        ResumeTarget::TranscriptPath(path) => {
+            let mut newest_seen = None;
+            for (transcript, mtime) in transcript_paths {
+                if same_path_text_or_real_cached(path, transcript, now_ms, cache) {
+                    newest_seen = Some(newest_seen.map_or(*mtime, |old: i64| old.max(*mtime)));
+                }
+            }
+            newest_seen.is_none_or(|mtime| mtime <= this_mtime)
+        }
         ResumeTarget::Any => false,
     }
 }
