@@ -325,10 +325,18 @@ fn package_runner_title_matches(arg0: &OsStr, package: &str) -> bool {
     if package_manager_title_is_runner(arg0) != Some(true) {
         return false;
     }
-    let Some((_, args)) = package_manager_command_title(arg0) else {
+    let Some((program, args)) = package_manager_command_title(arg0) else {
         return false;
     };
-    args.iter().any(|word| package_spec_matches(word, package))
+    let mut package_at = match program.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => 1,
+        "npx" | "bunx" => 0,
+        _ => return false,
+    };
+    if args.get(package_at).is_some_and(|word| word == "--") {
+        package_at += 1;
+    }
+    args.get(package_at).is_some_and(|word| package_spec_matches(word, package))
 }
 
 fn joined_npm_script_path<'a>(
@@ -4642,7 +4650,10 @@ mod tests {
             ("pnpm add @openai/codex", false),
             ("yarn add @openai/codex", false),
             ("bun add @openai/codex", false),
+            ("npx npm install @openai/codex", false),
+            ("npm exec cowsay @openai/codex", false),
             ("npm exec @openai/codex", true),
+            ("npm exec -- @openai/codex", true),
             ("npx @openai/codex", true),
             ("pnpm dlx @openai/codex", true),
             ("yarn dlx @openai/codex", true),
@@ -5481,6 +5492,7 @@ fn main() {
         ));
 
         assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
+        assert!(package_runner_title_matches(OsStr::new("npm exec -- @openai/codex"), "@openai/codex"));
         assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
         assert!(package_runner_title_matches(OsStr::new("npm exec @openai/codex@latest"), "@openai/codex"));
         assert!(package_runner_title_matches(OsStr::new("npx @openai/codex"), "@openai/codex"));
@@ -5490,6 +5502,8 @@ fn main() {
         assert!(!package_runner_title_matches(OsStr::new("npm install @openai/codex"), "@openai/codex"));
         assert!(!package_runner_title_matches(OsStr::new("pnpm add @openai/codex"), "@openai/codex"));
         assert!(!package_runner_title_matches(OsStr::new("npm exec @openai/codex-cli"), "@openai/codex"));
+        assert!(!package_runner_title_matches(OsStr::new("npx npm install @openai/codex"), "@openai/codex"));
+        assert!(!package_runner_title_matches(OsStr::new("npm exec cowsay @openai/codex"), "@openai/codex"));
         assert!(!package_runner_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
         assert!(path_tail_matches_packaged_agent(OsStr::new("/x/bin/codex-aarch64-apple-darwin"), "codex"));
         assert!(!path_tail_matches_packaged_agent(OsStr::new("/x/bin/rg"), "codex"));
