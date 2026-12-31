@@ -73,14 +73,56 @@ fn the_project_list_is_capped() {
     let env = MockEnvironment::new(TargetOs::Macos, "/fakehome");
     let mut fs = MockFileSystem::new();
     fs.add_dir("/fakehome/.local/share/crush");
-    let projects: Vec<_> = (0..501).map(|n| {
+    let mut projects = Vec::new();
+    for n in 0..501 {
         let data = format!("/fakehome/work/p{n}/.crush");
         fs.add_file(format!("{data}/crush.db"), b"sqlite");
-        json!({"path":format!("/fakehome/work/p{n}"),"data_dir":data})
-    }).collect();
+        let entry = json!({"path":format!("/fakehome/work/p{n}"),"data_dir":data});
+        // Every project is listed twice. Those repeats must not consume the cap before deduplication.
+        projects.push(entry.clone());
+        projects.push(entry);
+    }
+    // A nested entry is removed before the cap too.
+    let nested = "/fakehome/work/p0/.crush/nested/.crush";
+    fs.add_file(format!("{nested}/crush.db"), b"sqlite");
+    projects.insert(0, json!({"path":"/fakehome/work/p0/.crush/nested","data_dir":nested}));
     fs.add_file("/fakehome/.local/share/crush/projects.json", json!({"projects":projects}).to_string().as_bytes());
 
     let targets = importer::discover_targets(&env, &fs);
     let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
-    assert_eq!(crush.data_dirs.iter().filter(|d| d.starts_with("/fakehome/work")).count(), 500);
+    assert_eq!(crush.data_dirs.iter().filter(|d| d.starts_with("/fakehome/work")).count(), 500, "{:?}", crush.data_dirs);
+    assert!(crush.notes.iter().any(|note| note.contains("left out")), "{:?}", crush.notes);
+}
+
+/// A list over the metadata byte limit is not read into memory or parsed; the import keeps a note.
+#[test]
+fn an_oversized_project_list_leaves_a_note() {
+    use orrery_adapters::env::{MockEnvironment, MockFileSystem, TargetOs};
+
+    let env = MockEnvironment::new(TargetOs::Macos, "/fakehome");
+    let mut fs = MockFileSystem::new();
+    fs.add_dir("/fakehome/.local/share/crush");
+    let too_large = vec![b' '; 4 * 1024 * 1024 + 1];
+    fs.add_file("/fakehome/.local/share/crush/projects.json", &too_large);
+
+    let targets = importer::discover_targets(&env, &fs);
+    let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
+    assert!(crush.notes.iter().any(|note| note.contains("larger than 4 MiB")), "{:?}", crush.notes);
+}
+
+/// A malformed list does not stop the import and is shown in its diagnostics.
+#[test]
+fn a_damaged_project_list_leaves_an_import_diagnostic() {
+    let lab = Lab::new("crush-damaged");
+    let list = lab.home.join(".local/share/crush/projects.json");
+    fs::create_dir_all(list.parent().unwrap()).unwrap();
+    fs::write(list, "{ not json").unwrap();
+    let targets = importer::discover_targets(&lab.env(), &orrery_adapters::env::SystemFileSystem);
+    let crush = targets.iter().find(|t| t.adapter.id == "crush").expect("crush is installed");
+    assert!(crush.notes.iter().any(|note| note.contains("could not be understood")), "{:?}", crush.notes);
+
+    let importer = importer::Importer::new(lab.archive.clone());
+    importer.run_with_env(&targets, Some("crush"), &lab.env(), &|_| {}).unwrap();
+    let diagnostics = lab.archive.recent_diagnostics(100).unwrap();
+    assert!(diagnostics.iter().any(|d| d.code == "discovery" && d.message.contains("could not be understood")), "{diagnostics:?}");
 }
