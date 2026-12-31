@@ -3014,12 +3014,27 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
         if ids.iter().any(|id| id == &candidate.session.id) {
             continue;
         }
-        let mut adopt = None;
-        for existing in ids {
-            let stored = load_messages(tx, &existing)?;
-            if one_message_lineage(&stored, &candidate.messages) {
-                adopt = Some(existing);
-                break;
+        // A source that already belongs to the archived chat does not need the expensive content
+        // proof on every scan. The first acceptance made that proof (or, for a same-store read,
+        // used the id the contract already gives it); the stored source link is enough now.
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT ss.session_id FROM source_sessions ss
+                 JOIN sessions s ON s.id=ss.session_id
+                 WHERE ss.source_key=?1 AND s.agent_id=?2 AND s.native_id=?3
+                 ORDER BY s.started_at DESC LIMIT 1",
+                params![batch.source.key(), candidate.session.agent_id.as_str(), native],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut adopt = linked.filter(|id| id != &candidate.session.id);
+        if adopt.is_none() {
+            for existing in ids {
+                let stored = load_messages(tx, &existing)?;
+                if one_message_lineage(&stored, &candidate.messages) {
+                    adopt = Some(existing);
+                    break;
+                }
             }
         }
         let Some(existing) = adopt else {
