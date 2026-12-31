@@ -3253,23 +3253,32 @@ fn moved_home_agent(agent_id: &str) -> bool {
     )
 }
 
+/// Sessions with one native id, newest first. The ordered id-only lookup is cheap enough to run
+/// for every unchanged session; payloads are read only when a cross-store adoption is possible.
+fn native_ids_ordered(tx: &Transaction<'_>, agent_id: &str, native_id: &str) -> Result<Vec<String>> {
+    let mut rows = tx.prepare_cached("SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC")?;
+    let ids = rows
+        .query_map(params![agent_id, native_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+fn same_profile_ids(tx: &Transaction<'_>, ids: Vec<String>, profile_id: &str) -> Result<Vec<String>> {
+    let mut same = Vec::new();
+    for id in ids {
+        if let Some(stored) = stored_session(tx, &id)? {
+            if stored.provenance.store.profile_id == profile_id {
+                same.push(id);
+            }
+        }
+    }
+    Ok(same)
+}
+
 /// Sessions with one native id in one profile, newest first. Profile isolation is stronger than
 /// moved-home similarity, even when two profiles use the same folder root.
 fn same_profile_native_ids(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str) -> Result<Vec<String>> {
-    let mut rows = tx.prepare_cached(
-        "SELECT id,payload FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC",
-    )?;
-    let candidates = rows
-        .query_map(params![agent_id, native_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut ids = Vec::new();
-    for (id, payload) in candidates {
-        let stored: Session = serde_json::from_str(&payload)?;
-        if stored.provenance.store.profile_id == profile_id {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
+    same_profile_ids(tx, native_ids_ordered(tx, agent_id, native_id)?, profile_id)
 }
 
 /// Whether the source row already accepted exactly this reading. Only then may an existing
@@ -3304,15 +3313,11 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_
         let Some(native) = candidate.session.native_id.as_deref() else {
             continue;
         };
-        let ids = same_profile_native_ids(
-            tx,
-            &candidate.session.agent_id,
-            native,
-            &candidate.session.provenance.store.profile_id,
-        )?;
-        if ids.iter().any(|id| id == &candidate.session.id) {
+        let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
+        if native_ids.iter().any(|id| id == &candidate.session.id) {
             continue;
         }
+        let ids = same_profile_ids(tx, native_ids, &candidate.session.provenance.store.profile_id)?;
         // An unchanged reading can reuse the link made when it was first proven. Anything newer
         // must prove lineage again, because two formerly equal copies can continue differently.
         let linked: Option<String> = if unchanged_source {
@@ -3710,16 +3715,6 @@ fn against_other_file(
     let branches = keeps_branches(&normalized.session.provenance);
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
-        // If a moved copy took over the natural owner's id while the two copies still agreed, and
-        // the natural owner has now gone another way, the moved branch is the one that must move out.
-        // Otherwise the owner's new messages would be refused as a conflict forever.
-        if owns_store_scoped_id(&normalized.session)
-            && normalized.session.native_id.is_some()
-            && moved_home_agent(&normalized.session.agent_id)
-            && stored.provenance.store.id != normalized.session.provenance.store.id
-        {
-            return Ok(Some(OtherFile::Fork));
-        }
         // One of the two can have been read, or written, before the tools it called had answered.
         if !recovering && has_answers_too(&normalized.messages, &accepted) {
             return Ok(Some(OtherFile::HasLess));
@@ -3748,7 +3743,19 @@ fn against_other_file(
         }
         // Recovered rows only fill gaps. A copy that goes on in another way there is
         // compared with what the owner itself has, as if nothing had been recovered.
-        let another_way = || Ok(branches.then_some(OtherFile::Branch));
+        let another_way = || {
+            // If a moved copy took over the natural owner's id while the two copies still agreed,
+            // and the natural owner has now gone another way, the moved branch is the one that must
+            // move out. Otherwise the owner's new messages would be refused as a conflict forever.
+            if owns_store_scoped_id(&normalized.session)
+                && normalized.session.native_id.is_some()
+                && moved_home_agent(&normalized.session.agent_id)
+                && stored.provenance.store.id != normalized.session.provenance.store.id
+            {
+                return Ok(Some(OtherFile::Fork));
+            }
+            Ok(branches.then_some(OtherFile::Branch))
+        };
         if recovering || !tx.prepare_cached(
             "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
         )?.exists(params![stored.id, accepted[at].seq])? {
@@ -4133,7 +4140,6 @@ fn save_moved_home_branch(tx: &Transaction<'_>, mut copy: Session, target: Strin
     tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
         params![copy.id, key, original])?;
     tx.run("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
-    tx.run("UPDATE live SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
     for m in &mut messages {
         let old = m.id.clone();
         m.session_id.clone_from(&copy.id);
