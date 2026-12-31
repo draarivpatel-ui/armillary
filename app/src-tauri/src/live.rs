@@ -554,6 +554,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         );
 
         let mut candidates = Vec::new();
+        let mut npm_titles = HashSet::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -645,6 +646,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
+                    if matches_npm_exec {
+                        npm_titles.insert(pid.as_u32());
+                    }
                     candidates.push((
                         ProcessInfo {
                             pid: pid.as_u32(),
@@ -659,6 +663,15 @@ impl ProcessScanner for SysinfoProcessScanner {
                 }
             }
         }
+
+        // npm writes its title over its own arguments. Once the agent it started is there, that
+        // process alone counts: only it still has the whole resume command and its own start.
+        let started_by_npm: HashSet<u32> = candidates
+            .iter()
+            .filter_map(|(_, parent)| *parent)
+            .filter(|parent| npm_titles.contains(parent))
+            .collect();
+        candidates.retain(|(info, _)| !started_by_npm.contains(&info.pid));
 
         // A helper or wrapper child of the same agent in the same folder is evidence only
         // through its parent. In another folder it can be a real second chat and counts on its own.
@@ -4197,7 +4210,15 @@ mod tests {
         let binary = dir.join(binary_name);
         fs::write(
             &source,
-            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+            r#"fn main() {
+                // ARM_RUN: a program and its arguments, one per line, to start as a child first.
+                if let Ok(run) = std::env::var("ARM_RUN") {
+                    let mut words = run.lines();
+                    let mut child = std::process::Command::new(words.next().unwrap());
+                    let _ = child.args(words).env_remove("ARM_RUN").status();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }"#,
         ).unwrap();
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let output = std::process::Command::new(rustc)
@@ -4369,6 +4390,47 @@ mod tests {
             .expect("npm's own exec process title for the exact package must match");
         assert!(found.cwd.is_some());
         child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_keeps_the_resume_of_an_agent_started_by_npm_exec() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let script = write_npm_script(dir.path(), "@openai/codex", "bin/codex.js");
+        let node = compile_sleep_program(dir.path(), "node");
+        // npm writes its title over its own arguments, so only the child still has them whole.
+        let npm = std::process::Command::new(&node)
+            .arg0("npm exec @openai/codex resume abc")
+            .env("ARM_RUN", format!("{}\n{}\nresume\nabc", node.display(), script.display()))
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let npm = ChildGuard(npm);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let real = fs::canonicalize(&project).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = Vec::new();
+        while Instant::now() < deadline {
+            found = scanner.scan(std::slice::from_ref(&rule));
+            found.retain(|p| p.cwd.as_deref() == Some(real.as_path()));
+            if found.iter().any(|p| p.pid != npm.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for p in found.iter().filter(|p| p.pid != npm.id()) {
+            unsafe { libc::kill(p.pid as i32, libc::SIGKILL) };
+        }
+        assert_eq!(found.len(), 1, "npm and the agent it started are one agent: {found:?}");
+        assert_eq!(found[0].resume, Some(ResumeTarget::Session("abc".into())), "{found:?}");
+        npm.end();
     }
 
     #[cfg(unix)]
