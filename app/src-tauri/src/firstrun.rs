@@ -719,7 +719,7 @@ pub async fn firstrun_scan(
             return Err("consent not recorded".to_string());
         }
         prepare_shell_env_unless_scoped(&data_dir);
-        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_millis(1500));
+        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_secs(5));
         // Detection and discovery honour ARMILLARY_DETECT_SCOPE=home (captures and tests never see
         // this machine's installed apps or PATH outside the temporary HOME).
         let (env, fs) = crate::archive_api::scope::detection_env();

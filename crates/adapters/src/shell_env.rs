@@ -54,7 +54,7 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, State> {
 }
 
 /// Start the one shell lookup. It is the caller's duty to call this only after consent.
-/// Calling it more than once is cheap and never starts a second shell.
+/// Calling it more than once is cheap and never starts a second shell at the same time.
 pub fn prepare() {
     let shared = shared_state();
     let generation = {
@@ -85,7 +85,15 @@ pub fn prepare() {
         });
     if spawned.is_err() {
         let shared = shared_state();
-        *lock_state(shared) = State::Done(Vec::new());
+        let mut state = lock_state(shared);
+        *state = if generation == shared.generation.load(Ordering::SeqCst)
+            && !shared.cancelled.load(Ordering::SeqCst)
+        {
+            State::Done(Vec::new())
+        } else {
+            State::New
+        };
+        drop(state);
         shared.ready.notify_all();
     }
 }

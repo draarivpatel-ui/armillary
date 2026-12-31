@@ -349,6 +349,26 @@ fn for_each_adapter_pattern(adapter: &AdapterDef, mut each: impl FnMut(&str)) {
     }
 }
 
+fn for_each_adapter_pattern_at_os(adapter: &AdapterDef, os_key: &str, mut each: impl FnMut(&str)) {
+    if let Some(paths) = adapter
+        .detection
+        .paths
+        .get(os_key)
+        .or_else(|| adapter.detection.paths.get("default"))
+    {
+        for pattern in paths.data_folders.iter().chain(paths.config_files.iter()) {
+            each(pattern);
+        }
+    }
+    for source in &adapter.history_sources {
+        if let Some(patterns) = source.paths.get(os_key).or_else(|| source.paths.get("default")) {
+            for pattern in patterns {
+                each(pattern);
+            }
+        }
+    }
+}
+
 /// The moved-home variables this adapter itself documents, never the variables of another agent.
 fn moved_home_vars_for_adapter(adapter: &AdapterDef) -> BTreeSet<&'static str> {
     let mut out = BTreeSet::new();
@@ -512,10 +532,11 @@ struct MovedHomeContext {
 
 impl MovedHomeContext {
     fn new(adapter: &AdapterDef, env: &dyn Environment) -> Self {
+        let fs = orrery_adapters::env::SystemFileSystem;
         let roots = moved_home_vars_for_adapter(adapter)
             .into_iter()
+            .filter(|name| moved_variable_allowed(name, adapter, env, &fs))
             .filter_map(|name| variable_root(name, env))
-            .filter(|root| !unsafe_variable_root(root, env))
             .collect();
         Self {
             roots,
@@ -563,7 +584,7 @@ fn moved_variable_has_agent_structure(
 ) -> bool {
     let os = env.os();
     let mut found = false;
-    for_each_adapter_pattern(adapter, |pattern| {
+    for_each_adapter_pattern_at_os(adapter, os.as_str(), |pattern| {
         if found || !pattern_uses_var(pattern, name) || bare_variable_pattern(pattern, name) {
             return;
         }
@@ -2473,13 +2494,10 @@ mod tests {
     #[test]
     fn dedupe_data_dirs_merges_trailing_and_nested_names_without_dropping_default() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp
-            .path()
-            .join("Root")
-            .canonicalize()
-            .unwrap_or_else(|_| tmp.path().join("Root"));
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("Root");
         let child = root.join("child");
-        let other = tmp.path().join("other");
+        let other = base.join("other");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let root_with_slash = PathBuf::from(format!("{}/", root.to_string_lossy()));
@@ -2489,7 +2507,7 @@ mod tests {
             vec![root.clone(), other]
         );
 
-        let broad = tmp.path().to_path_buf();
+        let broad = base.clone();
         let dirs = dedupe_data_dirs(
             vec![broad, root.clone()],
             orrery_adapters::env::TargetOs::Macos,
@@ -2867,6 +2885,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let xdg = home.join(".local/share");
+        std::fs::create_dir_all(home.join("moved-crush")).unwrap();
+        std::fs::write(home.join("moved-crush/crush.db"), b"discovery only").unwrap();
+        std::fs::create_dir_all(home.join("moved-goose/data/sessions")).unwrap();
         let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
             .with_var("XDG_DATA_HOME", xdg.to_str().unwrap())
             .with_var("CRUSH_DATA_DIR", home.join("moved-crush").to_str().unwrap())
@@ -2954,6 +2975,7 @@ mod tests {
         let lower = tmp.path().join("caseroot");
         std::fs::create_dir(&upper).unwrap();
         let lower_made = std::fs::create_dir(&lower).is_ok();
+        let _ = lower_made;
         let dirs = dedupe_data_dirs(
             vec![upper.clone(), lower.clone()],
             orrery_adapters::env::TargetOs::Macos,
