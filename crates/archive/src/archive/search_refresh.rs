@@ -126,6 +126,7 @@ impl Archive {
             )?;
             db.busy_timeout(Duration::ZERO)?;
             db.pragma_update(None, "synchronous", "NORMAL")?;
+            db.pragma_update(None, "secure_delete", true)?;
             db.execute_batch(LOG_FILE)?;
             if !db.prepare(HAS_SEARCH_VERSION)?.exists([])? {
                 let tx = writing(&mut db)?;
