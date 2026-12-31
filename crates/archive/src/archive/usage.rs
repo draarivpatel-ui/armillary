@@ -1,17 +1,17 @@
 //! Cross-session token use, read without holding the archive's writer connection.
 //!
-//! Rows are agent/model totals for exactly the sessions selected by `sessions_query`. Stored
-//! session totals are used directly; observations are opened only for a parent-linked chat, where
-//! a cumulative parent baseline is needed. Without a proved fork baseline, that chat is unknown.
+//! Rows are agent/model totals for exactly the sessions selected by `sessions_query`. A session
+//! counts only when both input and output are known. A parent-linked session counts only when its
+//! adapter version proves that such children hold only their own token records.
 
 use super::{session_filter_where, statuses_json, Archive, SessionFilter};
 use crate::{
     error::{ArchiveError, Result},
-    model::{UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
+    model::{UsageSemantics, MAX_SAFE_INTEGER},
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// The report takes the same filter as sessions_query. Limit and offset are paging controls and
@@ -33,23 +33,24 @@ pub struct UsageReportRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageReport {
     pub rows: Vec<UsageReportRow>,
-    /// Chats in the exact session filter with at least one usable token count.
+    /// Chats in the exact session filter with both token counts usable.
     pub sessions_with_usage: u64,
     /// Chats in the exact session filter, whether their usage can be counted or not.
     pub sessions_total: u64,
 }
 
 struct SessionUsage {
-    id: String,
     agent_id: String,
     model: Option<String>,
     parent_id: Option<String>,
+    adapter_id: String,
     adapter_version: String,
-    shares_parent_messages: bool,
     semantics: UsageSemantics,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
 }
+
+type UsageRules = HashMap<String, HashMap<String, bool>>;
 
 #[derive(Clone, Copy, Default)]
 struct Totals {
@@ -122,62 +123,86 @@ fn read_only_connection(path: &std::path::Path) -> Result<Connection> {
 }
 
 fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageReport> {
-    // One deferred read transaction gives the filter query and the usage scan one SQLite snapshot.
-    // In WAL mode a writer can still commit while this snapshot is open.
+    // One deferred read transaction gives the scan one SQLite snapshot. In WAL mode a writer can
+    // still commit while this snapshot is open.
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
+    let rules = usage_rules(conn)?;
     let where_sql = session_filter_where(conn, filter)?;
-    let mut id_stmt = conn.prepare(&format!("SELECT id FROM sessions {where_sql}"))?;
-    let filtered: HashSet<String> = id_stmt
-        .query_map(
-            rusqlite::params![
-                filter.agent,
-                filter.project,
-                filter.from,
-                filter.to,
-                filter.status,
-                filter.model,
-                statuses_json(filter)
-            ],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    let sessions = read_usage_summaries(conn)?;
-    build_usage_report(conn, sessions, filtered)
+    let sessions = read_usage_summaries(conn, filter, &where_sql)?;
+    Ok(build_usage_report(sessions, &rules))
 }
 
-/// One row per session in SQLite. The stored usage sums are the totals; no observation is decoded
-/// here. The only payload comparison is the first-native-message fork witness.
-fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsage>> {
-    let sql = "SELECT s.id, s.agent_id, s.model, json_extract(s.payload,'$.parent_id'), json_extract(s.payload,'$.provenance.adapter_version'),
-             json_extract(s.payload,'$.usage.semantics'), json_extract(s.payload,'$.usage.input_tokens'), json_extract(s.payload,'$.usage.output_tokens'),
-             CASE WHEN json_extract(s.payload,'$.parent_id') IS NULL THEN 0 ELSE COALESCE(
-               NULLIF((SELECT json_extract(child.payload,'$.native_id') FROM messages child WHERE child.session_id=s.id ORDER BY child.seq LIMIT 1),'')
-               = NULLIF((SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1),''), 0) END
-      FROM sessions s";
-    let mut stmt = conn.prepare(sql)?;
+fn usage_rules(conn: &Connection) -> Result<UsageRules> {
+    let exists = conn
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='adapter_usage_rules'",
+        )?
+        .exists([])?;
+    if !exists {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT adapter_id,adapter_version,children_count_own_usage FROM adapter_usage_rules",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            SessionUsage {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                model: r.get(2)?,
-                parent_id: r.get(3)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })?;
+    let mut out = UsageRules::new();
+    for row in rows {
+        let (adapter, version, children_own) = row?;
+        out.entry(adapter)
+            .or_default()
+            .insert(version, children_own);
+    }
+    Ok(out)
+}
+
+/// The few fields the report needs, read only for rows selected by the session filter itself.
+fn read_usage_summaries(
+    conn: &Connection,
+    filter: &UsageFilter,
+    where_sql: &str,
+) -> Result<Vec<SessionUsage>> {
+    let sql = format!(
+        "SELECT sessions.agent_id, sessions.model,
+                json_extract(sessions.payload,'$.parent_id'),
+                json_extract(sessions.payload,'$.provenance.adapter_id'),
+                json_extract(sessions.payload,'$.provenance.adapter_version'),
+                json_extract(sessions.payload,'$.usage.semantics'),
+                json_extract(sessions.payload,'$.usage.input_tokens'),
+                json_extract(sessions.payload,'$.usage.output_tokens')
+         FROM sessions {where_sql}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params![
+            filter.agent,
+            filter.project,
+            filter.from,
+            filter.to,
+            filter.status,
+            filter.model,
+            statuses_json(filter)
+        ],
+        |r| {
+            Ok(SessionUsage {
+                agent_id: r.get(0)?,
+                model: r.get(1)?,
+                parent_id: r.get(2)?,
+                adapter_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 adapter_version: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 semantics: parse_semantics(r.get::<_, Option<String>>(5)?.as_deref()),
                 input_tokens: r.get::<_, Option<i64>>(6)?.and_then(nonnegative_u64),
                 output_tokens: r.get::<_, Option<i64>>(7)?.and_then(nonnegative_u64),
-                shares_parent_messages: r.get(8)?,
-            },
-        ))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (id, session) = row?;
-        out.insert(id, session);
-    }
-    Ok(out)
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn nonnegative_u64(v: i64) -> Option<u64> {
@@ -220,115 +245,64 @@ fn clear_totals(row: &SessionUsage) -> Totals {
     }
 }
 
-fn usage_observations(conn: &Connection, session_id: &str) -> Result<Vec<UsageObservation>> {
-    let json = conn
-        .query_row(
-            "SELECT json_extract(payload,'$.usage.observations') FROM sessions WHERE id=?1",
-            rusqlite::params![session_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    match json {
-        Some(json) => Ok(serde_json::from_str(&json)?),
-        None => Ok(vec![]),
-    }
+fn own_usage_child(row: &SessionUsage, rules: &UsageRules) -> bool {
+    row.semantics == UsageSemantics::Delta
+        && rules
+            .get(&row.adapter_id)
+            .and_then(|versions| versions.get(&row.adapter_version))
+            .copied()
+            .unwrap_or(false)
 }
 
-fn subtract_baseline(total: Option<u64>, baseline: Option<u64>) -> Option<u64> {
-    total.and_then(|total| total.checked_sub(baseline?))
-}
-
-/// The only countable parent-linked case: first-message witness, cumulative parent and child,
-/// a dated first child observation, and a baseline that does not exceed the child's total.
-fn continuation_totals(
-    conn: &Connection,
-    child: &SessionUsage,
-    parent: &SessionUsage,
-    totals: Totals,
-) -> Result<Totals> {
-    if !child.shares_parent_messages
-        || child.semantics != UsageSemantics::Cumulative
-        || parent.semantics != UsageSemantics::Cumulative
-        || !amp_is_trusted(parent)
-    {
-        return Ok(Totals::default());
+fn countable_totals(row: &SessionUsage, rules: &UsageRules) -> Totals {
+    let totals = clear_totals(row);
+    if totals.input_tokens.is_none() || totals.output_tokens.is_none() {
+        return Totals::default();
     }
-    let child_observations = usage_observations(conn, &child.id)?;
-    let Some(fork_at) = child_observations.first().and_then(|o| o.at) else {
-        return Ok(Totals::default());
-    };
-    let mut baseline = Totals::default();
-    for o in usage_observations(conn, &parent.id)?
-        .iter()
-        .filter(|o| o.at.is_some_and(|at| at <= fork_at))
-    {
-        if let Some(input) = o.input_tokens {
-            baseline.input_tokens = Some(input);
-        }
-        if let Some(output) = o.output_tokens {
-            baseline.output_tokens = Some(output);
-        }
+    if row.parent_id.is_some() && !own_usage_child(row, rules) {
+        return Totals::default();
     }
-    Ok(Totals {
-        input_tokens: subtract_baseline(totals.input_tokens, baseline.input_tokens),
-        output_tokens: subtract_baseline(totals.output_tokens, baseline.output_tokens),
-    })
+    totals
 }
 
 fn add_safe(total: Option<u64>, add: u64) -> Option<u64> {
-    let next = total.unwrap_or(0).checked_add(add)?;
+    let next = total?.checked_add(add)?;
     (next <= MAX_SAFE_INTEGER).then_some(next)
 }
 
-#[derive(Default)]
 struct RowSum {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     sessions: u64,
 }
 
-fn build_usage_report(
-    conn: &Connection,
-    sessions: HashMap<String, SessionUsage>,
-    filtered: HashSet<String>,
-) -> Result<UsageReport> {
+impl RowSum {
+    fn new() -> Self {
+        Self {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            sessions: 0,
+        }
+    }
+}
+
+fn build_usage_report(sessions: Vec<SessionUsage>, rules: &UsageRules) -> UsageReport {
+    let sessions_total = sessions.len() as u64;
     let mut rows = BTreeMap::<(String, Option<String>), RowSum>::new();
     let mut with_usage = 0_u64;
-    for id in &filtered {
-        let Some(session) = sessions.get(id) else {
+    for session in sessions {
+        let totals = countable_totals(&session, rules);
+        let (Some(input), Some(output)) = (totals.input_tokens, totals.output_tokens) else {
             continue;
         };
-        let clear = clear_totals(session);
-        let totals = if session.parent_id.is_some() {
-            match session
-                .parent_id
-                .as_deref()
-                .and_then(|parent| sessions.get(parent))
-            {
-                Some(parent) if clear.input_tokens.is_some() || clear.output_tokens.is_some() => {
-                    continuation_totals(conn, session, parent, clear)?
-                }
-                _ => Totals::default(),
-            }
-        } else {
-            clear
-        };
-        if totals.input_tokens.is_none() && totals.output_tokens.is_none() {
-            continue;
-        }
         with_usage += 1;
         let key = (session.agent_id.clone(), session.model.clone());
-        let row = rows.entry(key).or_default();
-        if let Some(input) = totals.input_tokens {
-            row.input_tokens = add_safe(row.input_tokens, input);
-        }
-        if let Some(output) = totals.output_tokens {
-            row.output_tokens = add_safe(row.output_tokens, output);
-        }
+        let row = rows.entry(key).or_insert_with(RowSum::new);
+        row.input_tokens = add_safe(row.input_tokens, input);
+        row.output_tokens = add_safe(row.output_tokens, output);
         row.sessions += 1;
     }
-    Ok(UsageReport {
+    UsageReport {
         rows: rows
             .into_iter()
             .map(|((agent_id, model), row)| UsageReportRow {
@@ -341,6 +315,6 @@ fn build_usage_report(
             })
             .collect(),
         sessions_with_usage: with_usage,
-        sessions_total: filtered.len() as u64,
-    })
+        sessions_total,
+    }
 }

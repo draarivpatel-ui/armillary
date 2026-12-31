@@ -45,7 +45,7 @@ jobs:
       - name: Run the crate and release script tests
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
       - name: Check the usage oracle in a non-UTC local zone
-        run: TZ=America/Chicago cargo test -p orrery-archive --test usage_report
+        run: TZ=America/Chicago cargo test -p orrery-archive --test usage_report -- --nocapture
 
   web:
     name: web tests

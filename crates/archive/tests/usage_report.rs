@@ -386,6 +386,7 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let mut ordered = measurements.clone();
     ordered.sort();
     let median = ordered[2];
+    println!("selective 50k-archive scan measurements: {measurements:?}; median {median:?}");
     assert!(
         median < std::time::Duration::from_millis(300),
         "median selective 50k-archive scan {median:?}, measurements {measurements:?}"
@@ -432,6 +433,7 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
             .any(|(before, after)| *before < archive_work_end && archive_work_end < *after),
         "import and live_list did not overlap a scan: archive work ended at {archive_work_end:?}, scan intervals {scan_intervals:?}"
     );
+    println!("unfiltered 50k-archive scan intervals while writing: {scan_intervals:?}");
     assert!(
         (50_000..=50_001).contains(&report.sessions_total),
         "the scan snapshot is before or after the one extra import: {}",

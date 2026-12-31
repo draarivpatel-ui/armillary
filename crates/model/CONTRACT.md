@@ -129,14 +129,13 @@ them alongside delta usage without a dedicated reconciliation policy: mixed
 semantics intentionally produce unknown totals.
 
 Archive usage reports read stored session usage sums and aggregate them by agent and model for exactly
-the sessions selected by the sessions query filter. A stored sum counts when its stream has one known
-shape: delta sums count as written, cumulative sums count at their last value, and mixed or unknown
-semantics are unknown. Observations are opened only for a parent-linked chat whose cumulative baseline
-must be subtracted. Amp's published CLI appends one usage ledger event for each completed inference,
-so adapter 1.1.1 reads those events as per-request deltas. Chats imported by Amp adapter 1.1.0 or older
-are unknown and are never remapped. A fork counts without its parent's part only when the first shared
-message proves the fork relationship; otherwise, if a parent is stored and the child's count could include
-the parent's part, the child is unknown. There is no day split and no exact total across agents.
+the sessions selected by the sessions query filter. A sum counts when its stream has one known shape and
+both input and output are known; mixed or unknown semantics are unknown. Amp's published CLI appends one
+usage ledger event for each completed inference, so adapter 1.1.1 reads those events as per-request
+deltas. Chats imported by Amp adapter 1.1.0 or older are unknown and are never remapped. A chat that goes
+on from another one is left out when its count could hold the other's part. A parent-linked delta child
+counts only when the adapter version that imported it declares `children_count_own_usage`, meaning that
+its child sessions hold only their own token records. There is no day split and no exact total across agents.
 
 ## Source provenance and import batches
 
@@ -334,8 +333,9 @@ without reconstruction from summaries. Unsupported content blocks fail the sourc
 with a diagnostic rather than disappear from a supposedly complete snapshot.
 
 Usage mappings support event match type, filter pointer/value, input/output pointers,
-native event-ID pointer and explicit semantics. Version every history adapter before
-claiming compatibility with an actual release. The reference version is `1.0.0`;
+native event-ID pointer, explicit semantics and `copied_record_pointer`. A record with a non-null
+value at that pointer is a copy: its message is kept, but its usage is not counted again. Version every
+history adapter before claiming compatibility with an actual release. The reference version is `1.0.0`;
 unversioned existing adapters are labelled `0.1.0-unverified` in provenance.
 
 ## Filesystem and executable boundary
