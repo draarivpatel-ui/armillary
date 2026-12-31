@@ -484,6 +484,78 @@ fn response_item_text_fills_only_missing_visible_messages() {
     ]);
 }
 
+
+/// Turn ids are metadata, not part of whether a visible message is already shown. Missing or
+/// different ids never make one message two, while equal real prompts still keep their own count.
+#[test]
+fn response_item_dedupe_counts_equal_visible_text_without_turn_ids() {
+    use serde_json::json;
+    let header = LOG.lines().next().unwrap();
+    let event_user = |id: &str, text: &str, turn: Option<&str>| {
+        let mut payload = json!({"type":"item_completed","item":{"type":"UserMessage","id":id,
+            "content":[{"type":"text","text":text}]}});
+        if let Some(turn) = turn {
+            payload["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":payload})
+    };
+    let response_user = |id: &str, text: &str, turn: Option<&str>| {
+        let mut passthrough = json!({"content_item_metadata":[{"provenance":{"type":"user"}}]});
+        if let Some(turn) = turn {
+            passthrough["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+            "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":passthrough}})
+    };
+    let response_assistant = |id: &str, text: &str, turn: Option<&str>| {
+        let mut passthrough = json!({});
+        if let Some(turn) = turn {
+            passthrough["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:01.500Z","type":"response_item",
+            "payload":{"type":"message","id":id,"role":"assistant","content":[{"type":"output_text","text":text}],
+            "internal_chat_message_metadata_passthrough":passthrough}})
+    };
+    for (name, event_turn, response_turn, events, responses, want) in [
+        ("event has a turn id", Some("t"), None, 1, 1, 1),
+        ("response has a turn id", None, Some("t"), 1, 1, 1),
+        ("the ids differ", Some("event-turn"), Some("response-turn"), 1, 1, 1),
+        ("two equal prompts are in both lists", None, None, 2, 2, 2),
+        ("the response list has one more", None, None, 1, 2, 2),
+        ("the event list has one more", None, None, 2, 1, 2),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("sessions/2026/12/01");
+        fs::create_dir_all(&dir).unwrap();
+        let mut rows = vec![header.to_string()];
+        for n in 0..events {
+            rows.push(event_user(&format!("e{n}"), "continue", event_turn).to_string());
+        }
+        for n in 0..responses {
+            rows.push(response_user(&format!("r{n}"), "continue", response_turn).to_string());
+        }
+        rows.push(response_assistant("answer", "done", response_turn).to_string());
+        fs::write(dir.join(NAME), rows.join("\n") + "\n").unwrap();
+        let session = &read(temp.path())[0].sessions[0];
+        let equal = session.messages.iter().filter(|m| {
+            m.role == "user" && m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "continue"))
+        }).count();
+        assert_eq!(equal, want, "{name}: {:?}", session.messages);
+    }
+
+    // The same rule applies to assistant text.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let event_assistant = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","turn_id":"event-turn","item":{"type":"AgentMessage","id":"a",
+        "content":[{"type":"Text","text":"done"}]}}});
+    fs::write(dir.join(NAME), [header.to_string(), event_assistant.to_string(), response_assistant("ra", "done", None).to_string()].join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    assert_eq!(session.messages.iter().filter(|m| m.role == "assistant").count(), 1, "{:?}", session.messages);
+}
+
 /// When a turn cannot be answered, `task_complete.error` is the only place that says why.
 /// Show that machine notice as a system row instead of leaving a blank turn.
 #[test]
