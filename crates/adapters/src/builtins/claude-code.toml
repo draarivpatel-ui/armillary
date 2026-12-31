@@ -49,16 +49,17 @@ config_files = [
 id = "claude-code-projects"
 format = "jsonl"
 source_unit = "file_per_session"
-fixture_paths = ["projects/*/*.jsonl"]
+fixture_paths = ["projects/*/*.jsonl", "projects/*/*/subagents/agent-*.jsonl"]
 
 [history_sources.paths]
-macos = ["~/.claude/projects/*/*.jsonl"]
-linux = ["~/.claude/projects/*/*.jsonl"]
-windows = ["%USERPROFILE%\\.claude\\projects\\*\\*.jsonl"]
+macos = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+linux = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+windows = ["%USERPROFILE%\\.claude\\projects\\*\\*.jsonl", "%USERPROFILE%\\.claude\\projects\\*\\*\\subagents\\agent-*.jsonl"]
 
 [history_sources.mapping.session]
 id = "/sessionId"
 # Version 2.0 kept the transcript of a subagent beside the session's (agent-<id>.jsonl), under the same id.
+# Now it is in a folder of the session: <session>/subagents/agent-<id>.jsonl.
 subagent_pointer = "/isSidechain"
 subagent_id = "/agentId"
 project_root = "/cwd"

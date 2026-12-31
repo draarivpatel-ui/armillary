@@ -77,3 +77,25 @@ fn a_saved_request_is_not_a_message() {
     assert_eq!(words(&read[0]), expected.map(|(r, t)| (r.to_string(), t.to_string())));
     assert_eq!(read[0].session.turns, 1);
 }
+
+#[test]
+fn the_chat_of_a_subagent_is_read_from_the_folder_of_its_session() {
+    let mut asked = message("user", "s1", "2026-12-31T10:00:02.000Z", json!("Count the stars."));
+    asked["isSidechain"] = json!(true);
+    asked["agentId"] = json!("a6fc1dc769db59fd3");
+    let mut answer = message("assistant", "s2", "2026-12-31T10:00:03.000Z", json!([{"type": "text", "text": "Seven."}]));
+    answer["isSidechain"] = json!(true);
+    answer["agentId"] = json!("a6fc1dc769db59fd3");
+    let read = sessions(&[
+        ("chat.jsonl", &[message("user", "u1", "2026-12-31T10:00:00.000Z", json!("How many stars?"))]),
+        ("chat/subagents/agent-a6fc1dc769db59fd3.jsonl", &[asked, answer]),
+        // Records of requests that lie beside it are no chat.
+        ("chat/subagents/model-calls/calls.jsonl", &[message("user", "x1", "2026-12-31T10:00:02.000Z", json!("Count the stars."))]),
+    ]);
+    assert_eq!(read.len(), 2, "{read:?}");
+    let main = read.iter().find(|s| s.session.native_id.as_deref() == Some(CHAT)).unwrap();
+    let child = read.iter().find(|s| s.session.native_id.as_deref() == Some("a6fc1dc769db59fd3")).unwrap();
+    assert_eq!(child.session.parent_id.as_ref(), Some(&main.session.id));
+    assert_eq!(main.messages.len(), 1);
+    assert_eq!(words(child), [("user", "Count the stars."), ("assistant", "Seven.")].map(|(r, t)| (r.to_string(), t.to_string())));
+}
