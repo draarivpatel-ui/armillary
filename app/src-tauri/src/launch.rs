@@ -136,6 +136,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if !SERVICES.claim() {
         return;
     }
+    orrery_adapters::shell_env::prepare();
     // Read first: a stop from here on cancels the initial import below (R2P-2).
     let epoch = crate::importer::current_epoch();
     let archive = state.archive.clone();

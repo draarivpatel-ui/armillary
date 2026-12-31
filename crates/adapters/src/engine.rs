@@ -443,14 +443,17 @@ fn matches_source(
     };
     for pattern in patterns {
         let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
-            // An optional Codex home is additional to the default location.
+            // Documented moved-home variables are additional to the default locations.
             Err(crate::path_expansion::PathError::UnresolvedEnv(name))
-                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
+                if crate::path_expansion::is_moved_home_var(&name) => continue,
             result => result?,
         };
-        let full = if expanded.is_absolute() {
+        let full = if crate::path_expansion::absolute_any_os(&expanded) {
             expanded
         } else {
+            if crate::path_expansion::env_rooted(pattern) {
+                continue;
+            }
             Path::new(&context.store.canonical_root).join(expanded)
         };
         // The walk yields canonical paths, so the pattern's literal prefix must be canonical too

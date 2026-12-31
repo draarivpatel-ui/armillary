@@ -138,9 +138,26 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
                             .and_then(|p| p.to_str())
                             .unwrap_or(prefix)
                     };
+                    if prefix == pattern && orrery_adapters::path_expansion::env_rooted(pattern) {
+                        // An exact file variable such as OPENCODE_DB has no wildcard prefix. Its parent
+                        // is the store root; the file itself must not become a data directory.
+                        if let Ok(expanded_file) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
+                            if orrery_adapters::path_expansion::absolute_any_os(&expanded_file) && fs.is_file(&expanded_file) {
+                                if let Some(parent) = expanded_file.parent() {
+                                    let parent = parent.to_path_buf();
+                                    if fs.exists(&parent) && fs.is_dir(&parent) && !data_dirs.contains(&parent) {
+                                        data_dirs.push(parent);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !base_dir_str.is_empty() {
                         if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(base_dir_str, os, env) {
-                            if fs.exists(&expanded) && fs.is_dir(&expanded) {
+                            let invalid_env_root = orrery_adapters::path_expansion::env_rooted(base_dir_str)
+                                && !orrery_adapters::path_expansion::absolute_any_os(&expanded);
+                            if !invalid_env_root && fs.exists(&expanded) && fs.is_dir(&expanded) {
                                 if !data_dirs.contains(&expanded) {
                                     data_dirs.push(expanded);
                                 }
@@ -151,16 +168,8 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
-        // Deduplicate and filter out nested subdirectories
-        data_dirs.sort();
-        data_dirs.dedup();
-        let mut deduplicated: Vec<PathBuf> = Vec::new();
-        for dir in data_dirs {
-            let is_nested = deduplicated.iter().any(|parent| dir.starts_with(parent));
-            if !is_nested {
-                deduplicated.push(dir);
-            }
-        }
+        // Canonical aliases, case differences and nested roots describe one store once.
+        let deduplicated = dedupe_data_dirs(data_dirs, env.os());
 
         if detection.installed || !deduplicated.is_empty() {
             targets.push(ImportTarget {
@@ -204,12 +213,66 @@ struct CanonicalHomeEnvironment<'a> {
 
 /// The canonical form of `path`, or `path` itself when it cannot be canonicalised (it does not
 /// exist, or this is Windows where a canonical path carries the `\\?\` prefix).
+
 fn canonical_or_same(path: PathBuf) -> PathBuf {
     if cfg!(windows) {
         return path;
     }
     path.canonicalize().unwrap_or(path)
 }
+
+fn data_dir_key(path: &Path, os: orrery_adapters::env::TargetOs) -> String {
+    let canonical = canonical_or_same(path.to_path_buf());
+    let mut key = canonical.to_string_lossy().replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') && !(key.len() == 3 && key.as_bytes()[1] == b':') {
+        key.pop();
+    }
+    if os != orrery_adapters::env::TargetOs::Linux {
+        key = key.to_lowercase();
+    }
+    key
+}
+
+fn same_or_nested_key(child: &str, parent: &str) -> bool {
+    child == parent
+        || (child.len() > parent.len()
+            && child.starts_with(parent)
+            && (parent == "/" || child.as_bytes().get(parent.len()) == Some(&b'/')))
+}
+
+/// Canonicalises data folders and removes exact aliases and folders nested in another root.
+/// macOS and Windows compare paths case-insensitively, as their normal filesystems do.
+fn dedupe_data_dirs(data_dirs: Vec<PathBuf>, os: orrery_adapters::env::TargetOs) -> Vec<PathBuf> {
+    let entries: Vec<(PathBuf, String)> = data_dirs
+        .into_iter()
+        .map(|dir| {
+            let canonical = canonical_or_same(dir);
+            let key = data_dir_key(&canonical, os);
+            (canonical, key)
+        })
+        .collect();
+    let mut keep = vec![true; entries.len()];
+    for i in 0..entries.len() {
+        for j in 0..entries.len() {
+            if i == j {
+                continue;
+            }
+            let child = &entries[i].1;
+            let parent = &entries[j].1;
+            if child == parent && j < i {
+                keep[i] = false;
+            } else if child != parent && same_or_nested_key(child, parent) {
+                keep[i] = false;
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|((dir, _), keep)| keep.then_some(dir))
+        .collect()
+}
+
 
 impl<'a> Environment for CanonicalHomeEnvironment<'a> {
     fn home_dir(&self) -> Option<PathBuf> {
@@ -300,6 +363,11 @@ pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model:
     )
 }
 
+
+fn shell_system_environment() -> orrery_adapters::shell_env::ShellPathEnvironment<orrery_adapters::env::SystemEnvironment> {
+    orrery_adapters::shell_env::ShellPathEnvironment::new(orrery_adapters::env::SystemEnvironment)
+}
+
 fn infer_home_from_file_path(file: &Path) -> Option<PathBuf> {
     let s = file.to_string_lossy();
     let markers = [
@@ -384,7 +452,7 @@ impl StoreFinder {
 
         // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
         let targets = self.targets.entry(infer_home_from_file_path(&canonical_file)).or_insert_with_key(|home| {
-            let sys_env = orrery_adapters::env::SystemEnvironment;
+            let sys_env = shell_system_environment();
             let fs = orrery_adapters::env::SystemFileSystem;
             match home {
                 Some(home) => discover_targets(&ScopedEnvironment { base: &sys_env, home: home.clone() }, &fs),
@@ -637,7 +705,7 @@ impl Importer {
         agent_filter: Option<&str>,
         emit: &dyn Fn(ImportProgress),
     ) -> Result<ImportSummary, String> {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
             let scoped = ScopedEnvironment { base: &base_env, home };
             self.run_with_env(targets, agent_filter, &scoped, emit)
@@ -791,7 +859,7 @@ impl Importer {
         agent_filter: Option<&str>,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
             let scoped = ScopedEnvironment { base: &base_env, home };
             self.run_reporting(targets, agent_filter, &scoped, emit)
@@ -802,7 +870,7 @@ impl Importer {
 
     /// Only clear notices for the agents the watcher currently knows about.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
             Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
@@ -2026,6 +2094,24 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn dedupe_data_dirs_merges_case_trailing_and_nested_names() {
+        let dirs = vec![
+            PathBuf::from("/definitely-missing-armillary/Root/"),
+            PathBuf::from("/definitely-missing-armillary/root"),
+            PathBuf::from("/DEFINITELY-MISSING-ARMILLARY/ROOT/child"),
+            PathBuf::from("/definitely-missing-armillary/other"),
+        ];
+        assert_eq!(
+            dedupe_data_dirs(dirs, orrery_adapters::env::TargetOs::Macos),
+            vec![
+                PathBuf::from("/definitely-missing-armillary/Root/"),
+                PathBuf::from("/definitely-missing-armillary/other"),
+            ]
+        );
+    }
+
     #[test]
     fn discover_targets_finds_claude_config_dir() {
         let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
@@ -2046,6 +2132,28 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn discover_targets_uses_the_parent_of_an_exact_database_variable() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("OPENCODE_DB", "/fakehome/custom/opencode.db");
+        let mut fs = MockFileSystem::new();
+        fs.add_file("/fakehome/custom/opencode.db", b"sqlite");
+        fs.add_binary("opencode", PathBuf::from("/usr/local/bin/opencode"));
+
+        let targets = discover_targets(&env, &fs);
+        let opencode = targets
+            .iter()
+            .find(|t| t.adapter.id == "opencode")
+            .expect("opencode target");
+        assert!(
+            opencode.data_dirs.contains(&PathBuf::from("/fakehome/custom")),
+            "OPENCODE_DB contributes its parent store root, not the database file: {:?}",
+            opencode.data_dirs
+        );
+        assert!(!opencode.data_dirs.contains(&PathBuf::from("/fakehome/custom/opencode.db")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn discover_targets_merges_aliases_of_one_data_folder() {
@@ -2054,6 +2162,7 @@ mod tests {
         let real = home.join("real-codex");
         std::fs::create_dir_all(real.join("sessions")).unwrap();
         let link = home.join("linked-codex");
+        std::os::unix::fs::symlink(&real, home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
             .with_var("CODEX_HOME", link.to_str().unwrap());

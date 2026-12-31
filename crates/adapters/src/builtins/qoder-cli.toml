@@ -72,6 +72,7 @@ linux = [
     "$QODER_CONFIG_DIR/projects/*/*.jsonl"
 ]
 windows = [
+    "%QODER_CONFIG_DIR%\\projects\\*\\*.jsonl",
     "%USERPROFILE%\\.qoder\\projects\\*\\*.jsonl"
 ]
 
