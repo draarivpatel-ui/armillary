@@ -1,0 +1,180 @@
+use orrery_adapters::adapter_spec::AdapterDef;
+use orrery_adapters::boundary::ReadBoundary;
+use orrery_adapters::engine::{AdapterEngine, SourceContext};
+use orrery_adapters::model::{ReadStatus, StoreIdentity};
+use orrery_adapters::modules::dispatch_module_batches;
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+fn pi_adapter() -> AdapterDef {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let toml =
+        std::fs::read_to_string(repo_root.join("crates/adapters/src/builtins/pi.toml")).unwrap();
+    AdapterDef::from_toml(&toml).unwrap()
+}
+
+#[test]
+fn test_pi_fixture_tree_usage_and_completion() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let adapter = pi_adapter();
+    let sessions =
+        AdapterEngine::process_fixture_dir(&adapter, &repo_root.join("fixtures/pi")).unwrap();
+    assert_eq!(sessions.len(), 4);
+
+    let main = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+        .expect("main pi session");
+    let branch = sessions
+        .iter()
+        .find(|s| {
+            s.session.native_id.as_deref()
+                == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb#branch-s2000001")
+        })
+        .expect("branch pi session");
+    let legacy = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("cccccccccccccccccccccccccccccccc"))
+        .expect("legacy pi session");
+    let parent = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        .expect("parent pi session");
+
+    assert_eq!(
+        branch.session.parent_id.as_deref(),
+        Some(main.session.id.as_str())
+    );
+    assert_eq!(branch.session.native_parent_id, main.session.native_id);
+    assert_eq!(
+        main.session.parent_id.as_deref(),
+        Some(parent.session.id.as_str())
+    );
+    assert_eq!(
+        legacy.session.parent_id.as_deref(),
+        Some(parent.session.id.as_str())
+    );
+    assert_eq!(
+        main.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4, 7, 8, 9, 10, 11, 12]
+    );
+    assert!(legacy.messages.iter().all(|m| m.native_id.is_none()));
+
+    for session in &sessions {
+        assert_eq!(session.session.status, "unknown");
+        assert_eq!(session.session.ended_at, None);
+        assert_eq!(session.session.completion, None);
+    }
+    assert_eq!(main.session.usage.input_tokens, Some(320));
+    assert_eq!(main.session.usage.output_tokens, Some(70));
+    assert_eq!(branch.session.usage.input_tokens, Some(500));
+    assert_eq!(branch.session.usage.output_tokens, Some(105));
+
+    let serialized = serde_json::to_string(&sessions).unwrap();
+    assert!(!serialized.contains("private reasoning"));
+    assert!(!serialized.contains("aW1hZ2U"));
+}
+
+#[test]
+fn test_pi_current_system_usage_and_context_edit_entries() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("current.jsonl");
+    let rows = [
+        serde_json::json!({"type":"session","version":3,"id":"current-session","timestamp":"2026-12-30T00:00:00.000Z","cwd":"/tmp/current"}),
+        serde_json::json!({"type":"model_change","id":"m1000001","parentId":null,"timestamp":"2026-12-30T00:00:01.000Z","provider":"mock","modelId":"mock-large"}),
+        serde_json::json!({"type":"message","id":"sys00001","parentId":"m1000001","timestamp":"2026-12-30T00:00:02.000Z","message":{"role":"system","content":"","sections":{"preamble":"Be careful."},"toolsAdded":[{"name":"read","description":"Read files","parameters":{"type":"object"}}],"timestamp":1798642802000}}),
+        serde_json::json!({"type":"message","id":"u1000001","parentId":"sys00001","timestamp":"2026-12-30T00:00:03.000Z","message":{"role":"user","content":"hello","timestamp":1798642803000}}),
+        serde_json::json!({"type":"usage","id":"use00001","parentId":"u1000001","timestamp":"2026-12-30T00:00:04.000Z","kind":"cache_warm","provider":"mock","model":"mock-large","usage":{"input":0,"output":0,"cacheRead":500,"cacheWrite":0,"totalTokens":500}}),
+        serde_json::json!({"type":"message","id":"a1000001","parentId":"use00001","timestamp":"2026-12-30T00:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"api":"mock","provider":"mock","model":"mock-large","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15},"stopReason":"deferred","timestamp":1798642805000}}),
+        serde_json::json!({"type":"compaction","id":"c1000001","parentId":"a1000001","timestamp":"2026-12-30T00:00:06.000Z","summary":"so far","firstKeptEntryId":"u1000001","tokensBefore":100,"usage":{"input":3,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":5}}),
+        serde_json::json!({"type":"context_edit","id":"x1000001","parentId":"c1000001","timestamp":"2026-12-30T00:00:07.000Z","targetId":"u1000001","replacement":null}),
+    ];
+    let text = rows
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file, text).unwrap();
+
+    let adapter = pi_adapter();
+    let source = adapter.history_sources[0].clone();
+    let context = SourceContext {
+        store: StoreIdentity::new("pi-history", "fixture://pi-history", "synthetic"),
+        approved_roots: vec![dir.path().to_path_buf()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+    let batches =
+        dispatch_module_batches("pi", &adapter, &source, &context, &boundary, dir.path()).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].read_status, ReadStatus::Complete);
+    assert_eq!(batches[0].sessions.len(), 1);
+    let session = &batches[0].sessions[0];
+    assert_eq!(
+        session.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![3, 4, 6, 7]
+    );
+    assert_eq!(session.messages[0].role, "system");
+    let system_text = serde_json::to_string(&session.messages[0].blocks).unwrap();
+    assert!(system_text.contains("Be careful."));
+    assert!(system_text.contains("toolsAdded"));
+    assert_eq!(session.session.usage.input_tokens, Some(13));
+    assert_eq!(session.session.usage.output_tokens, Some(7));
+    assert_eq!(session.session.usage.observations.len(), 3);
+    assert_eq!(session.session.model.as_deref(), Some("mock-large"));
+    assert_eq!(session.session.completion, None);
+}
+
+#[test]
+fn test_pi_malformed_files_fail_loudly() {
+    let cases = [
+        ("not-a-session", "{\"type\":\"message\"}\n"),
+        (
+            "unsupported-version",
+            "{\"type\":\"session\",\"version\":4,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n",
+        ),
+        (
+            "missing-tree-id",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"message\",\"parentId\":null,\"timestamp\":\"2026-12-30T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1798642801000}}\n",
+        ),
+        (
+            "unknown-entry",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"future_entry\",\"id\":\"e1000001\",\"parentId\":null,\"timestamp\":\"2026-12-30T00:00:01.000Z\"}\n",
+        ),
+    ];
+    for (name, content) in cases {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("bad.jsonl");
+        std::fs::write(&file, content).unwrap();
+        let adapter = pi_adapter();
+        let source = adapter.history_sources[0].clone();
+        let context = SourceContext {
+            store: StoreIdentity::new("pi-history", "fixture://pi-history", "synthetic"),
+            approved_roots: vec![dir.path().to_path_buf()],
+            installation_id: None,
+            generation: 1,
+            revision: 1,
+        };
+        let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+        let batches =
+            dispatch_module_batches("pi", &adapter, &source, &context, &boundary, dir.path())
+                .unwrap_or_else(|e| panic!("{name}: dispatch failed: {e}"));
+        assert_eq!(batches.len(), 1, "{name}");
+        assert_eq!(batches[0].read_status, ReadStatus::Failed, "{name}");
+        assert!(batches[0].sessions.is_empty(), "{name}");
+        assert!(!batches[0].diagnostics.is_empty(), "{name}");
+    }
+}

@@ -4108,6 +4108,192 @@ mod skip_notices {
     }
 }
 
+
+/// End-to-end checks for the project-local Aider file and pi's append-only session tree.
+#[cfg(test)]
+mod aider_pi_project_import {
+    use super::testutil::*;
+    use super::*;
+    use orrery_archive::SessionFilter;
+
+    fn adapter(id: &str) -> AdapterDef {
+        builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
+    }
+
+    /// Put one otherwise unrelated chat into the archive, so the archive knows `root` as a project.
+    fn seed_project_root(archive: &Archive, root: &Path) {
+        let root = root.canonicalize().unwrap();
+        let store = orrery_adapters::StoreIdentity::new("seed-history", "seed://store", "synthetic");
+        let source_path = "seed.jsonl";
+        let native_id = "seed-session";
+        let session_id = armillary_model::normalized_session_id(&store.id, Some(native_id), source_path);
+        let provenance = armillary_model::SourceProvenance {
+            store,
+            source_id: "seed-source".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: source_path.into(),
+            file_identity: "seed-file".into(),
+            generation: 1,
+            checkpoint: armillary_model::Checkpoint {
+                revision: 1,
+                offset: 1,
+                records: 1,
+                digest: "0".repeat(64),
+            },
+        };
+        let message_id = armillary_model::normalized_message_id(&session_id, None, &provenance.key(), 1, 1);
+        let session = armillary_model::Session {
+            id: session_id.clone(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some(native_id.into()),
+            provenance: provenance.clone(),
+            project_root: Some(root.to_string_lossy().to_string()),
+            title: None,
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: armillary_model::Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let message = Message {
+            id: message_id,
+            session_id,
+            native_id: None,
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "seed".into() }],
+        };
+        let outcome = archive
+            .import_batch(&ImportBatch {
+                source: provenance,
+                mode: armillary_model::ImportMode::Snapshot,
+                read_status: ReadStatus::Complete,
+                sessions: vec![NormalizedSession { session, messages: vec![message] }],
+                diagnostics: vec![],
+                live_updates: vec![],
+            })
+            .unwrap();
+        assert!(outcome.applied);
+    }
+
+    fn write_aider_start(path: &Path) {
+        std::fs::write(
+            path,
+            "\n# aider chat started at 2026-12-30 10:00:00\n\n#### first prompt  \n\nfirst answer\n\n",
+        )
+        .unwrap();
+    }
+
+    fn append_aider_turn(path: &Path) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"\n#### second prompt  \n\nsecond answer\n\n").unwrap();
+    }
+
+    fn aider_page(archive: &Archive) -> orrery_archive::Page<armillary_model::Session> {
+        archive
+            .sessions_query(&SessionFilter { agent: Some("aider".into()), ..SessionFilter::default() })
+            .unwrap()
+    }
+
+    #[test]
+    fn aider_reads_only_the_known_projects_own_history_and_growth_once() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("aider-project");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let history = project.join(".aider.chat.history.md");
+        write_aider_start(&history);
+        std::fs::write(
+            nested.join(".aider.chat.history.md"),
+            "\n# aider chat started at 2026-12-30 11:00:00\n\n#### nested-only-prompt  \n\nnested answer\n\n",
+        )
+        .unwrap();
+
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![] }];
+        let importer = Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let first = aider_page(&archive);
+        assert_eq!(first.items.len(), 1, "only the project root's own history file may be read");
+        let session = &first.items[0];
+        let project = project.canonicalize().unwrap().to_string_lossy().to_string();
+        assert_eq!(session.project_root.as_deref(), Some(project.as_str()));
+        let session_id = session.id.clone();
+        let first_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(first_count, 2);
+        assert!(archive.search("nested-only-prompt", &orrery_archive::SearchFilter::default()).unwrap().is_empty());
+
+        append_aider_turn(&history);
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let grown = aider_page(&archive);
+        assert_eq!(grown.items.len(), 1, "growth must not add a copy of the session");
+        assert_eq!(grown.items[0].id, session_id);
+        let grown_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(grown_count, first_count + 2);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = aider_page(&archive);
+        assert_eq!(again.items.len(), 1, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&session_id).unwrap(), grown_count);
+    }
+
+    #[test]
+    fn pi_sessions_import_once_then_grow_without_doubling() {
+        let home = crate::archive_api::testkit::tmp();
+        let pi_home = home.path().join(".pi/agent");
+        copy_dir_recursive(&repo_fixtures().join("pi/sessions"), &pi_home.join("sessions"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("pi"), data_dirs: vec![pi_home.clone()] }];
+        let importer = Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let page = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(page.items.len(), 4);
+        let main = page
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session");
+        let first_count = archive.session_message_count(&main.id).unwrap();
+        let ids: Vec<String> = page.items.iter().map(|s| s.id.clone()).collect();
+
+        let file = pi_home.join("sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl");
+        let row = serde_json::json!({"type":"message","id":"u5000001","parentId":"b3000001","timestamp":"2026-12-30T15:00:17.000Z","message":{"role":"user","content":"one more step","timestamp":1798642817000}});
+        append_record(&file, &serde_json::to_string(&row).unwrap());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let grown = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(grown.items.len(), 4, "growth inside a leaf must not add a copy of the tree");
+        let mut grown_ids: Vec<String> = grown.items.iter().map(|s| s.id.clone()).collect();
+        let mut first_ids = ids;
+        grown_ids.sort();
+        first_ids.sort();
+        assert_eq!(grown_ids, first_ids);
+        let main = grown
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session after growth");
+        let grown_count = archive.session_message_count(&main.id).unwrap();
+        assert_eq!(grown_count, first_count + 1);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(again.items.len(), 4, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&main.id).unwrap(), grown_count);
+    }
+}
+
 /// R-5 (r2 fix round 2): Claude Code names a project's history folder after the project path, so a
 /// project called keychain-app was lost as "Credential file access blocked". It now imports.
 #[cfg(test)]
