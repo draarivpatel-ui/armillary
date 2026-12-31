@@ -670,6 +670,13 @@ pub fn firstrun_plan() -> FirstRunPlan {
     plan_core(&SystemEnvironment)
 }
 
+fn prepare_shell_env_unless_scoped() {
+    let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) {
+        orrery_adapters::shell_env::prepare();
+    }
+}
+
 #[tauri::command]
 pub fn firstrun_consent(app: tauri::AppHandle, accepted: bool) -> Result<FirstRunStatus, String> {
     let status = record_consent_in(&app_data_dir(&app)?, accepted, now_ms())?;
@@ -677,6 +684,8 @@ pub fn firstrun_consent(app: tauri::AppHandle, accepted: bool) -> Result<FirstRu
         // Withdrawing consent (Not now, also on a Replay) stops the watcher, the live detector and
         // any running import at once; nothing reads the agent folders after this.
         crate::launch::stop_background_services(&app);
+    } else {
+        prepare_shell_env_unless_scoped();
     }
     Ok(status)
 }
@@ -701,6 +710,11 @@ pub async fn firstrun_scan(
         .unwrap_or(0);
     let emitter = app.clone();
     let (done, targets) = tauri::async_runtime::spawn_blocking(move || {
+        if !consent_recorded(&data_dir) {
+            return Err("consent not recorded".to_string());
+        }
+        prepare_shell_env_unless_scoped();
+        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_millis(1500));
         // Detection and discovery honour ARMILLARY_DETECT_SCOPE=home (captures and tests never see
         // this machine's installed apps or PATH outside the temporary HOME).
         let (env, fs) = crate::archive_api::scope::detection_env();

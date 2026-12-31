@@ -428,6 +428,47 @@ fn canonical_pattern(full: &Path) -> PathBuf {
         Err(_) => full.to_path_buf(),
     }
 }
+
+/// The end of a variable token at the start of a pattern, for `$NAME`, `${NAME}` or `%NAME%`.
+fn leading_env_token_end(pattern: &str) -> Option<usize> {
+    if pattern.starts_with("${") {
+        return pattern.find('}').map(|end| end + 1);
+    }
+    if pattern.starts_with('$') {
+        let end = pattern
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take_while(|(_, b)| b.is_ascii_alphanumeric() || **b == b'_')
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap_or(1);
+        return (end > 1).then_some(end);
+    }
+    if pattern.starts_with('%') {
+        return pattern[1..].find('%').map(|end| end + 2);
+    }
+    None
+}
+
+/// Escape only the part of a glob that came from a moved-home variable. The wildcards in the
+/// adapter's own pattern must stay wildcards, while a real folder named `work[1]` must stay one
+/// literal folder instead of becoming a character class or a pattern error.
+pub fn glob_text_for(pattern: &str, full: &Path, os: crate::env::TargetOs) -> Option<String> {
+    let text = full.to_str()?;
+    let Some(end) = leading_env_token_end(pattern) else {
+        return Some(text.to_string());
+    };
+    let mut remainder = pattern[end..].to_string();
+    if os == crate::env::TargetOs::Windows {
+        remainder = remainder.replace('/', "\\");
+    }
+    let Some(root) = text.strip_suffix(&remainder) else {
+        return Some(text.to_string());
+    };
+    Some(format!("{}{}", glob::Pattern::escape(root), remainder))
+}
 fn matches_source(
     source: &HistorySourceDef,
     context: &SourceContext,
@@ -443,20 +484,28 @@ fn matches_source(
     };
     for pattern in patterns {
         let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
-            // An optional Codex home is additional to the default location.
+            // Documented moved-home variables are additional to the default locations.
             Err(crate::path_expansion::PathError::UnresolvedEnv(name))
-                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
+                if crate::path_expansion::is_moved_home_var(&name) => continue,
             result => result?,
         };
-        let full = if expanded.is_absolute() {
+        let full = if crate::path_expansion::absolute_any_os(&expanded) {
             expanded
         } else {
+            if crate::path_expansion::env_rooted(pattern) {
+                continue;
+            }
             Path::new(&context.store.canonical_root).join(expanded)
         };
         // The walk yields canonical paths, so the pattern's literal prefix must be canonical too
         // (a HOME reached through a symlink, such as /tmp on macOS, would never match otherwise).
         let full = canonical_pattern(&full);
-        let pattern = glob::Pattern::new(full.to_str().ok_or("non-UTF-8 path pattern")?)?;
+        let Some(pattern_text) = glob_text_for(pattern, &full, env.os()) else {
+            continue;
+        };
+        let Ok(pattern) = glob::Pattern::new(&pattern_text) else {
+            continue;
+        };
         if pattern.matches_path_with(
             file,
             glob::MatchOptions {
@@ -1284,6 +1333,92 @@ mod tests {
         // A file outside the pattern still does not match.
         let other = real_home.join(".agent/other/s.jsonl");
         assert!(!matches_source(&source("~/.agent/projects/**/*.jsonl"), &ctx, &env, &other).unwrap());
+    }
+
+
+    #[test]
+    fn a_missing_documented_home_variable_is_optional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap());
+        let ctx = context(&root);
+        let file = root.join("anything.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a missing moved-home variable must skip its pattern, not fail the scan"
+        );
+    }
+
+    #[test]
+    fn a_relative_documented_home_variable_never_matches_inside_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "moved");
+        let ctx = context(&root);
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a relative moved-home value is ignored; it must not become a folder inside the archive root"
+        );
+    }
+
+    #[test]
+    fn an_empty_documented_home_variable_behaves_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "");
+        let ctx = context(&root);
+        let file = root.join("projects/p/s.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "an empty moved-home value is ignored"
+        );
+    }
+
+    #[test]
+    fn glob_metacharacters_in_a_moved_home_value_stay_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved[1]/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", root.join("moved[1]").to_str().unwrap());
+        let ctx = context(&root);
+        assert!(
+            matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "the bracket in the real folder name must not become glob syntax"
+        );
     }
 
     #[test]

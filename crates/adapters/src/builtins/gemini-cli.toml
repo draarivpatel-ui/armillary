@@ -3,6 +3,7 @@
 # - https://github.com/google-gemini/gemini-cli
 # - https://geminicli.com/docs/cli/session-management/
 # - https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md
+# - GEMINI_CLI_HOME: https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/enterprise.md
 
 id = "gemini-cli"
 name = "Gemini CLI"
@@ -30,29 +31,35 @@ version_args = ["--version"]
 
 [detection.paths.macos]
 data_folders = [
+    "$GEMINI_CLI_HOME/.gemini/tmp",
     "~/.gemini/tmp",
     "~/.cache/.gemini/tmp"
 ]
 config_files = [
+    "$GEMINI_CLI_HOME/.gemini/settings.json",
     "~/.gemini/settings.json",
     "~/.gemini/projects.json"
 ]
 
 [detection.paths.linux]
 data_folders = [
+    "$GEMINI_CLI_HOME/.gemini/tmp",
     "~/.gemini/tmp",
     "~/.cache/.gemini/tmp"
 ]
 config_files = [
+    "$GEMINI_CLI_HOME/.gemini/settings.json",
     "~/.gemini/settings.json",
     "~/.gemini/projects.json"
 ]
 
 [detection.paths.windows]
 data_folders = [
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp",
     "%USERPROFILE%\\.gemini\\tmp"
 ]
 config_files = [
+    "%GEMINI_CLI_HOME%\\.gemini\\settings.json",
     "%USERPROFILE%\\.gemini\\settings.json",
     "%USERPROFILE%\\.gemini\\projects.json"
 ]
@@ -66,18 +73,24 @@ fixture_paths = ["tmp/*/chats/session-*.jsonl", "tmp/*/chats/*/*.jsonl"]
 
 [history_sources.paths]
 macos = [
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/session-*.jsonl",
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
 ]
 linux = [
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/session-*.jsonl",
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
 ]
 windows = [
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp\\*\\chats\\session-*.jsonl",
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp\\*\\chats\\*\\*.jsonl",
     "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\session-*.jsonl",
     "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\*\\*.jsonl"
 ]

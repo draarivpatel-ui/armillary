@@ -1,0 +1,396 @@
+//! The documented folder variables of the agents, when a Mac app does not inherit the user's shell.
+//!
+//! A terminal-started Armillary already has these variables. A Finder or Dock start normally does
+//! not. After consent, and only after consent, one login-shell lookup asks for the names in
+//! [`NAMES`]. The lookup never becomes part of startup or the live view: it runs on its own
+//! thread, callers use only what is already cached, and a bounded wait exists solely for the
+//! user-started first scan. No other environment variable is kept, shown or logged.
+
+use crate::env::{Environment, TargetOs};
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Documented variables that move an agent's history folder. Only these names are ever asked for.
+pub const NAMES: [&str; 13] = crate::path_expansion::MOVED_HOME_VARS;
+
+const SHELL_LIMIT: Duration = Duration::from_secs(5);
+const MAX_OUTPUT: usize = 1 << 20;
+const MARK: &str = "__ARMILLARY_ENV__";
+
+type Found = Vec<(&'static str, String)>;
+
+enum State {
+    New,
+    Running,
+    Done(Found),
+}
+
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+fn shared_state() -> &'static Shared {
+    static SHARED: OnceLock<Shared> = OnceLock::new();
+    SHARED.get_or_init(|| Shared {
+        state: Mutex::new(State::New),
+        ready: Condvar::new(),
+    })
+}
+
+fn lock_state(shared: &Shared) -> MutexGuard<'_, State> {
+    shared.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start the one shell lookup. It is the caller's duty to call this only after consent.
+/// Calling it more than once is cheap and never starts a second shell.
+pub fn prepare() {
+    let shared = shared_state();
+    {
+        let mut state = lock_state(shared);
+        match *state {
+            State::New => *state = State::Running,
+            _ => return,
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("agent-folder-env".into())
+        .spawn(|| {
+            let found = found_in_login_shell();
+            let shared = shared_state();
+            *lock_state(shared) = State::Done(found);
+            shared.ready.notify_all();
+        });
+    if spawned.is_err() {
+        let shared = shared_state();
+        *lock_state(shared) = State::Done(Vec::new());
+        shared.ready.notify_all();
+    }
+}
+
+/// Wait for the shell answer by at most `limit`. This never starts the shell by itself.
+pub fn wait_ready(limit: Duration) -> bool {
+    let shared = shared_state();
+    let deadline = Instant::now() + limit;
+    let mut state = lock_state(shared);
+    loop {
+        match &*state {
+            State::Done(_) => return true,
+            State::New => return false,
+            State::Running => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next, timeout) = shared
+                    .ready
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if timeout.timed_out() && matches!(&*state, State::Running) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// A variable already found by the finished lookup. This function never waits or starts a shell.
+fn cached_var(name: &str) -> Option<String> {
+    let shared = shared_state();
+    match &*lock_state(shared) {
+        State::Done(found) => found.iter().find(|(n, _)| *n == name).map(|(_, value)| value.clone()),
+        _ => None,
+    }
+}
+
+/// Environment wrapper used by detection, import and live store resolution. Process variables win;
+/// the shell answer is only a fallback for the documented moved-home variables.
+pub struct ShellPathEnvironment<E> {
+    inner: E,
+}
+
+impl<E> ShellPathEnvironment<E> {
+    pub fn new(inner: E) -> Self {
+        Self { inner }
+    }
+}
+
+impl<E: Environment> Environment for ShellPathEnvironment<E> {
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.inner.home_dir()
+    }
+
+    fn var(&self, key: &str) -> Option<String> {
+        if NAMES.contains(&key) {
+            self.inner
+                .var(key)
+                .and_then(|value| path_value_under(&value, self.inner.home_dir().as_deref()))
+                .or_else(|| cached_var(key))
+        } else {
+            self.inner.var(key)
+        }
+    }
+
+    fn os(&self) -> TargetOs {
+        self.inner.os()
+    }
+}
+
+/// Only an app started without a terminal can be missing shell variables: a shell sets TERM for what it starts.
+fn must_ask(macos: bool, get: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    macos && get("TERM").is_none() && NAMES.iter().any(|n| get(n).is_none())
+}
+
+fn found_in_login_shell() -> Found {
+    if !must_ask(cfg!(target_os = "macos"), &|key| std::env::var_os(key)) {
+        return Vec::new();
+    }
+    let shell = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/bin/zsh"));
+    ask(&shell, SHELL_LIMIT)
+}
+
+/// A path value worth using: never empty, never relative. A leading ~/ is expanded when home is known.
+fn path_value_under(value: &str, home: Option<&Path>) -> Option<String> {
+    let text = value.trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return None;
+    }
+    let mut expanded = text.to_string();
+    if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
+        let home = home?;
+        let rest = if expanded == "~" { "" } else { &expanded[2..] };
+        let home = home.to_string_lossy();
+        expanded = if rest.is_empty() {
+            home.to_string()
+        } else {
+            format!("{}/{}", home.trim_end_matches(['/', '\\']), rest)
+        };
+    }
+    Path::new(&expanded).is_absolute().then_some(expanded)
+}
+
+fn path_value(value: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    path_value_under(value, home.as_deref())
+}
+
+fn parse(text: &str) -> Found {
+    let parts: Vec<&str> = text.split(MARK).collect();
+    if parts.len() < NAMES.len() + 2 {
+        return Vec::new();
+    }
+    NAMES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| path_value(parts[i + 1]).map(|value| (*name, value)))
+        .collect()
+}
+
+fn printenv_script() -> String {
+    let mut script = String::new();
+    for name in NAMES {
+        script.push_str(&format!("printf '{MARK}'; /usr/bin/printenv '{name}'; "));
+    }
+    script.push_str(&format!("printf '{MARK}'"));
+    script
+}
+
+/// Ask the user's login shell for the named variables and stop it after `limit`.
+/// Interactive startup output is discarded. Only values between the exact marks are read.
+fn ask(shell: &Path, limit: Duration) -> Found {
+    let script = printenv_script();
+    let mut command = Command::new(shell);
+    command.env_clear();
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR", "ZDOTDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .arg("-ilc")
+        .arg(&script)
+        .env("TERM", "dumb")
+        .env("GIT_EDITOR", "true")
+        .env("EDITOR", "true")
+        .env("VISUAL", "true")
+        .env("PAGER", "cat")
+        .env("GIT_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("SUDO_ASKPASS", "/usr/bin/false")
+        .env("ZSH_DISABLE_COMPFIX", "true")
+        .env("DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut all: Vec<u8> = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(String::from_utf8_lossy(&all).to_string());
+                    break;
+                }
+                Ok(n) => {
+                    let room = MAX_OUTPUT.saturating_sub(all.len());
+                    all.extend_from_slice(&buf[..n.min(room)]);
+                    let done = all.windows(MARK.len()).filter(|w| *w == MARK.as_bytes()).count() >= NAMES.len() + 1;
+                    if done || all.len() >= MAX_OUTPUT {
+                        let _ = tx.send(String::from_utf8_lossy(&all).to_string());
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let text = rx.recv_timeout(limit).unwrap_or_default();
+    while started.elapsed() < limit {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    parse(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_terminal_start_never_runs_the_shell() {
+        let env = |set: &'static [&'static str]| move |k: &str| set.contains(&k).then(|| OsString::from("/x"));
+        assert!(must_ask(true, &env(&[])));
+        assert!(must_ask(true, &env(&["CODEX_HOME"])), "one moved folder variable is still unknown");
+        assert!(!must_ask(true, &env(&["TERM"])));
+        assert!(!must_ask(true, &env(&NAMES[..])));
+        assert!(!must_ask(false, &env(&[])));
+    }
+
+    #[test]
+    fn only_absolute_paths_between_the_marks_count() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let mut text = "noise\n".to_string();
+        for i in 0..NAMES.len() {
+            text.push_str(MARK);
+            match i {
+                0 => text.push_str(&format!("{root}cfg/claude code\n")),
+                1 => text.push_str(&format!("{root}cfg/codex\n")),
+                _ => {}
+            }
+        }
+        text.push_str(MARK);
+        text.push_str("bye");
+        assert_eq!(
+            parse(&text),
+            vec![
+                ("CLAUDE_CONFIG_DIR", format!("{root}cfg/claude code")),
+                ("CODEX_HOME", format!("{root}cfg/codex")),
+            ]
+        );
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn invalid_shell_values_are_rejected() {
+        assert_eq!(path_value(""), None);
+        assert_eq!(path_value("relative/path"), None);
+        let root = if cfg!(windows) { "C:/x" } else { "/x" };
+        assert_eq!(path_value(root).as_deref(), Some(root));
+    }
+
+    #[test]
+    fn shell_values_are_only_a_fallback_for_documented_variables() {
+        let base = crate::env::MockEnvironment::new(TargetOs::Macos, "/home/test")
+            .with_var("CLAUDE_CONFIG_DIR", "relative")
+            .with_var("PATH", "/bin");
+        let env = ShellPathEnvironment::new(base);
+        assert_eq!(env.var("PATH").as_deref(), Some("/bin"));
+        assert_eq!(env.var("CLAUDE_CONFIG_DIR"), None, "no cache means a relative value is ignored");
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_reads_the_named_variables_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("fake-shell");
+        let mut output = String::new();
+        for i in 0..NAMES.len() {
+            output.push_str(MARK);
+            match i {
+                0 => output.push_str("/moved/claude\n"),
+                1 => output.push_str("/moved/codex\n"),
+                2 => output.push_str("relative\n"),
+                _ => {}
+            }
+        }
+        output.push_str(MARK);
+        executable(&shell, &format!("#!/bin/sh\nprintf '%s' '{output}'\n"));
+        assert_eq!(
+            ask(&shell, Duration::from_secs(2)),
+            vec![
+                ("CLAUDE_CONFIG_DIR", "/moved/claude".to_string()),
+                ("CODEX_HOME", "/moved/codex".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_hangs_is_stopped_after_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("hanging-shell");
+        executable(&shell, "#!/bin/sh\n/bin/sleep 30\n");
+        let started = Instant::now();
+        assert!(ask(&shell, Duration::from_millis(60)).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2), "the shell was not stopped: {:?}", started.elapsed());
+    }
+}

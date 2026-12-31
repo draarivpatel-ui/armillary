@@ -8,6 +8,8 @@
 # - https://registry.npmjs.org/@opencode/cli (OpenCode 2)
 #
 # Storage note:
+# XDG_DATA_HOME is documented by OpenCode config docs and packages/util/src/global-roots.ts.
+# OPENCODE_DB moves one database file rather than the folder, so it is not a moved-home root here.
 # OpenCode uses an Electron SQLite key-value blob store (drafts.sqlite: state, document, blob tables)
 # and split JSON storage (session metadata separated from individual message JSON files).
 # It is too complex for declarative mapping; shipping detection only with coverage = "detect".
@@ -31,14 +33,17 @@ fixture_paths = ["opencode.db"]
 
 [history_sources.paths]
 macos = [
+    "$XDG_DATA_HOME/opencode/opencode.db",
     "~/.local/share/opencode/opencode.db",
     "~/Library/Application Support/ai.opencode.desktop/dev/drafts.sqlite"
 ]
 linux = [
+    "$XDG_DATA_HOME/opencode/opencode.db",
     "~/.local/share/opencode/opencode.db",
     "~/.local/share/ai.opencode.desktop/dev/drafts.sqlite"
 ]
 windows = [
+    "%XDG_DATA_HOME%\\opencode\\opencode.db",
     "%USERPROFILE%\\.local\\share\\opencode\\opencode.db",
     "%APPDATA%\\ai.opencode.desktop.dev\\drafts.sqlite"
 ]
@@ -52,6 +57,7 @@ version_args = ["--version"]
 [detection.paths.macos]
 data_folders = [
     "~/Library/Application Support/ai.opencode.desktop/dev",
+    "$XDG_DATA_HOME/opencode",
     "~/.local/share/opencode"
 ]
 config_files = [
@@ -61,6 +67,7 @@ config_files = [
 [detection.paths.linux]
 data_folders = [
     "~/.local/share/ai.opencode.desktop/dev",
+    "$XDG_DATA_HOME/opencode",
     "~/.local/share/opencode"
 ]
 config_files = [
@@ -70,6 +77,7 @@ config_files = [
 [detection.paths.windows]
 data_folders = [
     "%APPDATA%\\ai.opencode.desktop.dev",
+    "%XDG_DATA_HOME%\\opencode",
     "%USERPROFILE%\\.local\\share\\opencode"
 ]
 config_files = [
