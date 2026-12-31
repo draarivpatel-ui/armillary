@@ -86,7 +86,7 @@ def filler(native, rng, number):
 
 def make_case(number):
     rng = random.Random(71_000_000 + number * 97_531)
-    pattern = number % 12
+    pattern = number % 13
     sessions = []
     removed = []
 
@@ -175,6 +175,31 @@ def make_case(number):
         ]
         messages = [msg(f"late-m{n}", o["at"], f"late {n}") for n, o in enumerate(observations)]
         sessions.append(session("late-cumulative", "test-a", "/p/alpha", "model-x", start, observations[-1]["at"], observations, messages))
+    elif pattern == 12:
+        # The child is filtered by a model its parent does not have. The baseline still has to come
+        # from the parent, or the inherited running total is counted as child use.
+        start = BASE + (number % 5) * DAY + 8 * HOUR
+        parent_observations = [
+            obs("split-parent-u0", "cumulative", 100, 10, start),
+            obs("split-parent-u1", "cumulative", 200, 20, start + HOUR),
+            obs("split-parent-u2", "cumulative", 350, 35, start + 10 * HOUR),
+        ]
+        parent_messages = [
+            msg("split-shared-m0", start, "shared zero"),
+            msg("split-shared-m1", start + HOUR, "shared one"),
+            msg("split-parent-later", start + 10 * HOUR, "parent later"),
+        ]
+        sessions.append(session("split-parent", "test-a", "/p/alpha", "model-x", start, start + 10 * HOUR, parent_observations, parent_messages))
+        child_observations = [
+            obs("split-child-u0", "cumulative", 220, 22, start + 3 * HOUR),
+            obs("split-child-u1", "cumulative", 280, 28, start + 27 * HOUR),
+        ]
+        child_messages = [
+            msg("split-shared-m0", start, "shared zero"),
+            msg("split-shared-m1", start + HOUR, "shared one"),
+            msg("split-child-own", start + 3 * HOUR, "child own"),
+        ]
+        sessions.append(session("split-child", "test-b", "/p/alpha", "model-y", start + 150 * 60_000, child_observations[-1]["at"], child_observations, child_messages, parent="split-parent"))
     else:
         # A falling cumulative stream is ambiguous, not negative use.
         start = BASE + rng.randrange(48) * HOUR
@@ -201,6 +226,9 @@ def make_case(number):
     elif mode == 4:
         filt["from"] = BASE + 8 * HOUR + (number % 4) * DAY
         filt["to"] = filt["from"] + 30 * HOUR
+    if pattern == 12:
+        filt.clear()
+        filt.update({"agent": None, "project": None, "model": "model-y", "status": None, "pinned": None, "from": None, "to": None})
     return {"case": number, "filter": filt, "removed": removed, "sessions": sessions}
 
 
@@ -334,7 +362,9 @@ def expected(case):
         if filt.get("status") is not None and s.get("status") != filt["status"]:
             continue
         sessions.append(s)
-    sessions_by_native = {s["native_id"]: s for s in sessions}
+    # A continuation baseline is not part of the answer's filter. A child whose model or agent is
+    # selected still inherited the parent's running total even when the parent itself is filtered out.
+    sessions_by_native = {s["native_id"]: s for s in case["sessions"] if s["native_id"] not in removed}
 
     rows = {}
     counted = set()

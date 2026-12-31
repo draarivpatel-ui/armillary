@@ -135,8 +135,10 @@ unknown. The first value of an independent cumulative stream counts on its obser
 only when the session is known to have started on the same local day, because an earlier
 part cannot otherwise be split across midnight. When a cumulative child provably continues
 its parent (their first native message is the same), the parent's total at the child's first
-usage event is the baseline, so their shared prefix counts once. A parent link without that
-message witness is treated as independent, which also covers subagents. Rows keep the finest
+usage event is the baseline, so their shared prefix counts once. That parent baseline is read
+even when the parent itself is outside the report's agent, project, model, status or pin filter.
+A parent link without that message witness is treated as independent, which also covers subagents.
+Rows keep the finest
 grouping (local day, project, agent and model), and report coverage counts chats with no
 usable dated number instead of treating them as zero.
 

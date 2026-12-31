@@ -11,7 +11,7 @@ use crate::{
     error::{ArchiveError, Result},
     model::{UsageSemantics, MAX_SAFE_INTEGER},
 };
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -61,11 +61,13 @@ struct SessionRows {
     agent_id: String,
     project_root: Option<String>,
     model: Option<String>,
+    status: String,
     started_at: Option<i64>,
     ended_at: Option<i64>,
     parent_id: Option<String>,
     semantics: UsageSemantics,
     shares_parent_messages: bool,
+    pinned: bool,
     observations: Vec<UsageObservationLite>,
 }
 
@@ -75,11 +77,13 @@ impl Default for SessionRows {
             agent_id: String::new(),
             project_root: None,
             model: None,
+            status: String::new(),
             started_at: None,
             ended_at: None,
             parent_id: None,
             semantics: UsageSemantics::Unknown,
             shares_parent_messages: false,
+            pinned: false,
             observations: Vec::new(),
         }
     }
@@ -127,33 +131,25 @@ impl Archive {
             }
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let sessions = read_usage_rows(&conn, filter)?;
+        let sessions = read_usage_rows(&conn)?;
         Ok(build_usage_report(sessions, filter))
     }
 }
 
-fn read_usage_rows(
-    conn: &Connection,
-    filter: &UsageFilter,
-) -> Result<HashMap<String, SessionRows>> {
-    let pin = match filter.pinned {
-        None => "",
-        Some(wanted) if !has_pins(conn)? => {
-            if wanted {
-                " AND 0"
-            } else {
-                ""
-            }
-        }
-        Some(true) => " AND s.id IN (SELECT session_id FROM session_pins)",
-        Some(false) => " AND s.id NOT IN (SELECT session_id FROM session_pins)",
+fn read_usage_rows(conn: &Connection) -> Result<HashMap<String, SessionRows>> {
+    let pin = if has_pins(conn)? {
+        "EXISTS (SELECT 1 FROM session_pins WHERE session_id = s.id)"
+    } else {
+        "0"
     };
     // One query, as promised. json_each keeps the observations in the order the archive accepted;
-    // je.key is the array index. Continuation detection compares only the first native message of
-    // parent and child through the (session_id, seq) ordering, never a product of their messages.
+    // je.key is the array index. Dimension filters are applied after the scan, so a continuation
+    // baseline can still come from its parent when that parent is outside the chosen agent or model.
+    // Continuation detection compares only the first native message of parent and child through the
+    // (session_id, seq) ordering, never a product of their messages.
     let sql = format!(
         "SELECT \
-            s.id, s.agent_id, s.project_root, s.model, s.started_at, s.ended_at, \
+            s.id, s.agent_id, s.project_root, s.model, s.status, s.started_at, s.ended_at, \
             json_extract(s.payload,'$.parent_id'), \
             json_extract(s.payload,'$.usage.semantics'), \
             je.key, \
@@ -167,43 +163,34 @@ fn read_usage_rows(
                 = \
                 (SELECT json_extract(parent.payload,'$.native_id') FROM messages parent \
                  WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1), \
-                0) END \
+                0) END, \
+            {} \
         FROM sessions s \
         LEFT JOIN json_each(s.payload,'$.usage.observations') je ON 1=1 \
-        WHERE (?1 IS NULL OR s.agent_id=?1) \
-          AND (?2 IS NULL OR s.project_root=?2) \
-          AND (?3 IS NULL OR s.status=?3) \
-          AND (?4 IS NULL OR s.model=?4) \
-          {pin} \
-        ORDER BY s.id, je.key"
+        ORDER BY s.id, je.key",
+        pin
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            filter.agent.as_deref(),
-            filter.project.as_deref(),
-            filter.status.as_deref(),
-            filter.model.as_deref(),
-        ],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, Option<i64>>(11)?,
-                r.get::<_, Option<i64>>(12)?,
-                r.get::<_, bool>(13)?,
-            ))
-        },
-    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<i64>>(11)?,
+            r.get::<_, Option<i64>>(12)?,
+            r.get::<_, Option<i64>>(13)?,
+            r.get::<_, bool>(14)?,
+            r.get::<_, bool>(15)?,
+        ))
+    })?;
 
     let mut out = HashMap::<String, SessionRows>::new();
     for row in rows {
@@ -212,6 +199,7 @@ fn read_usage_rows(
             agent_id,
             project_root,
             model,
+            status,
             started_at,
             ended_at,
             parent_id,
@@ -222,16 +210,19 @@ fn read_usage_rows(
             output_tokens,
             at,
             shares_parent_messages,
+            pinned,
         ) = row?;
         let entry = out.entry(id).or_insert_with(|| SessionRows {
             agent_id,
             project_root,
             model,
+            status,
             started_at,
             ended_at,
             parent_id,
             semantics: parse_semantics(semantics.as_deref()),
             shares_parent_messages,
+            pinned,
             ..SessionRows::default()
         });
         if obs_index.is_some() {
@@ -265,7 +256,7 @@ fn build_usage_report(sessions: HashMap<String, SessionRows>, filter: &UsageFilt
     let mut total = 0_u64;
 
     for (id, session) in &sessions {
-        if !session_in_view(session, filter) {
+        if !session_matches(session, filter) || !session_in_view(session, filter) {
             continue;
         }
         total += 1;
@@ -339,6 +330,29 @@ fn add_safe(total: Option<u64>, add: u64) -> Option<u64> {
 
 fn in_time(at: i64, filter: &UsageFilter) -> bool {
     filter.from.is_none_or(|from| at >= from) && filter.to.is_none_or(|to| at <= to)
+}
+
+/// Whether the session itself belongs to the chosen agent, project, status, model and pin set.
+/// These filters are not in the SQL scan: a filtered child can still need its unfiltered parent
+/// as the baseline of a cumulative counter it inherited.
+fn session_matches(session: &SessionRows, filter: &UsageFilter) -> bool {
+    filter
+        .agent
+        .as_deref()
+        .is_none_or(|agent| agent == session.agent_id.as_str())
+        && filter
+            .project
+            .as_deref()
+            .is_none_or(|project| Some(project) == session.project_root.as_deref())
+        && filter
+            .status
+            .as_deref()
+            .is_none_or(|status| status == session.status.as_str())
+        && filter
+            .model
+            .as_deref()
+            .is_none_or(|model| Some(model) == session.model.as_deref())
+        && filter.pinned.is_none_or(|pinned| pinned == session.pinned)
 }
 
 /// Whether the chat belongs to the chosen view. Usage observations decide first because they are
