@@ -458,6 +458,51 @@ fn add_named_second(batch: &mut ImportBatch) -> String {
     id
 }
 
+fn link_path_copy(db: &Path, key: &str, copy: &str, donor: &str) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let added = conn.execute(
+        "INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload)
+         SELECT ?1,agent_id,NULL,store_id,project_root,title,started_at,ended_at,status,model,payload FROM sessions WHERE id=?2",
+        rusqlite::params![copy, donor],
+    ).unwrap();
+    assert_eq!(added, 1);
+    conn.execute("INSERT INTO source_sessions(source_key,session_id) VALUES(?1,?2)", rusqlite::params![key, copy]).unwrap();
+}
+
+#[test]
+fn replay_saved_copy_identity_is_used_only_for_a_single_chat_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let a = Archive::open(&db).unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+
+    let single_path = "multi/single.json";
+    let single = synthetic_copy_reading(single_path, "single", "single words", 1);
+    let single_key = single.source.key();
+    let single_donor = single.sessions[0].session.id.clone();
+    let single_copy = normalized_session_id(&single.source.store.id, None, single_path);
+    a.import_batch(&single).unwrap();
+
+    let multi_path = "multi/several.json";
+    let mut multi = synthetic_copy_reading(multi_path, "one", "first words", 1);
+    let first = multi.sessions[0].session.id.clone();
+    let second = add_named_second(&mut multi);
+    let multi_key = multi.source.key();
+    let multi_copy = normalized_session_id(&multi.source.store.id, None, multi_path);
+    a.import_batch(&multi).unwrap();
+    drop(a);
+
+    link_path_copy(&db, &single_key, &single_copy, &single_donor);
+    link_path_copy(&db, &multi_key, &multi_copy, &first);
+    let a = Archive::open(&db).unwrap();
+    let one = a.import_batch(&single).unwrap();
+    assert_eq!(one.reason.as_deref(), Some("replay"), "{one:?}");
+    assert_eq!(one.stored_sessions, vec![single_copy], "{one:?}");
+    let several = a.import_batch(&multi).unwrap();
+    assert_eq!(several.reason.as_deref(), Some("replay"), "{several:?}");
+    assert_eq!(several.stored_sessions, vec![first, second], "{several:?}");
+}
+
 #[test]
 fn a_conflict_notice_stays_while_another_chat_in_the_file_conflicts() {
     let a = Archive::in_memory().unwrap();
