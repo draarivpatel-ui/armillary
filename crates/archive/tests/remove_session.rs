@@ -62,6 +62,7 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
         assert!(a.search(secret, &SearchFilter::default()).unwrap().is_empty());
         assert_eq!(a.stats().unwrap().sessions, 1);
         assert!(!a.search(other_word, &SearchFilter::default()).unwrap().is_empty());
+        a.sweep_removed(|| false).unwrap();
         assert!(!has_word(&path, secret), "the raw database, WAL, SHM and journal still hold the removed word");
         before
     };
@@ -162,7 +163,10 @@ fn taken_back_read(n: u32, back: &[u32], revision: u64) -> ImportBatch {
 
 #[test]
 fn removal_remembers_only_content_free_ids_and_covers_what_was_taken_back() {
-    let a = archive();
+    let d = tempfile::Builder::new().prefix("armillary-remove-").tempdir_in("/tmp").unwrap();
+    let path = d.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
     a.import_batch(&taken_back_read(6, &[], 1)).unwrap();
     let now = taken_back_read(6, &[3, 4], 2);
     a.import_batch(&now).unwrap();
@@ -178,6 +182,9 @@ fn removal_remembers_only_content_free_ids_and_covers_what_was_taken_back() {
     assert!(a.get_session(&back_id).unwrap().is_none(), "what was taken back goes with the conversation");
     assert!(a.search("canary3", &SearchFilter::default()).unwrap().is_empty());
     assert!(a.search("canary4", &SearchFilter::default()).unwrap().is_empty());
+    assert!(has_word(&path, "canary3"), "earlier readings left it in the raw file");
+    a.sweep_removed(|| false).unwrap();
+    assert!(!has_word(&path, "canary"), "the raw file still holds words of the chat or of its taken back part");
 
     a.import_batch(&now).unwrap();
     assert!(a.get_session(&main).unwrap().is_none());

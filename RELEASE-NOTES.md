@@ -4,6 +4,7 @@
 - **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
 - **A chat resumed through npx is shown as idle, not as done.** npm's own process no longer hides the agent that it started.
 - **A search that Claude runs from its own program is not a second Claude.** It could show a finished chat as running, even one from days ago.
+- **A removed chat leaves the archive file, too.** Remove from archive took the chat out of every list and out of search, but words of it could stay in unused parts of the file and in old parts of the search index. Now Armillary writes the file anew in the background after a removal. You can go on reading meanwhile. Chats that 0.1.11 removed are cleaned out at the first start. It needs free disk space of a bit more than twice the archive's size; with less, it tries again at a later start. The session id and the path of the agent's file are kept.
 - **A removed chat that still runs stays in the Orrery as "Removed chat".** Its old title, project and counts are not shown.
 
 # Armillary 0.1.11: release notes
