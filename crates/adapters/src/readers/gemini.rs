@@ -40,9 +40,10 @@ fn exact_block(text: &str, tag: &str) -> bool {
     !inside.contains(&open) && !inside.contains(&close)
 }
 
-/// The only exact machine wrapper the captured real files prove without a machine field.
+/// The exact machine shapes the captured real files prove without a machine field.
 fn machine_text(text: &str) -> bool {
     exact_block(text, "session_context")
+        || text.trim() == "You have stopped calling tools without finishing. You have one final chance to complete the task with a short grace period. You MUST call `complete_task` immediately with your best answer and explain that your investigation was interrupted. Do not call any other tools."
 }
 
 /// The program's context and interruptions are written as user rows, but they are not what the person typed.

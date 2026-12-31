@@ -274,6 +274,7 @@ fn gemini_context_is_system_and_unproven_machine_shapes_stay_the_persons_words()
         &[
             user("u_ctx", "<session_context>\nproject files\n</session_context>"),
             user("u_stop", "You have stopped calling tools without finishing."),
+            user("u_stop_long", "You have stopped calling tools without finishing. You have one final chance to complete the task with a short grace period. You MUST call `complete_task` immediately with your best answer and explain that your investigation was interrupted. Do not call any other tools."),
             user("u_real", "U-short1"),
             reply("a1", "R-101 answer"),
         ][..],
@@ -297,6 +298,7 @@ fn gemini_context_is_system_and_unproven_machine_shapes_stay_the_persons_words()
     };
     assert_eq!(role_for("session_context"), Some("system"));
     assert_eq!(role_for("stopped calling tools"), Some("user"));
+    assert_eq!(role_for("one final chance"), Some("system"));
     assert_eq!(role_for("state_snapshot"), Some("user"));
     assert_eq!(role_for("U-short1"), Some("user"));
     assert_eq!(role_for("U-short2"), Some("user"));
