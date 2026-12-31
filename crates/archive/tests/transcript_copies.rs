@@ -347,6 +347,10 @@ fn removing_a_conflicting_chat_removes_the_notice_that_names_it() {
     let initial = common::batch(2,1,"store");
     a.import_batch(&initial).unwrap();
     let mut b = common::batch(3,2,"store");
+    // The conflict comes from a replaced file, as it does when the shared database is rewritten.
+    b.source.generation = 2;
+    b.source.file_identity = "synthetic:inode:2".into();
+    b.sessions[0].session.provenance = b.source.clone();
     let mut other = b.sessions[0].clone();
     other.session.native_id = Some("2".into());
     other.session.id = stable_session_id(&b.source.store.id, "2");
@@ -355,6 +359,7 @@ fn removing_a_conflicting_chat_removes_the_notice_that_names_it() {
         m.id = stable_message_id(&m.session_id, m.native_id.as_ref().unwrap());
     }
     let id = b.sessions[0].session.id.clone();
+    other.session.provenance = b.source.clone();
     b.sessions.push(other);
     b.sessions[0].session.title = Some("violetrenamed".into());
     b.sessions[0].messages[0].blocks = vec![ContentBlock::Text {text:"changed first message".into()}];
