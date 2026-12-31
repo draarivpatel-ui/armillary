@@ -70,7 +70,7 @@ fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
     let archive = archive();
     let mut before = read("a", 4, &[3, 4], (1, 1), true);
     for m in &mut before.sessions[1].messages {
-        m.blocks = vec![];
+        m.blocks = vec![ContentBlock::Text { text: String::new() }];
     }
     archive.import_batch(&before).unwrap();
     let taken = before.sessions[1].session.id.clone();
@@ -83,7 +83,7 @@ fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
     assert!(outcome.applied, "{outcome:?}");
     let kept = archive.session_messages(&taken).unwrap();
     assert_eq!(kept.len(), 2, "{kept:?}");
-    assert!(kept.iter().all(|m| m.blocks.is_empty()), "{kept:?}");
+    assert!(kept.iter().all(|m| m.blocks.iter().all(|b| b.search_text().is_empty())), "{kept:?}");
 }
 
 #[test]
