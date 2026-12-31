@@ -698,19 +698,48 @@ impl Importer {
     }
 
 
-    /// Drop sessions another root of this same adapter has already brought in. A moved agent
-    /// home is additional, not a second copy of the chat. The first declared root wins; adapter
-    /// specs put the documented moved location before the compatibility default.
+    /// Drop exact or stale copies another root of this same adapter has already brought in.
+    /// A moved agent home is additional, not a second copy of the chat. The native id alone is
+    /// not proof: two independently started homes can use the same id, so the words themselves
+    /// must form one lineage. When the copy already in the archive is longer, the shorter stale
+    /// copy is dropped; when both are the same length, the first declared root wins.
     fn drop_duplicate_native_sessions(&self, batches: &mut [ImportBatch]) -> Result<(), String> {
+        fn same_message(a: &Message, b: &Message) -> bool {
+            a.seq == b.seq
+                && a.role == b.role
+                && a.native_id == b.native_id
+                && a.at == b.at
+                && a.blocks == b.blocks
+        }
+        fn stale_copy(stored: &[Message], candidate: &[Message]) -> bool {
+            if stored.is_empty() || candidate.is_empty() || candidate.len() > stored.len() {
+                return false;
+            }
+            let shared = stored
+                .iter()
+                .zip(candidate.iter())
+                .take_while(|(a, b)| same_message(a, b))
+                .count();
+            shared > 0 && shared == candidate.len()
+        }
         for batch in batches.iter_mut() {
             let mut keep = Vec::with_capacity(batch.sessions.len());
             for session in &batch.sessions {
                 let duplicate = match session.session.native_id.as_deref() {
-                    Some(native) => self
+                    Some(native) => match self
                         .archive
                         .session_id_for_native(&session.session.agent_id, native)
                         .map_err(|e| e.to_string())?
-                        .is_some_and(|existing| existing != session.session.id),
+                    {
+                        Some(existing) if existing != session.session.id => {
+                            let stored = self
+                                .archive
+                                .session_messages(&existing)
+                                .map_err(|e| e.to_string())?;
+                            stale_copy(&stored, &session.messages)
+                        }
+                        _ => false,
+                    },
                     None => false,
                 };
                 keep.push(!duplicate);

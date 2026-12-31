@@ -1259,8 +1259,10 @@ impl LiveDetector {
 
         for pattern in &agent.history_patterns {
             let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, &sys_env) {
+                Ok(p) if orrery_adapters::path_expansion::env_rooted(pattern)
+                    && !orrery_adapters::path_expansion::absolute_any_os(&p) => continue,
                 Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => pattern.clone(),
+                Err(_) => continue,
             };
 
             // Every match must really sit under the pattern's fixed folder, must not be a link,

@@ -84,11 +84,17 @@ fn a6_adapters() -> Vec<(String, AdapterDef)> {
 }
 
 fn mock_env(os: TargetOs) -> MockEnvironment {
-    match os {
+    let env = match os {
         TargetOs::Macos => MockEnvironment::new(TargetOs::Macos, "/Users/testuser"),
         TargetOs::Linux => MockEnvironment::new(TargetOs::Linux, "/home/testuser"),
         TargetOs::Windows => MockEnvironment::new(TargetOs::Windows, "C:\\Users\\testuser"),
-    }
+    };
+    // Documented moved-home variables are optional in real use. The expansion invariant test
+    // gives each one a valid absolute value so every pattern can still be checked.
+    let root = if os == TargetOs::Windows { "C:\\moved" } else { "/moved" };
+    orrery_adapters::path_expansion::MOVED_HOME_VARS.iter().fold(env, |env, name| {
+        env.with_var(name, &format!("{root}/{}", name.to_lowercase()))
+    })
 }
 
 
