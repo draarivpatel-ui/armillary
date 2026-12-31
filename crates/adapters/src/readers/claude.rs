@@ -20,7 +20,7 @@ pub(crate) fn copy_looking_head(rows: &[Value]) -> bool {
             first_uuid_seen = true;
             if row.get("type").and_then(Value::as_str) == Some("system")
                 && row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-                && row.get("parentUuid").is_some_and(Value::is_null)
+                && row.get("parentUuid").is_none_or(Value::is_null)
             {
                 return true;
             }
