@@ -2113,6 +2113,44 @@ mod tests {
         ProcessMatchRule::new(binary, vec![package.to_string()])
     }
 
+
+    #[test]
+    fn same_folder_resume_survives_other_chat_writing() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let ago = |s| now - Duration::from_secs(s);
+        let b = write_claude_session(dir.path(), "b.jsonl", "B", "/work", false, ago(7200));
+        let a = write_claude_session(dir.path(), "a.jsonl", "A", "/work", false, ago(90));
+        let mut d = claim_detector(dir.path(), vec![
+            started_process(11, "/work", ago(600)),
+            process_with_resume(22, "/work", ago(30), Some(ResumeTarget::Session("B".into())))
+        ]);
+        let aid = expected_session_id(&d, &a, "A");
+        let bid = expected_session_id(&d, &b, "B");
+        let mapping = |list: Vec<Live>| list.into_iter().map(|x|
+            (if x.session_id == aid {"A"} else if x.session_id == bid {"B"} else {"?"}, x.process.map(|p| p.pid), x.state)
+        ).collect::<Vec<_>>();
+        let expected = vec![("A", Some(11), LiveState::Working), ("B", Some(22), LiveState::Idle)];
+        let before = mapping(d.scan(ms(now)));
+        assert_eq!(before, expected);
+        write_claude_session(dir.path(), "a.jsonl", "A", "/work", false, now);
+        let after = mapping(d.scan(ms(now)+2000));
+        let next = mapping(d.scan(ms(now)+4000));
+        assert_eq!(next, expected, "before={before:?} after={after:?}");
+    }
+
+    #[test]
+    fn clock_correction_cannot_make_wait_start_in_future() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "A", "/work", true, now);
+        let mut d = claim_detector(dir.path(), vec![started_process(11, "/work",now-Duration::from_secs(7200))]);
+        assert_eq!(d.scan(ms(now))[0].state, LiveState::Waiting);
+        let wait = &d.scan(ms(now)-3600000)[0];
+        assert_eq!(wait.state, LiveState::Waiting);
+        assert!(wait.since.unwrap() <= wait.observed_at, "since minus observed = {}ms", wait.since.unwrap()-wait.observed_at);
+    }
+
     #[test]
     fn test_state_working() {
         let dir = tempdir().unwrap();

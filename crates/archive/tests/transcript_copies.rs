@@ -309,3 +309,61 @@ fn a_copy_that_goes_another_way_takes_its_recovered_messages_along() {
         assert_eq!(hits(&a, "other"), 1);
     }
 }
+
+
+#[test]
+fn a_removed_saved_copy_stays_out_when_it_grows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let dbdir = tempfile::tempdir().unwrap();
+    let db = dbdir.path().join("archive.db");
+    let a = Archive::open(&db).unwrap();
+    let backup = "tasks-backup/s/api_conversation_history.json";
+    write(root, TASK, &OLD.replace("part", "current"));
+    write(root, backup, &OLD.replace("part", "discarded"));
+    scan(&a, root, "cline");
+    let copy = a.search("discarded", &Default::default()).unwrap().remove(0).session_id;
+    assert!(a.get_session(&copy).unwrap().unwrap().title.unwrap().contains("Saved copy"));
+    assert!(a.remove_session(&copy).unwrap());
+    assert_eq!((hits(&a,"current"),hits(&a,"discarded")), (1,0));
+    a.sweep_removed(|| false).unwrap();
+    drop(a);
+    let a = Archive::open(&db).unwrap();
+    write(root, backup, &OLD.replace("part", "discarded expanded"));
+    scan(&a, root, "cline");
+    let deleted = rusqlite::Connection::open(&db).unwrap().query_row(
+        "SELECT count(*) FROM removed_sessions WHERE session_id=?1", [&copy], |r| r.get::<_, i64>(0)).unwrap();
+    let result = (hits(&a,"current"), hits(&a,"discarded"), hits(&a,"expanded"), a.get_session(&copy).unwrap().is_some());
+    assert_eq!(deleted,1);
+    assert_eq!(result,(1,0,0,false));
+}
+
+#[test]
+fn removing_a_conflicting_chat_removes_the_notice_that_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    let initial = common::batch(2,1,"store");
+    a.import_batch(&initial).unwrap();
+    let mut b = common::batch(3,2,"store");
+    let mut other = b.sessions[0].clone();
+    other.session.native_id = Some("2".into());
+    other.session.id = stable_session_id(&b.source.store.id, "2");
+    for m in &mut other.messages {
+        m.session_id = other.session.id.clone();
+        m.id = stable_message_id(&m.session_id, m.native_id.as_ref().unwrap());
+    }
+    let id = b.sessions[0].session.id.clone();
+    b.sessions.push(other);
+    b.sessions[0].session.title = Some("violetrenamed".into());
+    b.sessions[0].messages[0].blocks = vec![ContentBlock::Text {text:"changed first message".into()}];
+    let r = a.import_batch(&b).unwrap();
+    assert!(r.applied && r.refused.contains(&id),"{r:?}");
+    let contains_title = || a.recent_diagnostics(100).unwrap().iter().any(|d|d.code=="conflict" && d.message.contains("violetrenamed"));
+    assert!(contains_title());
+    assert!(a.remove_session(&id).unwrap());
+    a.sweep_removed(|| false).unwrap();
+    assert!(a.get_session(&id).unwrap().is_none());
+    assert!(!contains_title());
+}

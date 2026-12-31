@@ -2016,6 +2016,63 @@ mod tests {
         assert_eq!(all.total, 2);
     }
 
+
+    #[test]
+    fn import_summary_after_removed_chat_counts_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_with_fixtures(home.path());
+        let query = SessionQuery { agent: Some("claude-code".into()), ..Default::default() };
+        let id = sessions_query_core(&state.archive, &query).unwrap().items[0].id.clone();
+        session_remove_core(&state.archive, &id).unwrap();
+        let run = || {
+            let count = std::cell::Cell::new(None);
+            let s = import_now_core(&state,Some("claude-code"), &|p| {
+                if p.phase=="finished" && p.agent_id.is_empty() {count.set(Some(p.sessions_imported));}
+            }).unwrap();
+            assert_eq!(sessions_query_core(&state.archive, &query).unwrap().total,0);
+            assert!(state.archive.session_messages(&id).unwrap().is_empty());
+            (s.sessions,s.messages,count.get().unwrap())
+        };
+        let before = run();
+        append_record(&claude_file(&state), &appended_user_record("stillremoved"));
+        let changed = run();
+        let replay = run();
+        assert_eq!(before,(0,0,0));
+        assert_eq!(changed,(0,0,0));
+        assert_eq!(replay,(0,0,0));
+    }
+
+    #[test]
+    fn two_divergent_cline_documents_count_and_the_removed_copy_stays_out() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".cline/data");
+        let target = ImportTarget {adapter:orrery_adapters::get_builtin_adapter("cline").unwrap(),data_dirs:vec![root.clone()]};
+        let state = CoreState::new(Arc::new(Archive::in_memory().unwrap()),vec![target]);
+        let save = |folder:&str, text:&str| {
+            let d = root.join(folder).join("s");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("s.json"),r#"{"session_id":"s"}"#).unwrap();
+            let record = serde_json::json!({"messages":[{"id":"reply","role":"assistant","content":text}]});
+            std::fs::write(d.join("s.messages.json"),record.to_string()).unwrap();
+        };
+        save("sessions","current");
+        save("sessions-old","discarded");
+        let summary = import_now_core(&state,None,&|_|{}).unwrap();
+        let recorded = state.archive.stats().unwrap();
+        let search = |word:&str| state.archive.search(word,&Default::default()).unwrap();
+        let id = search("discarded")[0].session_id.clone();
+        assert_ne!(search("current")[0].session_id,id);
+        let counts = (summary.sessions,summary.messages,recorded.sessions,recorded.messages);
+        session_remove_core(&state.archive,&id).unwrap();
+        state.archive.sweep_removed(|| false).unwrap();
+        assert!(search("discarded").is_empty());
+        save("sessions-old","discarded expanded");
+        import_now_core(&state,None,&|_|{}).unwrap();
+        let observed = (search("current").len(),search("discarded").len(),search("expanded").len(),session_get_core(&state.archive,&id).is_ok());
+        assert_eq!(counts, (2,2,2,2));
+        assert_eq!(observed, (1,0,0,false));
+    }
+
     #[test]
     fn changed_fixture_reimports_incrementally() {
         let tmp = tempfile::tempdir().unwrap();
