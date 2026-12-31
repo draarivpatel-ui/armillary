@@ -43,6 +43,8 @@ thread_local! {
 pub struct ImportTarget {
     pub adapter: AdapterDef,
     pub data_dirs: Vec<PathBuf>,
+    /// Discovery problems worth showing with the import notices.
+    pub notes: Vec<String>,
 }
 
 /// A progress event on the `import:progress` stream.
@@ -151,53 +153,108 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
+        let mut notes = Vec::new();
         if adapter.id == "crush" {
-            data_dirs.extend(crush_projects(&data_dirs, fs));
-        }
-
-        // Deduplicate and filter out nested subdirectories
-        data_dirs.sort();
-        data_dirs.dedup();
-        let mut deduplicated: Vec<PathBuf> = Vec::new();
-        for dir in data_dirs {
-            let is_nested = deduplicated.iter().any(|parent| dir.starts_with(parent));
-            if !is_nested {
-                deduplicated.push(dir);
+            let listed = crush_projects(&data_dirs, fs);
+            notes = listed.notes;
+            // The list is only a discovery hint. Count its cap after canonical duplicates and
+            // nested entries are gone, so harmless repeats cannot use up the places of real projects.
+            let base = dedupe_nested(data_dirs);
+            let mut projects = Vec::new();
+            for dir in dedupe_nested(listed.dirs) {
+                if base.iter().any(|parent| dir.starts_with(parent)) {
+                    continue;
+                }
+                projects.push(dir);
             }
+            if projects.len() > 500 {
+                notes.push(format!(
+                    "Crush lists {} projects; the first 500 in sorted path order are read and {} are left out",
+                    projects.len(),
+                    projects.len() - 500
+                ));
+                projects.truncate(500);
+            }
+            data_dirs = base;
+            data_dirs.extend(projects);
         }
+        let deduplicated = dedupe_nested(data_dirs);
 
         if detection.installed || !deduplicated.is_empty() {
             targets.push(ImportTarget {
                 adapter,
                 data_dirs: deduplicated,
+                notes,
             });
         }
     }
     targets
 }
 
+fn dedupe_nested(data_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut data_dirs = data_dirs;
+    data_dirs.sort();
+    data_dirs.dedup();
+    let mut deduplicated: Vec<PathBuf> = Vec::new();
+    for dir in data_dirs {
+        let is_nested = deduplicated.iter().any(|parent| dir.starts_with(parent));
+        if !is_nested {
+            deduplicated.push(dir);
+        }
+    }
+    deduplicated
+}
+
+#[derive(Default)]
+struct CrushProjects {
+    dirs: Vec<PathBuf>,
+    notes: Vec<String>,
+}
+
 /// Crush keeps the chats of a project in the project's own folder and lists these folders in a file of its
-/// own. Without the list only the project that Armillary was started in would be read.
-fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
-    let read = |dir: &PathBuf| {
-        // The discovery file system is the scope boundary here: under ARMILLARY_DETECT_SCOPE=home it
-        // refuses paths outside home, and in tests it never touches a real file by accident.
-        let bytes = fs.read_file(&dir.join("projects.json")).ok()?;
-        let list: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let dirs = list["projects"].as_array()?.iter().filter_map(|p| p["data_dir"].as_str());
-        Some(dirs.map(PathBuf::from).collect::<Vec<_>>())
-    };
-    let known: Vec<PathBuf> = data_dirs.iter().cloned().map(canonical_or_same).collect();
-    data_dirs
-        .iter()
-        .filter_map(read)
-        .flatten()
-        .filter(|dir| dir.is_absolute() && fs.is_file(&dir.join("crush.db")))
-        .map(canonical_or_same)
-        .filter(|dir| !known.contains(dir))
-        // The file is only a discovery hint: never let it make a scan unbounded.
-        .take(500)
-        .collect()
+/// own. Without the list only the project that Armillary was started in would be read. One missing or
+/// malformed entry never decides about the others.
+fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> CrushProjects {
+    let mut found = CrushProjects::default();
+    for dir in data_dirs {
+        let list_path = dir.join("projects.json");
+        if !fs.exists(&list_path) {
+            continue;
+        }
+        // The discovery file system is the scope and size boundary here: under ARMILLARY_DETECT_SCOPE=home it
+        // refuses paths outside home, and every implementation reads at most 4 MiB of this metadata file.
+        let bytes = match fs.read_file(&list_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let why = if err.to_string().contains("exceeds 4 MiB") {
+                    "is larger than 4 MiB".to_string()
+                } else {
+                    format!("could not be read: {err}")
+                };
+                found.notes.push(format!("Crush project list {} {why}", list_path.display()));
+                continue;
+            }
+        };
+        let list: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(err) => {
+                found.notes.push(format!("Crush project list {} could not be understood: {err}", list_path.display()));
+                continue;
+            }
+        };
+        let Some(entries) = list["projects"].as_array() else {
+            found.notes.push(format!("Crush project list {} has no projects array", list_path.display()));
+            continue;
+        };
+        for entry in entries {
+            let Some(data_dir) = entry["data_dir"].as_str() else { continue };
+            let dir = PathBuf::from(data_dir);
+            if dir.is_absolute() && fs.is_file(&dir.join("crush.db")) {
+                found.dirs.push(canonical_or_same(dir));
+            }
+        }
+    }
+    found
 }
 
 /// Helper environment wrapper that overrides home_dir and HOME for scoped runs (e.g. tests).
@@ -528,7 +585,7 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
 }
 
 /// Plain file notices retained for the Field Guide until the source is repaired or removed.
-pub(crate) const NOTICES: [&str; 4] = ["limit", "damaged_line", "left_out", "conflict"];
+pub(crate) const NOTICES: [&str; 5] = ["limit", "damaged_line", "left_out", "conflict", "discovery"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -895,6 +952,42 @@ impl Importer {
             }
             // Register adapter catalogue metadata in archive
             let _ = self.archive.register_agent(&catalogue_agent(&target.adapter));
+            if !target.notes.is_empty() {
+                if let Some(root) = target.data_dirs.first() {
+                    let store = store_identity(&target.adapter, root);
+                    let provenance = armillary_model::SourceProvenance {
+                        store,
+                        source_id: "discovery".into(),
+                        adapter_id: target.adapter.id.clone(),
+                        adapter_version: target.adapter.adapter_version.clone(),
+                        source_path: format!("source:{}-discovery", target.adapter.id),
+                        file_identity: "discovery".into(),
+                        generation: 1,
+                        checkpoint: armillary_model::Checkpoint {
+                            revision: 1,
+                            offset: 0,
+                            records: 0,
+                            digest: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                        },
+                    };
+                    let source_key = provenance.key();
+                    seen.push(source_key.clone());
+                    let _ = self.archive.clear_diagnostics(&source_key);
+                    let _ = self.archive.import_batch_since(&ImportBatch {
+                        source: provenance,
+                        mode: armillary_model::ImportMode::Snapshot,
+                        read_status: ReadStatus::Failed,
+                        sessions: vec![],
+                        diagnostics: vec![ImportDiagnostic {
+                            source_key,
+                            code: "discovery".into(),
+                            message: target.notes.join("; "),
+                            retryable: true,
+                        }],
+                        live_updates: vec![],
+                    }, self.emptied);
+                }
+            }
             // The other agents whose sessions came from this one and that are registered.
             let mut named = std::collections::HashSet::new();
 
@@ -1742,6 +1835,7 @@ pub(crate) mod testutil {
         targets.push(ImportTarget {
             adapter: claude_adapter,
             data_dirs: vec![claude_dir],
+            notes: vec![],
         });
 
         // 2. Codex CLI: <home>/.codex/sessions/2026/10/12/rollout-*.jsonl
@@ -1755,6 +1849,7 @@ pub(crate) mod testutil {
         targets.push(ImportTarget {
             adapter: codex_adapter,
             data_dirs: vec![codex_dir],
+            notes: vec![],
         });
 
         targets
@@ -1998,7 +2093,7 @@ mod tests {
             .unwrap()
             .set_len(orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024)
             .unwrap();
-        let targets = vec![ImportTarget { adapter: continue_adapter, data_dirs }];
+        let targets = vec![ImportTarget { adapter: continue_adapter, data_dirs, notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let errors = std::sync::Mutex::new(Vec::new());
         Importer::new(archive.clone())
@@ -2252,6 +2347,7 @@ mod tests {
         let targets = [ImportTarget {
             adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
             data_dirs: vec![home.join(".claude")],
+            notes: vec![],
         }];
         let first = appended_user_record_with_uuid("first", "one");
         let reply = appended_user_record_with_uuid("later", "two");
@@ -2568,7 +2664,7 @@ mod tests {
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
         };
         let adapter = builtin_adapters().into_iter().find(|a| a.id == "cline").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![cli, ext] }];
+        let targets = vec![ImportTarget { adapter, data_dirs: vec![cli, ext], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -2608,7 +2704,7 @@ mod tests {
             let records = source.mapping.as_mut().and_then(|m| m.records.as_mut()).unwrap();
             records.usage.as_mut().unwrap().event_id_pointer = None;
         }
-        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")] }];
+        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -2657,7 +2753,7 @@ mod tests {
                 let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
                 let archive = Arc::new(Archive::in_memory().unwrap());
                 archive.register_agent(&catalogue_agent(&adapter)).unwrap();
-                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
+                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()], notes: vec![] }];
                 Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
             })
         }
@@ -2941,7 +3037,7 @@ mod tests {
             assert_eq!(stored, 4 + 3, "{agent}");
             assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
 
-            let targets = vec![ImportTarget { adapter, data_dirs: vec![data] }];
+            let targets = vec![ImportTarget { adapter, data_dirs: vec![data], notes: vec![] }];
             let importer = Importer::new(archive.clone());
             // The second run finds nothing new.
             for _ in 0..2 {
@@ -3082,7 +3178,7 @@ mod tests {
             ]"#;
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
 
-            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()] }];
+            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()], notes: vec![] }];
             let importer = Importer::new(archive.clone());
             for _ in 0..2 {
                 importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
@@ -3116,7 +3212,7 @@ mod tests {
         };
         let file = project.join("s1.jsonl");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")] }];
+        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -3382,7 +3478,7 @@ mod skip_notices {
         assert!(state.parent().unwrap().join("agents/main/wire.jsonl").is_file(), "control: real two file layout");
         sparse(&state);
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }]);
+        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs, notes: vec![] }]);
         assert!(
             errors.iter().any(|e| e.starts_with("Skipped, too large (over 64 MiB): ") && e.ends_with("state.json")),
             "{errors:?}"
@@ -3401,7 +3497,7 @@ mod skip_notices {
         let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
         sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
              INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
         for _ in 0..2 {
@@ -3443,7 +3539,7 @@ mod skip_notices {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
 
         std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
         run(&archive, &targets);
@@ -3469,7 +3565,7 @@ mod skip_notices {
         let whole = r#"{"id":"s1","title":"One","updatedAt":"2026-10-12T12:00:00Z"}"#;
         std::fs::write(&state, whole).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
         let kept = || {
             let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
             let titles: Vec<_> = page.items.into_iter().map(|s| s.title.unwrap()).collect();
@@ -3502,7 +3598,7 @@ mod skip_notices {
         let log = session.join("agents/main/wire.jsonl");
         let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
 
         sparse(&log);
         run(&archive, &targets);
@@ -3524,7 +3620,7 @@ mod skip_notices {
         let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
         let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs, notes: vec![] }];
         let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
 
         run(&archive, &targets);
@@ -3547,7 +3643,7 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code/sessions");
         std::fs::create_dir_all(&dir).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }]);
+        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }]);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(phases.contains(&"kimi-code-cli:finished".to_string()), "{phases:?}");
     }
@@ -3576,7 +3672,7 @@ mod skip_notices {
     fn a_skip_is_kept_once_and_goes_away_when_the_file_is_fixed_or_removed() {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
-        let targets = vec![ImportTarget { adapter: adapter("continue"), data_dirs: data_dirs.clone() }];
+        let targets = vec![ImportTarget { adapter: adapter("continue"), data_dirs: data_dirs.clone(), notes: vec![] }];
         let big = data_dirs[0].join("big-session.json");
         sparse(&big);
         let archive = Arc::new(Archive::in_memory().unwrap());
@@ -3645,7 +3741,7 @@ mod skip_notices {
     fn cline_store(home: &Path) -> (PathBuf, [ImportTarget; 1]) {
         let root = home.join(".cline/data");
         std::fs::create_dir_all(&root).unwrap();
-        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root] }])
+        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root], notes: vec![] }])
     }
 
     #[test]
@@ -3724,7 +3820,7 @@ mod skip_notices {
             let home = crate::archive_api::testkit::tmp();
             let root = home.path().join("store");
             std::fs::create_dir_all(&root).unwrap();
-            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()] }];
+            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()], notes: vec![] }];
             let archive = Arc::new(Archive::in_memory().unwrap());
             let mut files = vec![Vec::<String>::new(); folders.len()];
             let mut cut = vec![false; folders.len()];
@@ -3856,7 +3952,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (early, late) = (project.join("a.jsonl"), project.join("b.jsonl"));
         let record = |word| appended_user_record_with_uuid(word, word);
@@ -3887,7 +3983,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let file = project.join("session.jsonl");
         let original = appended_user_record_with_uuid("original", "one");
@@ -3912,7 +4008,7 @@ mod skip_notices {
     fn a_cline_copy_with_a_changed_native_message_is_kept_apart() {
         let home = crate::archive_api::testkit::tmp();
         let root = home.path().join(".cline/data");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()] }];
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         // The first copy was made while the reply was being written, and has nothing of its own.
         for (folder, text) in [("sessions", "part finished"), ("sessions-old", "part"), ("sessions-older", "other")] {
@@ -3939,7 +4035,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let accepted = appended_user_record_with_uuid("original", "one");
         let other = appended_user_record_with_uuid("different", "two");
@@ -3975,7 +4071,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let owner = project.join("a.jsonl");
         let record = |word| appended_user_record_with_uuid(word, word);
@@ -4018,7 +4114,7 @@ mod skip_notices {
         let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
         let (one, two) = (line("one"), line("two"));
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir], notes: vec![] }];
         let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
         let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
 
@@ -4067,7 +4163,7 @@ mod skip_notices {
                 _ => {}
             }
             let archive = Arc::new(Archive::in_memory().unwrap());
-            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
+            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir], notes: vec![] }]);
             assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
             let stored = archive.recent_diagnostics(100).unwrap();
             assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
@@ -4081,7 +4177,7 @@ mod skip_notices {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
         sparse(&data_dirs[0].join("big-session.json"));
-        run(&archive, &[ImportTarget { adapter: adapter("continue"), data_dirs }]);
+        run(&archive, &[ImportTarget { adapter: adapter("continue"), data_dirs, notes: vec![] }]);
         // 150 newer diagnostics of other kinds for other sources.
         for i in 0..150 {
             let key = format!("{:064x}", i + 1);
@@ -4196,7 +4292,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter, data_dirs }];
+        let targets = [ImportTarget { adapter, data_dirs, notes: vec![] }];
         Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
         let session = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items.remove(0);
         let messages = messages
@@ -4265,7 +4361,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs }];
+        let targets = vec![ImportTarget { adapter, data_dirs, notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let run = || Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
         run();
@@ -4304,6 +4400,7 @@ mod t3_watching {
         let target = |id: &str| ImportTarget {
             adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
             data_dirs: stage_history_adapter_to_home(home.path(), id),
+            notes: vec![],
         };
         let targets = vec![target("continue"), target(T3_CODE)];
         let big = targets[0].data_dirs[0].join("big-session.json");
@@ -4343,6 +4440,7 @@ mod t3_watching {
         let target = |id: &str| ImportTarget {
             adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
             data_dirs: stage_history_adapter_to_home(home.path(), id),
+            notes: vec![],
         };
         let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
         let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
@@ -4375,7 +4473,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let noisy = data_dirs[0].join("statev2.sqlite-noise");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        targets.push(ImportTarget { adapter, data_dirs });
+        targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(Arc::new(Archive::in_memory().unwrap()), targets, tx).unwrap();
         std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
@@ -4409,7 +4507,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        targets.push(ImportTarget { adapter, data_dirs });
+        targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();

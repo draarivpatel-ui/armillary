@@ -2139,7 +2139,7 @@ mod tests {
             }
             let data_dirs = stage_history_adapter_to_home(&home, &adapter.id);
             if !data_dirs.is_empty() {
-                targets.push(ImportTarget { adapter, data_dirs });
+                targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
             }
         }
         let state = CoreState::new(archive, targets);

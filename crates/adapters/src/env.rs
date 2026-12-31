@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,12 +34,15 @@ pub trait Environment: Send + Sync {
     fn home_dir(&self) -> Option<PathBuf>;
 }
 
+/// Discovery metadata files are small hints, never history data. Readers cap them at 4 MiB.
+pub const DISCOVERY_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 pub trait FileSystem: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error>;
-    /// Read one small metadata file. Discovery implementations decide whether the path is in scope.
+    /// Read one small metadata file, at most DISCOVERY_METADATA_MAX_BYTES. Discovery implementations decide whether the path is in scope.
     fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error>;
     fn which(&self, binary: &str) -> Option<PathBuf>;
     fn version_of(&self, binary_path: &Path, args: &[String]) -> Option<String>;
@@ -88,7 +92,16 @@ impl FileSystem for SystemFileSystem {
     }
 
     fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
-        std::fs::read(path)
+        let mut file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::take(&mut file, DISCOVERY_METADATA_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > DISCOVERY_METADATA_MAX_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "discovery metadata file exceeds 4 MiB",
+            ));
+        }
+        Ok(bytes)
     }
 
     fn which(&self, binary: &str) -> Option<PathBuf> {
@@ -230,9 +243,16 @@ impl FileSystem for MockFileSystem {
     }
 
     fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
-        self.files.get(path).cloned().ok_or_else(|| {
+        let bytes = self.files.get(path).cloned().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} is not in the mock file system", path.display()))
-        })
+        })?;
+        if bytes.len() as u64 > DISCOVERY_METADATA_MAX_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "discovery metadata file exceeds 4 MiB",
+            ));
+        }
+        Ok(bytes)
     }
 
     fn which(&self, binary: &str) -> Option<PathBuf> {
