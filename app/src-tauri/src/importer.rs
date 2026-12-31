@@ -151,6 +151,10 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
+        if adapter.id == "crush" {
+            data_dirs.extend(crush_projects(&data_dirs, fs));
+        }
+
         // Deduplicate and filter out nested subdirectories
         data_dirs.sort();
         data_dirs.dedup();
@@ -170,6 +174,27 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
         }
     }
     targets
+}
+
+/// Crush keeps the chats of a project in the project's own folder and lists these folders in a file of its
+/// own. Without the list only the project that Armillary was started in would be read.
+fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
+    let read = |dir: &PathBuf| {
+        let boundary = orrery_adapters::boundary::ReadBoundary::new(std::slice::from_ref(dir)).ok()?;
+        let file = boundary.read(&dir.join("projects.json")).ok()?;
+        let list: serde_json::Value = serde_json::from_slice(&file.bytes).ok()?;
+        let dirs = list["projects"].as_array()?.iter().filter_map(|p| p["data_dir"].as_str());
+        Some(dirs.map(PathBuf::from).collect::<Vec<_>>())
+    };
+    let known: Vec<PathBuf> = data_dirs.iter().cloned().map(canonical_or_same).collect();
+    data_dirs
+        .iter()
+        .filter_map(read)
+        .flatten()
+        .filter(|dir| dir.is_absolute() && fs.is_file(&dir.join("crush.db")))
+        .map(canonical_or_same)
+        .filter(|dir| !known.contains(dir))
+        .collect()
 }
 
 /// Helper environment wrapper that overrides home_dir and HOME for scoped runs (e.g. tests).
