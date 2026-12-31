@@ -76,6 +76,7 @@ fn as_goose(batch: &mut ImportBatch) {
 #[test]
 fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
     let archive = archive();
+    archive.register_agent(&agent("goose")).unwrap();
     let mut before = read("a", 4, &[3, 4], (1, 1), true);
     as_goose(&mut before);
     for m in &mut before.sessions[1].messages {
