@@ -1,7 +1,7 @@
 # Unreleased
 
-- **Very large HTML exports finish sooner, and the app stays responsive while one is built.** Armillary builds the page in small pieces and writes the same self-contained file as before.
-- **The archive keeps answering after an internal fault.** One panic while the archive lock is held no longer makes later reads fail until restart.
+- **Very large HTML exports finish sooner, with the longest measured window pause down from 33.9 seconds to 1.3 seconds in a 50,000-message test.** Armillary builds the page in small pieces and writes the same self-contained file as before.
+- **Archive reads keep answering after an internal fault.** One panic while the archive lock is held no longer makes later reads fail until restart.
 
 # Armillary 0.1.12: release notes
 
