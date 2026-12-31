@@ -560,7 +560,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         );
 
         let mut candidates = Vec::new();
-        let mut npm_titles = HashSet::new();
+        let mut npm_titles = HashMap::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -656,7 +656,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                         }
                     };
                     if matches_npm_exec {
-                        npm_titles.insert(pid.as_u32());
+                        npm_titles.insert(pid.as_u32(), known.binary.clone());
                     }
                     candidates.push((
                         ProcessInfo {
@@ -677,8 +677,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         // process alone counts: only it still has the whole resume command and its own start.
         let started_by_npm: HashSet<u32> = candidates
             .iter()
-            .filter_map(|(_, parent)| *parent)
-            .filter(|parent| npm_titles.contains(parent))
+            .filter_map(|(info, parent)| parent.filter(|parent| npm_titles.get(parent) == Some(&info.binary)))
             .collect();
         candidates.retain(|(info, _)| !started_by_npm.contains(&info.pid));
 
@@ -4479,6 +4478,9 @@ mod tests {
                 "a search that Claude runs from its own binary is not a second Claude: {found:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
+        }
+        for child in &mut children {
+            assert!(child.0.try_wait().unwrap().is_none(), "every search ran during the whole look");
         }
     }
 
