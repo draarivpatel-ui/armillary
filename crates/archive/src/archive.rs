@@ -3327,6 +3327,27 @@ fn same_profile_ids(tx: &Transaction<'_>, ids: Vec<String>, profile_id: &str) ->
     Ok(same)
 }
 
+/// Accepted session links in one source, keyed by the chat identity the reading carries. The
+/// first row in newest-first order wins, matching the one-row lookup this batch version replaces.
+fn source_session_links(tx: &Transaction<'_>, source_key: &str) -> Result<HashMap<(String, String), String>> {
+    let mut rows = tx.prepare_cached(
+        "SELECT s.agent_id,s.native_id,ss.session_id FROM source_sessions ss
+         JOIN sessions s ON s.id=ss.session_id
+         WHERE ss.source_key=?1 AND s.native_id IS NOT NULL
+         ORDER BY s.started_at DESC",
+    )?;
+    let links = rows
+        .query_map(params![source_key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = HashMap::new();
+    for (agent, native, session) in links {
+        out.entry((agent, native)).or_insert(session);
+    }
+    Ok(out)
+}
+
 /// Sessions with one native id in one profile, newest first. Profile isolation is stronger than
 /// moved-home similarity, even when two profiles use the same folder root.
 fn same_profile_native_ids(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str) -> Result<Vec<String>> {
@@ -3364,6 +3385,11 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_
         .map(|n| n.session.id.clone())
         .collect();
     let existing_natural = existing_session_ids(tx, &wanted)?;
+    let source_links = if unchanged_source {
+        source_session_links(tx, &batch.source.key())?
+    } else {
+        HashMap::new()
+    };
     for index in 0..batch.sessions.len() {
         let candidate = &batch.sessions[index];
         if !moved_home_agent(&candidate.session.agent_id) {
@@ -3375,28 +3401,26 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_
         if existing_natural.contains(&candidate.session.id) {
             continue;
         }
-        let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
-        if native_ids.iter().any(|id| id == &candidate.session.id) {
-            continue;
+        // An unchanged reading can reuse the link made when it was first proven. Profile isolation
+        // was enforced when that link was made, and the checkpoint test above proves that this is
+        // still the same reading. Anything newer must prove lineage again, because two formerly
+        // equal copies can continue differently.
+        let mut adopt = None;
+        if unchanged_source {
+            let key = (candidate.session.agent_id.clone(), native.to_owned());
+            if let Some(linked) = source_links.get(&key) {
+                if linked == &candidate.session.id {
+                    continue;
+                }
+                adopt = Some(linked.clone());
+            }
         }
-        let ids = same_profile_ids(tx, native_ids, &candidate.session.provenance.store.profile_id)?;
-        // An unchanged reading can reuse the link made when it was first proven. Anything newer
-        // must prove lineage again, because two formerly equal copies can continue differently.
-        let linked: Option<String> = if unchanged_source {
-            tx.query_row(
-                "SELECT ss.session_id FROM source_sessions ss
-                 JOIN sessions s ON s.id=ss.session_id
-                 WHERE ss.source_key=?1 AND s.agent_id=?2 AND s.native_id=?3
-                 ORDER BY s.started_at DESC LIMIT 1",
-                params![batch.source.key(), candidate.session.agent_id.as_str(), native],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            None
-        };
-        let mut adopt = linked.filter(|id| id != &candidate.session.id && ids.contains(id));
         if adopt.is_none() {
+            let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
+            if native_ids.iter().any(|id| id == &candidate.session.id) {
+                continue;
+            }
+            let ids = same_profile_ids(tx, native_ids, &candidate.session.provenance.store.profile_id)?;
             for existing in ids {
                 let stored = load_messages(tx, &existing)?;
                 if one_message_lineage(&stored, &candidate.messages) {
