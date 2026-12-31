@@ -8,6 +8,7 @@ import {
   setArchiveClient,
   resetArchiveClient,
   createMockArchiveClient,
+  createSyntheticUsage,
   type Session,
 } from "../src/api/archive";
 import { calculateVariableRange } from "../src/views/Almanac/useVirtualList";
@@ -355,6 +356,66 @@ describe("Almanac view", () => {
         expectMark("r7", "in_progress", "open", ["obs-mark--gilt"], "Open");
         expect(within(row("r7")).getByTestId("session-duration")).toHaveTextContent("in progress");
       });
+    });
+  });
+
+  describe("token use", () => {
+    function usageFixture(): Session[] {
+      return [
+        session("u1", { title: "First counted chat", usage: createSyntheticUsage(100, 20) }),
+        session("u2", {
+          title: "Second counted chat",
+          project_root: "/srv/beta",
+          started_at: T - DAY,
+          ended_at: T - DAY + 10 * 60_000,
+          usage: createSyntheticUsage(200, 50),
+        }),
+      ];
+    }
+
+    it("shows a small accessible table, one row per day, exact totals and coverage", async () => {
+      useFixture(usageFixture());
+      render(<AlmanacView />);
+      await loaded();
+
+      await waitFor(() => expect(screen.getAllByTestId("almanac-usage-day")).toHaveLength(2));
+      expect(screen.getByRole("heading", { name: "Token use", level: 3 })).toBeInTheDocument();
+      expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 2 of 2 chats");
+      expect(screen.getByTestId("almanac-usage-total-input")).toHaveTextContent("300");
+      expect(screen.getByRole("region", { name: "Token use by day" })).toHaveAttribute("tabindex", "0");
+      expect(screen.getByRole("table", { name: "Input and output tokens by local day" })).toBeInTheDocument();
+      expect(document.querySelectorAll(".almanac-usage__bar-fill").length).toBe(2);
+    });
+
+    it("says when no token counts are usable instead of treating unknown as zero", async () => {
+      useFixture();
+      render(<AlmanacView />);
+      await loaded();
+
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 0 of 5 chats"));
+      expect(screen.getByText("No usable token counts in this view.")).toBeInTheDocument();
+      expect(screen.queryByTestId("almanac-usage-day")).not.toBeInTheDocument();
+    });
+
+    it("has an explicit empty-archive state", async () => {
+      useFixture([]);
+      render(<AlmanacView />);
+
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 0 of 0 chats"));
+      expect(screen.getByText("No sessions in this view.")).toBeInTheDocument();
+    });
+
+    it("follows the project filter", async () => {
+      useFixture(usageFixture());
+      render(<AlmanacView />);
+      await loaded();
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 2 of 2 chats"));
+
+      const project = screen.getByRole("combobox", { name: "Project" });
+      fireEvent.change(project, { target: { value: "/srv/beta" } });
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("from 1 of 1 chats"));
+      expect(screen.getByTestId("almanac-usage-total-input")).toHaveTextContent("200");
+      expect(screen.getAllByTestId("almanac-usage-day")).toHaveLength(1);
     });
   });
 

@@ -7,8 +7,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use armillary_model::{stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic, Message, Session};
-use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
+use armillary_model::{
+    stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic,
+    Message, Session,
+};
+use orrery_archive::{
+    Archive, HitKind, Page, Project, SearchFilter, SessionFilter, UsageFilter, UsageReport,
+    HIT_END, HIT_START,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::importer::{ImportPayload, ImportSummary, ImportTarget, Importer};
@@ -40,7 +46,12 @@ pub mod consent {
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None }
+            Self {
+                version: 1,
+                consented_at: None,
+                completed_at: None,
+                declined_at: None,
+            }
         }
     }
 
@@ -92,7 +103,10 @@ pub mod testkit {
 
     /// A fresh folder under /tmp (never the real home folder).
     pub fn tmp() -> tempfile::TempDir {
-        tempfile::Builder::new().prefix("armillary-r2fix-").tempdir_in("/tmp").unwrap()
+        tempfile::Builder::new()
+            .prefix("armillary-r2fix-")
+            .tempdir_in("/tmp")
+            .unwrap()
     }
 
     pub fn write_declined(data_dir: &Path) {
@@ -119,7 +133,10 @@ pub mod testkit {
 
     impl CountingFs {
         pub fn new(home: &Path) -> Self {
-            Self { home: home.to_path_buf(), calls: AtomicUsize::new(0) }
+            Self {
+                home: home.to_path_buf(),
+                calls: AtomicUsize::new(0),
+            }
         }
         pub fn count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -169,16 +186,28 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn invalid(message: impl Into<String>) -> Self {
-        Self { code: "invalid_input".into(), message: message.into() }
+        Self {
+            code: "invalid_input".into(),
+            message: message.into(),
+        }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self { code: "not_found".into(), message: message.into() }
+        Self {
+            code: "not_found".into(),
+            message: message.into(),
+        }
     }
     pub fn import_failed(message: impl Into<String>) -> Self {
-        Self { code: "import_failed".into(), message: message.into() }
+        Self {
+            code: "import_failed".into(),
+            message: message.into(),
+        }
     }
     pub fn archive_failed(message: impl Into<String>) -> Self {
-        Self { code: "archive_failed".into(), message: message.into() }
+        Self {
+            code: "archive_failed".into(),
+            message: message.into(),
+        }
     }
 }
 
@@ -198,7 +227,10 @@ pub struct CoreState {
 
 impl CoreState {
     pub fn new(archive: Arc<Archive>, targets: Vec<ImportTarget>) -> Self {
-        Self { archive, targets: Mutex::new(targets) }
+        Self {
+            archive,
+            targets: Mutex::new(targets),
+        }
     }
 
     pub fn targets_snapshot(&self) -> Vec<ImportTarget> {
@@ -215,13 +247,20 @@ pub const ARCHIVE_FILE: &str = "armillary-archive.sqlite3";
 
 /// Temporary snapshot folders the importers make in the system temp folder. They are normally
 /// removed as soon as a read ends; a crash can leave one behind.
-const SNAPSHOT_PREFIXES: &[&str] = &["armillary-sqlite-", "armillary-module-sqlite-", "orrery-sqlite-snapshot"];
+const SNAPSHOT_PREFIXES: &[&str] = &[
+    "armillary-sqlite-",
+    "armillary-module-sqlite-",
+    "orrery-sqlite-snapshot",
+];
 
 fn remove_if_present(path: &Path) -> Result<(), ApiError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(ApiError::archive_failed(format!("could not remove {}: {e}", path.display()))),
+        Err(e) => Err(ApiError::archive_failed(format!(
+            "could not remove {}: {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -248,7 +287,10 @@ fn cleanup_entries(dir: &Path) -> Result<Option<std::fs::ReadDir>, ApiError> {
     match std::fs::read_dir(dir) {
         Ok(entries) => Ok(Some(entries)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ApiError::archive_failed(format!("could not list {}: {e}", dir.display()))),
+        Err(e) => Err(ApiError::archive_failed(format!(
+            "could not list {}: {e}",
+            dir.display()
+        ))),
     }
 }
 
@@ -261,10 +303,15 @@ fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
     if let Some(entries) = cleanup_entries(data_dir)? {
         let aside = format!("{ARCHIVE_FILE}.bak-");
         for entry in entries {
-            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+            let entry = entry.map_err(|e| {
+                ApiError::archive_failed(format!("could not list archive copies: {e}"))
+            })?;
             let name = entry.file_name();
             if (name.to_string_lossy().starts_with(&aside) || space_check_pid(&name).is_some())
-                && !entry.file_type().map_err(|e| ApiError::archive_failed(e.to_string()))?.is_dir()
+                && !entry
+                    .file_type()
+                    .map_err(|e| ApiError::archive_failed(e.to_string()))?
+                    .is_dir()
             {
                 remove_if_present(&entry.path())?;
             }
@@ -282,13 +329,18 @@ pub fn remove_stale_snapshots(temp_dir: &Path) {
 fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(), ApiError> {
     if let Some(entries) = cleanup_entries(temp_dir)? {
         for entry in entries {
-            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list snapshots: {e}")))?;
+            let entry = entry
+                .map_err(|e| ApiError::archive_failed(format!("could not list snapshots: {e}")))?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !SNAPSHOT_PREFIXES.iter().any(|p| name.starts_with(p)) {
                 continue;
             }
             // DirEntry::metadata does not follow links.
-            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let age = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
             if min_age > age.unwrap_or_default() {
                 continue;
             }
@@ -301,7 +353,10 @@ fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(),
             };
             if let Err(e) = result {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(ApiError::archive_failed(format!("could not remove {}: {e}", path.display())));
+                    return Err(ApiError::archive_failed(format!(
+                        "could not remove {}: {e}",
+                        path.display()
+                    )));
                 }
             }
         }
@@ -354,12 +409,18 @@ fn named_problem(error: &str) -> Option<ArchiveProblem> {
     }
     let message = if lower.contains("newer than this build") {
         "The archive was made by a newer version of Armillary, so this version cannot open it."
-    } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
+    } else if lower.contains("not a database")
+        || lower.contains("malformed")
+        || lower.contains("schema")
+    {
         "The archive file is damaged or is not an Armillary archive, so it could not be opened."
     } else {
         return None;
     };
-    Some(ArchiveProblem { message: message.into(), can_move_aside: true })
+    Some(ArchiveProblem {
+        message: message.into(),
+        can_move_aside: true,
+    })
 }
 
 fn full_disk_problem() -> ArchiveProblem {
@@ -378,12 +439,17 @@ fn space_check_pid(name: &std::ffi::OsStr) -> Option<u32> {
 /// Like snapshots, leave recent checks from other instances alone. This
 /// process cannot already be checking the disk at startup, even on PID reuse.
 fn remove_stale_space_checks(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
-        let Some(pid) = space_check_pid(&entry.file_name()) else { continue };
+        let Some(pid) = space_check_pid(&entry.file_name()) else {
+            continue;
+        };
         let Ok(meta) = entry.metadata() else { continue };
         let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
-        if !meta.is_dir() && (pid == std::process::id() || age.is_some_and(|a| a.as_secs() >= 3600)) {
+        if !meta.is_dir() && (pid == std::process::id() || age.is_some_and(|a| a.as_secs() >= 3600))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -402,7 +468,9 @@ fn disk_is_full(dir: &Path) -> bool {
     };
     // Unlink before writing so a kill during the write does not leave 4 MiB behind.
     let unlinked = std::fs::remove_file(&path).is_ok();
-    let written = file.write_all(&vec![0xA5; 4 << 20]).and_then(|()| file.sync_all());
+    let written = file
+        .write_all(&vec![0xA5; 4 << 20])
+        .and_then(|()| file.sync_all());
     drop(file);
     if !unlinked {
         let _ = std::fs::remove_file(&path);
@@ -425,8 +493,9 @@ pub fn move_archive_aside_in(data_dir: &Path, archive: &Archive) -> Result<PathB
         let from = data_dir.join(format!("{ARCHIVE_FILE}{suffix}"));
         if from.exists() {
             let to = data_dir.join(format!("{ARCHIVE_FILE}.bak-{stamp}{suffix}"));
-            std::fs::rename(&from, &to)
-                .map_err(|e| ApiError::archive_failed(format!("could not move {suffix} aside: {e}")))?;
+            std::fs::rename(&from, &to).map_err(|e| {
+                ApiError::archive_failed(format!("could not move {suffix} aside: {e}"))
+            })?;
         }
     }
     // The handle in use is the in-memory fallback; reset_to_empty opens a new file at the path.
@@ -475,34 +544,54 @@ pub fn archive_retry(
     retry_archive_core(&app_data_dir_of(&app)?, &state.archive, &health)
 }
 
-fn retry_archive_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<(), ApiError> {
+fn retry_archive_core(
+    data_dir: &Path,
+    archive: &Archive,
+    health: &ArchiveHealth,
+) -> Result<(), ApiError> {
     let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
     if !problem.as_ref().is_some_and(|p| !p.can_move_aside) {
-        return Err(ApiError::invalid("retry is only available after a full disk"));
+        return Err(ApiError::invalid(
+            "retry is only available after a full disk",
+        ));
     }
-    let failed = || ApiError::archive_failed(
+    let failed = || {
+        ApiError::archive_failed(
         "The archive still could not be opened. Check the free space, then quit and reopen Armillary.",
-    );
+    )
+    };
     // SQLite NOFOLLOW checks every component. Resolve aliases in the directory only.
     let dir = data_dir.canonicalize().map_err(|_| failed())?;
-    archive.retry_open(&dir.join(ARCHIVE_FILE)).map_err(|_| failed())?;
+    archive
+        .retry_open(&dir.join(ARCHIVE_FILE))
+        .map_err(|_| failed())?;
     *problem = None;
     Ok(())
 }
 
 /// The testable part of `archive_move_aside`.
-pub fn move_aside_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<ArchiveStatus, ApiError> {
+pub fn move_aside_core(
+    data_dir: &Path,
+    archive: &Archive,
+    health: &ArchiveHealth,
+) -> Result<ArchiveStatus, ApiError> {
     // Only an archive that failed to open is moved aside: a healthy one is the user's history.
     let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
     let Some(failure) = problem.as_ref() else {
-        return Err(ApiError::invalid("the archive opened normally, so there is nothing to move aside"));
+        return Err(ApiError::invalid(
+            "the archive opened normally, so there is nothing to move aside",
+        ));
     };
     if !failure.can_move_aside {
         return Err(ApiError::invalid(failure.message.clone()));
     }
     move_archive_aside_in(data_dir, archive)?;
     *problem = None;
-    Ok(ArchiveStatus { ok: true, message: None, can_move_aside: false })
+    Ok(ArchiveStatus {
+        ok: true,
+        message: None,
+        can_move_aside: false,
+    })
 }
 
 /// Open (creating if needed) the archive SQLite file inside the app data folder.
@@ -559,7 +648,12 @@ pub fn import_now_core_with_epoch(
     agent_id: Option<&str>,
     emit: &dyn Fn(ImportPayload),
 ) -> Result<ImportSummary, ApiError> {
-    import_now_core_with_importer(state, Importer::with_epoch(state.archive.clone(), epoch), agent_id, emit)
+    import_now_core_with_importer(
+        state,
+        Importer::with_epoch(state.archive.clone(), epoch),
+        agent_id,
+        emit,
+    )
 }
 
 fn import_now_core_with_importer(
@@ -569,7 +663,9 @@ fn import_now_core_with_importer(
     emit: &dyn Fn(ImportPayload),
 ) -> Result<ImportSummary, ApiError> {
     if importer.is_cancelled() {
-        return Err(import_now_error(crate::importer::IMPORT_CANCELLED.to_string()));
+        return Err(import_now_error(
+            crate::importer::IMPORT_CANCELLED.to_string(),
+        ));
     }
     let targets = state.targets_snapshot();
     if let Some(id) = agent_id {
@@ -581,7 +677,9 @@ fn import_now_core_with_importer(
             return Err(ApiError::invalid(format!("unknown agent id: {id}")));
         }
     }
-    importer.run_reporting_inferred(&targets, agent_id, emit).map_err(import_now_error)
+    importer
+        .run_reporting_inferred(&targets, agent_id, emit)
+        .map_err(import_now_error)
 }
 
 /// The error Import now answers with; a run ended by a stop (Not now, Delete archive) says so.
@@ -642,11 +740,17 @@ pub fn derive_display_title(text: &str) -> Option<String> {
     let sentence_end = chars
         .iter()
         .enumerate()
-        .find(|(i, c)| matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace()))
+        .find(|(i, c)| {
+            matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
+        })
         .map(|(i, _)| i + 1)
         .unwrap_or(chars.len());
     let sentence: String = chars[..sentence_end].iter().collect();
-    let chosen = if line.chars().count() <= sentence.chars().count() { line } else { sentence };
+    let chosen = if line.chars().count() <= sentence.chars().count() {
+        line
+    } else {
+        sentence
+    };
     let chosen: Vec<char> = chosen.chars().collect();
     if chosen.len() <= DISPLAY_TITLE_MAX {
         return Some(chosen.into_iter().collect());
@@ -655,7 +759,10 @@ pub fn derive_display_title(text: &str) -> Option<String> {
     let cut = if chosen[budget].is_whitespace() {
         budget
     } else {
-        chosen[..budget].iter().rposition(|c| c.is_whitespace()).unwrap_or(budget)
+        chosen[..budget]
+            .iter()
+            .rposition(|c| c.is_whitespace())
+            .unwrap_or(budget)
     };
     let head: String = chosen[..cut].iter().collect();
     Some(format!("{}...", head.trim_end()))
@@ -675,7 +782,9 @@ fn display_titles<'a>(
             None => need_prompt.push(id),
         }
     }
-    let prompts = archive.first_user_texts(&need_prompt).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let prompts = archive
+        .first_user_texts(&need_prompt)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
     for (id, text) in prompts {
         if let Some(title) = derive_display_title(&text) {
             titles.insert(id, (title, TitleSource::FirstPrompt));
@@ -686,9 +795,16 @@ fn display_titles<'a>(
 
 fn enrich(archive: &Archive, sessions: Vec<Session>) -> Result<Vec<SessionRow>, ApiError> {
     let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
-    let activity = archive.session_activity(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
-    let pinned = archive.pinned_sessions(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
-    let mut titles = display_titles(archive, sessions.iter().map(|s| (s.id.as_str(), s.title.as_deref())))?;
+    let activity = archive
+        .session_activity(&ids)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let pinned = archive
+        .pinned_sessions(&ids)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let mut titles = display_titles(
+        archive,
+        sessions.iter().map(|s| (s.id.as_str(), s.title.as_deref())),
+    )?;
     Ok(sessions
         .into_iter()
         .map(|session| {
@@ -707,10 +823,15 @@ fn enrich(archive: &Archive, sessions: Vec<Session>) -> Result<Vec<SessionRow>, 
         .collect())
 }
 
-pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Page<SessionRow>, ApiError> {
+pub fn sessions_query_core(
+    archive: &Archive,
+    query: &SessionQuery,
+) -> Result<Page<SessionRow>, ApiError> {
     if let (Some(from), Some(to)) = (query.from, query.to) {
         if from > to {
-            return Err(ApiError::invalid("from timestamp cannot be greater than to timestamp"));
+            return Err(ApiError::invalid(
+                "from timestamp cannot be greater than to timestamp",
+            ));
         }
     }
     if let Some(limit) = query.limit {
@@ -729,12 +850,43 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         offset: query.offset,
         pinned: query.pinned,
     };
-    let mut page = archive.sessions_query(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let mut page = archive
+        .sessions_query(&filter)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
     // One entry for every message with a token count, which can be megabytes. A list needs the totals only.
     for session in &mut page.items {
         session.usage.observations = Vec::new();
     }
-    Ok(Page { items: enrich(archive, page.items)?, total: page.total, limit: page.limit, offset: page.offset })
+    Ok(Page {
+        items: enrich(archive, page.items)?,
+        total: page.total,
+        limit: page.limit,
+        offset: page.offset,
+    })
+}
+
+/// Cross-session token use for the history view. It deliberately has no paging cap: paging the
+/// sessions and adding them in the browser would miss every chat after the cap.
+pub fn usage_report_core(archive: &Archive, query: &SessionQuery) -> Result<UsageReport, ApiError> {
+    if let (Some(from), Some(to)) = (query.from, query.to) {
+        if from > to {
+            return Err(ApiError::invalid(
+                "from timestamp cannot be greater than to timestamp",
+            ));
+        }
+    }
+    let filter = UsageFilter {
+        agent: query.agent.clone(),
+        project: query.project.clone(),
+        from: query.from,
+        to: query.to,
+        status: query.status.clone(),
+        model: query.model.clone(),
+        pinned: query.pinned,
+    };
+    archive
+        .usage_report(&filter)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))
 }
 
 pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiError> {
@@ -747,7 +899,10 @@ pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiEr
             .session_removed(id)
             .map_err(|e| ApiError::archive_failed(e.to_string()))?;
         if removed {
-            return Err(ApiError { code: "session_removed".into(), message: format!("session removed from archive: {id}") });
+            return Err(ApiError {
+                code: "session_removed".into(),
+                message: format!("session removed from archive: {id}"),
+            });
         }
         return Err(ApiError::not_found(format!("session not found: {id}")));
     };
@@ -764,8 +919,14 @@ pub struct SessionRemoveAnswer {
 /// Remove one open session from the archive only. The core owns the whole write so the page cannot
 /// delete agent files or partial rows through a sequence of smaller calls.
 pub fn session_remove_core(archive: &Archive, id: &str) -> Result<SessionRemoveAnswer, ApiError> {
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err(ApiError::invalid("session id must be 64 lowercase hexadecimal characters"));
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ApiError::invalid(
+            "session id must be 64 lowercase hexadecimal characters",
+        ));
     }
     let session = archive
         .get_session(id)
@@ -773,12 +934,17 @@ pub fn session_remove_core(archive: &Archive, id: &str) -> Result<SessionRemoveA
         .ok_or_else(|| ApiError::not_found(format!("session not found: {id}")))?;
     let mut ids = BTreeSet::from([id.to_owned()]);
     if let Some(native) = session.native_id.as_deref() {
-        ids.insert(model_stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+        ids.insert(model_stable_session_id(
+            &session.provenance.store.id,
+            &taken_back_id(native),
+        ));
     }
     // Count before the write: the copies are read-only evidence for the message afterwards, and a
     // folder error must not make a committed removal look as if it had failed.
     let aside_copies = count_aside_copies(archive.path().as_deref(), &ids)?;
-    let removed = archive.remove_session(id).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let removed = archive
+        .remove_session(id)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
     if !removed {
         return Err(ApiError::not_found(format!("session not found: {id}")));
     }
@@ -788,19 +954,33 @@ pub fn session_remove_core(archive: &Archive, id: &str) -> Result<SessionRemoveA
 /// A damaged archive moved aside can be the only place where other chats still exist, so session
 /// removal never deletes one. Count copies whose bytes still name the session, including their WAL.
 /// An unreadable copy counts because it may still name the id.
-fn count_aside_copies(archive_path: Option<&Path>, ids: &BTreeSet<String>) -> Result<u64, ApiError> {
-    let Some(path) = archive_path else { return Ok(0) };
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else { return Ok(0) };
+fn count_aside_copies(
+    archive_path: Option<&Path>,
+    ids: &BTreeSet<String>,
+) -> Result<u64, ApiError> {
+    let Some(path) = archive_path else {
+        return Ok(0);
+    };
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
+        return Ok(0);
+    };
     let prefix = format!("{}.bak-", file.to_string_lossy());
     let mut count = 0;
-    for entry in std::fs::read_dir(dir).map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))? {
-        let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?
+    {
+        let entry = entry
+            .map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with(&prefix) || name.ends_with("-wal") || name.ends_with("-shm") {
             continue;
         }
         let copy = entry.path();
-        let files = [copy.clone(), copy.with_file_name(format!("{name}-wal")), copy.with_file_name(format!("{name}-shm"))];
+        let files = [
+            copy.clone(),
+            copy.with_file_name(format!("{name}-wal")),
+            copy.with_file_name(format!("{name}-shm")),
+        ];
         if copy_may_name_id(&files, ids) {
             count += 1;
         }
@@ -836,7 +1016,11 @@ fn file_names_id(path: &Path, ids: &BTreeSet<String>) -> std::io::Result<bool> {
             return Ok(false);
         }
         let end = kept + read;
-        if ids.iter().any(|id| piece[..end].windows(id.len()).any(|part| part == id.as_bytes())) {
+        if ids.iter().any(|id| {
+            piece[..end]
+                .windows(id.len())
+                .any(|part| part == id.as_bytes())
+        }) {
             return Ok(true);
         }
         kept = end.min(63);
@@ -846,7 +1030,11 @@ fn file_names_id(path: &Path, ids: &BTreeSet<String>) -> std::io::Result<bool> {
 
 /// Remove a session and the app's regenerable SQLite snapshot copies. A failed cleanup stops before
 /// the archive write; snapshots a concurrent read makes in the small race are retried once afterwards.
-pub fn session_remove_in(archive: &Archive, id: &str, temp_dir: &Path) -> Result<SessionRemoveAnswer, ApiError> {
+pub fn session_remove_in(
+    archive: &Archive,
+    id: &str,
+    temp_dir: &Path,
+) -> Result<SessionRemoveAnswer, ApiError> {
     remove_snapshots(temp_dir, std::time::Duration::ZERO)?;
     let answer = session_remove_core(archive, id)?;
     let _ = remove_snapshots(temp_dir, std::time::Duration::ZERO);
@@ -908,7 +1096,9 @@ pub fn import_diagnostics_core(
     let result = match source_key {
         Some(key) => {
             if !is_source_key(key) {
-                return Err(ApiError::invalid("source key must be 64 lowercase hexadecimal characters"));
+                return Err(ApiError::invalid(
+                    "source key must be 64 lowercase hexadecimal characters",
+                ));
             }
             archive.diagnostics(key)
         }
@@ -994,7 +1184,9 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
     }
     if let (Some(from), Some(to)) = (input.from, input.to) {
         if from > to {
-            return Err(ApiError::invalid("from timestamp cannot be greater than to timestamp"));
+            return Err(ApiError::invalid(
+                "from timestamp cannot be greater than to timestamp",
+            ));
         }
     }
     if let Some(limit) = input.limit {
@@ -1021,9 +1213,18 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
 
     let ids: BTreeSet<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
     let ids: Vec<&str> = ids.into_iter().collect();
-    let sessions = archive.session_heads(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
-    let pinned = archive.pinned_sessions(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
-    let titles = display_titles(archive, sessions.iter().map(|(id, s)| (id.as_str(), s.title.as_deref())))?;
+    let sessions = archive
+        .session_heads(&ids)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let pinned = archive
+        .pinned_sessions(&ids)
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let titles = display_titles(
+        archive,
+        sessions
+            .iter()
+            .map(|(id, s)| (id.as_str(), s.title.as_deref())),
+    )?;
     let mut messages: HashMap<String, Option<Message>> = HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1052,7 +1253,13 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
             pinned,
         });
     }
-    Ok(SearchPage { items, limit, offset, has_more, newest_first: found.newest_first })
+    Ok(SearchPage {
+        items,
+        limit,
+        offset,
+        has_more,
+        newest_first: found.newest_first,
+    })
 }
 
 // ---------- readable tool hits ----------
@@ -1060,17 +1267,32 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
 /// Characters of a tool hit's text, before the " ... " edges.
 const HIT_WINDOW: usize = 160;
 /// Input keys a call is summarised by, in order (the Folio uses the same list).
-const MAIN_KEYS: [&str; 8] = ["command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url"];
+const MAIN_KEYS: [&str; 8] = [
+    "command",
+    "cmd",
+    "file_path",
+    "filePath",
+    "path",
+    "pattern",
+    "query",
+    "url",
+];
 
 /// JSON as one compact line with string contents left as they are (no escape sequences).
 fn compact_json(v: &serde_json::Value) -> String {
     use serde_json::Value;
     match v {
         Value::String(s) => format!("\"{s}\""),
-        Value::Array(a) => format!("[{}]", a.iter().map(compact_json).collect::<Vec<_>>().join(",")),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(compact_json).collect::<Vec<_>>().join(",")
+        ),
         Value::Object(o) => format!(
             "{{{}}}",
-            o.iter().map(|(k, v)| format!("\"{k}\":{}", compact_json(v))).collect::<Vec<_>>().join(",")
+            o.iter()
+                .map(|(k, v)| format!("\"{k}\":{}", compact_json(v)))
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         other => other.to_string(),
     }
@@ -1094,7 +1316,11 @@ fn render_tool_call(name: &str, input: &serde_json::Value) -> String {
             other => format!("{name}: {}", plain_value(other)),
         };
     };
-    let description = map.get("description").and_then(Value::as_str).map(collapse_ws).filter(|d| !d.is_empty());
+    let description = map
+        .get("description")
+        .and_then(Value::as_str)
+        .map(collapse_ws)
+        .filter(|d| !d.is_empty());
     let main = MAIN_KEYS
         .iter()
         .filter_map(|k| map.get(*k).and_then(Value::as_str))
@@ -1130,10 +1356,15 @@ fn tool_hit_text(
         return Ok(None);
     }
     if !cache.contains_key(&row.message_id) {
-        let found = archive.get_message(&row.message_id).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+        let found = archive
+            .get_message(&row.message_id)
+            .map_err(|e| ApiError::archive_failed(e.to_string()))?;
         cache.insert(row.message_id.clone(), found);
     }
-    let block = cache.get(&row.message_id).and_then(|m| m.as_ref()).and_then(|m| m.blocks.get(row.block_index as usize));
+    let block = cache
+        .get(&row.message_id)
+        .and_then(|m| m.as_ref())
+        .and_then(|m| m.blocks.get(row.block_index as usize));
     Ok(match block {
         Some(ContentBlock::ToolCall { name, input, .. }) => Some(render_tool_call(name, input)),
         Some(ContentBlock::ToolResult { output, .. }) => Some(plain_value(output)),
@@ -1164,7 +1395,12 @@ fn tool_match_at(text: &[char], term: &[char], i: usize) -> bool {
 }
 
 /// Return the matching character ranges in the visible window, relative to its start.
-fn find_ranges(folded: &[char], terms: &[Vec<char>], start: usize, end: usize) -> Vec<(usize, usize)> {
+fn find_ranges(
+    folded: &[char],
+    terms: &[Vec<char>],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     for term in terms {
         let mut i = start;
@@ -1196,10 +1432,14 @@ fn window_hit(text: &str, query: &str, snippet: &str) -> (String, Vec<[u32; 2]>)
     let folded: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
     // SQLite supplies the actual spelling, including accents and without query
     // quotes. Keep the typed terms too, since its short snippet can omit some.
-    let matched = snippet.split(HIT_START).skip(1)
+    let matched = snippet
+        .split(HIT_START)
+        .skip(1)
         .filter_map(|part| part.split_once(HIT_END).map(|(word, _)| word))
         .take(12);
-    let mut terms: Vec<Vec<char>> = query.split_whitespace().chain(matched)
+    let mut terms: Vec<Vec<char>> = query
+        .split_whitespace()
+        .chain(matched)
         .filter(|t| !t.is_empty())
         .map(|t| t.chars().map(fold_char).collect())
         .collect();
@@ -1209,10 +1449,15 @@ fn window_hit(text: &str, query: &str, snippet: &str) -> (String, Vec<[u32; 2]>)
     let (mut start, mut end) = (0, n);
     if n > HIT_WINDOW {
         // A short query can match thousands of times. Only the first sets the window.
-        let (m, ml) = (0..n).find_map(|i| {
-            terms.iter().filter(|term| tool_match_at(&folded, term, i))
-                .map(|term| (i, term.len())).max()
-        }).unwrap_or((0, 0));
+        let (m, ml) = (0..n)
+            .find_map(|i| {
+                terms
+                    .iter()
+                    .filter(|term| tool_match_at(&folded, term, i))
+                    .map(|term| (i, term.len()))
+                    .max()
+            })
+            .unwrap_or((0, 0));
         let before = (HIT_WINDOW - ml.min(HIT_WINDOW)) / 2;
         start = m.saturating_sub(before);
         end = start + HIT_WINDOW;
@@ -1227,7 +1472,10 @@ fn window_hit(text: &str, query: &str, snippet: &str) -> (String, Vec<[u32; 2]>)
             }
         }
         if end < n && !chars[end - 1].is_whitespace() && !chars[end].is_whitespace() {
-            if let Some(k) = ((end.saturating_sub(20).max(m + ml))..end).rev().find(|k| chars[*k].is_whitespace()) {
+            if let Some(k) = ((end.saturating_sub(20).max(m + ml))..end)
+                .rev()
+                .find(|k| chars[*k].is_whitespace())
+            {
                 end = k;
             }
         }
@@ -1351,7 +1599,10 @@ pub fn import_now(
         )
     });
     trace_result("import_now", &result, |s| {
-        format!("adapters={} sessions={} messages={}", s.adapters, s.sessions, s.messages)
+        format!(
+            "adapters={} sessions={} messages={}",
+            s.adapters, s.sessions, s.messages
+        )
     });
     result
 }
@@ -1371,8 +1622,29 @@ pub fn sessions_query(
 /// The projects to choose from. The page would otherwise read every session for them.
 #[tauri::command]
 pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>, ApiError> {
-    let result = state.archive.projects().map_err(|e| ApiError::archive_failed(e.to_string()));
+    let result = state
+        .archive
+        .projects()
+        .map_err(|e| ApiError::archive_failed(e.to_string()));
     trace_result("projects_list", &result, |p| format!("items={}", p.len()));
+    result
+}
+
+// Away from the main thread: adding the use of a very large archive must never freeze the page.
+#[tauri::command(async)]
+pub fn usage_report(
+    state: tauri::State<'_, CoreState>,
+    query: SessionQuery,
+) -> Result<UsageReport, ApiError> {
+    let result = usage_report_core(&state.archive, &query);
+    trace_result("usage_report", &result, |r| {
+        format!(
+            "rows={} sessions_with_usage={} sessions_total={}",
+            r.rows.len(),
+            r.sessions_with_usage,
+            r.sessions_total
+        )
+    });
     result
 }
 
@@ -1384,20 +1656,31 @@ pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<Ses
 }
 
 #[tauri::command]
-pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: bool) -> Result<(), ApiError> {
+pub fn session_pin_set(
+    state: tauri::State<'_, CoreState>,
+    id: String,
+    pinned: bool,
+) -> Result<(), ApiError> {
     let result = session_pin_set_core(&state.archive, &id, pinned);
     trace_result("session_pin_set", &result, |_| "items=1".to_string());
     result
 }
 
 #[tauri::command]
-pub async fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRemoveAnswer, ApiError> {
+pub async fn session_remove(
+    state: tauri::State<'_, CoreState>,
+    id: String,
+) -> Result<SessionRemoveAnswer, ApiError> {
     // Not on the main thread: a large copy of the archive or a busy log can take seconds.
     let archive = state.archive.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || session_remove_in(&archive, &id, &std::env::temp_dir()))
-        .await
-        .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())));
-    trace_result("session_remove", &result, |r| format!("removed=1 aside_copies={}", r.aside_copies));
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        session_remove_in(&archive, &id, &std::env::temp_dir())
+    })
+    .await
+    .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())));
+    trace_result("session_remove", &result, |r| {
+        format!("removed=1 aside_copies={}", r.aside_copies)
+    });
     result
 }
 
@@ -1421,7 +1704,9 @@ pub fn import_diagnostics(
     source_key: Option<String>,
 ) -> Result<Vec<ImportDiagnostic>, ApiError> {
     let result = import_diagnostics_core(&state.archive, source_key.as_deref());
-    trace_result("import_diagnostics", &result, |d| format!("items={}", d.len()));
+    trace_result("import_diagnostics", &result, |d| {
+        format!("items={}", d.len())
+    });
     result
 }
 
@@ -1448,7 +1733,7 @@ pub fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::importer::testutil::{appended_user_record, append_record, staged_targets};
+    use crate::importer::testutil::{append_record, appended_user_record, staged_targets};
     use armillary_model::ContentBlock;
 
     /// R2-REV-1 / LA-2: after "Not now" Import now must refuse before discovery or any read.
@@ -1464,14 +1749,24 @@ mod tests {
                 write_declined(data.path());
             }
             let mut discovered = false;
-            let err = import_now_in(data.path(), &state, || {
-                discovered = true;
-                Vec::new()
-            }, None, &|_| {})
+            let err = import_now_in(
+                data.path(),
+                &state,
+                || {
+                    discovered = true;
+                    Vec::new()
+                },
+                None,
+                &|_| {},
+            )
             .unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert!(!discovered, "discovery must not run without consent");
-            assert_eq!(state.archive.stats().unwrap().sessions, 0, "nothing under the fake HOME was imported");
+            assert_eq!(
+                state.archive.stats().unwrap().sessions,
+                0,
+                "nothing under the fake HOME was imported"
+            );
         }
         // Control: with consent the same call imports the fake HOME.
         write_consented(data.path());
@@ -1487,7 +1782,10 @@ mod tests {
         let home = tmp();
         let staged = staged_targets(home.path());
         assert!(staged.len() > 1);
-        let state = CoreState::new(Arc::new(Archive::in_memory().unwrap()), staged[..1].to_vec());
+        let state = CoreState::new(
+            Arc::new(Archive::in_memory().unwrap()),
+            staged[..1].to_vec(),
+        );
         write_consented(data.path());
         import_now_in(data.path(), &state, || staged.clone(), None, &|_| {}).unwrap();
         assert_eq!(state.targets_snapshot().len(), staged.len());
@@ -1517,24 +1815,47 @@ mod tests {
         write_consented(data.path());
         std::fs::write(data.path().join("firstrun.json.tmp"), "{}").unwrap();
         std::fs::write(data.path().join("keep.txt"), "user file").unwrap();
-        for name in ["armillary-sqlite-abc", "armillary-module-sqlite-def", "orrery-sqlite-snapshot-1", "unrelated"] {
+        for name in [
+            "armillary-sqlite-abc",
+            "armillary-module-sqlite-def",
+            "orrery-sqlite-snapshot-1",
+            "unrelated",
+        ] {
             std::fs::create_dir_all(temp.path().join(name)).unwrap();
             std::fs::write(temp.path().join(name).join("snapshot.db"), "x").unwrap();
         }
         // A link with a snapshot name is removed as a link; its target is never touched.
-        std::os::unix::fs::symlink(temp.path().join("unrelated"), temp.path().join("armillary-sqlite-link")).unwrap();
+        std::os::unix::fs::symlink(
+            temp.path().join("unrelated"),
+            temp.path().join("armillary-sqlite-link"),
+        )
+        .unwrap();
 
         delete_data_in(data.path(), temp.path(), &archive).unwrap();
 
         assert_eq!(archive.stats().unwrap().sessions, 0, "the archive is empty");
         assert!(!data.path().join("firstrun.json").exists());
         assert!(!data.path().join("firstrun.json.tmp").exists());
-        assert!(!consent::recorded(data.path()), "consent is gone: the first run asks again");
+        assert!(
+            !consent::recorded(data.path()),
+            "consent is gone: the first run asks again"
+        );
         assert!(data.path().join("keep.txt").exists(), "other files stay");
-        for name in ["armillary-sqlite-abc", "armillary-module-sqlite-def", "orrery-sqlite-snapshot-1", "armillary-sqlite-link"] {
-            assert!(std::fs::symlink_metadata(temp.path().join(name)).is_err(), "{name} removed");
+        for name in [
+            "armillary-sqlite-abc",
+            "armillary-module-sqlite-def",
+            "orrery-sqlite-snapshot-1",
+            "armillary-sqlite-link",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(temp.path().join(name)).is_err(),
+                "{name} removed"
+            );
         }
-        assert!(temp.path().join("unrelated/snapshot.db").exists(), "unrelated folders stay");
+        assert!(
+            temp.path().join("unrelated/snapshot.db").exists(),
+            "unrelated folders stay"
+        );
         // A second delete on the empty state is fine.
         delete_data_in(data.path(), temp.path(), &archive).unwrap();
     }
@@ -1549,11 +1870,17 @@ mod tests {
         }
         let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
         for name in ["armillary-sqlite-old", "unrelated"] {
-            std::fs::File::open(temp.path().join(name)).unwrap().set_modified(hours_ago).unwrap();
+            std::fs::File::open(temp.path().join(name))
+                .unwrap()
+                .set_modified(hours_ago)
+                .unwrap();
         }
         remove_stale_snapshots(temp.path());
         assert!(!temp.path().join("armillary-sqlite-old").exists());
-        assert!(temp.path().join("armillary-sqlite-new/snapshot.db").exists());
+        assert!(temp
+            .path()
+            .join("armillary-sqlite-new/snapshot.db")
+            .exists());
         assert!(temp.path().join("unrelated/snapshot.db").exists());
     }
 
@@ -1574,7 +1901,12 @@ mod tests {
         for suffix in ["-wal", "-shm"] {
             std::fs::write(data.path().join(format!("{stamp}{suffix}")), "copy").unwrap();
         }
-        std::fs::write(data.path().join(format!("{ARCHIVE_FILE}.bak-1700000000000")), "older copy").unwrap();
+        std::fs::write(
+            data.path()
+                .join(format!("{ARCHIVE_FILE}.bak-1700000000000")),
+            "older copy",
+        )
+        .unwrap();
         std::fs::write(data.path().join("armillary-archive-notes.txt"), "user file").unwrap();
         write_consented(data.path());
         delete_data_in(data.path(), temp.path(), &archive).unwrap();
@@ -1584,8 +1916,14 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.contains(".bak-"))
             .collect();
-        assert!(left.is_empty(), "old archive copies survive Delete archive and reset: {left:?}");
-        assert!(data.path().join("armillary-archive-notes.txt").exists(), "other files stay");
+        assert!(
+            left.is_empty(),
+            "old archive copies survive Delete archive and reset: {left:?}"
+        );
+        assert!(
+            data.path().join("armillary-archive-notes.txt").exists(),
+            "other files stay"
+        );
     }
 
     #[cfg(unix)]
@@ -1633,7 +1971,11 @@ mod tests {
         let err = delete_data_in(data.path(), temp.path(), &archive).unwrap_err();
         assert_eq!(err.code, "partly_deleted", "{err}");
         assert!(err.message.contains("firstrun.json"), "{err}");
-        assert_eq!(archive.stats().unwrap().sessions, 0, "the sessions are gone");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the sessions are gone"
+        );
     }
 
     /// V-REG-10 (a): only a file that is not a database (or not a readable archive) is called
@@ -1647,7 +1989,10 @@ mod tests {
         let (_archive, problem) = open_or_recover_in(data.path());
         let problem = problem.expect("the open failure is reported").message;
         assert!(!problem.contains("damaged"), "{problem}");
-        assert!(problem.starts_with("The archive file could not be opened"), "{problem}");
+        assert!(
+            problem.starts_with("The archive file could not be opened"),
+            "{problem}"
+        );
     }
 
     #[test]
@@ -1655,27 +2000,43 @@ mod tests {
         // Ask SQLite to hit a page limit without filling the machine's disk.
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA max_page_count=1").unwrap();
-        let err = db.execute_batch("CREATE TABLE example(id INTEGER)").unwrap_err();
+        let err = db
+            .execute_batch("CREATE TABLE example(id INTEGER)")
+            .unwrap_err();
         assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
         for error in [
-            format!("failed to open archive: {}", orrery_archive::ArchiveError::Sqlite(err)),
-            format!("failed to create data dir: {}", std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            format!(
+                "failed to open archive: {}",
+                orrery_archive::ArchiveError::Sqlite(err)
+            ),
+            format!(
+                "failed to create data dir: {}",
+                std::io::Error::from_raw_os_error(libc::ENOSPC)
+            ),
         ] {
             let problem = open_problem(&error);
             assert!(!problem.can_move_aside);
             let message = problem.message;
             assert!(message.contains("Free up space"), "{message}");
-            assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
+            assert!(
+                !message.contains("in use") && !message.contains("damaged"),
+                "{message}"
+            );
         }
     }
 
     #[test]
     fn space_check_from_a_reused_pid_does_not_block_the_next_probe() {
         let data = testkit::tmp();
-        let path = data.path().join(format!(".space-check-{}", std::process::id()));
+        let path = data
+            .path()
+            .join(format!(".space-check-{}", std::process::id()));
         std::fs::write(&path, "interrupted").unwrap();
         assert!(!disk_is_full(data.path()));
-        assert!(!path.exists(), "the previous probe still occupies this process's name");
+        assert!(
+            !path.exists(),
+            "the previous probe still occupies this process's name"
+        );
     }
 
     #[test]
@@ -1686,7 +2047,12 @@ mod tests {
         let current = dir.join(format!(".space-check-{}", std::process::id()));
         let old = dir.join(".space-check-1234567");
         let recent = dir.join(".space-check-1234568");
-        let unrelated = [".space-check-", ".space-check-123.txt", ".space-check-+1", ".space-check-001"];
+        let unrelated = [
+            ".space-check-",
+            ".space-check-123.txt",
+            ".space-check-+1",
+            ".space-check-001",
+        ];
         for name in unrelated {
             std::fs::write(dir.join(name), "keep").unwrap();
         }
@@ -1694,7 +2060,10 @@ mod tests {
         std::fs::write(&current, "interrupted").unwrap();
         std::fs::write(&recent, "another instance").unwrap();
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        std::fs::File::create(&old).unwrap().set_modified(earlier).unwrap();
+        std::fs::File::create(&old)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
 
         let (archive, problem) = open_or_recover_in(dir);
         assert!(problem.is_none());
@@ -1718,7 +2087,11 @@ mod tests {
         std::fs::create_dir(data.path().join(ARCHIVE_FILE)).unwrap();
         let problem = open_or_recover_in(data.path()).1.unwrap();
         assert!(problem.can_move_aside);
-        assert!(problem.message.contains("could not be opened"), "{}", problem.message);
+        assert!(
+            problem.message.contains("could not be opened"),
+            "{}",
+            problem.message
+        );
     }
 
     /// Run with `cargo test -- --ignored full_disk_image`.
@@ -1727,13 +2100,31 @@ mod tests {
     #[ignore = "creates and mounts a small disk image"]
     fn a_really_full_disk_image_asks_for_space_and_opens_after_it_is_freed() {
         let hdiutil = |args: &[&std::ffi::OsStr]| {
-            assert!(std::process::Command::new("hdiutil").args(args).output().unwrap().status.success());
+            assert!(std::process::Command::new("hdiutil")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
         };
         for format in ["APFS", "HFS+"] {
             let work = testkit::tmp();
             let (image, disk) = (work.path().join("small.dmg"), work.path().join("disk"));
-            hdiutil(&["create".as_ref(), "-size".as_ref(), "16m".as_ref(), "-fs".as_ref(), format.as_ref(), image.as_ref()]);
-            hdiutil(&["attach".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), disk.as_ref(), image.as_ref()]);
+            hdiutil(&[
+                "create".as_ref(),
+                "-size".as_ref(),
+                "16m".as_ref(),
+                "-fs".as_ref(),
+                format.as_ref(),
+                image.as_ref(),
+            ]);
+            hdiutil(&[
+                "attach".as_ref(),
+                "-nobrowse".as_ref(),
+                "-mountpoint".as_ref(),
+                disk.as_ref(),
+                image.as_ref(),
+            ]);
             let outcome = std::panic::catch_unwind(|| {
                 drop(open_archive_in(&disk).unwrap());
                 let before = std::fs::read(disk.join(ARCHIVE_FILE)).unwrap();
@@ -1743,14 +2134,22 @@ mod tests {
                 let filler = disk.join("filler");
                 let mut file = std::fs::File::create(&filler).unwrap();
                 for size in [1 << 20, 4096, 512] {
-                    while std::io::Write::write_all(&mut file, &vec![7; size]).and_then(|()| file.sync_all()).is_ok() {}
+                    while std::io::Write::write_all(&mut file, &vec![7; size])
+                        .and_then(|()| file.sync_all())
+                        .is_ok()
+                    {}
                 }
                 drop(file);
                 let (fallback, problem) = open_or_recover_in(&disk);
                 assert!(!probe.exists());
-                let health = ArchiveHealth { problem: Mutex::new(problem) };
+                let health = ArchiveHealth {
+                    problem: Mutex::new(problem),
+                };
                 let status = health.status();
-                assert!(status.message.clone().unwrap().contains("Free up space"), "{format}: {status:?}");
+                assert!(
+                    status.message.clone().unwrap().contains("Free up space"),
+                    "{format}: {status:?}"
+                );
                 assert!(!status.can_move_aside);
                 assert!(move_aside_core(&disk, &fallback, &health).is_err());
                 assert!(retry_archive_core(&disk, &fallback, &health).is_err());
@@ -1769,7 +2168,10 @@ mod tests {
         let data = testkit::tmp();
         let home = testkit::tmp();
         let expected = {
-            let state = CoreState::new(open_archive_in(data.path()).unwrap(), staged_targets(home.path()));
+            let state = CoreState::new(
+                open_archive_in(data.path()).unwrap(),
+                staged_targets(home.path()),
+            );
             import_now_core(&state, None, &|_| {}).unwrap();
             state.archive.stats().unwrap()
         };
@@ -1801,7 +2203,9 @@ mod tests {
         assert!(health.status().ok);
         assert_eq!(state.archive.stats().unwrap(), expected);
         assert!(retry_archive_core(data.path(), &fallback, &health).is_err());
-        assert!(fallback.retry_open(&data.path().join(ARCHIVE_FILE)).is_err());
+        assert!(fallback
+            .retry_open(&data.path().join(ARCHIVE_FILE))
+            .is_err());
         assert_eq!(state.archive.stats().unwrap(), expected);
     }
 
@@ -1829,8 +2233,15 @@ mod tests {
         let health = ArchiveHealth::default();
         let err = move_aside_core(data.path(), &archive, &health).unwrap_err();
         assert_eq!(err.code, "invalid_input");
-        assert!(data.path().join(ARCHIVE_FILE).exists(), "the archive stays where it is");
-        let names: Vec<String> = std::fs::read_dir(data.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(
+            data.path().join(ARCHIVE_FILE).exists(),
+            "the archive stays where it is"
+        );
+        let names: Vec<String> = std::fs::read_dir(data.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
         assert!(!names.iter().any(|n| n.contains(".bak-")), "{names:?}");
         // With a recorded problem the move goes ahead and the problem is cleared.
         *health.problem.lock().unwrap() = Some(open_problem("not a database"));
@@ -1846,17 +2257,37 @@ mod tests {
         use crate::archive_api::testkit::tmp;
         let data = tmp();
         let path = data.path().join(ARCHIVE_FILE);
-        std::fs::write(&path, b"this is not a database, it is a damaged archive file").unwrap();
+        std::fs::write(
+            &path,
+            b"this is not a database, it is a damaged archive file",
+        )
+        .unwrap();
         let before = std::fs::read(&path).unwrap();
         let (archive, problem) = open_or_recover_in(data.path());
         let problem = problem.expect("a damaged archive is reported").message;
         assert!(problem.contains("damaged"), "{problem}");
-        assert_eq!(archive.stats().unwrap().sessions, 0, "the app runs on an empty archive");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "the file is left untouched");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the app runs on an empty archive"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the file is left untouched"
+        );
 
         let moved = move_archive_aside_in(data.path(), &archive).unwrap();
-        assert_eq!(std::fs::read(&moved).unwrap(), before, "the old file is kept, renamed");
-        assert!(moved.file_name().unwrap().to_string_lossy().starts_with("armillary-archive.sqlite3.bak-"));
+        assert_eq!(
+            std::fs::read(&moved).unwrap(),
+            before,
+            "the old file is kept, renamed"
+        );
+        assert!(moved
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("armillary-archive.sqlite3.bak-"));
         let (reopened, problem) = open_or_recover_in(data.path());
         assert!(problem.is_none(), "a fresh archive now sits at the path");
         drop(reopened);
@@ -1910,28 +2341,50 @@ mod tests {
         let all = sessions_query_core(archive, &SessionQuery::default()).unwrap();
         assert_eq!(all.total, 2);
         assert_eq!(all.items[0].agent_id, "claude-code");
-        assert_eq!(all.items[0].project_root.as_deref(), Some("/Users/developer/code/my-web-app"));
+        assert_eq!(
+            all.items[0].project_root.as_deref(),
+            Some("/Users/developer/code/my-web-app")
+        );
         let only_codex = sessions_query_core(
             archive,
-            &SessionQuery { agent: Some("codex-cli".into()), ..Default::default() },
+            &SessionQuery {
+                agent: Some("codex-cli".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(only_codex.items.len(), 1);
-        assert_eq!(only_codex.items[0].project_root.as_deref(), Some("/home/developer/projects/core-api"));
+        assert_eq!(
+            only_codex.items[0].project_root.as_deref(),
+            Some("/home/developer/projects/core-api")
+        );
         let paged = sessions_query_core(
             archive,
-            &SessionQuery { limit: Some(1), offset: Some(1), ..Default::default() },
+            &SessionQuery {
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(paged.items.len(), 1);
         assert_eq!(paged.total, 2);
 
         // Search over both agents with snippets.
-        let hits = search_core(archive, &SearchInput { query: "package".into(), ..Default::default() })
-            .unwrap();
+        let hits = search_core(
+            archive,
+            &SearchInput {
+                query: "package".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!hits.items.is_empty());
         assert!(hits.items.iter().any(|h| !h.highlights.is_empty()));
-        assert!(hits.items.iter().all(|h| !h.text.contains('<') || !h.text.contains("<mark>")));
+        assert!(hits
+            .items
+            .iter()
+            .all(|h| !h.text.contains('<') || !h.text.contains("<mark>")));
         let codex_hits = search_core(
             archive,
             &SearchInput {
@@ -1965,7 +2418,10 @@ mod tests {
                 matches!(b, ContentBlock::ToolCall { files, .. } if files.iter().any(|f| f.contains("package.json")))
             })
         });
-        assert!(has_package_json, "tool call blocks retained with file arguments");
+        assert!(
+            has_package_json,
+            "tool call blocks retained with file arguments"
+        );
     }
 
     #[test]
@@ -1978,13 +2434,29 @@ mod tests {
         let events = events.into_inner().unwrap();
 
         let first = events.first().unwrap();
-        assert_eq!((first.agent_id.as_str(), first.phase.as_str()), ("", "started"));
+        assert_eq!(
+            (first.agent_id.as_str(), first.phase.as_str()),
+            ("", "started")
+        );
         let last = events.last().unwrap();
-        assert_eq!((last.agent_id.as_str(), last.phase.as_str()), ("", "finished"));
+        assert_eq!(
+            (last.agent_id.as_str(), last.phase.as_str()),
+            ("", "finished")
+        );
         assert_eq!(last.sessions_imported, summary.sessions);
         for id in ["claude-code", "codex-cli"] {
-            assert!(events.iter().any(|e| e.agent_id == id && e.phase == "started"), "{id} started");
-            assert!(events.iter().any(|e| e.agent_id == id && e.phase == "finished"), "{id} finished");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.agent_id == id && e.phase == "started"),
+                "{id} started"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.agent_id == id && e.phase == "finished"),
+                "{id} finished"
+            );
         }
     }
 
@@ -1994,7 +2466,10 @@ mod tests {
         let state = state_with_fixtures(tmp.path());
         let before = state.archive.stats().unwrap();
         let summary = import_now_core(&state, None, &|_| {}).unwrap();
-        assert_eq!(summary.sessions, 2, "second run still reports what it re-imported");
+        assert_eq!(
+            summary.sessions, 2,
+            "second run still reports what it re-imported"
+        );
         let after = state.archive.stats().unwrap();
         assert_eq!(before, after, "re-import must not duplicate rows");
         let all = sessions_query_core(&state.archive, &SessionQuery::default()).unwrap();
@@ -2015,7 +2490,10 @@ mod tests {
 
         let hits = search_core(
             &state.archive,
-            &SearchInput { query: "watcherglow".into(), ..Default::default() },
+            &SearchInput {
+                query: "watcherglow".into(),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(hits.items.len(), 1, "new content is searchable");
@@ -2023,7 +2501,10 @@ mod tests {
         assert_eq!(all.total, 2, "still one session per native id");
         let claude = sessions_query_core(
             &state.archive,
-            &SessionQuery { agent: Some("claude-code".into()), ..Default::default() },
+            &SessionQuery {
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(claude.items[0].turns > 1, "the changed session grew");
@@ -2038,11 +2519,15 @@ mod tests {
         let all = sessions_query_core(archive, &SessionQuery::default()).unwrap();
         let claude_session = &all.items[0];
         let original_turns = claude_session.turns;
-        let original_messages =
-            messages_page_core(archive, &claude_session.id, Some(200), None).unwrap().total;
+        let original_messages = messages_page_core(archive, &claude_session.id, Some(200), None)
+            .unwrap()
+            .total;
 
         // Append a corrupted line to claude's session file.
-        append_record(&claude_file(&state), "{\"type\":\"user\",\"broken\":[corrupted");
+        append_record(
+            &claude_file(&state),
+            "{\"type\":\"user\",\"broken\":[corrupted",
+        );
 
         // Run import - must not overwrite valid data.
         let _ = import_now_core(&state, Some("claude-code"), &|_| {});
@@ -2050,8 +2535,9 @@ mod tests {
         // Data in archive remains the old complete data.
         let session_after = session_get_core(archive, &claude_session.id).unwrap();
         assert_eq!(session_after.turns, original_turns, "turns preserved");
-        let messages_after =
-            messages_page_core(archive, &claude_session.id, Some(200), None).unwrap().total;
+        let messages_after = messages_page_core(archive, &claude_session.id, Some(200), None)
+            .unwrap()
+            .total;
         assert_eq!(messages_after, original_messages, "messages preserved");
 
         // Diagnostics recorded the read failure.
@@ -2082,20 +2568,33 @@ mod tests {
         let err = session_get_core(archive, "0000000000000000").unwrap_err();
         assert_eq!(err.code, "not_found");
 
-        let err = search_core(archive, &SearchInput { query: "   ".into(), ..Default::default() })
-            .unwrap_err();
-        assert_eq!(err.code, "invalid_input");
-
-        let err = sessions_query_core(
+        let err = search_core(
             archive,
-            &SessionQuery { from: Some(10), to: Some(5), ..Default::default() },
+            &SearchInput {
+                query: "   ".into(),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_input");
 
         let err = sessions_query_core(
             archive,
-            &SessionQuery { limit: Some(100_000), ..Default::default() },
+            &SessionQuery {
+                from: Some(10),
+                to: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+
+        let err = sessions_query_core(
+            archive,
+            &SessionQuery {
+                limit: Some(100_000),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_input");
@@ -2121,12 +2620,19 @@ mod tests {
             }
         }
         let state = CoreState::new(archive, targets);
-        let ids: Vec<String> = state.targets_snapshot().iter().map(|t| t.adapter.id.clone()).collect();
+        let ids: Vec<String> = state
+            .targets_snapshot()
+            .iter()
+            .map(|t| t.adapter.id.clone())
+            .collect();
         let mut imported = Vec::new();
         for id in &ids {
             match import_now_core(&state, Some(id), &|_| {}) {
                 Ok(sum) => {
-                    eprintln!("SMOKE {id}: ok, {} sessions, {} messages", sum.sessions, sum.messages);
+                    eprintln!(
+                        "SMOKE {id}: ok, {} sessions, {} messages",
+                        sum.sessions, sum.messages
+                    );
                     if sum.sessions > 0 {
                         imported.push(id.clone());
                     }
@@ -2141,12 +2647,23 @@ mod tests {
         for term in ["design", "refactor", "parser"] {
             let hits = search_core(
                 &state.archive,
-                &SearchInput { query: term.into(), limit: Some(5), ..Default::default() },
+                &SearchInput {
+                    query: term.into(),
+                    limit: Some(5),
+                    ..Default::default()
+                },
             )
             .unwrap();
             eprintln!("SMOKE search '{term}': {} hits", hits.items.len());
             for h in hits.items.iter().take(3) {
-                eprintln!("  hit session={}.. seq={} kind={:?} score={:.2} text={}", &h.session_id[..8], h.seq, h.kind, h.score, h.text);
+                eprintln!(
+                    "  hit session={}.. seq={} kind={:?} score={:.2} text={}",
+                    &h.session_id[..8],
+                    h.seq,
+                    h.kind,
+                    h.score,
+                    h.text
+                );
             }
         }
     }
@@ -2170,7 +2687,9 @@ mod tests {
                 (
                     if seq % 2 == 1 { "user" } else { "assistant" },
                     Some(T0 + seq * 1000),
-                    vec![CB::Text { text: (*text).to_string() }],
+                    vec![CB::Text {
+                        text: (*text).to_string(),
+                    }],
                 )
             })
             .collect();
@@ -2262,7 +2781,12 @@ mod tests {
     }
 
     fn search_input(query: &str, limit: Option<u32>, offset: Option<u32>) -> SearchInput {
-        SearchInput { query: query.into(), limit, offset, ..Default::default() }
+        SearchInput {
+            query: query.into(),
+            limit,
+            offset,
+            ..Default::default()
+        }
     }
 
     // ---------- split_snippet ----------
@@ -2379,8 +2903,19 @@ mod tests {
         assert_eq!(json["has_more"], serde_json::json!(false));
         let item = &json["items"][0];
         for key in [
-            "session_id", "message_id", "seq", "block_index", "kind", "at", "score", "text",
-            "highlights", "agent_id", "project_root", "session_title", "session_started_at",
+            "session_id",
+            "message_id",
+            "seq",
+            "block_index",
+            "kind",
+            "at",
+            "score",
+            "text",
+            "highlights",
+            "agent_id",
+            "project_root",
+            "session_title",
+            "session_started_at",
         ] {
             assert!(item.get(key).is_some(), "missing key {key}");
         }
@@ -2394,14 +2929,25 @@ mod tests {
         let (archive, _) = synth(&refs);
 
         let p1 = search_core(&archive, &search_input("sharedterm", Some(2), Some(0))).unwrap();
-        assert_eq!((p1.items.len(), p1.limit, p1.offset, p1.has_more), (2, 2, 0, true));
+        assert_eq!(
+            (p1.items.len(), p1.limit, p1.offset, p1.has_more),
+            (2, 2, 0, true)
+        );
         let p2 = search_core(&archive, &search_input("sharedterm", Some(2), Some(2))).unwrap();
-        assert_eq!((p2.items.len(), p2.limit, p2.offset, p2.has_more), (2, 2, 2, true));
+        assert_eq!(
+            (p2.items.len(), p2.limit, p2.offset, p2.has_more),
+            (2, 2, 2, true)
+        );
         let p3 = search_core(&archive, &search_input("sharedterm", Some(2), Some(4))).unwrap();
-        assert_eq!((p3.items.len(), p3.limit, p3.offset, p3.has_more), (1, 2, 4, false));
+        assert_eq!(
+            (p3.items.len(), p3.limit, p3.offset, p3.has_more),
+            (1, 2, 4, false)
+        );
 
-        let mut ids: Vec<String> =
-            [p1, p2, p3].iter().flat_map(|p| p.items.iter().map(|h| h.message_id.clone())).collect();
+        let mut ids: Vec<String> = [p1, p2, p3]
+            .iter()
+            .flat_map(|p| p.items.iter().map(|h| h.message_id.clone()))
+            .collect();
         assert_eq!(ids.len(), 5);
         ids.sort();
         ids.dedup();
@@ -2416,7 +2962,8 @@ mod tests {
     fn search_limit_validation_is_unchanged() {
         let (archive, _) = synth(&["alphaneedle"]);
         for bad in [0u32, 201] {
-            let err = search_core(&archive, &search_input("alphaneedle", Some(bad), None)).unwrap_err();
+            let err =
+                search_core(&archive, &search_input("alphaneedle", Some(bad), None)).unwrap_err();
             assert_eq!(err.code, "invalid_input");
         }
         assert!(search_core(&archive, &search_input("alphaneedle", Some(200), None)).is_ok());
@@ -2425,14 +2972,26 @@ mod tests {
 
     #[test]
     fn search_highlights_point_at_the_query_term_in_text() {
-        let (archive, _) = synth(&["\u{1F600}\u{1F600} some words before needlefind and more after"]);
+        let (archive, _) =
+            synth(&["\u{1F600}\u{1F600} some words before needlefind and more after"]);
         let page = search_core(&archive, &search_input("needlefind", None, None)).unwrap();
         let hit = &page.items[0];
-        assert!(!hit.text.contains(S) && !hit.text.contains(E), "sentinels removed: {:?}", hit.text);
+        assert!(
+            !hit.text.contains(S) && !hit.text.contains(E),
+            "sentinels removed: {:?}",
+            hit.text
+        );
         assert_eq!(hit.highlights.len(), 1);
-        assert_eq!(utf16_slice(&hit.text, hit.highlights[0]).to_lowercase(), "needlefind");
+        assert_eq!(
+            utf16_slice(&hit.text, hit.highlights[0]).to_lowercase(),
+            "needlefind"
+        );
         // The emoji pair before the hit makes UTF-16 offsets differ from char offsets.
-        let char_start = hit.text.find("needlefind").map(|b| hit.text[..b].chars().count()).unwrap();
+        let char_start = hit
+            .text
+            .find("needlefind")
+            .map(|b| hit.text[..b].chars().count())
+            .unwrap();
         assert_ne!(hit.highlights[0][0] as usize, char_start);
     }
 
@@ -2441,23 +3000,31 @@ mod tests {
         let (archive, _) = synth(&["wrap with <mark>tag</mark> then literalneedle"]);
         let page = search_core(&archive, &search_input("literalneedle", None, None)).unwrap();
         let hit = &page.items[0];
-        assert!(hit.text.contains("<mark>tag</mark>"), "literal markup preserved: {:?}", hit.text);
+        assert!(
+            hit.text.contains("<mark>tag</mark>"),
+            "literal markup preserved: {:?}",
+            hit.text
+        );
         assert_eq!(hit.highlights.len(), 1);
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "literalneedle");
     }
 
-
     // ---------- display title and activity span ----------
 
     fn utext(t: &str) -> CB {
-        CB::Text { text: t.to_string() }
+        CB::Text {
+            text: t.to_string(),
+        }
     }
 
     /// The only session of a synthetic archive, as sessions_query and session_get return it.
     fn rows(archive: &Archive, batch: &ImportBatch) -> (SessionRow, SessionRow) {
         let listed = sessions_query_core(archive, &SessionQuery::default()).unwrap();
         assert_eq!(listed.items.len(), 1);
-        (listed.items[0].clone(), session_get_core(archive, &batch.sessions[0].session.id).unwrap())
+        (
+            listed.items[0].clone(),
+            session_get_core(archive, &batch.sessions[0].session.id).unwrap(),
+        )
     }
 
     #[test]
@@ -2483,10 +3050,27 @@ mod tests {
         assert!(archive.import_batch(&batch).unwrap().applied);
 
         let (listed, opened) = rows(&archive, &batch);
-        assert_eq!((listed.usage.input_tokens, listed.usage.output_tokens), (Some(300), Some(150)));
+        assert_eq!(
+            (listed.usage.input_tokens, listed.usage.output_tokens),
+            (Some(300), Some(150))
+        );
         assert!(listed.usage.observations.is_empty());
-        assert_eq!(opened.usage.observations.len(), 3, "one session still has them");
-        assert_eq!(archive.get_session(&id).unwrap().unwrap().usage.observations.len(), 3, "and so has the archive");
+        assert_eq!(
+            opened.usage.observations.len(),
+            3,
+            "one session still has them"
+        );
+        assert_eq!(
+            archive
+                .get_session(&id)
+                .unwrap()
+                .unwrap()
+                .usage
+                .observations
+                .len(),
+            3,
+            "and so has the archive"
+        );
     }
 
     #[test]
@@ -2504,15 +3088,26 @@ mod tests {
         let (archive, _batch) = synth_custom(
             None,
             vec![
-                ("user", Some(T0 + 1000), vec![utext("Fix the flaky login test. It fails on CI only.")]),
-                ("assistant", Some(T0 + 2000), vec![utext("Looking at the zetaneedle fixture now.")]),
+                (
+                    "user",
+                    Some(T0 + 1000),
+                    vec![utext("Fix the flaky login test. It fails on CI only.")],
+                ),
+                (
+                    "assistant",
+                    Some(T0 + 2000),
+                    vec![utext("Looking at the zetaneedle fixture now.")],
+                ),
             ],
         );
         let page = search_core(&archive, &search_input("zetaneedle", None, None)).unwrap();
         assert_eq!(page.items.len(), 1);
         let hit = &page.items[0];
         assert_eq!(hit.session_title, None, "the native title stays unknown");
-        assert_eq!(hit.session_display_title.as_deref(), Some("Fix the flaky login test."));
+        assert_eq!(
+            hit.session_display_title.as_deref(),
+            Some("Fix the flaky login test.")
+        );
         let json = serde_json::to_value(hit).unwrap();
         assert!(json.get("session_display_title").is_some());
     }
@@ -2522,31 +3117,63 @@ mod tests {
         let (archive, batch) = synth_custom(
             None,
             vec![
-                ("assistant", Some(T0 + 1000), vec![utext("An assistant line that must not be used.")]),
-                ("user", Some(T0 + 2000), vec![utext("Fix the flaky login test. It fails on CI only.")]),
+                (
+                    "assistant",
+                    Some(T0 + 1000),
+                    vec![utext("An assistant line that must not be used.")],
+                ),
+                (
+                    "user",
+                    Some(T0 + 2000),
+                    vec![utext("Fix the flaky login test. It fails on CI only.")],
+                ),
                 ("user", Some(T0 + 3000), vec![utext("A later prompt")]),
             ],
         );
         for row in [rows(&archive, &batch).0, rows(&archive, &batch).1] {
             assert_eq!(row.title, None, "the contract title stays unknown");
-            assert_eq!(row.display_title.as_deref(), Some("Fix the flaky login test."));
+            assert_eq!(
+                row.display_title.as_deref(),
+                Some("Fix the flaky login test.")
+            );
             assert_eq!(row.title_source, Some(TitleSource::FirstPrompt));
         }
         let json = serde_json::to_value(rows(&archive, &batch).0).unwrap();
         assert_eq!(json["title"], serde_json::Value::Null);
-        assert_eq!(json["display_title"], serde_json::json!("Fix the flaky login test."));
+        assert_eq!(
+            json["display_title"],
+            serde_json::json!("Fix the flaky login test.")
+        );
         assert_eq!(json["title_source"], serde_json::json!("first_prompt"));
         // A superset of the contract Session: its own fields stay at the top level.
-        for key in ["id", "agent_id", "provenance", "started_at", "status", "turns", "usage"] {
+        for key in [
+            "id",
+            "agent_id",
+            "provenance",
+            "started_at",
+            "status",
+            "turns",
+            "usage",
+        ] {
             assert!(json.get(key).is_some(), "missing contract key {key}");
         }
         // Take the extra fields away and what remains is exactly the contract Session.
         let mut contract = json;
-        for key in ["display_title", "title_source", "first_activity_at", "last_activity_at", "pinned"] {
+        for key in [
+            "display_title",
+            "title_source",
+            "first_activity_at",
+            "last_activity_at",
+            "pinned",
+        ] {
             contract.as_object_mut().unwrap().remove(key);
         }
-        let back: Session = serde_json::from_value(contract).expect("the rest is a contract Session");
-        let stored = archive.get_session(&batch.sessions[0].session.id).unwrap().unwrap();
+        let back: Session =
+            serde_json::from_value(contract).expect("the rest is a contract Session");
+        let stored = archive
+            .get_session(&batch.sessions[0].session.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(back, stored);
     }
 
@@ -2559,7 +3186,11 @@ mod tests {
                 (
                     "user",
                     Some(T0 + 2000),
-                    vec![CB::ToolResult { call_id: "c".into(), output: serde_json::json!("x"), is_error: None }],
+                    vec![CB::ToolResult {
+                        call_id: "c".into(),
+                        output: serde_json::json!("x"),
+                        is_error: None,
+                    }],
                 ),
             ],
         );
@@ -2603,16 +3234,32 @@ mod tests {
     #[test]
     fn derive_display_title_picks_the_shorter_of_sentence_and_line() {
         let d = derive_display_title;
-        assert_eq!(d("Fix the bug. Then deploy it.").as_deref(), Some("Fix the bug."));
-        assert_eq!(d("Refactor the parser\nso that it handles tabs. More.").as_deref(), Some("Refactor the parser"));
-        assert_eq!(d("Why is it slow? Profile it.").as_deref(), Some("Why is it slow?"));
-        assert_eq!(d("Open main.rs and read it").as_deref(), Some("Open main.rs and read it"), "a dot inside a name ends nothing");
+        assert_eq!(
+            d("Fix the bug. Then deploy it.").as_deref(),
+            Some("Fix the bug.")
+        );
+        assert_eq!(
+            d("Refactor the parser\nso that it handles tabs. More.").as_deref(),
+            Some("Refactor the parser")
+        );
+        assert_eq!(
+            d("Why is it slow? Profile it.").as_deref(),
+            Some("Why is it slow?")
+        );
+        assert_eq!(
+            d("Open main.rs and read it").as_deref(),
+            Some("Open main.rs and read it"),
+            "a dot inside a name ends nothing"
+        );
     }
 
     #[test]
     fn derive_display_title_collapses_whitespace_and_skips_blank_text() {
         let d = derive_display_title;
-        assert_eq!(d("  \n  Add   retry\t logic  \n second line").as_deref(), Some("Add retry logic"));
+        assert_eq!(
+            d("  \n  Add   retry\t logic  \n second line").as_deref(),
+            Some("Add retry logic")
+        );
         assert_eq!(d(""), None);
         assert_eq!(d(" \n\t "), None);
     }
@@ -2622,22 +3269,40 @@ mod tests {
         let words: Vec<String> = (1..=40).map(|i| format!("word{i}")).collect();
         let long = words.join(" ");
         let got = derive_display_title(&long).unwrap();
-        assert!(got.chars().count() <= 70, "{} chars: {got}", got.chars().count());
-        let head = got.strip_suffix("...").expect("a cut title ends with a plain ...");
-        assert!(!head.ends_with(' '), "no space before the ellipsis: {got:?}");
+        assert!(
+            got.chars().count() <= 70,
+            "{} chars: {got}",
+            got.chars().count()
+        );
+        let head = got
+            .strip_suffix("...")
+            .expect("a cut title ends with a plain ...");
+        assert!(
+            !head.ends_with(' '),
+            "no space before the ellipsis: {got:?}"
+        );
         assert!(long.starts_with(head), "the kept part is a prefix");
         let next = long[head.len()..].chars().next().unwrap();
         assert_eq!(next, ' ', "cut on a word boundary, not inside a word");
         assert!(!got.contains('\u{2026}'), "plain three dots");
         // Exactly at the limit is not cut.
         let exact = "a".repeat(70);
-        assert_eq!(derive_display_title(&exact).as_deref(), Some(exact.as_str()));
+        assert_eq!(
+            derive_display_title(&exact).as_deref(),
+            Some(exact.as_str())
+        );
         // One long token has no boundary: a hard cut that still fits.
         let token = derive_display_title(&"x".repeat(200)).unwrap();
-        assert!(token.chars().count() <= 70 && token.ends_with("..."), "{token}");
+        assert!(
+            token.chars().count() <= 70 && token.ends_with("..."),
+            "{token}"
+        );
         // Characters, not bytes: non-BMP text is not split in the middle.
         let emoji = derive_display_title(&"\u{1F600} ".repeat(60)).unwrap();
-        assert!(emoji.chars().count() <= 70 && emoji.ends_with("..."), "{emoji}");
+        assert!(
+            emoji.chars().count() <= 70 && emoji.ends_with("..."),
+            "{emoji}"
+        );
     }
 
     #[test]
@@ -2651,9 +3316,26 @@ mod tests {
 
         let row = session_get_core(&archive, &id).unwrap();
         assert!(row.pinned);
-        let pinned = sessions_query_core(&archive, &SessionQuery { pinned: Some(true), ..Default::default() }).unwrap();
-        assert_eq!((pinned.total, pinned.items[0].id.as_str()), (1, id.as_str()));
-        let unpinned = sessions_query_core(&archive, &SessionQuery { pinned: Some(false), ..Default::default() }).unwrap();
+        let pinned = sessions_query_core(
+            &archive,
+            &SessionQuery {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (pinned.total, pinned.items[0].id.as_str()),
+            (1, id.as_str())
+        );
+        let unpinned = sessions_query_core(
+            &archive,
+            &SessionQuery {
+                pinned: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(unpinned.total, 0);
         let hits = search_core(&archive, &search_input("needle", None, None)).unwrap();
         assert_eq!(hits.items.len(), 1);
@@ -2661,23 +3343,44 @@ mod tests {
 
         session_pin_set_core(&archive, &id, false).unwrap();
         assert!(!session_get_core(&archive, &id).unwrap().pinned);
-        assert!(session_pin_set_core(&archive, "not-a-session-id", true).unwrap_err().code == "invalid_input");
-        assert!(session_pin_set_core(&archive, &"0".repeat(64), true).unwrap_err().code == "not_found");
+        assert!(
+            session_pin_set_core(&archive, "not-a-session-id", true)
+                .unwrap_err()
+                .code
+                == "invalid_input"
+        );
+        assert!(
+            session_pin_set_core(&archive, &"0".repeat(64), true)
+                .unwrap_err()
+                .code
+                == "not_found"
+        );
     }
 
     // ---------- readable tool hits ----------
 
     fn tool_call(name: &str, input: serde_json::Value) -> CB {
-        CB::ToolCall { call_id: "call-1".into(), native_id: None, name: name.into(), input, files: vec![] }
+        CB::ToolCall {
+            call_id: "call-1".into(),
+            native_id: None,
+            name: name.into(),
+            input,
+            files: vec![],
+        }
     }
 
     fn tool_result(output: serde_json::Value) -> CB {
-        CB::ToolResult { call_id: "call-1".into(), output, is_error: None }
+        CB::ToolResult {
+            call_id: "call-1".into(),
+            output,
+            is_error: None,
+        }
     }
 
     /// Search a one-message archive whose only block is `block`.
     fn one_hit(block: CB, query: &str) -> SearchHit {
-        let (archive, _) = synth_custom(Some("t"), vec![("assistant", Some(T0 + 1000), vec![block])]);
+        let (archive, _) =
+            synth_custom(Some("t"), vec![("assistant", Some(T0 + 1000), vec![block])]);
         let page = search_core(&archive, &search_input(query, None, None)).unwrap();
         assert_eq!(page.items.len(), 1, "{query}");
         page.items[0].clone()
@@ -2693,8 +3396,15 @@ mod tests {
             "ratelimit",
         );
         assert_eq!(hit.kind, HitKind::Tool);
-        assert_eq!(hit.text, "Bash: cargo test --lib ratelimit (Rerun the rate limiter tests)");
-        assert!(!hit.text.contains('\\') && !hit.text.contains('{') && !hit.text.contains('}'), "{:?}", hit.text);
+        assert_eq!(
+            hit.text,
+            "Bash: cargo test --lib ratelimit (Rerun the rate limiter tests)"
+        );
+        assert!(
+            !hit.text.contains('\\') && !hit.text.contains('{') && !hit.text.contains('}'),
+            "{:?}",
+            hit.text
+        );
         assert_eq!(hit.highlights.len(), 1);
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "ratelimit");
     }
@@ -2702,10 +3412,16 @@ mod tests {
     #[test]
     fn tool_call_main_value_follows_the_folio_key_preference() {
         let hit = one_hit(
-            tool_call("Read", serde_json::json!({"description": "look", "pattern": "zzz", "path": "/a/b.rs", "query": "q"})),
+            tool_call(
+                "Read",
+                serde_json::json!({"description": "look", "pattern": "zzz", "path": "/a/b.rs", "query": "q"}),
+            ),
             "zzz",
         );
-        assert_eq!(hit.text, "Read: /a/b.rs (look)", "path beats pattern and query");
+        assert_eq!(
+            hit.text, "Read: /a/b.rs (look)",
+            "path beats pattern and query"
+        );
         // The query term is not in the rendered text, so there is nothing to highlight.
         assert!(hit.highlights.is_empty());
     }
@@ -2713,17 +3429,26 @@ mod tests {
     #[test]
     fn tool_call_without_a_main_key_shows_compact_key_value_pairs() {
         let hit = one_hit(
-            tool_call("Task", serde_json::json!({"depth": 3, "prompt": "do  the\nthing needlepair", "subagent": "x"})),
+            tool_call(
+                "Task",
+                serde_json::json!({"depth": 3, "prompt": "do  the\nthing needlepair", "subagent": "x"}),
+            ),
             "needlepair",
         );
-        assert_eq!(hit.text, "Task: depth: 3, prompt: do the thing needlepair, subagent: x");
+        assert_eq!(
+            hit.text,
+            "Task: depth: 3, prompt: do the thing needlepair, subagent: x"
+        );
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "needlepair");
     }
 
     #[test]
     fn tool_call_values_are_unescaped_and_whitespace_collapsed() {
         let hit = one_hit(
-            tool_call("Bash", serde_json::json!({"command": "echo \"quoted\"\n  && ls\t needleesc"})),
+            tool_call(
+                "Bash",
+                serde_json::json!({"command": "echo \"quoted\"\n  && ls\t needleesc"}),
+            ),
             "needleesc",
         );
         assert_eq!(hit.text, "Bash: echo \"quoted\" && ls needleesc");
@@ -2731,7 +3456,12 @@ mod tests {
 
     #[test]
     fn tool_result_hit_shows_the_unescaped_output_text() {
-        let hit = one_hit(tool_result(serde_json::json!("line one\nline two with needletool\n  \"quoted\"")), "needletool");
+        let hit = one_hit(
+            tool_result(serde_json::json!(
+                "line one\nline two with needletool\n  \"quoted\""
+            )),
+            "needletool",
+        );
         assert_eq!(hit.kind, HitKind::Tool);
         assert_eq!(hit.text, "line one line two with needletool \"quoted\"");
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "needletool");
@@ -2739,49 +3469,104 @@ mod tests {
 
     #[test]
     fn tool_result_json_output_is_compact_and_unescaped() {
-        let hit = one_hit(tool_result(serde_json::json!({"stdout": "ok needlejson \"x\"\nnext", "code": 0})), "needlejson");
-        assert!(!hit.text.contains('\\'), "no escape sequences: {:?}", hit.text);
+        let hit = one_hit(
+            tool_result(serde_json::json!({"stdout": "ok needlejson \"x\"\nnext", "code": 0})),
+            "needlejson",
+        );
+        assert!(
+            !hit.text.contains('\\'),
+            "no escape sequences: {:?}",
+            hit.text
+        );
         assert!(!hit.text.contains('\n'));
-        assert!(hit.text.contains("ok needlejson \"x\" next"), "{:?}", hit.text);
+        assert!(
+            hit.text.contains("ok needlejson \"x\" next"),
+            "{:?}",
+            hit.text
+        );
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "needlejson");
     }
 
     #[test]
     fn tool_hit_highlights_cjk_inside_a_run_with_utf16_offsets() {
-        let hit = one_hit(tool_result(serde_json::json!("😀 今天的休斯顿天气非常潮湿")), "天气");
-        let marked: String = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+        let hit = one_hit(
+            tool_result(serde_json::json!("😀 今天的休斯顿天气非常潮湿")),
+            "天气",
+        );
+        let marked: String = hit
+            .highlights
+            .iter()
+            .map(|r| utf16_slice(&hit.text, *r))
+            .collect();
         assert!(marked.contains("天气"), "{marked:?} in {:?}", hit.text);
-        assert!(hit.highlights.iter().all(|r| r[1] as usize <= hit.text.encode_utf16().count()));
+        assert!(hit
+            .highlights
+            .iter()
+            .all(|r| r[1] as usize <= hit.text.encode_utf16().count()));
     }
 
     #[test]
     fn tool_hit_ranges_are_utf16_after_non_bmp_characters() {
-        let hit = one_hit(tool_call("Bash", serde_json::json!({"command": "echo \u{1F600}\u{1F600} then marker here"})), "marker");
+        let hit = one_hit(
+            tool_call(
+                "Bash",
+                serde_json::json!({"command": "echo \u{1F600}\u{1F600} then marker here"}),
+            ),
+            "marker",
+        );
         assert_eq!(hit.text, "Bash: echo \u{1F600}\u{1F600} then marker here");
         assert_eq!(hit.highlights.len(), 1);
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "marker");
-        let char_start = hit.text.find("marker").map(|b| hit.text[..b].chars().count()).unwrap() as u32;
-        assert_eq!(hit.highlights[0][0], char_start + 2, "two surrogate pairs shift the UTF-16 offset");
+        let char_start = hit
+            .text
+            .find("marker")
+            .map(|b| hit.text[..b].chars().count())
+            .unwrap() as u32;
+        assert_eq!(
+            hit.highlights[0][0],
+            char_start + 2,
+            "two surrogate pairs shift the UTF-16 offset"
+        );
     }
 
     #[test]
     fn tool_hit_highlights_every_case_insensitive_occurrence_of_each_term() {
         let hit = one_hit(
-            tool_call("Bash", serde_json::json!({"command": "Needle then NEEDLE then needle and other"})),
+            tool_call(
+                "Bash",
+                serde_json::json!({"command": "Needle then NEEDLE then needle and other"}),
+            ),
             "needle other",
         );
-        let marked: Vec<String> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+        let marked: Vec<String> = hit
+            .highlights
+            .iter()
+            .map(|r| utf16_slice(&hit.text, *r))
+            .collect();
         assert_eq!(marked, vec!["Needle", "NEEDLE", "needle", "other"]);
     }
 
     #[test]
     fn tool_hit_shows_the_word_that_matched_instead_of_an_unrelated_prefix() {
         let mut wrong = Vec::new();
-        for (query, word) in [("\"quoted\"", "quoted"), ("cafe", "café"), ("x", "x"), ("東京", "東京")] {
-            let filler = if query == "東京" { "駅駅駅 ".repeat(40) } else { "prefix 東京駅 ".repeat(40) };
+        for (query, word) in [
+            ("\"quoted\"", "quoted"),
+            ("cafe", "café"),
+            ("x", "x"),
+            ("東京", "東京"),
+        ] {
+            let filler = if query == "東京" {
+                "駅駅駅 ".repeat(40)
+            } else {
+                "prefix 東京駅 ".repeat(40)
+            };
             let output = format!("{filler}found 😀 {word} here");
             let hit = one_hit(tool_result(serde_json::json!(output)), query);
-            let marked: Vec<_> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+            let marked: Vec<_> = hit
+                .highlights
+                .iter()
+                .map(|r| utf16_slice(&hit.text, *r))
+                .collect();
             if !hit.text.contains("found 😀") || marked != [word] {
                 wrong.push((query, hit.text, marked));
             }
@@ -2792,10 +3577,20 @@ mod tests {
     #[test]
     fn long_tool_hit_is_cut_to_a_window_around_the_first_match() {
         let filler = "lorem ipsum dolor sit amet ".repeat(30);
-        let hit = one_hit(tool_result(serde_json::json!(format!("{filler}needlewin {filler}"))), "needlewin");
-        assert!(hit.text.starts_with(" ... ") && hit.text.ends_with(" ... "), "{:?}", hit.text);
+        let hit = one_hit(
+            tool_result(serde_json::json!(format!("{filler}needlewin {filler}"))),
+            "needlewin",
+        );
+        assert!(
+            hit.text.starts_with(" ... ") && hit.text.ends_with(" ... "),
+            "{:?}",
+            hit.text
+        );
         let n = hit.text.chars().count();
-        assert!((150..=190).contains(&n), "about 160 characters plus the edges, got {n}");
+        assert!(
+            (150..=190).contains(&n),
+            "about 160 characters plus the edges, got {n}"
+        );
         assert_eq!(hit.highlights.len(), 1);
         assert_eq!(utf16_slice(&hit.text, hit.highlights[0]), "needlewin");
     }
@@ -2803,7 +3598,10 @@ mod tests {
     #[test]
     fn match_near_the_start_is_cut_only_at_the_end() {
         let filler = "lorem ipsum dolor sit amet ".repeat(30);
-        let hit = one_hit(tool_result(serde_json::json!(format!("needlestart {filler}"))), "needlestart");
+        let hit = one_hit(
+            tool_result(serde_json::json!(format!("needlestart {filler}"))),
+            "needlestart",
+        );
         assert!(hit.text.starts_with("needlestart"), "{:?}", hit.text);
         assert!(hit.text.ends_with(" ... "));
         assert_eq!(hit.highlights, vec![[0, 11]]);
@@ -2814,7 +3612,10 @@ mod tests {
         let (archive, _) = synth(&["plain words around needletext and more"]);
         let page = search_core(&archive, &search_input("needletext", None, None)).unwrap();
         assert_eq!(page.items[0].kind, HitKind::Message);
-        assert_eq!(utf16_slice(&page.items[0].text, page.items[0].highlights[0]), "needletext");
+        assert_eq!(
+            utf16_slice(&page.items[0].text, page.items[0].highlights[0]),
+            "needletext"
+        );
     }
 
     // ---------- messages_page ----------
@@ -2831,7 +3632,10 @@ mod tests {
         assert_eq!((page.total, page.limit, page.offset), (7, 100, 0));
         let seqs: Vec<u32> = page.items.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(page.items, batch.sessions[0].messages, "contract Message, blocks ordered");
+        assert_eq!(
+            page.items, batch.sessions[0].messages,
+            "contract Message, blocks ordered"
+        );
     }
 
     #[test]
@@ -2884,7 +3688,10 @@ mod tests {
         assert_eq!(session.project_root, expected.project_root);
         assert_eq!(session.agent_id, expected.agent_id);
         let json = serde_json::to_value(&session).unwrap();
-        assert!(json.get("messages").is_none(), "messages come from messages_page");
+        assert!(
+            json.get("messages").is_none(),
+            "messages come from messages_page"
+        );
     }
 
     #[test]
@@ -2898,7 +3705,10 @@ mod tests {
         let err = session_remove_core(&archive, id).unwrap_err();
         assert_eq!(err.code, "not_found");
         for bad in ["", "zz not hex", "../etc"] {
-            assert_eq!(session_remove_core(&archive, bad).unwrap_err().code, "invalid_input");
+            assert_eq!(
+                session_remove_core(&archive, bad).unwrap_err().code,
+                "invalid_input"
+            );
         }
     }
 
@@ -2952,13 +3762,19 @@ mod tests {
 
         let answer = session_remove_core(&archive, id).unwrap();
 
-        assert!(hit.exists(), "a moved-aside copy is never deleted for one chat");
+        assert!(
+            hit.exists(),
+            "a moved-aside copy is never deleted for one chat"
+        );
         assert!(miss.exists());
         assert!(unreadable.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(answer.aside_copies, 2, "the byte hit and the unreadable copy both count");
+            assert_eq!(
+                answer.aside_copies, 2,
+                "the byte hit and the unreadable copy both count"
+            );
             std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         #[cfg(not(unix))]
@@ -2969,7 +3785,10 @@ mod tests {
     #[test]
     fn a_stopped_import_now_says_import_stopped() {
         let e = import_now_error(crate::importer::IMPORT_CANCELLED.to_string());
-        assert_eq!((e.code.as_str(), e.message.as_str()), ("import_failed", "Import stopped"));
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("import_failed", "Import stopped")
+        );
         let other = import_now_error("disk full".to_string());
         assert_eq!(other.message, "disk full");
     }
@@ -2994,7 +3813,10 @@ mod tests {
             &|_| {},
         )
         .unwrap_err();
-        assert_eq!((err.code.as_str(), err.message.as_str()), ("import_failed", "Import stopped"));
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            ("import_failed", "Import stopped")
+        );
         assert_eq!(state.archive.stats().unwrap().sessions, 0);
     }
 
@@ -3004,7 +3826,9 @@ mod tests {
     fn import_diagnostics_validates_source_key() {
         let (archive, _) = seven();
         let good = "a".repeat(64);
-        assert!(import_diagnostics_core(&archive, Some(&good)).unwrap().is_empty());
+        assert!(import_diagnostics_core(&archive, Some(&good))
+            .unwrap()
+            .is_empty());
         for bad in [
             "".to_string(),
             "abc".to_string(),

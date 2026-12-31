@@ -56,6 +56,31 @@ export interface SessionFilter {
   pinned?: boolean;
 }
 
+
+/** usage_report input. Times bound usage events; the other fields match sessions_query. */
+export type UsageFilter = Omit<SessionFilter, "limit" | "offset">;
+
+/** One finest-grain usage sum, grouped by local day, project, agent and model. */
+export interface UsageReportRow {
+  day: string;
+  project_root: string | null;
+  agent_id: string;
+  model: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  sessions: number;
+}
+
+/** Cross-session token use plus its coverage. Null means unknown, never zero. */
+export interface UsageReport {
+  rows: UsageReportRow[];
+  input_tokens: number | null;
+  output_tokens: number | null;
+  sessions_with_usage: number;
+  sessions_total: number;
+  sessions_without_usage: number;
+}
+
 /** search input filter (the query string is passed separately). */
 export interface SearchFilter {
   agent?: string;

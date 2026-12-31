@@ -1,0 +1,153 @@
+name: arm-usage proof
+
+on:
+  push:
+    branches: [proof/arm-usage-1]
+
+permissions: {}
+
+concurrency:
+  group: arm-usage-proof-${{ github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all --check
+          cd app/src-tauri
+          cargo fmt --all --check
+
+  crates:
+    name: crate tests and clippy
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run clippy on the crate workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run the crate and release script tests
+        run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
+
+  web:
+    name: web tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install workspace dependencies
+        run: npm ci
+      - name: Run the web tests
+        run: bash tools/test-all.sh test-logs web || { status=$?; cat test-logs/*.txt; exit $status; }
+
+  app-clippy:
+    name: app clippy
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run clippy on the app crate
+        run: cd app/src-tauri && cargo clippy --all-targets -- -D warnings
+
+  app:
+    name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run part ${{ matrix.part }} of the app tests
+        env:
+          ARMILLARY_APP_PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: bash tools/test-all.sh test-logs app || { status=$?; cat test-logs/*.txt; exit $status; }
+
+  test:
+    name: test
+    needs: [fmt, crates, web, app-clippy, app]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All jobs passed
+        env:
+          FMT: ${{ needs.fmt.result }}
+          CRATES: ${{ needs.crates.result }}
+          WEB: ${{ needs.web.result }}
+          APP_CLIPPY: ${{ needs.app-clippy.result }}
+          APP: ${{ needs.app.result }}
+        run: test "$FMT $CRATES $WEB $APP_CLIPPY $APP" = "success success success success success"
+
+  capture:
+    name: real-app capture
+    needs: [test]
+    if: needs.test.result == 'success' && contains(github.event.head_commit.message, '[capture]')
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install workspace dependencies
+        run: npm ci
+      - name: Capture Almanac in both themes from the real app
+        run: bash tools/capture-app/run.sh tools/capture-app/proof-tour.json /tmp/arm-usage-capture --consented --timeout 420
+      - name: Upload capture frames
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: arm-usage-capture
+          path: |
+            /tmp/arm-usage-capture/*.png
+            /tmp/arm-usage-capture/report.json
+            /tmp/arm-usage-capture/app.log
+          if-no-files-found: error
+          retention-days: 7

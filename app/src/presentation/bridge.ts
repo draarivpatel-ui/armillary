@@ -15,7 +15,7 @@
 
 import type { ImportDiagnostic, Live, Message } from "@armillary/model";
 import { countProjects } from "../api/archive";
-import type { ImportProgress, ImportSummary, SearchHit, SearchPage, SessionRow } from "../api/types";
+import type { ImportProgress, ImportSummary, SearchHit, SearchPage, SessionRow, UsageReport } from "../api/types";
 import { installIpcShim, type IpcShim } from "./ipcShim";
 import { locate as locateTarget, registerLocator, tourAction, type Locator, type TourRect } from "./locators";
 
@@ -50,6 +50,8 @@ export interface PresentationSnapshot {
   config_list: unknown;
   /** sessions_query rows as the core recorded them: contract Session plus display_title, title_source and the activity span. */
   sessions: SessionRow[];
+  /** The unfiltered cross-session usage report, when the snapshot was exported by a build that has it. */
+  usage_report?: UsageReport;
   messages: Record<string, Message[]>;
   search: { limit: number; entries: SearchEntry[] };
   live: { process_table?: string; initial: { at: number; list: Live[] }; steps: LiveStep[] };
@@ -213,6 +215,12 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         return querySessions(sessions, (args.query as Args) ?? {});
       case "projects_list":
         return countProjects(sessions);
+      case "usage_report": {
+        const query = (args.query as Args) ?? {};
+        const filtered = ["agent", "project", "from", "to", "status", "model", "pinned"].some((key) => query[key] !== undefined);
+        if (filtered) return fail("not_in_snapshot", "the presentation snapshot has only the unfiltered usage report");
+        return snapshot.usage_report ?? fail("not_in_snapshot", "the presentation snapshot has no usage report");
+      }
       case "session_get": {
         const id = String(args.id ?? "");
         if (!/^[0-9a-fA-F]+$/.test(id)) fail("invalid_input", "session id must be hexadecimal");

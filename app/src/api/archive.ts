@@ -34,6 +34,8 @@ import type {
   SessionFilter,
   SessionRow,
   TitleSource,
+  UsageFilter,
+  UsageReport,
 } from "./types";
 import { call, isCoreAvailable, subscribe, type Unsubscribe } from "./client";
 import type { Agent } from "./agents";
@@ -64,6 +66,8 @@ export type {
   SessionFilter,
   SessionRow,
   TitleSource,
+  UsageFilter,
+  UsageReport,
 };
 
 /** Kept for older imports: a search hit is a SearchHit (plain text plus highlight ranges). */
@@ -80,6 +84,7 @@ export interface ProjectCount {
 
 export interface ArchiveClient {
   sessions_query(filter?: SessionFilter): Promise<Page<SessionRow>>;
+  usage_report(filter?: UsageFilter): Promise<UsageReport>;
   projects_list(): Promise<ProjectCount[]>;
   search(query: string, filter?: SearchFilter): Promise<SearchPage>;
   session_get(id: string): Promise<SessionRow | null>;
@@ -617,6 +622,74 @@ export function syntheticMessagesFor(sessionId: string, records = INITIAL_SYNTHE
     });
 }
 
+
+function usageDay(at: number): string {
+  const d = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function usageInTime(at: number, filter?: UsageFilter): boolean {
+  return (filter?.from === undefined || at >= filter.from) && (filter?.to === undefined || at <= filter.to);
+}
+
+/** Mock observations. The sample sessions predate explicit observations, so their one saved total is
+ * represented as one cumulative summary at the session's end. Real archives use the stored events. */
+function mockObservations(session: Session): UsageObservation[] {
+  if (session.usage.observations.length > 0) return session.usage.observations;
+  if (session.usage.input_tokens == null && session.usage.output_tokens == null) return [];
+  return [
+    {
+      event_id: `${session.id}-summary`,
+      semantics: "cumulative",
+      input_tokens: session.usage.input_tokens ?? null,
+      output_tokens: session.usage.output_tokens ?? null,
+      at: session.ended_at ?? session.started_at ?? null,
+    },
+  ];
+}
+
+function usageSessionInView(session: Session, observations: UsageObservation[], filter?: UsageFilter): boolean {
+  if (!filter || (filter.from === undefined && filter.to === undefined)) return true;
+  if (observations.some((o) => o.at != null && usageInTime(o.at, filter))) return true;
+  const start = session.started_at ?? null;
+  const end = session.ended_at ?? start;
+  if (start != null && end != null) {
+    return (filter.from === undefined || end >= filter.from) && (filter.to === undefined || start <= filter.to);
+  }
+  if (start != null) return filter.to === undefined || start <= filter.to;
+  return false;
+}
+
+/** The mock form of the same strict rules, without continuations: exact steps, cumulative differences,
+ * and no unknown or mixed stream presented as precise. */
+function mockUsageIncrements(session: Session): Array<{ at: number; input_tokens: number | null; output_tokens: number | null }> {
+  const observations = mockObservations(session);
+  if (observations.length === 0) return [];
+  const kinds = new Set(observations.map((o) => o.semantics));
+  if (kinds.size !== 1 || kinds.has("unknown")) return [];
+  if (observations.some((o) => o.at == null)) return [];
+  const semantics = observations[0].semantics;
+  if (semantics === "delta") {
+    return observations.map((o) => ({ at: o.at!, input_tokens: o.input_tokens ?? null, output_tokens: o.output_tokens ?? null }));
+  }
+  let inputBefore: number | null = null;
+  let outputBefore: number | null = null;
+  const out: Array<{ at: number; input_tokens: number | null; output_tokens: number | null }> = [];
+  for (const o of observations) {
+    const input = o.input_tokens ?? null;
+    const output = o.output_tokens ?? null;
+    out.push({
+      at: o.at!,
+      input_tokens: input == null ? null : inputBefore == null ? input : Math.max(0, input - inputBefore),
+      output_tokens: output == null ? null : outputBefore == null ? output : Math.max(0, output - outputBefore),
+    });
+    if (input != null) inputBefore = input;
+    if (output != null) outputBefore = output;
+  }
+  return out;
+}
+
 export class MockArchiveClient implements ArchiveClient {
   private sessions: Session[];
   private messages: SyntheticMessageRecord[];
@@ -713,6 +786,70 @@ export class MockArchiveClient implements ArchiveClient {
     return { items: filtered.slice(offset, offset + limit).map((s) => this.row(s)), total: filtered.length, limit, offset };
   }
 
+  async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
+    let filtered = [...this.sessions];
+    if (filter.agent) filtered = filtered.filter((s) => s.agent_id === filter.agent);
+    if (filter.project) filtered = filtered.filter((s) => s.project_root === filter.project);
+    if (filter.status) filtered = filtered.filter((s) => s.status === filter.status);
+    if (filter.model) filtered = filtered.filter((s) => s.model === filter.model);
+    if (filter.pinned !== undefined) filtered = filtered.filter((s) => this.pins.has(s.id) === filter.pinned);
+
+    type Key = [string, string | null, string, string | null];
+    const rows = new Map<string, { key: Key; input_tokens: number | null; output_tokens: number | null; sessions: Set<string> }>();
+    const counted = new Set<string>();
+    let total = 0;
+    for (const session of filtered) {
+      const observations = mockObservations(session);
+      if (!usageSessionInView(session, observations, filter)) continue;
+      total += 1;
+      let sessionCounted = false;
+      for (const increment of mockUsageIncrements(session)) {
+        if (!usageInTime(increment.at, filter)) continue;
+        if (increment.input_tokens == null && increment.output_tokens == null) continue;
+        const key: Key = [usageDay(increment.at), session.project_root ?? null, session.agent_id, session.model ?? null];
+        const encoded = JSON.stringify(key);
+        const row = rows.get(encoded) ?? { key, input_tokens: null, output_tokens: null, sessions: new Set<string>() };
+        if (increment.input_tokens != null) row.input_tokens = (row.input_tokens ?? 0) + increment.input_tokens;
+        if (increment.output_tokens != null) row.output_tokens = (row.output_tokens ?? 0) + increment.output_tokens;
+        row.sessions.add(session.id);
+        rows.set(encoded, row);
+        sessionCounted = true;
+      }
+      if (sessionCounted) counted.add(session.id);
+    }
+    const outRows = [...rows.values()]
+      .sort((a, b) => JSON.stringify(a.key).localeCompare(JSON.stringify(b.key)))
+      .map((row) => ({
+        day: row.key[0],
+        project_root: row.key[1],
+        agent_id: row.key[2],
+        model: row.key[3],
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        sessions: row.sessions.size,
+      }));
+    const sum = (key: "input_tokens" | "output_tokens") => {
+      let seen = false;
+      let totalTokens = 0;
+      for (const row of outRows) {
+        const value = row[key];
+        if (value != null) {
+          seen = true;
+          totalTokens += value;
+        }
+      }
+      return seen ? totalTokens : null;
+    };
+    return {
+      rows: outRows,
+      input_tokens: sum("input_tokens"),
+      output_tokens: sum("output_tokens"),
+      sessions_with_usage: counted.size,
+      sessions_total: total,
+      sessions_without_usage: Math.max(0, total - counted.size),
+    };
+  }
+
   async projects_list(): Promise<ProjectCount[]> {
     return countProjects(this.sessions);
   }
@@ -766,6 +903,10 @@ export class CoreArchiveClient implements ArchiveClient {
     return call<Page<SessionRow>>("sessions_query", { query: filter });
   }
 
+  async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
+    return call<UsageReport>("usage_report", { query: filter });
+  }
+
   async projects_list(): Promise<ProjectCount[]> {
     return call<ProjectCount[]>("projects_list");
   }
@@ -817,6 +958,10 @@ export function createMockArchiveClient(sessions?: Session[]): ArchiveClient {
 // -----------------------------------------------------------------------------
 // Module API used by the views
 // -----------------------------------------------------------------------------
+
+export async function usageReport(filter: UsageFilter = {}): Promise<UsageReport> {
+  return getArchiveClient().usage_report(filter);
+}
 
 export async function sessionsQuery(filter?: SessionFilter): Promise<Page<SessionRow>> {
   return getArchiveClient().sessions_query(filter);

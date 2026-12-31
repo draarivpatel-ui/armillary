@@ -6,7 +6,10 @@ use crate::{
 };
 pub use armillary_model::stable_session_id;
 use armillary_model::{CopiesShown, COPIES_SHOWN};
-use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, ErrorCode, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     cell::OnceCell,
@@ -18,6 +21,7 @@ use std::{
 
 mod search;
 mod search_refresh;
+pub mod usage;
 pub use search::{SearchHits, SessionHead};
 pub use search_refresh::ImportGuard;
 
@@ -149,7 +153,10 @@ impl Archive {
             return invalid("the archive is already open");
         }
         let reopened = Self::open_file(path, false)?;
-        *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        *guard = reopened
+            .conn
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         Ok(())
     }
     /// Delete archive and reset (R2-REV-3): close the database file, delete it with its -wal,
@@ -170,7 +177,11 @@ impl Archive {
             match std::fs::remove_file(std::path::PathBuf::from(name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ArchiveError::Invalid(format!("could not remove the archive file: {e}"))),
+                Err(e) => {
+                    return Err(ArchiveError::Invalid(format!(
+                        "could not remove the archive file: {e}"
+                    )))
+                }
             }
         }
         let fresh = Self::open(path)?;
@@ -206,7 +217,8 @@ impl Archive {
         // The adapter whose source a diagnostic is about, so that a run over some agents can drop the old notices of
         // those agents only. A source key does not tell it. The column can be empty and the version stays, so
         // released versions still open the archive and add their own diagnostics to it.
-        let adapter = "SELECT 1 FROM pragma_table_info('import_diagnostics') WHERE name='adapter_id'";
+        let adapter =
+            "SELECT 1 FROM pragma_table_info('import_diagnostics') WHERE name='adapter_id'";
         if !conn.prepare(adapter)?.exists([])? {
             let tx = writing(&mut conn)?;
             // Another copy of the app may have added it while this one waited.
@@ -228,7 +240,8 @@ impl Archive {
         // Removal markers are additive and deliberately leave user_version unchanged. The table is
         // checked again under the writer lock, so two copies can open together. FTS5 secure-delete is
         // not enabled here: it is removal work, and an ordinary open stays read-only.
-        let has_removed = "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
+        let has_removed =
+            "SELECT count(*)=1 FROM sqlite_master WHERE type='table' AND name='removed_sessions'";
         if !conn.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
             let tx = writing(&mut conn)?;
             if !tx.query_row(has_removed, [], |r| r.get::<_, bool>(0))? {
@@ -262,7 +275,8 @@ impl Archive {
         // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
         // copy of the app writes, a later start tries again: without them the list is only slower.
         if !conn.query_row(schema::HAS_LIST_INDEXES, [], |r| r.get::<_, bool>(0))?
-            && search_refresh::free_space(&conn).is_none_or(|free| free > search_refresh::FREE_SPACE)
+            && search_refresh::free_space(&conn)
+                .is_none_or(|free| free > search_refresh::FREE_SPACE)
         {
             let _ = conn.execute_batch(schema::LIST_INDEXES);
         }
@@ -322,13 +336,19 @@ impl Archive {
     pub fn pin_session(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(schema::SESSION_PINS)?;
-        conn.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![session_id])?;
+        conn.execute(
+            "INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)",
+            params![session_id],
+        )?;
         Ok(())
     }
     pub fn unpin_session(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         if has_pins(&conn)? {
-            conn.execute("DELETE FROM session_pins WHERE session_id=?1", params![session_id])?;
+            conn.execute(
+                "DELETE FROM session_pins WHERE session_id=?1",
+                params![session_id],
+            )?;
         }
         Ok(())
     }
@@ -340,9 +360,18 @@ impl Archive {
         if !has_pins(&conn)? {
             return Ok(HashSet::new());
         }
-        let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let mut stmt = conn.prepare(&format!("SELECT session_id FROM session_pins WHERE session_id IN ({marks})"))?;
-        let rows = stmt.query_map(params_from_iter(session_ids.iter().map(|id| id.as_ref())), |r| r.get::<_, String>(0))?;
+        let marks = session_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT session_id FROM session_pins WHERE session_id IN ({marks})"
+        ))?;
+        let rows = stmt.query_map(
+            params_from_iter(session_ids.iter().map(|id| id.as_ref())),
+            |r| r.get::<_, String>(0),
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
@@ -368,7 +397,15 @@ impl Archive {
         }
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
-        let result = Self::apply_batch(&tx, batch, Pass { again, ..Pass::default() }, &mut notice);
+        let result = Self::apply_batch(
+            &tx,
+            batch,
+            Pass {
+                again,
+                ..Pass::default()
+            },
+            &mut notice,
+        );
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
             Err(_) => notice.is_some(),
@@ -440,7 +477,15 @@ impl Archive {
         if !removed.is_empty() {
             let filtered = without_removed(batch, &removed);
             let listed = pass.listed.unwrap_or(&batch.sessions);
-            return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
+            return Self::apply_batch(
+                tx,
+                &filtered,
+                Pass {
+                    listed: Some(listed),
+                    ..pass
+                },
+                notice,
+            );
         }
         validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
@@ -489,7 +534,11 @@ impl Archive {
                 }
                 // Idempotent replay cannot smuggle content or a live mutation
                 // under a checkpoint accepted from a different payload.
-                let waiting = if pass.waiting { BTreeSet::new() } else { left_out_before(tx, &key, batch, &old)? };
+                let waiting = if pass.waiting {
+                    BTreeSet::new()
+                } else {
+                    left_out_before(tx, &key, batch, &old)?
+                };
                 if !waiting.is_empty() {
                     // The rest is a replay. Only what did not fit is tried again.
                     let rest = only(batch, |n| !waiting.contains(&n.session.id));
@@ -502,12 +551,26 @@ impl Archive {
                         }
                     }
                     tried.live_updates = live;
-                    let tried = Self::apply_batch(tx, &tried, Pass { waiting: true, listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
-                    let refused = |o: &ImportOutcome| o.reason.as_deref() == Some("conflicting_sequence");
+                    let tried = Self::apply_batch(
+                        tx,
+                        &tried,
+                        Pass {
+                            waiting: true,
+                            listed: pass.listed.or(Some(&batch.sessions)),
+                            ..pass
+                        },
+                        notice,
+                    )?;
+                    let refused =
+                        |o: &ImportOutcome| o.reason.as_deref() == Some("conflicting_sequence");
                     return Ok(ImportOutcome {
                         applied: rest.applied || tried.applied,
                         sessions: rest.sessions + tried.sessions,
-                        reason: if refused(&rest) { rest.reason } else { tried.reason },
+                        reason: if refused(&rest) {
+                            rest.reason
+                        } else {
+                            tried.reason
+                        },
                         refused: [rest.refused, tried.refused].concat(),
                     });
                 }
@@ -524,19 +587,30 @@ impl Archive {
                         )?;
                         for n in &batch.sessions {
                             if restored.exists(params![n.session.id, key])? {
-                                if let Some(OtherFile::Conflict(seq)) = against_other_file(tx, &key, n, true)? {
-                                    return conflicting_sequence(tx, &batch.source, &n.session, seq);
+                                if let Some(OtherFile::Conflict(seq)) =
+                                    against_other_file(tx, &key, n, true)?
+                                {
+                                    return conflicting_sequence(
+                                        tx,
+                                        &batch.source,
+                                        &n.session,
+                                        seq,
+                                    );
                                 }
                             }
                         }
                     }
-                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
+                    return Ok(ImportOutcome {
+                        reason: Some("replay".into()),
+                        ..Default::default()
+                    });
                 }
                 replay = !pass.waiting;
             }
             new_generation = p.generation > old.generation;
             newer_reading = !replay && !new_generation && p.adapter_version != old.adapter_version;
-            let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
+            let shorter = p.checkpoint.offset < old.checkpoint.offset
+                || p.checkpoint.records < old.checkpoint.records;
             // Another importer can count the same file differently, or tell by another file that the source is
             // still the same. This is no sign of a truncation or a rotation when the reading still has every
             // accepted message.
@@ -596,7 +670,9 @@ impl Archive {
                         misfits.push((&normalized.session, Some(seq)));
                     }
                     // This file knows more of the session, although it is not longer.
-                    Some(OtherFile::HasAll { .. }) if set_apart.contains(&normalized.session.id) => {
+                    Some(OtherFile::HasAll { .. })
+                        if set_apart.contains(&normalized.session.id) =>
+                    {
                         moved_here.insert(normalized.session.id.clone());
                     }
                     Some(OtherFile::Restore { common }) => {
@@ -655,10 +731,14 @@ impl Archive {
         // Append batches keep their own typed "must advance" rejection below.
         let copies = copies_shown(batch);
         if !replay && !matches!(batch.mode, ImportMode::Append { .. }) {
-            let replaced = (matches!(batch.mode, ImportMode::Snapshot) && !new_generation).then_some(batch.source.generation);
+            let replaced = (matches!(batch.mode, ImportMode::Snapshot) && !new_generation)
+                .then_some(batch.source.generation);
             for normalized in &batch.sessions {
                 let id = &normalized.session.id;
-                if held_elsewhere.contains_key(id) || moved_here.contains(id) || misfits.iter().any(|(m, _)| m.id == *id) {
+                if held_elsewhere.contains_key(id)
+                    || moved_here.contains(id)
+                    || misfits.iter().any(|(m, _)| m.id == *id)
+                {
                     continue;
                 }
                 if let Some(generation) = replaced {
@@ -692,8 +772,15 @@ impl Archive {
         }
         if !misfits.is_empty() {
             // A conversation and what was taken back in it stay together.
-            let out: BTreeSet<_> = batch.sessions.iter().map(|n| &n.session)
-                .filter(|s| misfits.iter().any(|(m, _)| m.id == s.id || belong_together(m, s)))
+            let out: BTreeSet<_> = batch
+                .sessions
+                .iter()
+                .map(|n| &n.session)
+                .filter(|s| {
+                    misfits
+                        .iter()
+                        .any(|(m, _)| m.id == s.id || belong_together(m, s))
+                })
                 .map(|s| s.id.clone())
                 .collect();
             if batch.sessions.iter().any(|n| !out.contains(&n.session.id)) {
@@ -701,14 +788,30 @@ impl Archive {
                 // makes sure that these are tried again, also when the file does not change.
                 tx.execute_batch("ROLLBACK TO apart")?;
                 let rest = only(batch, |n| !out.contains(&n.session.id));
-                let outcome = Self::apply_batch(tx, &rest, Pass { listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
+                let outcome = Self::apply_batch(
+                    tx,
+                    &rest,
+                    Pass {
+                        listed: pass.listed.or(Some(&batch.sessions)),
+                        ..pass
+                    },
+                    notice,
+                )?;
                 for (session, seq) in &misfits {
                     conflicting_message(tx, &batch.source, &session.id, *seq)?;
                 }
-                diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, &misfits))?;
+                diagnostic(
+                    tx,
+                    &batch.source.adapter_id,
+                    &conflict_notice(&batch.source, &misfits),
+                )?;
                 request_reading(tx, &key)?;
                 let refused = [outcome.refused, out.into_iter().collect()].concat();
-                return Ok(ImportOutcome { reason: Some("conflicting_sequence".into()), refused, ..outcome });
+                return Ok(ImportOutcome {
+                    reason: Some("conflicting_sequence".into()),
+                    refused,
+                    ..outcome
+                });
             }
             let part = pass.listed.is_some() || batch.sessions.len() > 1;
             if part || misfits.iter().any(|(_, seq)| seq.is_some()) {
@@ -721,7 +824,11 @@ impl Archive {
                     conflicting_message(tx, &batch.source, &session.id, *seq)?;
                 }
                 // The notice names the sessions of a file that has more than one.
-                diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, if part { &misfits } else { &[] }))?;
+                diagnostic(
+                    tx,
+                    &batch.source.adapter_id,
+                    &conflict_notice(&batch.source, if part { &misfits } else { &[] }),
+                )?;
                 return Ok(ImportOutcome {
                     reason: Some("conflicting_sequence".into()),
                     refused: out.into_iter().collect(),
@@ -731,10 +838,22 @@ impl Archive {
             // The first message that says something else is refused below.
         }
         // Only now, because a refused batch must not take anything away.
-        let mut removed = if went_another_way || replay || !matches!(batch.mode, ImportMode::Snapshot) || !matches!(batch.source.adapter_id.as_str(), "goose" | "crush" | "hermes-agent-cli") { HashMap::new() } else { removed_turns(tx, batch, &set_apart, &carried_on)? };
+        let mut removed = if went_another_way
+            || replay
+            || !matches!(batch.mode, ImportMode::Snapshot)
+            || !matches!(
+                batch.source.adapter_id.as_str(),
+                "goose" | "crush" | "hermes-agent-cli"
+            ) {
+            HashMap::new()
+        } else {
+            removed_turns(tx, batch, &set_apart, &carried_on)?
+        };
         let mut taken_over = HashMap::new();
-        if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
-            taken_over = drop_misread_sessions(tx, &key, batch, pass.listed.unwrap_or(&batch.sessions))?;
+        if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty()
+        {
+            taken_over =
+                drop_misread_sessions(tx, &key, batch, pass.listed.unwrap_or(&batch.sessions))?;
         }
         if !replay && pass.listed.is_none() && matches!(batch.mode, ImportMode::Snapshot) {
             drop_fork_under_another_id(tx, &key, batch)?;
@@ -744,7 +863,10 @@ impl Archive {
             tx.run("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
             // Our own snapshot handles shortening below, in this transaction.
             if prior.is_some() {
-                tx.run("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+                tx.run(
+                    "DELETE FROM unchecked_sources WHERE source_key=?1",
+                    params![key],
+                )?;
             }
         }
         if went_another_way {
@@ -781,7 +903,12 @@ impl Archive {
                     params![key, normalized.session.id],
                 )?;
                 if is_cline_task(&normalized.session) {
-                    take_in_task(tx, &normalized.session.id, normalized.session.clone(), &normalized.messages)?;
+                    take_in_task(
+                        tx,
+                        &normalized.session.id,
+                        normalized.session.clone(),
+                        &normalized.messages,
+                    )?;
                 }
                 continue;
             }
@@ -811,11 +938,19 @@ impl Archive {
                     let earlier = EarlierUsage::missing_from(&previous, &session);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
-                    if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?.exists(params![session.id])? {
+                    if tx
+                        .prepare_cached(
+                            "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1",
+                        )?
+                        .exists(params![session.id])?
+                    {
                         // The recovered messages go too. A third file can still have them.
                         read_others_again(tx, &key, &session.id)?;
                     }
-                    tx.run("DELETE FROM messages WHERE session_id=?1 AND source_generation>0", params![session.id])?;
+                    tx.run(
+                        "DELETE FROM messages WHERE session_id=?1 AND source_generation>0",
+                        params![session.id],
+                    )?;
                     let start = session.started_at;
                     keep_earlier(previous, &mut session);
                     if session.transcript_priority() == 2 {
@@ -834,7 +969,9 @@ impl Archive {
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
-                } else if new_generation || (from.key() == key && from.generation < batch.source.generation) {
+                } else if new_generation
+                    || (from.key() == key && from.generation < batch.source.generation)
+                {
                     let earlier = EarlierUsage::of(&previous);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
@@ -860,7 +997,11 @@ impl Archive {
                 };
                 let mut all = dropped;
                 if let Some(kept) = kept.filter(|k| k.adapter_version == all.adapter_version) {
-                    let known: BTreeSet<_> = kept.observations.iter().map(|o| o.event_id.clone()).collect();
+                    let known: BTreeSet<_> = kept
+                        .observations
+                        .iter()
+                        .map(|o| o.event_id.clone())
+                        .collect();
                     all.observations.retain(|o| !known.contains(&o.event_id));
                     all.observations.splice(0..0, kept.observations);
                 }
@@ -890,9 +1031,14 @@ impl Archive {
                     tx.run("DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3
                             AND id IN (SELECT value FROM json_each(?4))",
                         params![key, session.id, batch.source.generation as i64, serde_json::to_string(&ids)?])?;
-                    let mut rest = tx.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND session_id=?2
-                        AND source_generation=?3 AND restored=0 ORDER BY seq")?;
-                    let gone: Vec<Message> = decode_rows(&mut rest, params![key, session.id, batch.source.generation as i64])?;
+                    let mut rest = tx.prepare_cached(
+                        "SELECT payload FROM messages WHERE source_key=?1 AND session_id=?2
+                        AND source_generation=?3 AND restored=0 ORDER BY seq",
+                    )?;
+                    let gone: Vec<Message> = decode_rows(
+                        &mut rest,
+                        params![key, session.id, batch.source.generation as i64],
+                    )?;
                     if !gone.is_empty() {
                         removed.insert(session.id.clone(), gone);
                         read_others_again(tx, &key, &session.id)?;
@@ -917,7 +1063,8 @@ impl Archive {
             }
             // Recovered rows can fill a gap, but never block a real message. A native event
             // may also come back at a different position after the file was rewritten.
-            if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?
+            if tx
+                .prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?
                 .exists(params![session.id])?
             {
                 let mut remove = tx.prepare_cached(
@@ -1033,7 +1180,9 @@ impl Archive {
             "SELECT DISTINCT project_root FROM sessions
              WHERE project_root IS NOT NULL AND json_extract(payload,'$.provenance.adapter_id')=?1",
         )?;
-        let out = s.query_map(params![adapter_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let out = s
+            .query_map(params![adapter_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
     /// The project folders of all sessions of an agent.
@@ -1041,12 +1190,19 @@ impl Archive {
         let conn = self.conn.lock().unwrap();
         let mut s = conn
             .prepare("SELECT DISTINCT project_root FROM sessions WHERE agent_id=?1 AND project_root IS NOT NULL")?;
-        let out = s.query_map(params![agent_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let out = s
+            .query_map(params![agent_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
     /// Whether this reading still has every message and token accepted from its source in `generation`. An importer
     /// asks before it takes the smaller numbers of a newer reader for a truncated file.
-    pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
+    pub fn reading_holds_accepted(
+        &self,
+        key: &str,
+        generation: u64,
+        sessions: &[NormalizedSession],
+    ) -> Result<bool> {
         holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
     }
     /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
@@ -1059,7 +1215,11 @@ impl Archive {
         let tx = writing(&mut conn)?;
         let key = source.key();
         let known: Option<String> = tx
-            .one("SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0", params![key], |r| r.get(0))
+            .one(
+                "SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0",
+                params![key],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(known) = known else { return Ok(()) };
         let known: SourceProvenance = serde_json::from_str(&known)?;
@@ -1067,8 +1227,14 @@ impl Archive {
             return Ok(());
         }
         queue_copies_of_older_writes(&tx)?;
-        tx.run("UPDATE sources SET provenance=?2 WHERE source_key=?1", params![key, serde_json::to_string(source)?])?;
-        tx.run("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+        tx.run(
+            "UPDATE sources SET provenance=?2 WHERE source_key=?1",
+            params![key, serde_json::to_string(source)?],
+        )?;
+        tx.run(
+            "DELETE FROM unchecked_sources WHERE source_key=?1",
+            params![key],
+        )?;
         request_reading(&tx, &key)?;
         tx.commit()?;
         Ok(())
@@ -1203,7 +1369,8 @@ impl Archive {
                 if conn.path().is_none_or(|p| p.is_empty()) {
                     return Ok(());
                 }
-                let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                let busy: bool =
+                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
                 if !busy {
                     return Ok(());
                 }
@@ -1214,8 +1381,9 @@ impl Archive {
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
         let conn = self.conn.lock().unwrap();
-        let mut s =
-            conn.prepare_cached("SELECT payload FROM import_diagnostics WHERE source_key=?1 ORDER BY id")?;
+        let mut s = conn.prepare_cached(
+            "SELECT payload FROM import_diagnostics WHERE source_key=?1 ORDER BY id",
+        )?;
         decode_rows(&mut s, params![key])
     }
     /// Newest diagnostics first across all sources; `limit` is clamped to 1..=500.
@@ -1228,10 +1396,10 @@ impl Archive {
     /// Drop every diagnostic of one source. The importer calls this before it imports a fresh read
     /// of that source, so the rows describe its latest read only (R-3, r2 fix round 2).
     pub fn clear_diagnostics(&self, key: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .run("DELETE FROM import_diagnostics WHERE source_key=?1", params![key])?;
+        self.conn.lock().unwrap().run(
+            "DELETE FROM import_diagnostics WHERE source_key=?1",
+            params![key],
+        )?;
         Ok(())
     }
     /// Drop the diagnostics with one of `codes` whose source is not in `keep` and whose adapter `was_read`
@@ -1251,7 +1419,10 @@ impl Archive {
         let mut dropped = 0usize;
         for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
-            if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
+            if codes.contains(&d.code.as_str())
+                && !keep.contains(&key)
+                && was_read(adapter.as_deref())
+            {
                 conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
@@ -1260,7 +1431,11 @@ impl Archive {
     }
     /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
     /// Guide's notices never fall out of its list behind newer diagnostics.
-    pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
+    pub fn recent_diagnostics_keeping(
+        &self,
+        limit: u32,
+        codes: &[&str],
+    ) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
         let conn = self.conn.lock().unwrap();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
@@ -1300,13 +1475,21 @@ impl Archive {
     pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
         let conn = self.conn.lock().unwrap();
         let p: Option<String> = conn
-            .query_row("SELECT payload FROM messages WHERE id=?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT payload FROM messages WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()?;
-        p.map(|p| serde_json::from_str(&p).map_err(Into::into)).transpose()
+        p.map(|p| serde_json::from_str(&p).map_err(Into::into))
+            .transpose()
     }
     /// Smallest and largest message time per session, for every id passed (an id with no known
     /// message time gets `SessionActivity::default()`). Unknown times are ignored, never zero.
-    pub fn session_activity<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, SessionActivity>> {
+    pub fn session_activity<S: AsRef<str>>(
+        &self,
+        ids: &[S],
+    ) -> Result<HashMap<String, SessionActivity>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             // Apart, each is one step in the index. Together they read every time of the session.
@@ -1315,8 +1498,9 @@ impl Archive {
         let mut out = HashMap::with_capacity(ids.len());
         for id in ids {
             let id = id.as_ref();
-            let (first_at, last_at) =
-                stmt.query_row(params![id], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+            let (first_at, last_at) = stmt.query_row(params![id], |r| {
+                Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
             out.insert(id.to_string(), SessionActivity { first_at, last_at });
         }
         Ok(out)
@@ -1339,7 +1523,10 @@ impl Archive {
                 for block in &message.blocks {
                     if let ContentBlock::Text { text } = block {
                         if !text.trim().is_empty() {
-                            out.insert(id.to_string(), text.chars().take(FIRST_TEXT_MAX_CHARS).collect());
+                            out.insert(
+                                id.to_string(),
+                                text.chars().take(FIRST_TEXT_MAX_CHARS).collect(),
+                            );
                             break 'rows;
                         }
                     }
@@ -1351,7 +1538,11 @@ impl Archive {
     /// Count a shared session after import without decoding its messages.
     pub fn session_message_count(&self, id: &str) -> Result<u32> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.one("SELECT count(*) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?)
+        Ok(conn.one(
+            "SELECT count(*) FROM messages WHERE session_id=?1",
+            params![id],
+            |r| r.get(0),
+        )?)
     }
     pub fn messages_page(&self, id: &str, limit: u32, offset: u32) -> Result<Page<Message>> {
         let limit = limit.clamp(1, 200);
@@ -1377,7 +1568,12 @@ impl Archive {
         let mut s = conn.prepare(
             "SELECT project_root,count(*) FROM sessions WHERE project_root<>'' GROUP BY project_root ORDER BY project_root",
         )?;
-        let rows = s.query_map([], |r| Ok(Project { root: r.get(0)?, sessions: r.get(1)? }))?;
+        let rows = s.query_map([], |r| {
+            Ok(Project {
+                root: r.get(0)?,
+                sessions: r.get(1)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn sessions_query(&self, f: &SessionFilter) -> Result<Page<Session>> {
@@ -1387,7 +1583,13 @@ impl Archive {
         const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
         let pin = match f.pinned {
             None => "",
-            Some(wanted) if !has_pins(&conn)? => if wanted { " AND 0" } else { "" },
+            Some(wanted) if !has_pins(&conn)? => {
+                if wanted {
+                    " AND 0"
+                } else {
+                    ""
+                }
+            }
             Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
             Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
         };
@@ -1514,11 +1716,14 @@ fn decode_rows<T: DeserializeOwned, P: rusqlite::Params>(
         .collect()
 }
 fn load_messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
-    let mut s = conn.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 ORDER BY seq")?;
+    let mut s =
+        conn.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 ORDER BY seq")?;
     decode_rows(&mut s, params![id])
 }
 fn older_writer_seen(conn: &Connection) -> Result<bool> {
-    Ok(conn.prepare_cached("SELECT 1 FROM unchecked_sources")?.exists([])?)
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM unchecked_sources")?
+        .exists([])?)
 }
 /// Older writers advance checkpoints without asking for another read of the other
 /// copies. Handle each of their updates once, even if several apps are open.
@@ -1555,7 +1760,12 @@ fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<(
     Ok(())
 }
 /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
-fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
+fn only_got_shorter(
+    tx: &Transaction<'_>,
+    key: &str,
+    generation: u64,
+    normalized: &NormalizedSession,
+) -> Result<bool> {
     let kept: u32 = tx.one(
         "SELECT count(*) FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3",
         params![normalized.session.id, key, generation as i64],
@@ -1567,12 +1777,23 @@ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized
     let mut stmt = tx.prepare_cached(
         "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 ORDER BY seq",
     )?;
-    let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
-    Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
+    let accepted: Vec<Message> = decode_rows(
+        &mut stmt,
+        params![normalized.session.id, key, generation as i64],
+    )?;
+    Ok(accepted
+        .iter()
+        .zip(&normalized.messages)
+        .all(|(a, b)| same_message(a, b)))
 }
 /// A non-growing rewrite cannot discard a different sequence while another live file still has the session.
 /// Unlike a prefix shortening, it cannot recover the missing messages by reading that file again.
-fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<Option<u32>> {
+fn conflicting_rewrite(
+    tx: &Transaction<'_>,
+    key: &str,
+    generation: u64,
+    normalized: &NormalizedSession,
+) -> Result<Option<u32>> {
     let kept: u32 = tx.one(
         "SELECT count(*) FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 AND restored=0
          AND EXISTS (SELECT 1 FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
@@ -1586,32 +1807,47 @@ fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normali
     let mut stmt = tx.prepare_cached(
         "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 AND restored=0 ORDER BY seq",
     )?;
-    let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
+    let accepted: Vec<Message> = decode_rows(
+        &mut stmt,
+        params![normalized.session.id, key, generation as i64],
+    )?;
     // A message that only went on, such as the last one while it is being written, lost nothing.
-    let holds = |a: &Message, b: &Message| Accepted::new(a).is(|a| same_message(a, b) || (a.at == b.at && still_says(a, b, true)));
-    Ok(accepted.iter().zip(&normalized.messages).find_map(|(a, b)| (!holds(a, b)).then_some(a.seq)))
+    let holds = |a: &Message, b: &Message| {
+        Accepted::new(a).is(|a| same_message(a, b) || (a.at == b.at && still_says(a, b, true)))
+    };
+    Ok(accepted
+        .iter()
+        .zip(&normalized.messages)
+        .find_map(|(a, b)| (!holds(a, b)).then_some(a.seq)))
 }
 fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result<()> {
     let stored_end: u32 = tx.one(
         "SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1 AND source_generation>0",
-        params![id], |r| r.get(0),
+        params![id],
+        |r| r.get(0),
     )?;
     let end = stored_end.max(after);
     let mut rows = tx.prepare_cached(
         "SELECT id,payload FROM messages WHERE session_id=?1 AND source_generation=0 AND restored=0 ORDER BY seq,at,id",
     )?;
-    let kept: Vec<(String, String)> = rows.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let kept: Vec<(String, String)> = rows
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (at, (id, _)) in kept.iter().enumerate() {
         let temporary = -((at + 1) as i64);
-        tx.run("UPDATE messages SET seq=?2 WHERE id=?1", params![id, temporary])?;
+        tx.run(
+            "UPDATE messages SET seq=?2 WHERE id=?1",
+            params![id, temporary],
+        )?;
     }
     for (at, (id, payload)) in kept.into_iter().enumerate() {
         let wanted = end + at as u32 + 1;
         let mut message: Message = serde_json::from_str(&payload)?;
         message.seq = wanted;
-        tx.run("UPDATE messages SET seq=?2,payload=?3 WHERE id=?1",
-            params![id, wanted, serde_json::to_string(&message)?])?;
+        tx.run(
+            "UPDATE messages SET seq=?2,payload=?3 WHERE id=?1",
+            params![id, wanted, serde_json::to_string(&message)?],
+        )?;
     }
     Ok(())
 }
@@ -1625,18 +1861,29 @@ fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
         .iter()
         .filter(|m| {
             m.role == "user"
-                && m.blocks.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
-                })
+                && m.blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. }))
         })
         .count() as u32;
-    if deletes_turns(session) && session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
-        let asked = messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.blocks).find_map(|b| match b {
-            ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
-            _ => None,
-        });
+    if deletes_turns(session)
+        && session.native_parent_id.as_deref().map(taken_back_id) == session.native_id
+    {
+        let asked = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .flat_map(|m| &m.blocks)
+            .find_map(|b| match b {
+                ContentBlock::Text { text } => {
+                    text.lines().map(str::trim).find(|line| !line.is_empty())
+                }
+                _ => None,
+            });
         session.title = Some(match asked {
-            Some(line) if line.chars().count() > 60 => format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end()),
+            Some(line) if line.chars().count() > 60 => format!(
+                "Taken back: {}...",
+                line.chars().take(57).collect::<String>().trim_end()
+            ),
             Some(line) => format!("Taken back: {line}"),
             None => "Taken back turns".into(),
         });
@@ -1747,10 +1994,7 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
                 "message"
             };
             tx.run("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![index_text(b),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
-            tx.run(
-                &insert,
-                params![tx.last_insert_rowid(), s.id, m.id],
-            )?;
+            tx.run(&insert, params![tx.last_insert_rowid(), s.id, m.id])?;
         }
     }
     Ok(())
@@ -1831,13 +2075,7 @@ fn validate_batch(b: &ImportBatch) -> Result<()> {
                 return invalid("invalid ordered message");
             }
             if m.id
-                != normalized_message_id(
-                    &s.id,
-                    m.native_id.as_deref(),
-                    &key,
-                    p.generation,
-                    m.seq,
-                )
+                != normalized_message_id(&s.id, m.native_id.as_deref(), &key, p.generation, m.seq)
             {
                 return invalid("message id does not match shared identity algorithm");
             }
@@ -1881,16 +2119,26 @@ impl EarlierUsage {
     fn missing_from(previous: &Session, session: &Session) -> Self {
         let mut earlier = Self::of(previous);
         let mut new = session.usage.observations.clone();
-        let ids = |list: &[UsageObservation]| list.iter().map(|o| o.event_id.clone()).collect::<BTreeSet<_>>();
+        let ids = |list: &[UsageObservation]| {
+            list.iter()
+                .map(|o| o.event_id.clone())
+                .collect::<BTreeSet<_>>()
+        };
         let (old_ids, new_ids) = (ids(&earlier.observations), ids(&new));
         let times: BTreeSet<_> = new.iter().map(|o| o.at).collect();
         let same_importer = earlier.adapter_version == session.provenance.adapter_version;
         // They are not added up, so one that is in both does no harm.
-        if same_importer && earlier.observations.iter().all(|o| o.semantics == UsageSemantics::Cumulative) {
+        if same_importer
+            && earlier
+                .observations
+                .iter()
+                .all(|o| o.semantics == UsageSemantics::Cumulative)
+        {
             return earlier;
         }
         earlier.observations.retain(|o| {
-            !new_ids.contains(&o.event_id) && (same_importer || new.is_empty() || o.at.is_some() && !times.contains(&o.at))
+            !new_ids.contains(&o.event_id)
+                && (same_importer || new.is_empty() || o.at.is_some() && !times.contains(&o.at))
         });
         new.retain(|o| !old_ids.contains(&o.event_id));
         earlier.observations.retain(|o| {
@@ -1899,7 +2147,9 @@ impl EarlierUsage {
             same.map(|i| new.swap_remove(i)).is_none()
         });
         // What is left was compared with this reading, so it goes on with it.
-        earlier.adapter_version.clone_from(&session.provenance.adapter_version);
+        earlier
+            .adapter_version
+            .clone_from(&session.provenance.adapter_version);
         earlier
     }
     /// The counts kept apart for the session. The row can belong to another file, also to one that was confirmed
@@ -1914,7 +2164,10 @@ impl EarlierUsage {
             return Ok(None);
         };
         // The counts of another importer version cannot be told apart from these.
-        for row in rows.filter(|row| row.adapter_version == all.adapter_version).collect::<Vec<_>>() {
+        for row in rows
+            .filter(|row| row.adapter_version == all.adapter_version)
+            .collect::<Vec<_>>()
+        {
             all.observations = merge_usage(&row.observations, &all.observations);
         }
         Ok(Some(all))
@@ -1922,8 +2175,14 @@ impl EarlierUsage {
     /// Takes the place of every row of the session. What is saved comes from the session's own usage, which has
     /// the counts of those rows already.
     fn save(&self, tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<()> {
-        tx.run("DELETE FROM earlier_usage WHERE session_id=?1", params![session_id])?;
-        tx.run("INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3)",params![key,session_id,serde_json::to_string(self)?])?;
+        tx.run(
+            "DELETE FROM earlier_usage WHERE session_id=?1",
+            params![session_id],
+        )?;
+        tx.run(
+            "INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3)",
+            params![key, session_id, serde_json::to_string(self)?],
+        )?;
         Ok(())
     }
     /// The usage of `session`, as read from the new file, together with the earlier counts. The new
@@ -1932,7 +2191,11 @@ impl EarlierUsage {
     fn with(&self, session: &Session) -> Result<Usage> {
         let new = &session.usage.observations;
         let same_importer = self.adapter_version == session.provenance.adapter_version;
-        let all = if same_importer { merge_usage(&self.observations, new) } else { new.clone() };
+        let all = if same_importer {
+            merge_usage(&self.observations, new)
+        } else {
+            new.clone()
+        };
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }
 }
@@ -1946,7 +2209,11 @@ fn merge_usage(earlier: &[UsageObservation], new: &[UsageObservation]) -> Vec<Us
     for o in earlier {
         // An event the new reading still holds is counted from there. Without a native id its count and
         // time are the only thing the two readings can be compared by.
-        let duplicate = counts.iter().position(|c| *c == count(o)).map(|i| counts.swap_remove(i)).is_some();
+        let duplicate = counts
+            .iter()
+            .position(|c| *c == count(o))
+            .map(|i| counts.swap_remove(i))
+            .is_some();
         if !again.contains(&o.event_id) && seen.insert(&o.event_id) && !duplicate {
             kept.push(o.clone());
         }
@@ -1958,32 +2225,49 @@ fn merge_usage(earlier: &[UsageObservation], new: &[UsageObservation]) -> Vec<Us
     // without a time is older than one with a time.
     let total = |o: &UsageObservation| (o.input_tokens, o.output_tokens);
     let same = |a: &UsageObservation, b: &UsageObservation| {
-        a.event_id == b.event_id || count(a) == count(b) || (running_total(a).is_some() && running_total(b).is_some() && total(a) == total(b))
+        a.event_id == b.event_id
+            || count(a) == count(b)
+            || (running_total(a).is_some() && running_total(b).is_some() && total(a) == total(b))
     };
     let has = |list: &[UsageObservation], last: Option<&UsageObservation>| {
         last.is_some_and(|last| list.iter().any(|o| same(o, last)))
     };
     let end = |list: &[UsageObservation]| {
-        (list.last().and_then(running_total), list.iter().filter_map(|o| o.at).max())
+        (
+            list.last().and_then(running_total),
+            list.iter().filter_map(|o| o.at).max(),
+        )
     };
     let earlier_goes_on =
         !has(new, earlier.last()) && (has(earlier, new.last()) || end(earlier) > end(new));
     let new = new.iter().cloned();
-    if earlier_goes_on { new.chain(kept).collect() } else { kept.into_iter().chain(new).collect() }
+    if earlier_goes_on {
+        new.chain(kept).collect()
+    } else {
+        kept.into_iter().chain(new).collect()
+    }
 }
 /// The tokens of a running total, or none for a count of another kind.
 fn running_total(o: &UsageObservation) -> Option<u64> {
-    (o.semantics == UsageSemantics::Cumulative)
-        .then(|| o.input_tokens.unwrap_or(0).saturating_add(o.output_tokens.unwrap_or(0)))
+    (o.semantics == UsageSemantics::Cumulative).then(|| {
+        o.input_tokens
+            .unwrap_or(0)
+            .saturating_add(o.output_tokens.unwrap_or(0))
+    })
 }
 /// Puts the part of a session that was appended to its file behind what the archive already holds of it. When the
 /// running total of an earlier file is the last one, a lower total in the part has not come that far yet, and the
 /// earlier one stays last.
-fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUsage>) -> Result<()> {
+fn append_to(
+    previous: Session,
+    session: &mut Session,
+    earlier: Option<EarlierUsage>,
+) -> Result<()> {
     let mut observations = previous.usage.observations.clone();
     let mut part = std::mem::take(&mut session.usage.observations);
     let last = observations.last();
-    let from_earlier = earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
+    let from_earlier =
+        earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
     let lower = part.last().and_then(running_total) < last.and_then(running_total);
     if from_earlier && lower && part.last().is_some_and(|o| running_total(o).is_some()) {
         // Repeated events alone must not move any accepted observation. Still pass them
@@ -2021,7 +2305,10 @@ fn keep_earlier(previous: Session, session: &mut Session) {
     session.model = session.model.take().or(previous.model);
     session.installation_id = session.installation_id.take().or(previous.installation_id);
     session.parent_id = session.parent_id.take().or(previous.parent_id);
-    session.native_parent_id = session.native_parent_id.take().or(previous.native_parent_id);
+    session.native_parent_id = session
+        .native_parent_id
+        .take()
+        .or(previous.native_parent_id);
 }
 /// Whether a file that took the place of an earlier one (a new generation) goes on where that one was: it
 /// still holds every message accepted from it, unchanged and at its place, and only the ids differ. Those
@@ -2037,8 +2324,10 @@ fn renumbered_only(
     let mut accepted = tx.prepare_cached(
         "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3 AND source_generation>0 AND restored=0",
     )?;
-    let accepted: Vec<Message> =
-        decode_rows(&mut accepted, params![normalized.session.id, key, generation as i64])?;
+    let accepted: Vec<Message> = decode_rows(
+        &mut accepted,
+        params![normalized.session.id, key, generation as i64],
+    )?;
     let new: HashMap<u32, &Message> = normalized.messages.iter().map(|m| (m.seq, m)).collect();
     // When this file still has all of them, its next edit can also remove a row
     // first seen in the earlier file. Give those rows the current generation.
@@ -2068,9 +2357,15 @@ fn drop_misread_sessions(
     listed: &[NormalizedSession],
 ) -> Result<HashMap<String, EarlierUsage>> {
     let mut taken_over: HashMap<String, EarlierUsage> = HashMap::new();
-    let mut held = tx.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
-    let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for id in held.iter().filter(|id| listed.iter().all(|n| n.session.id != **id)) {
+    let mut held =
+        tx.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
+    let held: Vec<String> = held
+        .query_map(params![key], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in held
+        .iter()
+        .filter(|id| listed.iter().all(|n| n.session.id != **id))
+    {
         let elsewhere: bool = tx.one(
             "SELECT EXISTS(SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2)",
             params![id, key],
@@ -2078,7 +2373,8 @@ fn drop_misread_sessions(
         )?;
         let named_now = matches!(listed, [only] if only.session.native_id.is_some());
         let misread = stored_session(tx, id)?.is_some_and(|s| {
-            s.provenance.checkpoint.digest == batch.source.checkpoint.digest || (s.native_id.is_none() && named_now)
+            s.provenance.checkpoint.digest == batch.source.checkpoint.digest
+                || (s.native_id.is_none() && named_now)
         });
         if elsewhere || !misread {
             continue;
@@ -2092,14 +2388,21 @@ fn drop_misread_sessions(
         if accepted.is_empty() && dropped.native_id.is_some() {
             continue;
         }
-        let Some(same) = batch.sessions.iter().find(|n| holds_all(&n.messages, &accepted)) else {
+        let Some(same) = batch
+            .sessions
+            .iter()
+            .find(|n| holds_all(&n.messages, &accepted))
+        else {
             continue;
         };
         // Two of them would mix their counts, and then neither can be told from the other.
         if taken_over.contains_key(&same.session.id) {
             continue;
         }
-        taken_over.insert(same.session.id.clone(), EarlierUsage::missing_from(&dropped, &same.session));
+        taken_over.insert(
+            same.session.id.clone(),
+            EarlierUsage::missing_from(&dropped, &same.session),
+        );
         copy_session_pin(tx, id, &same.session.id)?;
         drop_session(tx, id)?;
     }
@@ -2114,18 +2417,27 @@ struct Accepted<'a> {
 }
 impl<'a> Accepted<'a> {
     fn new(stored: &'a Message) -> Self {
-        Self { stored, cleaned: OnceCell::new() }
+        Self {
+            stored,
+            cleaned: OnceCell::new(),
+        }
     }
     fn is(&self, same: impl Fn(&Message) -> bool) -> bool {
         same(self.stored) || self.cleaned().is_some_and(same)
     }
     /// The message without the data, or none when it has no such data. Made only when it is needed, and once.
     fn cleaned(&self) -> Option<&Message> {
-        self.cleaned.get_or_init(|| without_inline_data(self.stored)).as_ref()
+        self.cleaned
+            .get_or_init(|| without_inline_data(self.stored))
+            .as_ref()
     }
 }
 fn without_inline_data(stored: &Message) -> Option<Message> {
-    if !stored.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })) {
+    if !stored
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    {
         return None;
     }
     let mut cleaned = stored.clone();
@@ -2138,7 +2450,10 @@ fn without_inline_data(stored: &Message) -> Option<Message> {
     dropped.then_some(cleaned)
 }
 fn store_payload(tx: &Transaction<'_>, message: &Message) -> Result<()> {
-    tx.run("UPDATE messages SET payload=?2 WHERE id=?1", params![message.id, serde_json::to_string(message)?])?;
+    tx.run(
+        "UPDATE messages SET payload=?2 WHERE id=?1",
+        params![message.id, serde_json::to_string(message)?],
+    )?;
     Ok(())
 }
 /// Takes the data of pictures out of messages that stay with another file, also from the search.
@@ -2173,7 +2488,8 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
             wanted.is(|wanted| {
                 let mut found = content(n);
                 for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
-                    if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
+                    if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before)
+                    {
                         now.clone_from(before);
                     }
                 }
@@ -2187,10 +2503,19 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
 /// messages, and it numbers them anew, so ids and numbers do not count. It can also find that a note of the program
 /// was taken for words of the user. What it says about the session takes
 /// the place of the accepted details, so no token total may be lower and nothing that `keep_earlier` keeps may be gone.
-fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
+fn holds_accepted(
+    conn: &Connection,
+    key: &str,
+    generation: u64,
+    sessions: &[NormalizedSession],
+) -> Result<bool> {
     for new in sessions {
         let old: Option<String> = conn
-            .one("SELECT payload FROM sessions WHERE id=?1", params![new.session.id], |r| r.get(0))
+            .one(
+                "SELECT payload FROM sessions WHERE id=?1",
+                params![new.session.id],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(old) = old else { continue };
         let (old, new): (Session, _) = (serde_json::from_str(&old)?, &new.session);
@@ -2213,12 +2538,14 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
     let mut stmt =
         conn.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND source_generation=?2 ORDER BY session_id,seq")?;
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![key, generation as i64])?;
-    Ok(accepted.chunk_by(|a, b| a.session_id == b.session_id).all(|old| {
-        let Some(new) = sessions.iter().find(|s| s.session.id == old[0].session_id) else {
-            return false;
-        };
-        holds_messages(&new.messages, old)
-    }))
+    Ok(accepted
+        .chunk_by(|a, b| a.session_id == b.session_id)
+        .all(|old| {
+            let Some(new) = sessions.iter().find(|s| s.session.id == old[0].session_id) else {
+                return false;
+            };
+            holds_messages(&new.messages, old)
+        }))
 }
 /// Whether every one of `old` is in `new`, in the same order, with every block, as `holds_accepted` says.
 fn holds_messages(new: &[Message], old: &[Message]) -> bool {
@@ -2259,7 +2586,10 @@ enum ForkSession {
     Refused(&'static str),
 }
 fn shorter_fork(reason: &str) -> ImportOutcome {
-    ImportOutcome { reason: Some(reason.into()), ..Default::default() }
+    ImportOutcome {
+        reason: Some(reason.into()),
+        ..Default::default()
+    }
 }
 /// A fork child whose parent copy is cut or gone reads without the inherited messages, and says so
 /// with a "fork_boundary" diagnostic. While the child only grows, that reading must not freeze it
@@ -2308,7 +2638,11 @@ fn merge_growing_fork(
 }
 /// The file that a fork's stored messages are from: the one that is read, or the same rollout before
 /// Codex compressed it, unpacked it or moved it to or from its archive folder.
-fn fork_owner(tx: &Transaction<'_>, source: &SourceProvenance, id: &str) -> Result<Option<SourceProvenance>> {
+fn fork_owner(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    id: &str,
+) -> Result<Option<SourceProvenance>> {
     let mut stmt = tx.prepare_cached(
         "SELECT DISTINCT s.provenance FROM messages m JOIN sources s ON s.source_key=m.source_key WHERE m.session_id=?1 AND m.restored=0",
     )?;
@@ -2317,7 +2651,12 @@ fn fork_owner(tx: &Transaction<'_>, source: &SourceProvenance, id: &str) -> Resu
         return Ok(owners.into_iter().nth(own));
     }
     fn name(source: &SourceProvenance) -> &str {
-        source.source_path.rsplit('/').next().unwrap_or_default().trim_end_matches(".zst")
+        source
+            .source_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(".zst")
     }
     Ok(match <[SourceProvenance; 1]>::try_from(owners) {
         Ok([other]) if name(&other) == name(source) => Some(other),
@@ -2370,7 +2709,9 @@ fn merge_fork_session(
             .optional()?,
         None => None,
     };
-    let parent = parent.map(|parent| load_messages(tx, &parent)).transpose()?;
+    let parent = parent
+        .map(|parent| load_messages(tx, &parent))
+        .transpose()?;
     let Some(split) = own_messages_start(&stored, new, parent.as_deref(), same_reader) else {
         return Ok(ForkSession::Refused("fork_own_messages_changed"));
     };
@@ -2398,30 +2739,50 @@ fn merge_fork_session(
         let mut message = message.clone();
         next += 1;
         message.seq = next;
-        message.id =
-            normalized_message_id(id, message.native_id.as_deref(), &source.key(), source.generation, message.seq);
+        message.id = normalized_message_id(
+            id,
+            message.native_id.as_deref(),
+            &source.key(),
+            source.generation,
+            message.seq,
+        );
         messages.push(message);
     }
     Ok(ForkSession::Merged(messages))
 }
 /// Where the messages that `new` begins with start in what is stored. What comes before them is
 /// inherited, and `new` does not have it. None if that cannot be told for sure.
-fn own_messages_start(stored: &[Message], new: &[Message], parent: Option<&[Message]>, same_reader: bool) -> Option<usize> {
+fn own_messages_start(
+    stored: &[Message],
+    new: &[Message],
+    parent: Option<&[Message]>,
+    same_reader: bool,
+) -> Option<usize> {
     // A newer reader can word the same message differently, so the record it comes from decides there.
-    let same = |old: &Message, now: &Message| held_row(old, now) || (!same_reader && same_record(old, now));
+    let same = |old: &Message, now: &Message| {
+        held_row(old, now) || (!same_reader && same_record(old, now))
+    };
     let fits = |split: usize| {
         let own = &stored[split..];
         own.len() <= new.len() && own.iter().zip(new).all(|(old, now)| same(old, now))
     };
     let found: Vec<usize> = (0..stored.len()).filter(|&split| fits(split)).collect();
     // The ids that the agent gave leave no doubt.
-    if let Some(&split) = found.iter().find(|&&split| stored[split..].iter().zip(new).all(|(old, now)| old.native_id.is_some() && now.native_id.is_some())) {
+    if let Some(&split) = found.iter().find(|&&split| {
+        stored[split..]
+            .iter()
+            .zip(new)
+            .all(|(old, now)| old.native_id.is_some() && now.native_id.is_some())
+    }) {
         return Some(split);
     }
     // Without ids equal words can be two messages. The parent's own copy tells what is inherited.
     if let Some(parent) = parent {
         let inherited = |row: &Message| parent.iter().any(|p| same_logical_message(row, p));
-        let split = stored.iter().position(|row| !inherited(row)).unwrap_or(stored.len());
+        let split = stored
+            .iter()
+            .position(|row| !inherited(row))
+            .unwrap_or(stored.len());
         if found.contains(&split) && !stored[split..].iter().any(inherited) {
             return Some(split);
         }
@@ -2430,7 +2791,9 @@ fn own_messages_start(stored: &[Message], new: &[Message], parent: Option<&[Mess
         [split] => Some(split),
         // No message of the reading is stored, so all of them are new.
         [] if stored.iter().chain(new).all(|m| m.native_id.is_some())
-            && !new.iter().any(|m| stored.iter().any(|row| row.native_id == m.native_id)) =>
+            && !new
+                .iter()
+                .any(|m| stored.iter().any(|row| row.native_id == m.native_id)) =>
         {
             Some(stored.len())
         }
@@ -2454,7 +2817,8 @@ fn same_logical_message(a: &Message, b: &Message) -> bool {
             return false;
         }
     }
-    let role = |x: &Message, y: &Message| x.role == y.role || (x.role == "user" && y.role == "system");
+    let role =
+        |x: &Message, y: &Message| x.role == y.role || (x.role == "user" && y.role == "system");
     if !role(a, b) && !role(b, a) {
         return false;
     }
@@ -2475,10 +2839,11 @@ fn held_row(stored: &Message, new: &Message) -> bool {
         }
     }
     let role = new.role == stored.role || (stored.role == "user" && new.role == "system");
-    role && (new.at.is_some() || stored.at.is_none()) && Accepted::new(stored).is(|s| {
-        let mut blocks = new.blocks.iter();
-        s.blocks.iter().all(|o| blocks.any(|n| n == o))
-    })
+    role && (new.at.is_some() || stored.at.is_none())
+        && Accepted::new(stored).is(|s| {
+            let mut blocks = new.blocks.iter();
+            s.blocks.iter().all(|o| blocks.any(|n| n == o))
+        })
 }
 /// Whether every reading of the session says if it is over. In Kimi Code the user archives a session and can bring it
 /// back, and its file says which of the two holds now. So a reading without an end takes an earlier end away.
@@ -2489,7 +2854,10 @@ fn tells_its_end(session: &Session) -> bool {
 /// has to keep it.
 fn without_guessed_end(mut session: Session) -> Session {
     if session.agent_id == "kimi-code-cli"
-        && session.completion.as_ref().is_some_and(|c| c.detail == "session state updatedAt")
+        && session
+            .completion
+            .as_ref()
+            .is_some_and(|c| c.detail == "session state updatedAt")
     {
         session.completion = None;
         session.ended_at = None;
@@ -2502,14 +2870,21 @@ fn without_guessed_end(mut session: Session) -> Session {
 /// very file under the old one is the same session. It goes only if this reading has every message of it, also of
 /// what another file added. Otherwise both stay.
 fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
-    let [now] = &batch.sessions[..] else { return Ok(()) };
+    let [now] = &batch.sessions[..] else {
+        return Ok(());
+    };
     if batch.source.adapter_id != "kimi-code-cli" {
         return Ok(());
     }
-    let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1 AND session_id<>?2")?;
-    let held: Vec<String> = held.query_map(params![key, now.session.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut held = tx
+        .prepare("SELECT session_id FROM source_sessions WHERE source_key=?1 AND session_id<>?2")?;
+    let held: Vec<String> = held
+        .query_map(params![key, now.session.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     for id in held {
-        let Some(old) = stored_session(tx, &id)?.filter(|old| old.provenance.key() == key) else { continue };
+        let Some(old) = stored_session(tx, &id)?.filter(|old| old.provenance.key() == key) else {
+            continue;
+        };
         let fewer_tokens = now.session.usage.input_tokens < old.usage.input_tokens
             || now.session.usage.output_tokens < old.usage.output_tokens;
         if !fewer_tokens && holds_messages(&now.messages, &load_messages(tx, &id)?) {
@@ -2524,33 +2899,57 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
 /// file goes, if this reading has every message of it at the same place. The file is known by its name, because
 /// it can have been archived or compressed since. The other thread keeps its own messages and tokens.
 fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
-    let [now] = &batch.sessions[..] else { return Ok(()) };
+    let [now] = &batch.sessions[..] else {
+        return Ok(());
+    };
     if batch.source.adapter_id != "open-interpreter" {
         return Ok(());
     }
-    let name = batch.source.source_path.rsplit('/').next().unwrap_or_default();
+    let name = batch
+        .source
+        .source_path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
     let mut held = tx.prepare(
         "SELECT o.session_id,s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
          WHERE s.store_id=?1 AND o.session_id<>?2 AND substr('/'||s.source_path,-length(?3)-1)='/'||?3",
     )?;
     let held: Vec<(String, String)> = held
-        .query_map(params![batch.source.store.id, now.session.id, name.trim_end_matches(".zst")], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(
+            params![
+                batch.source.store.id,
+                now.session.id,
+                name.trim_end_matches(".zst")
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     let places: HashMap<_, _> = now.messages.iter().map(|m| (m.seq, m)).collect();
     for (id, file) in held {
         let file: SourceProvenance = serde_json::from_str(&file)?;
         let key = file.key();
-        let mut stored = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+        let mut stored = tx.prepare_cached(
+            "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq",
+        )?;
         let mut stored: Vec<Message> = decode_rows(&mut stored, params![id, key])?;
         let is_here = |old: &mut Message| {
             old.session_id.clone_from(&now.session.id);
-            places.get(&old.seq).is_some_and(|m| Accepted::new(old).is(|old| same_message(old, m) || adds_answers(old, m)))
+            places.get(&old.seq).is_some_and(|m| {
+                Accepted::new(old).is(|old| same_message(old, m) || adds_answers(old, m))
+            })
         };
         if stored.is_empty() || !stored.iter_mut().all(is_here) {
             continue;
         }
-        tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2", params![id, key])?;
-        tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        tx.run(
+            "DELETE FROM messages WHERE session_id=?1 AND source_key=?2",
+            params![id, key],
+        )?;
+        tx.run(
+            "DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2",
+            params![id, key],
+        )?;
         let left = load_messages(tx, &id)?;
         let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
             copy_session_pin(tx, &id, &now.session.id)?;
@@ -2561,8 +2960,12 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
         let of_file: BTreeSet<_> = (1..=file.checkpoint.records as u32)
             .map(|n| normalized_usage_id(&id, None, &key, file.generation, n))
             .collect();
-        other.usage.observations.retain(|o| !of_file.contains(&o.event_id));
-        other.usage = Usage::from_observations(other.usage.observations).map_err(ArchiveError::Invalid)?;
+        other
+            .usage
+            .observations
+            .retain(|o| !of_file.contains(&o.event_id));
+        other.usage =
+            Usage::from_observations(other.usage.observations).map_err(ArchiveError::Invalid)?;
         if other.provenance.key() == key {
             // The file that is named after the thread, if there is one.
             let own: String = tx.one(
@@ -2575,7 +2978,9 @@ fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<
             other.started_at = left.iter().filter_map(|m| m.at).min();
         }
         if let Some(mut earlier) = EarlierUsage::load(tx, &key, &id)? {
-            earlier.observations.retain(|o| !of_file.contains(&o.event_id));
+            earlier
+                .observations
+                .retain(|o| !of_file.contains(&o.event_id));
             earlier.save(tx, &other.provenance.key(), &id)?;
         }
         finish_session(tx, &mut other)?;
@@ -2616,7 +3021,10 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     };
     let mut ids = BTreeSet::from([id.to_owned()]);
     if let Some(native) = session.native_id.as_deref() {
-        ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+        ids.insert(stable_session_id(
+            &session.provenance.store.id,
+            &taken_back_id(native),
+        ));
     }
     let mut sessions = Vec::new();
     for id in &ids {
@@ -2625,14 +3033,23 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
         }
     }
     for id in &ids {
-        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![id])?;
+        tx.run(
+            "INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)",
+            params![id],
+        )?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    tx.execute(
+        "INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)",
+        [],
+    )?;
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.execute(
+        "INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)",
+        [],
+    )?;
     tx.commit()?;
     Ok(true)
 }
@@ -2651,12 +3068,18 @@ fn purge_removed_write(conn: &mut Connection) -> Result<bool> {
             sessions.push(session);
         }
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)", [])?;
+    tx.execute(
+        "INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 1)",
+        [],
+    )?;
     remove_diagnostic_mentions(&tx, &sessions)?;
     for id in &ids {
         drop_session(&tx, id)?;
     }
-    tx.execute("INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)", [])?;
+    tx.execute(
+        "INSERT INTO search_index(search_index, rank) VALUES('secure-delete', 0)",
+        [],
+    )?;
     tx.commit()?;
     Ok(true)
 }
@@ -2667,12 +3090,16 @@ fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut stmt = conn.prepare_cached(
         "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
     )?;
-    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(ids)
 }
 
 fn removed_log_has_bytes(conn: &Connection) -> bool {
-    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return false };
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return false;
+    };
     let mut wal = std::ffi::OsString::from(path);
     wal.push("-wal");
     std::fs::metadata(std::path::PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
@@ -2684,7 +3111,9 @@ fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
     if conn.path().is_none_or(|p| p.is_empty()) {
         return Ok(());
     }
-    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0)) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, bool>(0)
+    }) {
         Ok(_) => Ok(()),
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(()),
         Err(e) => Err(e.into()),
@@ -2693,7 +3122,9 @@ fn checkpoint_removed_log_once(conn: &Connection) -> Result<()> {
 
 fn removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut stmt = conn.prepare_cached("SELECT session_id FROM removed_sessions")?;
-    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(ids)
 }
 
@@ -2706,8 +3137,18 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
     let mut needles = BTreeSet::new();
     for session in sessions {
         needles.insert(session.id.clone());
-        let name = session.title.as_deref().or(session.native_id.as_deref()).unwrap_or(&session.id);
-        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        let name = session
+            .title
+            .as_deref()
+            .or(session.native_id.as_deref())
+            .unwrap_or(&session.id);
+        let name: String = name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
         needles.insert(format!("\"{name}\""));
     }
     let rows = {
@@ -2720,8 +3161,10 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
     for (row, payload) in rows {
         let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
             .ok()
-            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
-                && needles.iter().any(|n| d.message.contains(n)));
+            .is_some_and(|d| {
+                matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
+                    && needles.iter().any(|n| d.message.contains(n))
+            });
         if mentions {
             tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
         }
@@ -2732,10 +3175,16 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
 fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     clear_index(tx, id)?;
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
-    tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
+    tx.run(
+        "DELETE FROM source_sessions WHERE session_id=?1",
+        params![id],
+    )?;
     tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
     // The pins table is additive and lazy: an archive last written before pins can still lack it.
-    if tx.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])? {
+    if tx
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?
+        .exists([])?
+    {
         tx.run("DELETE FROM session_pins WHERE session_id=?1", params![id])?;
     }
     Ok(())
@@ -2747,21 +3196,47 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
 /// The file that was not updated, and the sessions in it when the others came in.
-fn conflict_notice(source: &SourceProvenance, sessions: &[(&Session, Option<u32>)]) -> ImportDiagnostic {
+fn conflict_notice(
+    source: &SourceProvenance,
+    sessions: &[(&Session, Option<u32>)],
+) -> ImportDiagnostic {
     const NAMED: usize = 3;
-    let mut message = format!("Not updated, conflicting messages in {}", source.source_path);
+    let mut message = format!(
+        "Not updated, conflicting messages in {}",
+        source.source_path
+    );
     for (i, (session, _)) in sessions.iter().take(NAMED).enumerate() {
-        let name = session.title.as_deref().or(session.native_id.as_deref()).unwrap_or(&session.id);
-        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        let name = session
+            .title
+            .as_deref()
+            .or(session.native_id.as_deref())
+            .unwrap_or(&session.id);
+        let name: String = name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
         message += &format!("{} \"{name}\"", if i == 0 { ":" } else { "," });
     }
     if sessions.len() > NAMED {
         message += &format!(" and {} more", sessions.len() - NAMED);
     }
-    ImportDiagnostic { source_key: source.key(), code: "conflict".into(), message, retryable: false }
+    ImportDiagnostic {
+        source_key: source.key(),
+        code: "conflict".into(),
+        message,
+        retryable: false,
+    }
 }
 /// The technical diagnostic. The Field Guide shows the notice.
-fn conflicting_message(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: Option<u32>) -> Result<()> {
+fn conflicting_message(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    id: &str,
+    seq: Option<u32>,
+) -> Result<()> {
     let found = match seq {
         Some(seq) => format!("a different accepted message at seq {seq}"),
         None => "other words in an accepted message".into(),
@@ -2830,8 +3305,18 @@ fn only(batch: &ImportBatch, keep: impl Fn(&NormalizedSession) -> bool) -> Impor
         mode: batch.mode.clone(),
         read_status: batch.read_status,
         // The others are stored already.
-        diagnostics: batch.diagnostics.iter().filter(|d| d.code == COPIES_SHOWN).cloned().collect(),
-        live_updates: batch.live_updates.iter().filter(|m| kept(&m.session_id)).cloned().collect(),
+        diagnostics: batch
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == COPIES_SHOWN)
+            .cloned()
+            .collect(),
+        live_updates: batch
+            .live_updates
+            .iter()
+            .filter(|m| kept(&m.session_id))
+            .cloned()
+            .collect(),
         sessions,
     }
 }
@@ -2848,12 +3333,19 @@ fn left_out_before(
         return Ok(waiting);
     }
     let one = batch.sessions.len() < 2;
-    let mut from_here = tx.prepare_cached("SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2")?;
+    let mut from_here =
+        tx.prepare_cached("SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2")?;
     for n in &batch.sessions {
-        let Some(stored) = stored_session(tx, &n.session.id)? else { continue };
+        let Some(stored) = stored_session(tx, &n.session.id)? else {
+            continue;
+        };
         let out = if stored.provenance.key() == key {
             // The only session waits when nothing came in, see `remember_refused`.
-            if one { stored.provenance.generation < accepted.generation } else { stored.provenance != *accepted }
+            if one {
+                stored.provenance.generation < accepted.generation
+            } else {
+                stored.provenance != *accepted
+            }
         } else {
             // A copy that went another way is a document of its own there.
             !one && !keeps_branches(&batch.source) && !from_here.exists(params![key, stored.id])?
@@ -2863,8 +3355,16 @@ fn left_out_before(
         }
     }
     // What was taken back is kept out together with its conversation, also when nothing is stored of it yet.
-    let with_them: Vec<_> = batch.sessions.iter().map(|n| &n.session)
-        .filter(|s| batch.sessions.iter().any(|n| waiting.contains(&n.session.id) && belong_together(s, &n.session)))
+    let with_them: Vec<_> = batch
+        .sessions
+        .iter()
+        .map(|n| &n.session)
+        .filter(|s| {
+            batch
+                .sessions
+                .iter()
+                .any(|n| waiting.contains(&n.session.id) && belong_together(s, &n.session))
+        })
         .map(|s| s.id.clone())
         .collect();
     waiting.extend(with_them);
@@ -2886,36 +3386,63 @@ enum Fits {
 }
 impl Beside {
     /// `replaced` is the generation whose messages this reading replaces anyway.
-    fn load(tx: &Transaction<'_>, key: &str, new: &NormalizedSession, replaced: Option<u64>) -> Result<Self> {
+    fn load(
+        tx: &Transaction<'_>,
+        key: &str,
+        new: &NormalizedSession,
+        replaced: Option<u64>,
+    ) -> Result<Self> {
         let mut stmt = tx.prepare_cached(
             "SELECT id,seq,source_key=?2 FROM messages
              WHERE session_id=?1 AND restored=0 AND source_generation>0
                AND NOT (source_key=?2 AND source_generation IS ?3)",
         )?;
         let rows: Vec<(String, u32, bool)> = stmt
-            .query_map(params![new.session.id, key, replaced.map(|g| g as i64)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(
+                params![new.session.id, key, replaced.map(|g| g as i64)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         let mut own_moved = false;
         if rows.iter().any(|(_, _, own)| *own) {
-            let now: HashMap<_, _> = new.messages.iter().map(|m| (m.id.as_str(), m.seq)).collect();
-            own_moved = rows.iter().any(|(id, seq, own)| *own && now.get(id.as_str()) != Some(seq));
+            let now: HashMap<_, _> = new
+                .messages
+                .iter()
+                .map(|m| (m.id.as_str(), m.seq))
+                .collect();
+            own_moved = rows
+                .iter()
+                .any(|(id, seq, own)| *own && now.get(id.as_str()) != Some(seq));
         }
         Ok(Self { rows, own_moved })
     }
     /// Whether the reading can be written beside these rows, or, when it takes the place of those from its own
     /// file (`carried_on`), beside the others.
-    fn fits(&self, tx: &Transaction<'_>, new: &NormalizedSession, carried_on: bool) -> Result<Fits> {
+    fn fits(
+        &self,
+        tx: &Transaction<'_>,
+        new: &NormalizedSession,
+        carried_on: bool,
+    ) -> Result<Fits> {
         let rows = || self.rows.iter().filter(|(_, _, own)| !(carried_on && *own));
         if rows().next().is_none() {
             return Ok(Fits::Yes);
         }
         let places: HashMap<u32, &str> = rows().map(|(id, seq, _)| (*seq, id.as_str())).collect();
         let ids: BTreeSet<&str> = places.values().copied().collect();
-        if let Some(m) = new.messages.iter().find(|m| places.get(&m.seq).is_some_and(|id| *id != m.id)) {
+        if let Some(m) = new
+            .messages
+            .iter()
+            .find(|m| places.get(&m.seq).is_some_and(|id| *id != m.id))
+        {
             return Ok(Fits::OtherAt(m.seq));
         }
         for m in new.messages.iter().filter(|m| ids.contains(m.id.as_str())) {
-            let old: String = tx.one("SELECT payload FROM messages WHERE id=?1", params![m.id], |r| r.get(0))?;
+            let old: String = tx.one(
+                "SELECT payload FROM messages WHERE id=?1",
+                params![m.id],
+                |r| r.get(0),
+            )?;
             let old: Message = serde_json::from_str(&old)?;
             if old != *m && !Accepted::new(&old).is(|old| old == m) {
                 return Ok(Fits::OtherWords);
@@ -2927,7 +3454,8 @@ impl Beside {
 /// What the reader found out about copies, see `CopiesShown` in the model.
 fn copies_shown(batch: &ImportBatch) -> CopiesShown {
     let told = batch.diagnostics.iter().find(|d| d.code == COPIES_SHOWN);
-    told.and_then(|d| serde_json::from_str(&d.message).ok()).unwrap_or_default()
+    told.and_then(|d| serde_json::from_str(&d.message).ok())
+        .unwrap_or_default()
 }
 /// Whether a reading has every message that is stored of this session from the same file, in any order. The id that
 /// the agent gave tells which one it is. Each stored message needs one of its own, unless the file says that it is a
@@ -2942,18 +3470,34 @@ fn accounts_for(
     let mut stmt = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation>0 ORDER BY seq")?;
     let stored: Vec<Message> = decode_rows(&mut stmt, params![new.session.id, key])?;
     let by_id = |messages: &'_ [Message]| -> HashMap<String, usize> {
-        messages.iter().enumerate().filter_map(|(i, m)| Some((m.native_id.clone()?, i))).collect()
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((m.native_id.clone()?, i)))
+            .collect()
     };
     let now = by_id(&new.messages);
     // A copy can be shown in the conversation or in what was taken back in it.
-    let other = batch.sessions.iter().find(|n| belong_together(&n.session, &new.session));
+    let other = batch
+        .sessions
+        .iter()
+        .find(|n| belong_together(&n.session, &new.session));
     let other = other.map_or(&[][..], |n| &n.messages);
     let there = by_id(other);
-    let copies = [&new.session.native_id, &new.session.native_parent_id].into_iter().flatten().find_map(|id| copies.get(id));
-    let known: BTreeSet<_> = stored.iter().filter_map(|m| m.native_id.as_deref()).collect();
+    let copies = [&new.session.native_id, &new.session.native_parent_id]
+        .into_iter()
+        .flatten()
+        .find_map(|id| copies.get(id));
+    let known: BTreeSet<_> = stored
+        .iter()
+        .filter_map(|m| m.native_id.as_deref())
+        .collect();
     // The agent can have written a message again under another id. Then its time and its words tell which one it is.
-    let mut others: Vec<_> =
-        new.messages.iter().filter(|m| m.native_id.as_deref().is_none_or(|id| !known.contains(id))).collect();
+    let mut others: Vec<_> = new
+        .messages
+        .iter()
+        .filter(|m| m.native_id.as_deref().is_none_or(|id| !known.contains(id)))
+        .collect();
     let mut holds = |old: &Message| {
         let same_time = |now: &Message| old.at.is_some() && old.at == now.at;
         if let Some(id) = &old.native_id {
@@ -2962,25 +3506,48 @@ fn accounts_for(
                 return (old.at.is_none() || same_time(now)) && still_says(old, now, true);
             }
             if let Some(shown) = copies.and_then(|c| c.get(id)) {
-                let shown = now.get(shown).map(|&i| &new.messages[i]).or_else(|| there.get(shown).map(|&i| &other[i]));
-                return shown.is_some_and(|now| still_says(old, now, false) || (same_time(now) && is_shortened(old, now)));
+                let shown = now
+                    .get(shown)
+                    .map(|&i| &new.messages[i])
+                    .or_else(|| there.get(shown).map(|&i| &other[i]));
+                return shown.is_some_and(|now| {
+                    still_says(old, now, false) || (same_time(now) && is_shortened(old, now))
+                });
             }
         }
-        let found = others.iter().position(|now| same_time(now) && still_says(old, now, false));
+        let found = others
+            .iter()
+            .position(|now| same_time(now) && still_says(old, now, false));
         found.map(|i| others.remove(i)).is_some()
     };
     // The data of a picture is not kept, see `Accepted`.
-    Ok(stored.iter().all(|old| holds(old) || without_inline_data(old).is_some_and(|old| holds(&old))))
+    Ok(stored
+        .iter()
+        .all(|old| holds(old) || without_inline_data(old).is_some_and(|old| holds(&old))))
 }
 /// Whether a message of a new reading says all that the stored one said.
 /// `longer`: it is known to be the same message, so it can have been written on since.
 fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
-    let words = |old: &str, now: &str| now.trim() == old.trim() || (longer && now.trim_start().starts_with(old.trim()));
+    let words = |old: &str, now: &str| {
+        now.trim() == old.trim() || (longer && now.trim_start().starts_with(old.trim()))
+    };
     let holds = |now: &ContentBlock, old: &ContentBlock| match (old, now) {
         _ if old == now => true,
         (
-            ContentBlock::ToolCall { call_id, native_id, name, input, files },
-            ContentBlock::ToolCall { call_id: now_id, native_id: now_native, name: now_name, input: now_input, files: now_files },
+            ContentBlock::ToolCall {
+                call_id,
+                native_id,
+                name,
+                input,
+                files,
+            },
+            ContentBlock::ToolCall {
+                call_id: now_id,
+                native_id: now_native,
+                name: now_name,
+                input: now_input,
+                files: now_files,
+            },
         ) => {
             let same_id = match (native_id, now_native) {
                 (Some(old), Some(now)) => old == now,
@@ -2998,11 +3565,29 @@ fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
         }
         (ContentBlock::Text { text: old }, ContentBlock::Text { text: now }) => words(old, now),
         // It read the answer of a tool as text.
-        (ContentBlock::Text { text: old }, ContentBlock::ToolResult { output: serde_json::Value::String(now), .. }) => words(old, now),
         (
-            ContentBlock::ToolResult { call_id, output: serde_json::Value::String(old), is_error: before },
-            ContentBlock::ToolResult { call_id: now_id, output: serde_json::Value::String(now), is_error },
-        ) => (call_id == now_id || call_id.is_empty() || now_id.is_empty()) && before == is_error && words(old, now),
+            ContentBlock::Text { text: old },
+            ContentBlock::ToolResult {
+                output: serde_json::Value::String(now),
+                ..
+            },
+        ) => words(old, now),
+        (
+            ContentBlock::ToolResult {
+                call_id,
+                output: serde_json::Value::String(old),
+                is_error: before,
+            },
+            ContentBlock::ToolResult {
+                call_id: now_id,
+                output: serde_json::Value::String(now),
+                is_error,
+            },
+        ) => {
+            (call_id == now_id || call_id.is_empty() || now_id.is_empty())
+                && before == is_error
+                && words(old, now)
+        }
         _ => false,
     };
     let role = now.role == old.role || (old.role == "user" && now.role == "system");
@@ -3010,7 +3595,10 @@ fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
         // Every block has one of its own, in any order: the parts of a message can be sorted better now.
         let mut blocks: Vec<_> = now.blocks.iter().collect();
         old.blocks.iter().all(|o| {
-            let found = blocks.iter().position(|n| *n == o).or_else(|| blocks.iter().position(|n| holds(n, o)));
+            let found = blocks
+                .iter()
+                .position(|n| *n == o)
+                .or_else(|| blocks.iter().position(|n| holds(n, o)));
             found.map(|i| blocks.swap_remove(i)).is_some()
                 || matches!(o, ContentBlock::Text { text } if text.trim().is_empty())
         })
@@ -3018,7 +3606,12 @@ fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
 }
 /// Whether a copy of a tool answer, as the file says it is, has only the note that Hermes left when it shortened it.
 fn is_shortened(old: &Message, now: &Message) -> bool {
-    let size = |m: &Message| m.blocks.iter().map(|b| b.search_text().len()).sum::<usize>();
+    let size = |m: &Message| {
+        m.blocks
+            .iter()
+            .map(|b| b.search_text().len())
+            .sum::<usize>()
+    };
     fn calls(m: &Message) -> impl Iterator<Item = &String> {
         m.blocks.iter().filter_map(|b| match b {
             ContentBlock::ToolResult { call_id, .. } => Some(call_id),
@@ -3032,14 +3625,18 @@ fn is_shortened(old: &Message, now: &Message) -> bool {
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
     /// With the messages whose picture data the new reading leaves out, as they are without it.
-    HasAll { cleaned: Vec<Message> },
+    HasAll {
+        cleaned: Vec<Message>,
+    },
     HasLess,
     /// A better placed transcript disagrees with an archived branch.
     Fork,
     /// This file disagrees with the session, which stays where it is. It gets a document of its own.
     Branch,
     /// A known backup can supply only the part beyond the owner's messages.
-    Restore { common: usize },
+    Restore {
+        common: usize,
+    },
     Conflict(u32),
 }
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
@@ -3050,23 +3647,36 @@ fn against_other_file(
     normalized: &NormalizedSession,
     replay: bool,
 ) -> Result<Option<OtherFile>> {
-    let Some(stored) = stored_session(tx, &normalized.session.id)?.filter(|s| s.provenance.key() != key) else {
+    let Some(stored) =
+        stored_session(tx, &normalized.session.id)?.filter(|s| s.provenance.key() != key)
+    else {
         return Ok(None);
     };
     // A request is for a whole source. Only sessions already shared with it qualify.
-    if replay && !tx.prepare_cached(
-        "SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2
+    if replay
+        && !tx
+            .prepare_cached(
+                "SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2
          UNION ALL SELECT 1 FROM messages WHERE source_key=?1 AND session_id=?2 AND restored=1",
-    )?.exists(params![key, stored.id])? {
+            )?
+            .exists(params![key, stored.id])?
+    {
         return Ok(None);
     }
     // A changed copy must cover the entire accepted history to take over. Only
     // an unchanged copy filling a gap compares with the live owner's part alone.
-    let recovering = replay && tx.prepare_cached(
-        "SELECT 1 FROM sources WHERE source_key=?1 AND tombstoned=0",
-    )?.exists(params![stored.provenance.key()])?;
-    let mut real = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq")?;
-    let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
+    let recovering = replay
+        && tx
+            .prepare_cached("SELECT 1 FROM sources WHERE source_key=?1 AND tombstoned=0")?
+            .exists(params![stored.provenance.key()])?;
+    let mut real = tx.prepare_cached(
+        "SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq",
+    )?;
+    let mut accepted = if recovering {
+        decode_rows(&mut real, params![stored.id])?
+    } else {
+        load_messages(tx, &stored.id)?
+    };
     // Cline gives the old task's messages IDs and times when it continues
     // them as a session. Compare the words before treating that as a fork.
     if let Some(comparison) = cline_continuation(&stored, &accepted, normalized) {
@@ -3092,11 +3702,17 @@ fn against_other_file(
         // Only a complete new reading in the agent's normal location can
         // displace an archived fork. Do not repurpose a combined history.
         if normalized.session.transcript_priority() > stored.transcript_priority()
-            && tx.prepare_cached(
-                "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2
+            && tx
+                .prepare_cached(
+                    "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2
                  AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1
                      AND (source_key<>?2 OR source_generation<>?3 OR restored=1))",
-            )?.exists(params![stored.id, stored.provenance.key(), stored.provenance.generation as i64])?
+                )?
+                .exists(params![
+                    stored.id,
+                    stored.provenance.key(),
+                    stored.provenance.generation as i64
+                ])?
             && stored_session(tx, &copy_id(&stored))?.is_none()
         {
             return Ok(Some(OtherFile::Fork));
@@ -3104,9 +3720,13 @@ fn against_other_file(
         // Recovered rows only fill gaps. A copy that goes on in another way there is
         // compared with what the owner itself has, as if nothing had been recovered.
         let another_way = || Ok(branches.then_some(OtherFile::Branch));
-        if recovering || !tx.prepare_cached(
-            "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
-        )?.exists(params![stored.id, accepted[at].seq])? {
+        if recovering
+            || !tx
+                .prepare_cached(
+                    "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
+                )?
+                .exists(params![stored.id, accepted[at].seq])?
+        {
             return another_way();
         }
         accepted = decode_rows(&mut real, params![stored.id])?;
@@ -3119,50 +3739,87 @@ fn against_other_file(
         return Ok(None);
     };
     let (old, new) = (accepted.len(), normalized.messages.len());
-    let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
-    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
+    let tokens = |u: &Usage| {
+        u.input_tokens
+            .unwrap_or(0)
+            .saturating_add(u.output_tokens.unwrap_or(0))
+    };
+    let more =
+        new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
     if recovering && more {
         // Another copy may already have filled a gap. Only skip an identical
         // message, and check the whole batch before restoring any of it.
-        let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND restored=1")?;
+        let mut rows =
+            tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND restored=1")?;
         let recovered: Vec<Message> = decode_rows(&mut rows, params![stored.id])?;
         let positions: HashMap<_, _> = recovered.iter().map(|m| (m.seq, m)).collect();
         let ids: HashMap<_, _> = recovered.iter().map(|m| (&m.id, m.seq)).collect();
         for m in &normalized.messages {
-            if positions.get(&m.seq).is_some_and(|old| !same_message(old, m))
+            if positions
+                .get(&m.seq)
+                .is_some_and(|old| !same_message(old, m))
                 || ids.get(&m.id).is_some_and(|seq| *seq != m.seq)
             {
-                return Ok(Some(if branches { OtherFile::Branch } else { OtherFile::Conflict(m.seq) }));
+                return Ok(Some(if branches {
+                    OtherFile::Branch
+                } else {
+                    OtherFile::Conflict(m.seq)
+                }));
             }
         }
         return Ok(Some(OtherFile::Restore { common: old }));
     }
-    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
+    Ok(Some(if more {
+        OtherFile::HasLess
+    } else {
+        OtherFile::HasAll { cleaned }
+    }))
 }
 /// The agents with one file per conversation, whose whole folder is read, so also a backup next to it. A copy
 /// that went another way is kept as a document of its own there. For the others it is refused and named.
 fn keeps_branches(source: &SourceProvenance) -> bool {
-    matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
+    matches!(
+        source.adapter_id.as_str(),
+        "cline" | "roo-code" | "kilo-code" | "continue"
+    )
 }
 fn has_pins(conn: &Connection) -> Result<bool> {
-    Ok(conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])?)
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?
+        .exists([])?)
 }
 /// The pin follows the messages of a session that is kept under another id.
 fn copy_session_pin(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
-    if from != to && tx.prepare_cached("SELECT 1 FROM session_pins WHERE session_id=?1")?.exists(params![from])? {
-        tx.execute("INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)", params![to])?;
+    if from != to
+        && tx
+            .prepare_cached("SELECT 1 FROM session_pins WHERE session_id=?1")?
+            .exists(params![from])?
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_pins(session_id) VALUES (?1)",
+            params![to],
+        )?;
     }
     Ok(())
 }
 
 fn copy_id(session: &Session) -> String {
-    normalized_session_id(&session.provenance.store.id, None, &session.provenance.source_path)
+    normalized_session_id(
+        &session.provenance.store.id,
+        None,
+        &session.provenance.source_path,
+    )
 }
 
 fn name_saved_copy(copy: &mut Session) {
     copy.id = copy_id(copy);
     copy.native_id = None;
-    copy.title = Some(format!("Saved copy of {}", copy.title.as_deref().unwrap_or(&copy.provenance.source_path)));
+    copy.title = Some(format!(
+        "Saved copy of {}",
+        copy.title
+            .as_deref()
+            .unwrap_or(&copy.provenance.source_path)
+    ));
 }
 /// The same reading as a document that is named after its file instead of the agent's session.
 fn as_saved_copy(batch: &ImportBatch) -> ImportBatch {
@@ -3172,21 +3829,34 @@ fn as_saved_copy(batch: &ImportBatch) -> ImportBatch {
         name_saved_copy(&mut n.session);
         for m in &mut n.messages {
             m.session_id.clone_from(&n.session.id);
-            m.id = normalized_message_id(&n.session.id, m.native_id.as_deref(), &key, generation, m.seq);
+            m.id = normalized_message_id(
+                &n.session.id,
+                m.native_id.as_deref(),
+                &key,
+                generation,
+                m.seq,
+            );
         }
     }
     batch
 }
 /// Takes a file out of a session that another file has. Messages that it had put into a gap there go with it.
 fn leave_session(tx: &Transaction<'_>, key: &str, id: &str) -> Result<()> {
-    if tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2 AND restored=1", params![id, key])? > 0 {
+    if tx.run(
+        "DELETE FROM messages WHERE session_id=?1 AND source_key=?2 AND restored=1",
+        params![id, key],
+    )? > 0
+    {
         // A third file can still have them.
         read_others_again(tx, key, id)?;
         if let Some(mut owner) = stored_session(tx, id)? {
             finish_session(tx, &mut owner)?;
         }
     }
-    tx.run("DELETE FROM source_sessions WHERE source_key=?1 AND session_id=?2", params![key, id])?;
+    tx.run(
+        "DELETE FROM source_sessions WHERE source_key=?1 AND session_id=?2",
+        params![key, id],
+    )?;
     Ok(())
 }
 /// Whether a new reading of a session leaves out words the archive has of it now. A last reply that grew has them.
@@ -3202,7 +3872,11 @@ fn holds_words(all: &[Message], part: &[Message]) -> bool {
 /// Without an id of its own it has to be at the same place. That is looked up first, because a message can be long.
 fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
     let ids: BTreeSet<_> = list.iter().filter_map(|m| m.native_id.as_deref()).collect();
-    let places: HashMap<_, _> = list.iter().filter(|m| m.native_id.is_none()).map(|m| (m.seq, m)).collect();
+    let places: HashMap<_, _> = list
+        .iter()
+        .filter(|m| m.native_id.is_none())
+        .map(|m| (m.seq, m))
+        .collect();
     let plain = |m: &Message| {
         let mut m = without_ids(m);
         m.session_id.clear();
@@ -3231,43 +3905,69 @@ fn removed_turns(
     let mut removed = HashMap::new();
     let key = batch.source.key();
     let copies = copies_shown(batch);
-    let sessions: HashMap<_, _> = batch.sessions.iter().map(|n| (n.session.id.as_str(), n)).collect();
+    let sessions: HashMap<_, _> = batch
+        .sessions
+        .iter()
+        .map(|n| (n.session.id.as_str(), n))
+        .collect();
     for now in &batch.sessions {
         let s = &now.session;
         let Some(native) = &s.native_id else { continue };
         let id = stable_session_id(&s.provenance.store.id, &taken_back_id(native));
-        let reading = sessions.get(id.as_str()).filter(|n| is_taken_back_in(&n.session, s));
+        let reading = sessions
+            .get(id.as_str())
+            .filter(|n| is_taken_back_in(&n.session, s));
         let stored = stored_session(tx, &id)?;
-        if stored.as_ref().is_some_and(|b| !is_taken_back_in(b, s) || b.provenance.key() != key) {
+        if stored
+            .as_ref()
+            .is_some_and(|b| !is_taken_back_in(b, s) || b.provenance.key() != key)
+        {
             continue;
         }
         let mut gone = Vec::new();
-        let hidden = |m: &Message| m.native_id.as_ref().is_some_and(|i| copies.get(native).is_some_and(|c| c.contains_key(i)));
+        let hidden = |m: &Message| {
+            m.native_id
+                .as_ref()
+                .is_some_and(|i| copies.get(native).is_some_and(|c| c.contains_key(i)))
+        };
         if let Some(mut back) = stored {
             let live = by_native_id(&now.messages);
             let ids: Vec<_> = live.keys().map(|mid| stable_message_id(&id, mid)).collect();
-            let told = reading.filter(|_| batch.source.generation > 1 && !carried_on.contains(&id))
+            let told = reading
+                .filter(|_| batch.source.generation > 1 && !carried_on.contains(&id))
                 .map(|n| n.messages.iter().map(|m| &m.id).collect::<Vec<_>>());
             let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
                 AND restored=0 AND (id IN (SELECT value FROM json_each(?3))
                     OR (?4 IS NOT NULL AND id NOT IN (SELECT value FROM json_each(?4)))) ORDER BY seq")?;
             let mut returned = false;
             let told = told.map(|ids| serde_json::to_string(&ids)).transpose()?;
-            for m in decode_rows::<Message, _>(&mut rows, params![id, key, serde_json::to_string(&ids)?, told])? {
-                let Some(mid) = m.native_id.as_deref() else { continue };
+            for m in decode_rows::<Message, _>(
+                &mut rows,
+                params![id, key, serde_json::to_string(&ids)?, told],
+            )? {
+                let Some(mid) = m.native_id.as_deref() else {
+                    continue;
+                };
                 let same = live.get(mid).is_some_and(|new| says_no_less(&m, new));
                 let other = live.contains_key(mid) && !same;
-                let renumbered = reading.is_some_and(|n| n.messages.iter().any(|new| {
-                    m.at.is_some() && m.at == new.at && still_says(&m, new, false)
-                }));
+                let renumbered = reading.is_some_and(|n| {
+                    n.messages
+                        .iter()
+                        .any(|new| m.at.is_some() && m.at == new.at && still_says(&m, new, false))
+                });
                 returned |= same;
                 if same || !live.contains_key(mid) || (other && reading.is_some()) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
-                    if !renumbered && (!same || other) && !hidden(&m) { gone.push(m); }
+                    if !renumbered && (!same || other) && !hidden(&m) {
+                        gone.push(m);
+                    }
                 }
             }
             if returned && reading.is_none() {
-                if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1")?.exists(params![id])? {
+                if tx
+                    .prepare_cached("SELECT 1 FROM messages WHERE session_id=?1")?
+                    .exists(params![id])?
+                {
                     finish_session(tx, &mut back)?;
                 } else {
                     drop_session(tx, &id)?;
@@ -3275,14 +3975,25 @@ fn removed_turns(
             }
         }
         // An undo in the replacement file accounts only for rows written in this same generation.
-        if batch.source.generation > 1 && changed.contains(&s.id)
-            && stored_session(tx, &s.id)?.is_some_and(|old| old.provenance.key() == key
-                && old.provenance.adapter_version == batch.source.adapter_version)
+        if batch.source.generation > 1
+            && changed.contains(&s.id)
+            && stored_session(tx, &s.id)?.is_some_and(|old| {
+                old.provenance.key() == key
+                    && old.provenance.adapter_version == batch.source.adapter_version
+            })
         {
             let ids: Vec<_> = now.messages.iter().map(|m| &m.id).collect();
             let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
                 AND restored=0 AND source_generation=?4 AND id NOT IN (SELECT value FROM json_each(?3)) ORDER BY seq")?;
-            for m in decode_rows::<Message, _>(&mut rows, params![s.id, key, serde_json::to_string(&ids)?, batch.source.generation as i64])? {
+            for m in decode_rows::<Message, _>(
+                &mut rows,
+                params![
+                    s.id,
+                    key,
+                    serde_json::to_string(&ids)?,
+                    batch.source.generation as i64
+                ],
+            )? {
                 if m.native_id.is_some() && !hidden(&m) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
                     gone.push(m);
@@ -3300,14 +4011,24 @@ fn removed_turns(
 fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<()> {
     let native = taken_back_id(s.native_id.as_deref().unwrap());
     let id = stable_session_id(&s.provenance.store.id, &native);
-    if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0 {
+    if tx.one(
+        "SELECT count(*) FROM removed_sessions WHERE session_id=?1",
+        params![id],
+        |r| r.get::<_, i64>(0),
+    )? > 0
+    {
         // The person removed this session alone and kept the conversation. It stays away.
         return Ok(());
     }
     let key = s.provenance.key();
     let mut back = stored_session(tx, &id)?.unwrap_or_else(|| Session {
-        id: id.clone(), native_id: Some(native), parent_id: Some(s.id.clone()), native_parent_id: s.native_id.clone(),
-        title: None, usage: Usage::default(), ..s.clone()
+        id: id.clone(),
+        native_id: Some(native),
+        parent_id: Some(s.id.clone()),
+        native_parent_id: s.native_id.clone(),
+        title: None,
+        usage: Usage::default(),
+        ..s.clone()
     });
     if !is_taken_back_in(&back, s) || back.provenance.key() != key {
         // Another live file owns the session for these rows. Without it this import
@@ -3315,19 +4036,44 @@ fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<(
         return Ok(());
     }
     write_session(tx, &back)?;
-    tx.run("INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)", params![key, id])?;
-    let mut seq: u32 = tx.one("SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?;
+    tx.run(
+        "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+        params![key, id],
+    )?;
+    let mut seq: u32 = tx.one(
+        "SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
     for mut m in gone {
-        let Some(mid) = m.native_id.as_deref() else { continue };
+        let Some(mid) = m.native_id.as_deref() else {
+            continue;
+        };
         m.session_id.clone_from(&id);
         m.id = stable_message_id(&id, mid);
-        if let Some(prior) = tx.one("SELECT payload FROM messages WHERE id=?1", params![m.id], |r| r.get::<_, String>(0)).optional()? {
+        if let Some(prior) = tx
+            .one(
+                "SELECT payload FROM messages WHERE id=?1",
+                params![m.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
             let old: Message = serde_json::from_str(&prior)?;
-            let size = |m: &Message| m.blocks.iter().map(|b| b.search_text().len()).sum::<usize>();
-            if !still_says(&old, &m, true) || size(&m) <= size(&old) { continue; }
+            let size = |m: &Message| {
+                m.blocks
+                    .iter()
+                    .map(|b| b.search_text().len())
+                    .sum::<usize>()
+            };
+            if !still_says(&old, &m, true) || size(&m) <= size(&old) {
+                continue;
+            }
             m.seq = old.seq;
-            tx.run("UPDATE messages SET source_generation=?2,at=?3,payload=?4 WHERE id=?1",
-                params![m.id, 0, m.at, serde_json::to_string(&m)?])?;
+            tx.run(
+                "UPDATE messages SET source_generation=?2,at=?3,payload=?4 WHERE id=?1",
+                params![m.id, 0, m.at, serde_json::to_string(&m)?],
+            )?;
             continue;
         }
         seq += 1;
@@ -3351,18 +4097,32 @@ fn set_taken_back_apart<'a>(
     let key = key.as_str();
     let (mut changed, mut other_words) = (BTreeSet::new(), Vec::new());
     for back in sessions {
-        let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
+        let Some(now) = sessions
+            .iter()
+            .find(|n| is_taken_back_in(&back.session, &n.session))
+        else {
+            continue;
+        };
         let id = &now.session.id;
-        let Some(mut stored) = stored_session(tx, id)? else { continue };
-        let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
-        let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
+        let Some(mut stored) = stored_session(tx, id)? else {
+            continue;
+        };
+        let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?
+            .into_iter()
+            .partition(is_in(&back.messages));
+        let covers =
+            || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
         if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
             continue;
         }
         let taken_back = by_native_id(&back.messages);
         let mut other = None;
         for m in &gone {
-            let same = m.native_id.as_deref().and_then(|id| taken_back.get(id)).is_none_or(|now| says_no_less(m, now));
+            let same = m
+                .native_id
+                .as_deref()
+                .and_then(|id| taken_back.get(id))
+                .is_none_or(|now| says_no_less(m, now));
             // The file can write its own message anew while it goes on, as everywhere else.
             if !same && !is_from(tx, &m.id, key, source.generation)? {
                 other = Some(m.seq);
@@ -3380,21 +4140,31 @@ fn set_taken_back_apart<'a>(
             let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
             let mut taken: Vec<_> = back.session.usage.observations.iter().map(count).collect();
             let mut all = all.to_vec();
-            all.retain(|o| taken.iter().position(|c| *c == count(o)).map(|i| taken.swap_remove(i)).is_none());
+            all.retain(|o| {
+                taken
+                    .iter()
+                    .position(|c| *c == count(o))
+                    .map(|i| taken.swap_remove(i))
+                    .is_none()
+            });
             all
         };
         if let Some(mut earlier) = EarlierUsage::load(tx, key, id)? {
             earlier.observations = without(&earlier.observations);
             earlier.save(tx, key, id)?;
         }
-        stored.usage = Usage::from_observations(without(&stored.usage.observations)).map_err(ArchiveError::Invalid)?;
+        stored.usage = Usage::from_observations(without(&stored.usage.observations))
+            .map_err(ArchiveError::Invalid)?;
         write_session(tx, &stored)?;
         changed.insert(id.clone());
     }
     Ok((changed, other_words))
 }
 fn by_native_id(messages: &[Message]) -> HashMap<&str, &Message> {
-    messages.iter().filter_map(|m| Some((m.native_id.as_deref()?, m))).collect()
+    messages
+        .iter()
+        .filter_map(|m| Some((m.native_id.as_deref()?, m)))
+        .collect()
 }
 /// Whether two messages with one ID of the agent are the same one, and the new reading has all of it.
 fn says_no_less(old: &Message, now: &Message) -> bool {
@@ -3402,7 +4172,9 @@ fn says_no_less(old: &Message, now: &Message) -> bool {
 }
 /// Whether a stored message was read from this very file.
 fn is_from(tx: &Transaction<'_>, id: &str, key: &str, generation: u64) -> Result<bool> {
-    let mut found = tx.prepare_cached("SELECT 1 FROM messages WHERE id=?1 AND source_key=?2 AND source_generation=?3")?;
+    let mut found = tx.prepare_cached(
+        "SELECT 1 FROM messages WHERE id=?1 AND source_key=?2 AND source_generation=?3",
+    )?;
     Ok(found.exists(params![id, key, generation as i64])?)
 }
 fn belong_together(a: &Session, b: &Session) -> bool {
@@ -3421,20 +4193,35 @@ fn has_only_what_was_taken_back(
     sessions: &[NormalizedSession],
 ) -> Result<bool> {
     let session = &copy.session;
-    let Some(native_id) = &session.native_id else { return Ok(false) };
-    if sessions.iter().any(|n| is_taken_back_in(&n.session, session)) {
+    let Some(native_id) = &session.native_id else {
+        return Ok(false);
+    };
+    if sessions
+        .iter()
+        .any(|n| is_taken_back_in(&n.session, session))
+    {
         return Ok(false);
     }
     let id = stable_session_id(&session.provenance.store.id, &taken_back_id(native_id));
-    if !tx.prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?.exists(params![id])?
-        || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
+    if !tx
+        .prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?
+        .exists(params![id])?
+        || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key)
+    {
         return Ok(false);
     }
     let back = load_messages(tx, &id)?;
     let taken_back = is_in(&back);
-    let left: Vec<_> = copy.messages.iter().filter(|m| !taken_back(m)).cloned().collect();
+    let left: Vec<_> = copy
+        .messages
+        .iter()
+        .filter(|m| !taken_back(m))
+        .cloned()
+        .collect();
     let accepted = load_messages(tx, &session.id)?;
-    Ok(left.len() < copy.messages.len() && left.len() <= accepted.len() && same_start(&accepted, &left).is_ok())
+    Ok(left.len() < copy.messages.len()
+        && left.len() <= accepted.len()
+        && same_start(&accepted, &left).is_ok())
 }
 
 /// Keep the old branch as a document identified by its original file. Its
@@ -3446,22 +4233,39 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
     name_saved_copy(&mut copy);
     write_session(tx, &copy)?;
     copy_session_pin(tx, &original, &copy.id)?;
-    tx.run("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
-        params![copy.id, key, original])?;
-    tx.run("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
+    tx.run(
+        "UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
+        params![copy.id, key, original],
+    )?;
+    tx.run(
+        "UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2",
+        params![copy.id, original],
+    )?;
     let mut messages = load_messages(tx, &original)?;
     for m in &mut messages {
         let old = m.id.clone();
         m.session_id.clone_from(&copy.id);
-        m.id = normalized_message_id(&copy.id, m.native_id.as_deref(), &key, copy.provenance.generation, m.seq);
-        tx.run("UPDATE messages SET id=?1,session_id=?2,payload=?3 WHERE id=?4",
-            params![m.id, copy.id, serde_json::to_string(m)?, old])?;
+        m.id = normalized_message_id(
+            &copy.id,
+            m.native_id.as_deref(),
+            &key,
+            copy.provenance.generation,
+            m.seq,
+        );
+        tx.run(
+            "UPDATE messages SET id=?1,session_id=?2,payload=?3 WHERE id=?4",
+            params![m.id, copy.id, serde_json::to_string(m)?, old],
+        )?;
     }
     index_session(tx, &copy, &messages)
 }
 
 /// Compares a task with the Cline session that continues it. Anything else goes through the usual check.
-fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> Option<OtherFile> {
+fn cline_continuation(
+    stored: &Session,
+    old: &[Message],
+    new: &NormalizedSession,
+) -> Option<OtherFile> {
     let (task, session) = if is_cline_task(stored) && new.session.transcript_priority() == 2 {
         (old, new.messages.as_slice())
     } else if is_cline_task(&new.session) && stored.transcript_priority() == 2 {
@@ -3479,18 +4283,29 @@ fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession
     }
     // The comparison above already showed the session has every word of the task, so the session wins
     // whatever the message counts say: message boundaries do not count in it.
-    Some(if new.session.transcript_priority() == 2 { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
+    Some(if new.session.transcript_priority() == 2 {
+        OtherFile::HasLess
+    } else {
+        OtherFile::HasAll { cleaned: vec![] }
+    })
 }
 
 /// The files of an old Cline task. One of them names the source.
-const TASK_FILES: [&str; 3] = ["task_metadata.json", "api_conversation_history.json", "ui_messages.json"];
+const TASK_FILES: [&str; 3] = [
+    "task_metadata.json",
+    "api_conversation_history.json",
+    "ui_messages.json",
+];
 
 /// Whether this is a reading of a Cline task and not of a session, also from a backup folder.
 fn is_cline_task(session: &Session) -> bool {
     let path = &session.provenance.source_path;
     session.provenance.adapter_id == "cline"
         && session.transcript_priority() < 2
-        && path.rsplit('/').next().is_some_and(|name| TASK_FILES.contains(&name))
+        && path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| TASK_FILES.contains(&name))
 }
 fn fewer_tokens(a: &Usage, b: &Usage) -> bool {
     a.input_tokens < b.input_tokens || a.output_tokens < b.output_tokens
@@ -3506,7 +4321,12 @@ fn comparable_counts(a: &Session, b: &Session) -> bool {
 fn name_task_usage(task: &mut Session, session_id: &str) {
     let shared = stable_id("usage-summary", &[session_id]);
     let own = stable_id("usage-summary", &[&copy_id(task)]);
-    for o in task.usage.observations.iter_mut().filter(|o| o.event_id == shared) {
+    for o in task
+        .usage
+        .observations
+        .iter_mut()
+        .filter(|o| o.event_id == shared)
+    {
         o.event_id.clone_from(&own);
     }
 }
@@ -3523,7 +4343,12 @@ fn take_times(earlier: &[Message], now: &mut [Message], start: Option<i64>) -> V
         if last.replace(to) == Some(to) {
             continue;
         }
-        let Some(at) = earlier[from].at.filter(|at| start.is_none_or(|start| *at < start)) else { continue };
+        let Some(at) = earlier[from]
+            .at
+            .filter(|at| start.is_none_or(|start| *at < start))
+        else {
+            continue;
+        };
         if now[to].at.is_none_or(|now| at < now) {
             now[to].at = Some(at);
             changed.push(to);
@@ -3535,11 +4360,15 @@ fn take_times(earlier: &[Message], now: &mut [Message], start: Option<i64>) -> V
 /// last reading of the session, which got them the same way, so they stay when the task's files are gone. None when
 /// the reading is right as it is.
 fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<ImportBatch>> {
-    let [now] = &batch.sessions[..] else { return Ok(None) };
+    let [now] = &batch.sessions[..] else {
+        return Ok(None);
+    };
     if !matches!(batch.mode, ImportMode::Snapshot) || now.session.transcript_priority() != 2 {
         return Ok(None);
     }
-    let Some(stored) = stored_session(tx, &now.session.id)? else { return Ok(None) };
+    let Some(stored) = stored_session(tx, &now.session.id)? else {
+        return Ok(None);
+    };
     let start = now.session.started_at;
     if is_cline_task(&stored) {
         if !comparable_counts(&stored, &now.session) {
@@ -3553,8 +4382,9 @@ fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
     )?.exists(params![stored.id, batch.source.key()])? {
         return Ok(None);
     }
-    if !tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND at<?2")?
-            .exists(params![stored.id, start.unwrap_or(i64::MAX)])?
+    if !tx
+        .prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND at<?2")?
+        .exists(params![stored.id, start.unwrap_or(i64::MAX)])?
     {
         return Ok(None);
     }
@@ -3572,10 +4402,18 @@ fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
 /// Joins a task with the stored session that continues it. The session has every word already. What only the task
 /// has goes to it: the times of its messages, its start, its tokens, and details the session does not name. False
 /// when the session does not have every word, or when the tokens of the two cannot be compared. Then nothing changes.
-fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Message]) -> Result<bool> {
+fn take_in_task(
+    tx: &Transaction<'_>,
+    id: &str,
+    mut task: Session,
+    words: &[Message],
+) -> Result<bool> {
     let Some(mut session) = stored_session(tx, id)?.filter(|s| {
-        s.transcript_priority() == 2 && s.agent_id == "cline" && s.id == id
-            && s.provenance.store == task.provenance.store && s.native_id == task.native_id
+        s.transcript_priority() == 2
+            && s.agent_id == "cline"
+            && s.id == id
+            && s.provenance.store == task.provenance.store
+            && s.native_id == task.native_id
     }) else {
         return Ok(false);
     };
@@ -3601,10 +4439,16 @@ fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Mess
     }
     for at in take_times(words, &mut messages, session.started_at) {
         let m = &messages[at];
-        tx.run("UPDATE messages SET at=?2,payload=?3 WHERE id=?1", params![m.id, m.at, serde_json::to_string(m)?])?;
+        tx.run(
+            "UPDATE messages SET at=?2,payload=?3 WHERE id=?1",
+            params![m.id, m.at, serde_json::to_string(m)?],
+        )?;
     }
     // From here on the task is another file of this session. It is read again when the session loses words.
-    tx.run("INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)", params![key, id])?;
+    tx.run(
+        "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+        params![key, id],
+    )?;
     let start = session.started_at;
     keep_earlier(task, &mut session);
     session.started_at = session.started_at.into_iter().chain(start).min();
@@ -3614,11 +4458,19 @@ fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Mess
 }
 /// The saved copy of the task with the id of this session, if there is one.
 fn join_copy_of_task(tx: &Transaction<'_>, session: &Session) -> Result<()> {
-    let Some(native) = session.native_id.as_deref().filter(|_| session.provenance.adapter_id == "cline" && session.transcript_priority() > 0) else {
+    let Some(native) = session
+        .native_id
+        .as_deref()
+        .filter(|_| session.provenance.adapter_id == "cline" && session.transcript_priority() > 0)
+    else {
         return Ok(());
     };
     for name in TASK_FILES {
-        let id = normalized_session_id(&session.provenance.store.id, None, &format!("tasks/{native}/{name}"));
+        let id = normalized_session_id(
+            &session.provenance.store.id,
+            None,
+            &format!("tasks/{native}/{name}"),
+        );
         if let Some(copy) = stored_session(tx, &id)? {
             join_saved_copy(tx, &copy)?;
         }
@@ -3630,13 +4482,24 @@ fn join_copy_of_task(tx: &Transaction<'_>, session: &Session) -> Result<()> {
 /// made, a copy that another file has a part in and one that differs anywhere stay. True when the copy is gone.
 fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
     let path = &copy.provenance.source_path;
-    let Some(folder) = path.split('/').nth(1) else { return Ok(false) };
+    let Some(folder) = path.split('/').nth(1) else {
+        return Ok(false);
+    };
     let mut task = copy.clone();
     task.native_id = Some(folder.to_owned());
-    let Some(title) = copy.title.as_deref().and_then(|t| t.strip_prefix("Saved copy of ")) else { return Ok(false) };
+    let Some(title) = copy
+        .title
+        .as_deref()
+        .and_then(|t| t.strip_prefix("Saved copy of "))
+    else {
+        return Ok(false);
+    };
     task.title = (title != path).then(|| title.to_owned());
-    if copy.agent_id != "cline" || copy.native_id.is_some() || copy.id != copy_id(copy)
-        || !is_cline_task(&task) || task.transcript_priority() != 1
+    if copy.agent_id != "cline"
+        || copy.native_id.is_some()
+        || copy.id != copy_id(copy)
+        || !is_cline_task(&task)
+        || task.transcript_priority() != 1
     {
         return Ok(false);
     }
@@ -3695,12 +4558,16 @@ fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<
 /// Whether `all` has every message of `part` at its place, and what it has more up to there are only calls and
 /// answers of tools: an earlier version of a reader did not know them, or the tool had not answered yet.
 fn has_answers_too(all: &[Message], part: &[Message]) -> bool {
-    let Some(end) = part.last().map(|m| m.seq) else { return true };
+    let Some(end) = part.last().map(|m| m.seq) else {
+        return true;
+    };
     let mut all = all.iter();
     let whole = part.iter().all(|p| {
-        all.by_ref().find(|m| m.seq == p.seq || !m.blocks.iter().all(of_tool)).is_some_and(|m| {
-            m.seq == p.seq && Accepted::new(p).is(|p| same_message(p, m) || adds_answers(p, m))
-        })
+        all.by_ref()
+            .find(|m| m.seq == p.seq || !m.blocks.iter().all(of_tool))
+            .is_some_and(|m| {
+                m.seq == p.seq && Accepted::new(p).is(|p| same_message(p, m) || adds_answers(p, m))
+            })
     });
     whole && all.take_while(|m| m.seq <= end).next().is_none()
 }
@@ -3710,7 +4577,9 @@ fn adds_answers(old: &Message, now: &Message) -> bool {
     let block = |b: &ContentBlock| {
         let mut b = b.clone();
         match &mut b {
-            ContentBlock::ToolCall { call_id, native_id, .. } => {
+            ContentBlock::ToolCall {
+                call_id, native_id, ..
+            } => {
                 call_id.clear();
                 *native_id = None;
             }
@@ -3720,13 +4589,20 @@ fn adds_answers(old: &Message, now: &Message) -> bool {
         b
     };
     let mut old_blocks = old.blocks.iter().map(block).peekable();
-    let only_more = now.blocks.iter().all(|b| old_blocks.next_if_eq(&block(b)).is_some() || of_tool(b));
+    let only_more = now
+        .blocks
+        .iter()
+        .all(|b| old_blocks.next_if_eq(&block(b)).is_some() || of_tool(b));
     only_more
         && old_blocks.next().is_none()
-        && (&old.native_id, &old.role, old.at, old.seq) == (&now.native_id, &now.role, now.at, now.seq)
+        && (&old.native_id, &old.role, old.at, old.seq)
+            == (&now.native_id, &now.role, now.at, now.seq)
 }
 fn of_tool(block: &ContentBlock) -> bool {
-    matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
+    matches!(
+        block,
+        ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+    )
 }
 /// The files agree up to the end of the shorter one. Leave the owner's provenance
 /// and message ids alone. Another copy may already have filled some gaps.
@@ -3750,7 +4626,15 @@ fn restore_tail(
          VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(session_id,seq) DO NOTHING",
     )?;
     for m in &copy.messages[common..] {
-        add.execute(params![m.id, id, key, generation, m.seq, m.at, serde_json::to_string(m)?])?;
+        add.execute(params![
+            m.id,
+            id,
+            key,
+            generation,
+            m.seq,
+            m.at,
+            serde_json::to_string(m)?
+        ])?;
     }
     // Keep the copy's observations alongside any already retained from older generations.
     // Reuse the same merge on the owner's next snapshot and on checkpoint replay.
@@ -3781,7 +4665,9 @@ fn without_ids(m: &Message) -> Message {
     let mut m = m.clone();
     m.id.clear();
     for block in &mut m.blocks {
-        if let ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } = block {
+        if let ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } =
+            block
+        {
             call_id.clear();
         }
     }
@@ -3789,7 +4675,11 @@ fn without_ids(m: &Message) -> Message {
 }
 fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
-        .one("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
+        .one(
+            "SELECT payload FROM sessions WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
         .optional()?;
     Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
 }
@@ -3815,7 +4705,9 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         } else if b.source.generation > 1 || earlier.is_some() {
             // What was accepted for a replaced or copied file includes what the file before it held. Archives
             // of schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
-            replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
+            replayed.usage = earlier
+                .unwrap_or_else(|| EarlierUsage::of(&current))
+                .with(&replayed)?;
             keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;
         }
@@ -3852,7 +4744,11 @@ fn is_older_than_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<bool> {
         LiveAction::Update { value } => Some(value.observed_at),
     };
     let known: Option<i64> = tx
-        .one("SELECT observed_at FROM live WHERE session_id=?1", params![m.session_id], |r| r.get(0))
+        .one(
+            "SELECT observed_at FROM live WHERE session_id=?1",
+            params![m.session_id],
+            |r| r.get(0),
+        )
         .optional()?;
     Ok(known.is_some_and(|known| at.is_none_or(|at| at < known)))
 }
@@ -4101,7 +4997,10 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
         index_session(tx, &session, &messages)?;
         // The column for the adapter comes after the migrations.
         let d = ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false};
-        tx.execute("INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)", params![d.source_key, serde_json::to_string(&d)?])?;
+        tx.execute(
+            "INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)",
+            params![d.source_key, serde_json::to_string(&d)?],
+        )?;
     }
     let live_rows = {
         let mut s = tx.prepare("SELECT session_id,since FROM legacy_live")?;

@@ -32,7 +32,9 @@ fn main() {
             if !archive_ok {
                 launch::trace("launch: archive could not be opened; running on an empty archive");
             }
-            app.manage(archive_api::ArchiveHealth { problem: std::sync::Mutex::new(problem) });
+            app.manage(archive_api::ArchiveHealth {
+                problem: std::sync::Mutex::new(problem),
+            });
             // No discovery yet: nothing reads the user's agent folders before first-run consent.
             app.manage(archive_api::CoreState::new(archive, Vec::new()));
 
@@ -42,7 +44,9 @@ fn main() {
             if archive_ok && launch::services_allowed_at_launch(&data_dir) {
                 launch::start_background_services(app.handle());
             } else {
-                launch::trace("launch: first run not finished with consent, background services not started");
+                launch::trace(
+                    "launch: first run not finished with consent, background services not started",
+                );
             }
             Ok(())
         })
@@ -60,6 +64,7 @@ fn main() {
             archive_api::session_get,
             archive_api::session_pin_set,
             archive_api::session_remove,
+            archive_api::usage_report,
             archive_api::messages_page,
             archive_api::search,
             export::export_save,
@@ -109,7 +114,10 @@ mod tests {
     /// The background import stream and the first run's import events are one shape.
     #[test]
     fn import_progress_payload_matches_the_firstrun_payload() {
-        for (phase, error) in [("progress", None), ("finished", Some("read failed".to_string()))] {
+        for (phase, error) in [
+            ("progress", None),
+            ("finished", Some("read failed".to_string())),
+        ] {
             let first = firstrun::ImportPayload {
                 agent_id: "claude-code".into(),
                 phase: phase.into(),
@@ -126,7 +134,10 @@ mod tests {
                 error,
                 projects: vec!["alpha".into(), "beta".into()],
             };
-            assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value(&live).unwrap());
+            assert_eq!(
+                serde_json::to_value(&first).unwrap(),
+                serde_json::to_value(&live).unwrap()
+            );
         }
     }
 }
