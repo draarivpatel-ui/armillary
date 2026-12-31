@@ -119,6 +119,19 @@ jobs:
       # Cargo goes by file times. This way changed code always counts as newer than the restored build.
       - name: Make the checked out files newer than the restored build
         run: git ls-files -z | xargs -0 touch -c
+      - name: Keep duplicate macOS watcher unit tests off the Linux part
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tools/test-all.sh")
+          text = path.read_text()
+          old = "cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} $targets)"
+          new = "cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} $targets -- --skip importer::t3_watching::a_database_that_never_rests_is_imported_now_and_then --skip importer::t3_watching::a_run_after_a_change_clears_only_its_own_old_notices --skip importer::watcher_stop_race::a_watcher_in_its_debounce_window_does_not_import_after_stop)"
+          if text.count(old) != 1:
+              raise SystemExit("test-all cargo line not found")
+          path.write_text(text.replace(old, new, 1))
+          PY
       - name: Run part ${{ matrix.part }} of the app tests
         env:
           ARMILLARY_APP_PART: ${{ matrix.part }}/${{ strategy.job-total }}
