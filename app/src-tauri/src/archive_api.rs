@@ -1313,6 +1313,9 @@ pub fn app_data_dir_of<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<P
         .map_err(|e| ApiError::archive_failed(format!("no app data dir: {e}")))
 }
 
+/// Held while Import now checks the consent and starts, and by the whole of "Delete archive and reset".
+pub static START_OR_DELETE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Consent-gated Import now: without recorded consent nothing is discovered or read.
 pub fn import_now_in(
     data_dir: &Path,
@@ -1321,9 +1324,12 @@ pub fn import_now_in(
     agent_id: Option<&str>,
     emit: &dyn Fn(ImportPayload),
 ) -> Result<ImportSummary, ApiError> {
-    // First: a "Delete archive and reset" from here on ends this import, also before it has begun.
-    let importer = Importer::new(state.archive.clone());
-    consent::require(data_dir)?;
+    // Never in the middle of "Delete archive and reset": that either ends this import, or this finds no consent.
+    let importer = {
+        let _start = START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
+        consent::require(data_dir)?;
+        Importer::new(state.archive.clone())
+    };
     // Discover on every Import now: an agent installed, or a history folder created, since launch
     // is imported without a restart (and after consent discovery may never have run at all).
     state.set_targets(discover());

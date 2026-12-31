@@ -593,7 +593,6 @@ impl Importer {
         #[cfg(test)]
         let _cancel_guard = cancel_test_guard();
         Self {
-            // Before the epoch: a run that starts between the stop and the emptying of a reset writes nothing.
             emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),

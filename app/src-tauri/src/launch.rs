@@ -257,6 +257,7 @@ pub fn services_start(
 #[tauri::command]
 pub fn archive_delete(app: tauri::AppHandle, state: tauri::State<'_, CoreState>) -> Result<(), ApiError> {
     let result = crate::archive_api::app_data_dir_of(&app).and_then(|data_dir| {
+        let _start = crate::archive_api::START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
         stop_background_services(&app);
         crate::archive_api::delete_data_in(&data_dir, &std::env::temp_dir(), &state.archive)
     });
