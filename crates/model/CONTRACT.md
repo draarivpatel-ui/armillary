@@ -130,13 +130,13 @@ semantics intentionally produce unknown totals.
 
 Archive usage reports read stored session usage sums and aggregate them by agent and model for exactly
 the sessions selected by the sessions query filter. A stored sum counts when its stream has one known
-shape and coherent observations: delta sums count as written, cumulative sums count at their last value,
-a partially observed or falling cumulative metric is unknown, and mixed or unknown semantics are unknown.
-Amp's published CLI appends one usage ledger event for each completed inference, so adapter 1.1.1 reads
-those events as per-request deltas. Chats imported by Amp adapter 1.1.0 or older are unknown and are
-never remapped. A fork counts without its parent's part only when the first shared message proves the
-fork relationship; otherwise, if a parent is stored and the child's count could include the parent's part,
-the child is unknown. There is no day split and no exact total across agents.
+shape: delta sums count as written, cumulative sums count at their last value, and mixed or unknown
+semantics are unknown. Observations are opened only for a parent-linked chat whose cumulative baseline
+must be subtracted. Amp's published CLI appends one usage ledger event for each completed inference,
+so adapter 1.1.1 reads those events as per-request deltas. Chats imported by Amp adapter 1.1.0 or older
+are unknown and are never remapped. A fork counts without its parent's part only when the first shared
+message proves the fork relationship; otherwise, if a parent is stored and the child's count could include
+the parent's part, the child is unknown. There is no day split and no exact total across agents.
 
 ## Source provenance and import batches
 

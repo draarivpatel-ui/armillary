@@ -7,7 +7,7 @@ use common::agent;
 use orrery_archive::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
@@ -354,7 +354,7 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
 
     let start = Instant::now();
     let scanning = archive.clone();
-    let scan_clock = start.clone();
+    let scan_clock = start;
     let scan = std::thread::spawn(move || {
         let mut last = None;
         for _ in 0..4 {

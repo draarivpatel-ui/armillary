@@ -1,14 +1,13 @@
 //! Cross-session token use, read without holding the archive's writer connection.
 //!
 //! Rows are agent/model totals for exactly the sessions selected by `sessions_query`. Stored
-//! session totals are used when their observations are coherent. A parent-linked chat counts only
-//! when the first-message witness proves a fork and a cumulative parent baseline can be subtracted;
-//! every other parent-linked count is unknown.
+//! session totals are used directly; observations are opened only for a parent-linked chat, where
+//! a cumulative parent baseline is needed. Without a proved fork baseline, that chat is unknown.
 
 use super::{session_filter_where, statuses_json, Archive, SessionFilter};
 use crate::{
     error::{ArchiveError, Result},
-    model::{UsageSemantics, MAX_SAFE_INTEGER},
+    model::{UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,9 +22,9 @@ pub type UsageFilter = SessionFilter;
 pub struct UsageReportRow {
     pub agent_id: String,
     pub model: Option<String>,
+    /// Sum of input tokens as reported by this agent. Null means unknown, never zero.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
-    /// Chats contributing at least one usable number to this row.
     pub sessions: u64,
     /// True when the agent rounds token counts before writing them (Aider).
     pub approximate: bool,
@@ -50,11 +49,6 @@ struct SessionUsage {
     semantics: UsageSemantics,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
-    observation_count: i64,
-    input_present: i64,
-    output_present: i64,
-    input_decreases: i64,
-    output_decreases: i64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -116,29 +110,15 @@ fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageRepor
     build_usage_report(conn, sessions, filtered)
 }
 
-/// One row per session in SQLite. Totals come from `session.usage`; observations are aggregated
-/// only to decide whether those totals are coherent, not decoded one by one in Rust.
+/// One row per session in SQLite. The stored usage sums are the totals; no observation is decoded
+/// here. The only payload comparison is the first-native-message fork witness.
 fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsage>> {
-    let sql = "WITH ordered AS (
-        SELECT s.id AS session_id, json_extract(je.value,'$.input_tokens') AS input_tokens, json_extract(je.value,'$.output_tokens') AS output_tokens,
-               lag(json_extract(je.value,'$.input_tokens')) OVER (PARTITION BY s.id ORDER BY je.key) AS previous_input,
-               lag(json_extract(je.value,'$.output_tokens')) OVER (PARTITION BY s.id ORDER BY je.key) AS previous_output
-        FROM sessions s JOIN json_each(s.payload,'$.usage.observations') je
-      ), aggregates AS (
-        SELECT session_id, count(*) AS observation_count,
-               sum(CASE WHEN input_tokens IS NOT NULL THEN 1 ELSE 0 END) AS input_present,
-               sum(CASE WHEN output_tokens IS NOT NULL THEN 1 ELSE 0 END) AS output_present,
-               sum(CASE WHEN input_tokens < previous_input THEN 1 ELSE 0 END) AS input_decreases,
-               sum(CASE WHEN output_tokens < previous_output THEN 1 ELSE 0 END) AS output_decreases
-        FROM ordered GROUP BY session_id
-      )
-      SELECT s.id, s.agent_id, s.model, json_extract(s.payload,'$.parent_id'), json_extract(s.payload,'$.provenance.adapter_version'),
+    let sql = "SELECT s.id, s.agent_id, s.model, json_extract(s.payload,'$.parent_id'), json_extract(s.payload,'$.provenance.adapter_version'),
              json_extract(s.payload,'$.usage.semantics'), json_extract(s.payload,'$.usage.input_tokens'), json_extract(s.payload,'$.usage.output_tokens'),
              CASE WHEN json_extract(s.payload,'$.parent_id') IS NULL THEN 0 ELSE COALESCE(
                NULLIF((SELECT json_extract(child.payload,'$.native_id') FROM messages child WHERE child.session_id=s.id ORDER BY child.seq LIMIT 1),'')
-               = NULLIF((SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1),''), 0) END,
-             COALESCE(a.observation_count,0), COALESCE(a.input_present,0), COALESCE(a.output_present,0), COALESCE(a.input_decreases,0), COALESCE(a.output_decreases,0)
-      FROM sessions s LEFT JOIN aggregates a ON a.session_id=s.id";
+               = NULLIF((SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1),''), 0) END
+      FROM sessions s";
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -153,11 +133,6 @@ fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsag
                 input_tokens: r.get::<_, Option<i64>>(6)?.and_then(nonnegative_u64),
                 output_tokens: r.get::<_, Option<i64>>(7)?.and_then(nonnegative_u64),
                 shares_parent_messages: r.get(8)?,
-                observation_count: r.get(9)?,
-                input_present: r.get(10)?,
-                output_present: r.get(11)?,
-                input_decreases: r.get(12)?,
-                output_decreases: r.get(13)?,
             },
         ))
     })?;
@@ -167,28 +142,6 @@ fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsag
         out.insert(id, session);
     }
     Ok(out)
-}
-
-fn parent_baseline(conn: &Connection, child_id: &str, parent_id: &str) -> Result<Totals> {
-    let mut stmt = conn.prepare(
-        "WITH fork AS (
-           SELECT json_extract(je.value,'$.at') AS at FROM sessions s JOIN json_each(s.payload,'$.usage.observations') je
-           WHERE s.id=?1 AND json_extract(je.value,'$.at') IS NOT NULL ORDER BY je.key LIMIT 1
-         ), base AS (
-           SELECT json_extract(je.value,'$.input_tokens') AS input_tokens, json_extract(je.value,'$.output_tokens') AS output_tokens
-           FROM sessions s JOIN json_each(s.payload,'$.usage.observations') je JOIN fork
-           WHERE s.id=?2 AND json_extract(je.value,'$.at') <= fork.at ORDER BY je.key DESC LIMIT 1
-         ) SELECT input_tokens, output_tokens FROM base",
-    )?;
-    let row = stmt
-        .query_row(rusqlite::params![child_id, parent_id], |r| {
-            Ok(Totals {
-                input_tokens: r.get::<_, Option<i64>>(0)?.and_then(nonnegative_u64),
-                output_tokens: r.get::<_, Option<i64>>(1)?.and_then(nonnegative_u64),
-            })
-        })
-        .optional()?;
-    Ok(row.unwrap_or_default())
 }
 
 fn nonnegative_u64(v: i64) -> Option<u64> {
@@ -201,26 +154,6 @@ fn parse_semantics(s: Option<&str>) -> UsageSemantics {
         Some("delta") => UsageSemantics::Delta,
         _ => UsageSemantics::Unknown,
     }
-}
-
-fn metric_clear(row: &SessionUsage, semantics: UsageSemantics, input: bool) -> bool {
-    if row.observation_count == 0 {
-        return true;
-    }
-    let present = if input {
-        row.input_present
-    } else {
-        row.output_present
-    };
-    if present != 0 && present != row.observation_count {
-        return false;
-    }
-    let decreases = if input {
-        row.input_decreases
-    } else {
-        row.output_decreases
-    };
-    semantics != UsageSemantics::Cumulative || decreases == 0
 }
 
 /// Amp's own published CLI appends one ledger event for every `inference:completed` usage object
@@ -242,21 +175,27 @@ fn version_at_least(version: &str, want: [u64; 3]) -> bool {
 }
 
 fn clear_totals(row: &SessionUsage) -> Totals {
-    let semantics = row.semantics;
-    if semantics == UsageSemantics::Unknown || !amp_is_trusted(row) {
+    if row.semantics == UsageSemantics::Unknown || !amp_is_trusted(row) {
         return Totals::default();
     }
     Totals {
-        input_tokens: if metric_clear(row, semantics, true) {
-            row.input_tokens
-        } else {
-            None
-        },
-        output_tokens: if metric_clear(row, semantics, false) {
-            row.output_tokens
-        } else {
-            None
-        },
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+    }
+}
+
+fn usage_observations(conn: &Connection, session_id: &str) -> Result<Vec<UsageObservation>> {
+    let json = conn
+        .query_row(
+            "SELECT json_extract(payload,'$.usage.observations') FROM sessions WHERE id=?1",
+            rusqlite::params![session_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    match json {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(vec![]),
     }
 }
 
@@ -276,12 +215,25 @@ fn continuation_totals(
         || child.semantics != UsageSemantics::Cumulative
         || parent.semantics != UsageSemantics::Cumulative
         || !amp_is_trusted(parent)
-        || !metric_clear(parent, UsageSemantics::Cumulative, true)
-        || !metric_clear(parent, UsageSemantics::Cumulative, false)
     {
         return Ok(Totals::default());
     }
-    let baseline = parent_baseline(conn, &child.id, &parent.id)?;
+    let child_observations = usage_observations(conn, &child.id)?;
+    let Some(fork_at) = child_observations.first().and_then(|o| o.at) else {
+        return Ok(Totals::default());
+    };
+    let mut baseline = Totals::default();
+    for o in usage_observations(conn, &parent.id)?
+        .iter()
+        .filter(|o| o.at.is_some_and(|at| at <= fork_at))
+    {
+        if let Some(input) = o.input_tokens {
+            baseline.input_tokens = Some(input);
+        }
+        if let Some(output) = o.output_tokens {
+            baseline.output_tokens = Some(output);
+        }
+    }
     Ok(Totals {
         input_tokens: subtract_baseline(totals.input_tokens, baseline.input_tokens),
         output_tokens: subtract_baseline(totals.output_tokens, baseline.output_tokens),

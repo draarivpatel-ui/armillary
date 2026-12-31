@@ -6,8 +6,10 @@ from pathlib import Path
 
 T = 1_790_000_000_000
 
-def obs(i, sem, inp, out, at=None):
-    x = {"id": f"u{i}", "semantics": sem, "at": T + i * 1000 if at is None else at}
+def obs(i, sem, inp, out, at="default"):
+    x = {"id": f"u{i}", "semantics": sem}
+    if at == "default": at = T + i * 1000
+    if at is not None: x["at"] = at
     if inp is not None: x["input_tokens"] = inp
     if out is not None: x["output_tokens"] = out
     return x
@@ -39,7 +41,7 @@ def fork_pair(witness=True):
     return [parent, child]
 
 def one_case(i):
-    k, n = i % 20, f"c{i:03d}"
+    k, n = i % 21, f"c{i:03d}"
     sessions, removed, pins, filt = [session(n, "delta")], [], [], {}
     if k == 1: sessions = [session(n, "cumulative")]
     elif k == 2: sessions = [session(n, "partial")]
@@ -52,6 +54,9 @@ def one_case(i):
     elif k == 9: sessions = fork_pair(True)
     elif k == 10: sessions = fork_pair(False)
     elif k == 11:
+        sessions = fork_pair(True)
+        sessions[1]["observations"] = [obs(2, "cumulative", 300, 60, None), obs(3, "cumulative", 360, 75)]
+    elif k == 20:
         sessions = fork_pair(True)
         sessions[1]["observations"] = [obs(2, "delta", 30, 5)]
     elif k == 12: sessions = [session(n, agent="amp", version="1.1.0")]
@@ -90,13 +95,10 @@ def stream_metrics(observations):
     sem = sems.pop() if len(sems) == 1 else "unknown"
     answer = {}
     for key in ("input_tokens", "output_tokens"):
-        present = [key in o for o in observations]
-        if sem not in ("delta", "cumulative") or any(present) and not all(present): answer[key] = None
-        elif not any(present): answer[key] = None
-        elif sem == "delta": answer[key] = sum(o.get(key, 0) for o in observations)
-        else:
-            values = [o[key] for o in observations]
-            answer[key] = values[-1] if values == sorted(values) else None
+        values = [o[key] for o in observations if key in o]
+        if sem not in ("delta", "cumulative") or not values: answer[key] = None
+        elif sem == "delta": answer[key] = sum(values)
+        else: answer[key] = values[-1]
     return sem, answer["input_tokens"], answer["output_tokens"]
 
 def clear_totals(s):
@@ -112,12 +114,14 @@ def countable(s, by_native):
     parent = by_native.get(s.get("parent_native") or "")
     if parent is None: return inp, out
     psem, _, _ = clear_totals(parent)
-    times = [o.get("at") for o in unique(s["observations"]) if o.get("at") is not None]
-    if not witness(parent, s) or sem != "cumulative" or psem != "cumulative" or not times: return None, None
-    fork_at, baseline, result = times[0], {}, []
+    child_observations = unique(s["observations"])
+    fork_at = child_observations[0].get("at") if child_observations else None
+    if not witness(parent, s) or sem != "cumulative" or psem != "cumulative" or fork_at is None: return None, None
+    baseline, result = {}, []
     for key, total in (("input_tokens", inp), ("output_tokens", out)):
-        seen = [o[key] for o in unique(parent["observations"]) if o.get("at") is not None and o["at"] <= fork_at and key in o]
-        base = seen[-1] if seen else None
+        base = None
+        for o in unique(parent["observations"]):
+            if o.get("at") is not None and o["at"] <= fork_at and key in o: base = o[key]
         result.append(None if total is None or base is None or base > total else total - base)
     return result
 
