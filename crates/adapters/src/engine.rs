@@ -1286,6 +1286,69 @@ mod tests {
         assert!(!matches_source(&source("~/.agent/projects/**/*.jsonl"), &ctx, &env, &other).unwrap());
     }
 
+
+    #[test]
+    fn a_missing_documented_home_variable_is_optional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap());
+        let ctx = context(&root);
+        let file = root.join("anything.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a missing moved-home variable must skip its pattern, not fail the scan"
+        );
+    }
+
+    #[test]
+    fn a_relative_documented_home_variable_never_matches_inside_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "moved");
+        let ctx = context(&root);
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a relative moved-home value is ignored; it must not become a folder inside the archive root"
+        );
+    }
+
+    #[test]
+    fn an_empty_documented_home_variable_behaves_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "");
+        let ctx = context(&root);
+        let file = root.join("projects/p/s.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "an empty moved-home value is ignored"
+        );
+    }
+
     #[test]
     fn a_pattern_whose_prefix_does_not_exist_is_left_as_given() {
         let missing = Path::new("/definitely/not/here/*.jsonl");

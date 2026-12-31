@@ -2025,6 +2025,98 @@ mod tests {
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
     }
 
+
+    #[test]
+    fn discover_targets_finds_claude_config_dir() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("CLAUDE_CONFIG_DIR", "/fakehome/moved-claude");
+        let mut fs = MockFileSystem::new();
+        fs.add_dir("/fakehome/moved-claude/projects");
+        fs.add_binary("claude", PathBuf::from("/usr/local/bin/claude"));
+
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude-code target");
+        assert!(
+            claude.data_dirs.contains(&PathBuf::from("/fakehome/moved-claude/projects")),
+            "the moved Claude config home was not discovered: {:?}",
+            claude.data_dirs
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_targets_merges_aliases_of_one_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let real = home.join("real-codex");
+        std::fs::create_dir_all(real.join("sessions")).unwrap();
+        let link = home.join("linked-codex");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CODEX_HOME", link.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+
+        let targets = discover_targets(&env, &fs);
+        let codex = targets
+            .iter()
+            .find(|t| t.adapter.id == "codex-cli")
+            .expect("codex-cli target");
+        let mut canonical: Vec<PathBuf> = codex
+            .data_dirs
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        canonical.sort();
+        canonical.dedup();
+        assert_eq!(
+            codex.data_dirs.len(),
+            canonical.len(),
+            "one folder reached by two names must enter the target list once: {:?}",
+            codex.data_dirs
+        );
+    }
+
+    #[test]
+    fn default_and_moved_claude_homes_import_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        let moved = home.join("moved-claude");
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+        let file = moved.join("projects/my-web-app/session-001.jsonl");
+        let text = std::fs::read_to_string(&file).unwrap().replace("claude-sess-alpha-001", "claude-sess-moved-001");
+        std::fs::write(&file, text).unwrap();
+
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude-code target");
+        assert!(
+            claude.data_dirs.iter().any(|p| p.ends_with(".claude/projects")),
+            "default Claude home missing: {:?}",
+            claude.data_dirs
+        );
+        assert!(
+            claude.data_dirs.iter().any(|p| p.starts_with(&moved)),
+            "moved Claude home missing: {:?}",
+            claude.data_dirs
+        );
+
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        let summary = result.expect("import from default and moved Claude homes");
+        assert_eq!(summary.sessions, 2, "both invented sessions come in exactly once");
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+    }
+
     #[test]
     fn importer_run_upserts_and_emits_progress() {
         let tmp = tempfile::tempdir().unwrap();

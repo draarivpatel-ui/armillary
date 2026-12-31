@@ -91,6 +91,30 @@ fn mock_env(os: TargetOs) -> MockEnvironment {
     }
 }
 
+
+#[test]
+fn documented_moved_home_variables_are_listed() {
+    for (id, variable) in [
+        ("claude-code", "CLAUDE_CONFIG_DIR"),
+        ("codex-cli", "CODEX_HOME"),
+        ("gemini-cli", "GEMINI_CLI_HOME"),
+        ("qwen-code", "QWEN_HOME"),
+        ("qwen-code", "QWEN_RUNTIME_DIR"),
+        ("opencode", "XDG_DATA_HOME"),
+        ("opencode", "OPENCODE_DB"),
+        ("goose", "GOOSE_PATH_ROOT"),
+        ("crush", "CRUSH_DATA_DIR"),
+        ("kimi-code-cli", "KIMI_CODE_HOME"),
+        ("hermes-agent-cli", "HERMES_HOME"),
+        ("pi-go", "PI_SESSIONS_DIR"),
+        ("open-interpreter", "INTERPRETER_HOME"),
+        ("qoder-cli", "QODER_CONFIG_DIR"),
+    ] {
+        let toml = orrery_adapters::builtin_toml(id).unwrap_or_else(|| panic!("builtin {id}"));
+        assert!(toml.contains(variable), "{id} does not list its documented moved-home variable {variable}");
+    }
+}
+
 #[test]
 fn every_builtin_parses() {
     let files = builtin_files();
