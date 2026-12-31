@@ -106,7 +106,8 @@ fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageRepor
                 filter.from,
                 filter.to,
                 filter.status,
-                filter.model
+                filter.model,
+                statuses_json(filter)
             ],
             |r| r.get(0),
         )?
@@ -134,8 +135,8 @@ fn read_usage_summaries(conn: &Connection) -> Result<HashMap<String, SessionUsag
       SELECT s.id, s.agent_id, s.model, json_extract(s.payload,'$.parent_id'), json_extract(s.payload,'$.provenance.adapter_version'),
              json_extract(s.payload,'$.usage.semantics'), json_extract(s.payload,'$.usage.input_tokens'), json_extract(s.payload,'$.usage.output_tokens'),
              CASE WHEN json_extract(s.payload,'$.parent_id') IS NULL THEN 0 ELSE COALESCE(
-               (SELECT json_extract(child.payload,'$.native_id') FROM messages child WHERE child.session_id=s.id ORDER BY child.seq LIMIT 1)
-               = (SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1), 0) END,
+               NULLIF((SELECT json_extract(child.payload,'$.native_id') FROM messages child WHERE child.session_id=s.id ORDER BY child.seq LIMIT 1),'')
+               = NULLIF((SELECT json_extract(parent.payload,'$.native_id') FROM messages parent WHERE parent.session_id=json_extract(s.payload,'$.parent_id') ORDER BY parent.seq LIMIT 1),''), 0) END,
              COALESCE(a.observation_count,0), COALESCE(a.input_present,0), COALESCE(a.output_present,0), COALESCE(a.input_decreases,0), COALESCE(a.output_decreases,0)
       FROM sessions s LEFT JOIN aggregates a ON a.session_id=s.id";
     let mut stmt = conn.prepare(sql)?;

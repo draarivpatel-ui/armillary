@@ -6,17 +6,14 @@ from pathlib import Path
 
 T = 1_790_000_000_000
 
-
 def obs(i, sem, inp, out, at=None):
     x = {"id": f"u{i}", "semantics": sem, "at": T + i * 1000 if at is None else at}
     if inp is not None: x["input_tokens"] = inp
     if out is not None: x["output_tokens"] = out
     return x
 
-
 def msg(i, at=0):
     return {"id": f"m{i}", "at": T + at * 1000, "role": "user" if i == 0 else "assistant", "text": f"invented {i}"}
-
 
 def session(native, kind="delta", agent="test-a", model="m1", project="/p/a", started=T, status="done", parent=None, version="1", rewrite=0):
     shapes = {
@@ -34,14 +31,12 @@ def session(native, kind="delta", agent="test-a", model="m1", project="/p/a", st
         "adapter_version": version, "messages": [msg(0), msg(1, 1)], "observations": shapes.get(kind, []),
     }
 
-
 def fork_pair(witness=True):
     parent, child = session("parent", "cumulative"), session("child", "cumulative", parent="parent")
     child["observations"] = [obs(2, "cumulative", 300, 60), obs(3, "cumulative", 360, 75)]
     child["started_at"] = T + 2000
     child["messages"][0]["id"] = parent["messages"][0]["id"] if witness else "child-first"
     return [parent, child]
-
 
 def one_case(i):
     k, n = i % 20, f"c{i:03d}"
@@ -70,11 +65,11 @@ def one_case(i):
         sessions = [session("before", started=T - 10000), session("inside", started=T + 1000), session("after", started=T + 10000)]
         filt = {"from": T, "to": T + 5000}
     elif k == 18:
-        sessions, filt = [session("yes", model="mx", status="working"), session("no", model="my")], {"model": "mx", "status": "working"}
+        sessions = [session("yes", model="mx", status="working"), session("no", model="mx"), session("other-model", status="working")]
+        filt = {"model": "mx", "statuses": ["working", "done"]}
     elif k == 19:
         sessions, pins, filt = [session("pinned"), session("plain")], ["pinned"], {"pinned": True}
     return {"sessions": sessions, "removed": removed, "pins": pins, "filter": filt}
-
 
 def unique(observations):
     out, seen = [], set()
@@ -83,12 +78,10 @@ def unique(observations):
             seen.add(o["id"]); out.append(o)
     return out
 
-
 def version_at_least(v, want=(1, 1, 1)):
     try: got = [int(x) for x in str(v or "").split(".")]
     except ValueError: return False
     return (got + [0, 0, 0])[:3] >= list(want)
-
 
 def stream_metrics(observations):
     observations = unique(observations)
@@ -106,16 +99,13 @@ def stream_metrics(observations):
             answer[key] = values[-1] if values == sorted(values) else None
     return sem, answer["input_tokens"], answer["output_tokens"]
 
-
 def clear_totals(s):
     sem, inp, out = stream_metrics(s["observations"])
     if s["agent_id"] == "amp" and not version_at_least(s.get("adapter_version", "1")): return "unknown", None, None
     return sem, inp, out
 
-
 def witness(parent, child):
     return bool(parent["messages"] and child["messages"] and parent["messages"][0]["id"] == child["messages"][0]["id"])
-
 
 def countable(s, by_native):
     sem, inp, out = clear_totals(s)
@@ -131,19 +121,18 @@ def countable(s, by_native):
         result.append(None if total is None or base is None or base > total else total - base)
     return result
 
-
 def selected(s, f, pinned):
     start = s.get("started_at")
     return not (
         (f.get("agent") is not None and s["agent_id"] != f["agent"]) or
         (f.get("project") is not None and s.get("project_root") != f["project"]) or
         (f.get("status") is not None and s["status"] != f["status"]) or
+        (f.get("statuses") is not None and s["status"] not in f["statuses"]) or
         (f.get("model") is not None and s.get("model") != f["model"]) or
         (f.get("from") is not None and not (start is not None and start >= f["from"])) or
         (f.get("to") is not None and not (start is not None and start <= f["to"])) or
         (f.get("pinned") is not None and (s["native_id"] in pinned) != f["pinned"])
     )
-
 
 def report(case):
     removed, pinned, filt = set(case.get("removed", [])), set(case.get("pins", [])), case.get("filter", {})
@@ -169,12 +158,10 @@ def report(case):
         "sessions_with_usage": covered, "sessions_total": total,
     }
 
-
 def generate(root, count):
     root.mkdir(parents=True, exist_ok=True)
     for old in root.glob("*.json"): old.unlink()
     for i in range(count): (root / f"case-{i:03d}.json").write_text(json.dumps(one_case(i), indent=2))
-
 
 def check(root):
     files = sorted(root.glob("case-*.json"))
@@ -187,12 +174,10 @@ def check(root):
     assert any(agent == "amp" for agent, _ in seen) and any(parent for _, parent in seen)
     (root / "expected.json").write_text(json.dumps(expected, indent=2, sort_keys=True))
 
-
 def main():
     root, args = Path(sys.argv[1]), sys.argv[2:]
     if "--generate" in args: generate(root, int(args[args.index("--generate") + 1]))
     if "--check" in args: check(root)
-
 
 if __name__ == "__main__":
     main()

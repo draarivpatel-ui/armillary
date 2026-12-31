@@ -355,13 +355,13 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     };
   }, [granted]);
 
-  // The status group becomes a server filter only when it is exactly one raw status in the data.
-  // Several raw statuses are queried unfiltered and matched by group on the client.
-  const serverStatus = useMemo(() => {
-    if (!selectedStatus) return "";
-    const raws = rawStatusesIn(selectedStatus, knownStatuses);
-    return raws.length === 1 ? raws[0] : "";
-  }, [selectedStatus, knownStatuses]);
+  // A displayed status group is an exact set of raw statuses. One uses the scalar filter;
+  // several use the multi-status form of the same sessions_query filter.
+  const serverStatuses = useMemo(
+    () => (selectedStatus ? rawStatusesIn(selectedStatus, knownStatuses) : []),
+    [selectedStatus, knownStatuses],
+  );
+  const serverStatus = serverStatuses.length === 1 ? serverStatuses[0] : "";
 
   // The archive filter behind both the session pages and the token count. The picker's YYYY-MM-DD
   // days are local calendar days, like the day groups: local midnight to the next local midnight
@@ -371,6 +371,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     if (selectedAgent) filter.agent = selectedAgent;
     if (selectedProject) filter.project = selectedProject;
     if (serverStatus) filter.status = serverStatus;
+    else if (serverStatuses.length > 1) filter.statuses = serverStatuses;
     if (selectedModel) filter.model = selectedModel;
     const localMidnight = (iso: string, addDays = 0) => {
       const [y, m, d] = iso.split("-").map(Number);
@@ -380,7 +381,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     if (toDate) filter.to = localMidnight(toDate, 1) - 1;
     if (pinnedOnly) filter.pinned = true;
     return filter;
-  }, [selectedAgent, selectedProject, serverStatus, selectedModel, fromDate, toDate, pinnedOnly]);
+  }, [selectedAgent, selectedProject, serverStatus, serverStatuses, selectedModel, fromDate, toDate, pinnedOnly]);
 
   // Fetch sessions based on filters. selectedStatus is a dependency too, so every status change reloads
   // and resets the scroll like the other filters, even when the group needs no server filter.

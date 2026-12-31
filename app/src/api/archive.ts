@@ -697,6 +697,10 @@ export class MockArchiveClient implements ArchiveClient {
     if (filter?.status) {
       filtered = filtered.filter((s) => s.status.toLowerCase() === filter.status?.toLowerCase());
     }
+    if (filter?.statuses) {
+      const statuses = new Set(filter.statuses.map((status) => status.toLowerCase()));
+      filtered = filtered.filter((s) => statuses.has(s.status.toLowerCase()));
+    }
     if (filter?.model) {
       filtered = filtered.filter((s) => (s.model || "").toLowerCase().includes(filter.model!.toLowerCase()));
     }

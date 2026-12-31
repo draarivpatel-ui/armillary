@@ -49,6 +49,8 @@ export interface SessionFilter {
   from?: number;
   to?: number;
   status?: string;
+  /** Exact raw statuses in one displayed status group. */
+  statuses?: string[];
   model?: string;
   /** 1 to 200 (the core rejects anything else). */
   limit?: number;

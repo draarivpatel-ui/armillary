@@ -51,6 +51,7 @@ pub struct SessionFilter {
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub status: Option<String>,
+    pub statuses: Option<Vec<String>>,
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -1394,17 +1395,17 @@ impl Archive {
         let filter = session_filter_where(&conn, f)?;
         let total: u64 = conn.query_row(
             &format!("SELECT count(*) FROM sessions {filter}"),
-            params![f.agent, f.project, f.from, f.to, f.status, f.model],
+            params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f)],
             |r| r.get::<_, i64>(0),
         )? as u64;
         // Pick the rows first. A record holds the usage of every message, so sorting whole records is slow.
         let mut s = conn.prepare(&format!(
-            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8) ORDER BY started_at DESC,id"
+            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?8 OFFSET ?9) ORDER BY started_at DESC,id"
         ))?;
         Ok(Page {
             items: decode_rows(
                 &mut s,
-                params![f.agent, f.project, f.from, f.to, f.status, f.model, limit, offset],
+                params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f), limit, offset],
             )?,
             total,
             limit,
@@ -3144,8 +3145,13 @@ fn against_other_file(
 fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
+fn statuses_json(f: &SessionFilter) -> Option<String> {
+    f.statuses
+        .as_ref()
+        .map(|statuses| serde_json::to_string(statuses).expect("status strings serialize"))
+}
 fn session_filter_where(conn: &Connection, f: &SessionFilter) -> Result<String> {
-    const WHERE:&str="WHERE (?1 IS NULL OR sessions.agent_id=?1) AND (?2 IS NULL OR sessions.project_root=?2) AND (?3 IS NULL OR sessions.started_at>=?3) AND (?4 IS NULL OR sessions.started_at<=?4) AND (?5 IS NULL OR sessions.status=?5) AND (?6 IS NULL OR sessions.model=?6)";
+    const WHERE:&str="WHERE (?1 IS NULL OR sessions.agent_id=?1) AND (?2 IS NULL OR sessions.project_root=?2) AND (?3 IS NULL OR sessions.started_at>=?3) AND (?4 IS NULL OR sessions.started_at<=?4) AND (?5 IS NULL OR sessions.status=?5) AND (?6 IS NULL OR sessions.model=?6) AND (?7 IS NULL OR sessions.status IN (SELECT value FROM json_each(?7)))";
     let pin = match f.pinned {
         None => "",
         Some(wanted) if !has_pins(conn)? => if wanted { " AND 0" } else { "" },

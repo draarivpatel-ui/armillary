@@ -73,22 +73,10 @@ export function textScale(scale = 2): string {
   document.getElementById(TEXT_PROBE_ID)?.remove();
   const style = document.createElement("style");
   style.id = TEXT_PROBE_ID;
-  const sizes: Record<string, number> = {
-    "--text-2xs": 11,
-    "--text-xs": 12,
-    "--text-sm": 13,
-    "--text-base": 14,
-    "--text-lg": 16,
-    "--text-xl": 18,
-    "--text-2xl": 22,
-    "--text-3xl": 28,
-    "--text-4xl": 36,
-    "--text-display-sm": 24,
-    "--text-display-md": 32,
-    "--text-display-lg": 40,
-    "--text-numeral": 56,
-  };
-  const body = Object.entries(sizes).map(([name, px]) => `${name}: ${px * scale}px;`).join(" ");
+  const sizes = [["--text-2xs", 11], ["--text-xs", 12], ["--text-sm", 13], ["--text-base", 14], ["--text-lg", 16],
+    ["--text-xl", 18], ["--text-2xl", 22], ["--text-3xl", 28], ["--text-4xl", 36], ["--text-display-sm", 24],
+    ["--text-display-md", 32], ["--text-display-lg", 40], ["--text-numeral", 56]] as const;
+  const body = sizes.map(([name, px]) => `${name}: ${px * scale}px;`).join(" ");
   style.textContent = `:root { ${body} }`;
   document.head.appendChild(style);
   return "ok";

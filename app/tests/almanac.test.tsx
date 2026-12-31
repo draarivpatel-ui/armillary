@@ -310,19 +310,26 @@ describe("Almanac view", () => {
         expect(sent.every((s) => s === "idle")).toBe(true);
       });
 
-      it("queries without a status when the group is several raw statuses, and filters by group", async () => {
+      it("sends the exact raw statuses of a merged group to sessions and token use", async () => {
         const client = createMockArchiveClient(merged());
         const spy = vi.spyOn(client, "sessions_query");
+        const usageSpy = vi.spyOn(client, "usage_report");
         setArchiveClient(client);
         render(<AlmanacView />);
         await loaded();
 
         const before = spy.mock.calls.length;
+        const usageBefore = usageSpy.mock.calls.length;
         await userEvent.click(within(screen.getByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: "Finished" }));
         await waitFor(() => expect(screen.getAllByTestId("almanac-session-item")).toHaveLength(2));
         const sent = spy.mock.calls.slice(before).map(([f]) => f);
         expect(sent.length).toBeGreaterThan(0);
         expect(sent.every((f) => f?.status === undefined)).toBe(true);
+        expect(sent.every((f) => [...(f?.statuses ?? [])].sort().join(",") === "completed,done")).toBe(true);
+        await waitFor(() => {
+          const usageSent = usageSpy.mock.calls.slice(usageBefore).map(([f]) => f);
+          expect(usageSent.some((f) => [...(f?.statuses ?? [])].sort().join(",") === "completed,done")).toBe(true);
+        });
       });
 
       it("marks each row by its group, keeps the raw status on data-status, and shows Open durations as in progress", async () => {

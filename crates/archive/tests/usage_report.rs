@@ -211,6 +211,13 @@ fn filter_from(case: &Value) -> UsageFilter {
         from: opt_i64(f, "from"),
         to: opt_i64(f, "to"),
         status: opt_string(f, "status"),
+        statuses: f.get("statuses").and_then(Value::as_array).map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        }),
         model: opt_string(f, "model"),
         pinned: f.get("pinned").and_then(Value::as_bool),
         ..UsageFilter::default()
