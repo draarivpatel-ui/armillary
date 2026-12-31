@@ -336,12 +336,13 @@ impl Archive {
         let _waiting = Urgent::new(&self.urgent);
         self.to_write()
     }
+    /// The connection, for a read. Writes already take a poisoned lock for the same reason:
+    /// one panic must not make the archive unreadable until the app restarts.
+    fn to_read(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn schema_version(&self) -> Result<u32> {
-        Ok(self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+        Ok(self.to_read().query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
     /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
@@ -369,7 +370,7 @@ impl Archive {
         Ok(())
     }
     pub fn agents(&self) -> Result<Vec<Agent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare("SELECT id,name,vendor,family,kind FROM agents ORDER BY id")?;
         let out = stmt
             .query_map([], |r| {
@@ -401,7 +402,7 @@ impl Archive {
         if session_ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         if !has_pins(&conn)? {
             return Ok(HashSet::new());
         }
@@ -1084,7 +1085,7 @@ impl Archive {
         })
     }
     pub fn source_checkpoint(&self, key: &str) -> Result<Option<SourceProvenance>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let p: Option<String> = conn
             .one(
                 "SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0",
@@ -1097,12 +1098,12 @@ impl Archive {
     }
     /// Whether a source has to be read whole although it did not change, see `read_again` in the schema.
     pub fn needs_reading(&self, key: &str) -> Result<bool> {
-        is_read_again(&self.conn.lock().unwrap(), key)
+        is_read_again(&self.to_read(), key)
     }
     /// How many sessions and messages the archive keeps from a source, for an importer that does not read an
     /// unchanged source again.
     pub fn source_totals(&self, key: &str) -> Result<(u32, u32)> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare_cached(
             "SELECT (SELECT count(*) FROM source_sessions WHERE source_key=?1),
                     (SELECT count(*) FROM messages WHERE source_key=?1)",
@@ -1112,7 +1113,7 @@ impl Archive {
     /// The project folders of all sessions that came through one importer, also those it files under
     /// another agent.
     pub fn projects_of_adapter(&self, adapter_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare_cached(
             "SELECT DISTINCT project_root FROM sessions
              WHERE project_root IS NOT NULL AND json_extract(payload,'$.provenance.adapter_id')=?1",
@@ -1122,7 +1123,7 @@ impl Archive {
     }
     /// The project folders of all sessions of an agent.
     pub fn projects_of_agent(&self, agent_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn
             .prepare("SELECT DISTINCT project_root FROM sessions WHERE agent_id=?1 AND project_root IS NOT NULL")?;
         let out = s.query_map(params![agent_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1131,7 +1132,7 @@ impl Archive {
     /// Whether this reading still has every message and token accepted from its source in `generation`. An importer
     /// asks before it takes the smaller numbers of a newer reader for a truncated file.
     pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
-        holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
+        holds_accepted(&self.to_read(), key, generation, sessions)
     }
     /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
     /// in. Without it, a later reading that is longer again would pass for the accepted file that went on, and would
@@ -1291,14 +1292,14 @@ impl Archive {
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare_cached("SELECT payload FROM import_diagnostics WHERE source_key=?1 ORDER BY id")?;
         decode_rows(&mut s, params![key])
     }
     /// Newest diagnostics first across all sources; `limit` is clamped to 1..=500.
     pub fn recent_diagnostics(&self, limit: u32) -> Result<Vec<ImportDiagnostic>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC LIMIT ?1")?;
         decode_rows(&mut s, params![limit.clamp(1, 500)])
@@ -1319,8 +1320,9 @@ impl Archive {
         keep: &std::collections::HashSet<String>,
         was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
-        let conn = self.to_write();
-        let rows: Vec<(i64, String, Option<String>, String)> = conn
+        let mut conn = self.to_write();
+        let tx = writing(&mut conn)?;
+        let rows: Vec<(i64, String, Option<String>, String)> = tx
             .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1328,17 +1330,18 @@ impl Archive {
         for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
             if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
-                conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
+                tx.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
         }
+        tx.commit()?;
         Ok(dropped)
     }
     /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
     /// Guide's notices never fall out of its list behind newer diagnostics.
     pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
         let all: Vec<ImportDiagnostic> = decode_rows(&mut s, [])?;
         Ok(all
@@ -1349,7 +1352,7 @@ impl Archive {
             .collect())
     }
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let p: Option<String> = conn
             .query_row(
                 "SELECT payload FROM sessions WHERE id=?1",
@@ -1361,7 +1364,7 @@ impl Archive {
             .transpose()
     }
     pub fn session_removed(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM removed_sessions WHERE session_id=?1",
             params![id],
@@ -1372,7 +1375,7 @@ impl Archive {
     /// Every content-free stable id whose session was removed, ordered by id. Live detection uses
     /// these markers without reading the removed conversation back.
     pub fn removed_sessions(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let rows = read_removed_sessions(&conn)?;
         self.store_removed_sessions_cache(&rows);
         Ok(rows)
@@ -1403,11 +1406,11 @@ impl Archive {
         self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
-        load_messages(&self.conn.lock().unwrap(), id)
+        load_messages(&self.to_read(), id)
     }
     /// One stored message by its id (the id search hits carry).
     pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let p: Option<String> = conn
             .query_row("SELECT payload FROM messages WHERE id=?1", params![id], |r| r.get(0))
             .optional()?;
@@ -1416,7 +1419,7 @@ impl Archive {
     /// Smallest and largest message time per session, for every id passed (an id with no known
     /// message time gets `SessionActivity::default()`). Unknown times are ignored, never zero.
     pub fn session_activity<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, SessionActivity>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare(
             // Apart, each is one step in the index. Together they read every time of the session.
             "SELECT (SELECT MIN(at) FROM messages WHERE session_id=?1),(SELECT MAX(at) FROM messages WHERE session_id=?1)",
@@ -1435,7 +1438,7 @@ impl Archive {
     /// `FIRST_TEXT_MAX_CHARS` characters. Sessions without such a message have no entry.
     pub fn first_user_texts<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, String>> {
         const FIRST_TEXT_SCAN: u32 = 100;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare(
             "SELECT payload FROM messages WHERE session_id=?1 AND json_extract(payload,'$.role')='user' ORDER BY seq LIMIT ?2",
         )?;
@@ -1459,12 +1462,12 @@ impl Archive {
     }
     /// Count a shared session after import without decoding its messages.
     pub fn session_message_count(&self, id: &str) -> Result<u32> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         Ok(conn.one("SELECT count(*) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?)
     }
     pub fn messages_page(&self, id: &str, limit: u32, offset: u32) -> Result<Page<Message>> {
         let limit = limit.clamp(1, 200);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let total: u64 = conn.query_row(
             "SELECT count(*) FROM messages WHERE session_id=?1",
             params![id],
@@ -1482,7 +1485,7 @@ impl Archive {
     }
     /// Every known project with the number of its sessions, without reading their records.
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare(
             "SELECT project_root,count(*) FROM sessions WHERE project_root<>'' GROUP BY project_root ORDER BY project_root",
         )?;
@@ -1492,7 +1495,7 @@ impl Archive {
     pub fn sessions_query(&self, f: &SessionFilter) -> Result<Page<Session>> {
         let limit = f.limit.unwrap_or(50).clamp(1, 200);
         let offset = f.offset.unwrap_or(0);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
         let pin = match f.pinned {
             None => "",
@@ -1521,7 +1524,7 @@ impl Archive {
         })
     }
     pub fn live_list(&self) -> Result<Vec<Live>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare("SELECT payload FROM live ORDER BY observed_at DESC")?;
         decode_rows(&mut s, [])
     }
@@ -1535,7 +1538,7 @@ impl Archive {
         Ok(())
     }
     pub fn stats(&self) -> Result<ArchiveStats> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let count = |table: &str| -> Result<u64> {
             Ok(
                 conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
@@ -4302,4 +4305,82 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
     }
     tx.execute_batch("DROP TABLE legacy_live; DROP TABLE legacy_messages; DROP TABLE legacy_tool_calls; DROP TABLE legacy_sessions; DROP TABLE legacy_installs; DROP TABLE legacy_search_rows; DROP TABLE legacy_search_index;")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_inside_the_archive_lock_stops_no_later_read() {
+        let a = Archive::in_memory().unwrap();
+        a.register_agent(&Agent {
+            id: "test".into(),
+            name: "test".into(),
+            vendor: "Synthetic".into(),
+            family: "other".into(),
+            kind: "cli".into(),
+        })
+        .unwrap();
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _conn = a.conn.lock().unwrap();
+                panic!("a synthetic fault while the archive lock is held");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        assert_eq!(a.schema_version().unwrap(), schema::LATEST_VERSION);
+        assert_eq!(a.agents().unwrap()[0].id, "test");
+        assert_eq!(a.stats().unwrap().agents, 1);
+        assert!(a.messages_page("missing", 1, 0).unwrap().items.is_empty());
+        assert!(a.session_heads(&["missing"]).unwrap().is_empty());
+        assert!(a.search("needle", &SearchFilter::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fault_while_retaining_diagnostics_shows_no_half_finished_cleanup() {
+        let a = Archive::in_memory().unwrap();
+        {
+            let mut conn = a.to_write();
+            let tx = writing(&mut conn).unwrap();
+            for message in ["first notice", "second notice"] {
+                diagnostic(
+                    &tx,
+                    "test",
+                    &ImportDiagnostic {
+                        source_key: "gone".into(),
+                        code: "stale".into(),
+                        message: message.into(),
+                        retryable: false,
+                    },
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+
+        let calls = AtomicUsize::new(0);
+        let was_read = |_: Option<&str>| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("a synthetic fault while diagnostic retention holds the archive lock");
+            }
+            true
+        };
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _ = a.retain_diagnostics(&["stale"], &HashSet::new(), &was_read);
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics(10).unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics_keeping(1, &["stale"]).unwrap().len(), 2);
+        assert_eq!(a.retain_diagnostics(&["stale"], &HashSet::new(), &|_| true).unwrap(), 2);
+        assert!(a.diagnostics("gone").unwrap().is_empty());
+    }
 }
