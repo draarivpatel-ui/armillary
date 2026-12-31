@@ -119,6 +119,10 @@ fn advance_read(batch: &mut ImportBatch, revision: u64) {
         "checkpoint",
         &[&batch.source.store.id, &revision.to_string()],
     );
+    let source = batch.source.clone();
+    for session in &mut batch.sessions {
+        session.session.provenance = source.clone();
+    }
 }
 
 fn archive() -> Archive {
