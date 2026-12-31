@@ -131,6 +131,64 @@ describe("export to a self contained HTML file", () => {
     expect(out).not.toContain("<script>alert(1)</script>");
   });
 
+  it("exports a chat with a failed turn, a machine row and a title given by the person", async () => {
+    const mixed = {
+      ...debugging,
+      session: {
+        ...debugging.session,
+        title: "Title given by the person",
+        turns: 2,
+      },
+      messages: [
+        {
+          session_id: debugging.session.id,
+          seq: 1,
+          role: "user" as const,
+          text: "Run the migration and tell me what stopped.",
+          at: 1700000001000,
+        },
+        {
+          session_id: debugging.session.id,
+          seq: 2,
+          role: "system" as const,
+          text: "Machine context kept with the chat.",
+          at: 1700000001001,
+        },
+        {
+          session_id: debugging.session.id,
+          seq: 3,
+          role: "assistant" as const,
+          text: "error: migration failed while the ledger was locked",
+          at: 1700000001002,
+        },
+      ],
+      toolCalls: [
+        {
+          session_id: debugging.session.id,
+          seq: 3,
+          name: "run_migration",
+          input_summary: "run the ledger migration",
+          result_summary: "migration failed",
+          files: [],
+          status: "error" as const,
+          error: "ledger lock is held",
+        },
+      ],
+    };
+    const html = exportHtml(mixed, { redact: false });
+    await expect(exportHtmlAsync(mixed, { redact: false })).resolves.toBe(html);
+    expect(html).toContain("Title given by the person");
+    expect(html).toContain("Machine context kept with the chat.");
+    expect(html).toContain('data-block-kind="system"');
+    expect(html).toContain('data-error="true"');
+    expect(html).toContain('data-note-kind="error"');
+    expect(html).toContain("ledger lock is held");
+    const markdown = exportMarkdown(mixed, { redact: false });
+    expect(markdown).toContain("# Title given by the person");
+    expect(markdown).toContain("> Machine context kept with the chat.");
+    expect(markdown).toContain("[!] run_migration");
+  });
+
   it("builds the progressive HTML export byte for byte as the synchronous one", async () => {
     const rich = {
       ...debugging,
