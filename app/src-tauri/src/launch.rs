@@ -147,11 +147,16 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     // Read first: a stop from here on cancels the initial import below (R2P-2).
     let epoch = crate::importer::current_epoch();
     let archive = state.archive.clone();
+    let data_dir = crate::archive_api::app_data_dir_of(app).ok();
+    let aider_project_files = data_dir
+        .as_deref()
+        .is_some_and(crate::archive_api::consent::project_files_told);
     let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
     let targets = crate::importer::discover_targets_with_archive(
         detect_env.as_ref(),
         detect_fs.as_ref(),
         &archive,
+        aider_project_files,
     );
     if crate::importer::current_epoch() != epoch {
         SERVICES.stop();
@@ -163,6 +168,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     // Debounced file watcher, forwarding import:progress events.
     let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
     let discover_archive = archive.clone();
+    let discover_data_dir = data_dir.clone();
     let watcher = crate::importer::watch_targets(
         archive.clone(),
         targets.clone(),
@@ -171,8 +177,12 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         crossbeam_channel::tick(std::time::Duration::from_secs(60)),
         move || {
             let (env, fs) = crate::archive_api::scope::detection_env();
-            crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &discover_archive)
+            let allowed = discover_data_dir
+                .as_deref()
+                .is_some_and(crate::archive_api::consent::project_files_told);
+            crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &discover_archive, allowed)
         },
+        aider_project_files,
     ).ok();
     let forwarding = watcher.is_some();
     // Reserve the launch import's turn before either thread can start.
@@ -207,6 +217,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 let _ = app_handle.emit("import:progress", &p);
             };
             let result = crate::importer::Importer::with_epoch(archive, epoch)
+                .with_aider_project_files(aider_project_files)
                 .run_reporting_inferred(&targets, None, &emit);
             match result {
                 Ok(s) => trace(&format!(

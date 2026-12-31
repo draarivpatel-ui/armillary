@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::readers::jsonl::{ReaderError, parse_jsonl};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -100,14 +100,17 @@ pub fn parse_batches(
             &digest(&bytes.bytes),
         );
         match parse_pi_file(adapter, &provenance, &rows, root) {
-            Ok(sessions) => batches.push(ImportBatch {
-                source: provenance,
-                mode: ImportMode::Snapshot,
-                read_status: ReadStatus::Complete,
-                sessions,
-                diagnostics: vec![],
-                live_updates: vec![],
-            }),
+            Ok(parsed) => {
+                let diagnostics = parsed.omissions.diagnostics(&provenance);
+                batches.push(ImportBatch {
+                    source: provenance,
+                    mode: ImportMode::Snapshot,
+                    read_status: ReadStatus::Complete,
+                    sessions: parsed.sessions,
+                    diagnostics,
+                    live_updates: vec![],
+                })
+            }
             Err(error) => {
                 batches.push(failed_file_batch(
                     adapter, source, context, &relative, &error,
@@ -116,6 +119,56 @@ pub fn parse_batches(
         }
     }
     Ok(batches)
+}
+
+#[derive(Default)]
+struct Omissions {
+    entries: BTreeMap<String, usize>,
+    content_blocks: BTreeMap<String, usize>,
+    seen_entries: HashSet<(u32, String)>,
+    seen_content_blocks: HashSet<(u32, String, usize)>,
+}
+
+impl Omissions {
+    fn entry(&mut self, line: u32, kind: &str) {
+        if self.seen_entries.insert((line, kind.to_string())) {
+            *self.entries.entry(kind.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    fn content_block(&mut self, line: u32, kind: &str, position: usize) {
+        if self.seen_content_blocks.insert((line, kind.to_string(), position)) {
+            *self.content_blocks.entry(kind.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    fn diagnostics(&self, source: &SourceProvenance) -> Vec<armillary_model::ImportDiagnostic> {
+        let mut out = Vec::new();
+        for (kind, count) in &self.entries {
+            let noun = if *count == 1 { "entry" } else { "entries" };
+            out.push(armillary_model::ImportDiagnostic {
+                source_key: source.key(),
+                code: "left_out".into(),
+                message: format!("Left out {count} pi {noun} of type {kind} in {}", source.source_path),
+                retryable: false,
+            });
+        }
+        for (kind, count) in &self.content_blocks {
+            let noun = if *count == 1 { "content block" } else { "content blocks" };
+            out.push(armillary_model::ImportDiagnostic {
+                source_key: source.key(),
+                code: "left_out".into(),
+                message: format!("Left out {count} pi {noun} of type {kind} in {}", source.source_path),
+                retryable: false,
+            });
+        }
+        out
+    }
+}
+
+struct ParsedPiFile {
+    sessions: Vec<NormalizedSession>,
+    omissions: Omissions,
 }
 
 struct PiEntry<'a> {
@@ -140,7 +193,7 @@ fn parse_pi_file(
     provenance: &SourceProvenance,
     rows: &[Value],
     root: &Path,
-) -> Result<Vec<NormalizedSession>, ReaderError> {
+) -> Result<ParsedPiFile, ReaderError> {
     let Some(header) = rows.first() else {
         return Err(ReaderError::Parse("pi session file is empty".into()));
     };
@@ -167,7 +220,7 @@ fn parse_pi_file(
 
     let entries = parse_entries(rows, version)?;
     if entries.is_empty() {
-        return Ok(vec![]);
+        return Ok(ParsedPiFile { sessions: vec![], omissions: Omissions::default() });
     }
 
     let mut by_id = HashMap::new();
@@ -245,11 +298,15 @@ fn parse_pi_file(
         .and_then(Value::as_str)
         .and_then(|path| parent_native_id(path, root));
 
+    let mut omissions = Omissions::default();
     let mut sessions = Vec::new();
     for leaf in leaf_order {
         let path = entry_path(&entries, leaf, &by_id, version)?;
         let branch_key = branch_key(&entries, &children, &path, main_root, version);
         let is_main = branch_key.is_empty();
+        if !is_main && !branch_adds_content(&entries, &path, &branch_key) {
+            continue;
+        }
         let native_id = branch_native_id(&session_native_id, &branch_key);
         let built = build_path_session(
             adapter,
@@ -260,6 +317,7 @@ fn parse_pi_file(
             project_root.clone(),
             title.clone(),
             started_at,
+            &mut omissions,
         )?;
         let Some(mut session) = built else {
             continue;
@@ -279,7 +337,7 @@ fn parse_pi_file(
         }
         sessions.push(session);
     }
-    Ok(sessions)
+    Ok(ParsedPiFile { sessions, omissions })
 }
 
 fn parse_entries(rows: &[Value], version: u64) -> Result<Vec<PiEntry<'_>>, ReaderError> {
@@ -433,6 +491,26 @@ fn entry_path(
     Ok(path)
 }
 
+fn contentless_entry(kind: &str) -> bool {
+    matches!(
+        kind,
+        "usage" | "model_change" | "thinking_level_change" | "custom" | "label" | "session_info" | "context_edit"
+    )
+}
+
+/// Whether the part of a branch path after its last fork contributes anything that can be chat
+/// content. A branch made only of titles, labels, model or thinking-level changes, custom extension
+/// state and usage records is not a conversation of its own. Unknown entries count as content:
+/// leaving them out is already reported, and treating them as empty could hide a real chat.
+fn branch_adds_content(entries: &[PiEntry<'_>], path: &[usize], branch_key: &[String]) -> bool {
+    let Some(last_fork) = branch_key.last() else { return true };
+    let start = path
+        .iter()
+        .position(|&index| entries[index].id.as_deref() == Some(last_fork.as_str()))
+        .unwrap_or(0);
+    path[start..].iter().any(|&index| !contentless_entry(entries[index].kind))
+}
+
 fn build_path_session(
     adapter: &AdapterDef,
     provenance: &SourceProvenance,
@@ -442,6 +520,7 @@ fn build_path_session(
     project_root: Option<String>,
     title: Option<String>,
     started_at: Option<i64>,
+    omissions: &mut Omissions,
 ) -> Result<Option<NormalizedSession>, ReaderError> {
     let session_id = normalized_session_id(
         &provenance.store.id,
@@ -457,7 +536,7 @@ fn build_path_session(
         let entry = &entries[index];
         match entry.kind {
             "message" => {
-                let parsed = parse_agent_message(entry, provenance)?;
+                let parsed = parse_agent_message(entry, provenance, omissions)?;
                 let (message, usage, message_model) = parsed;
                 if let Some(usage) = usage {
                     pending_usage.push(usage);
@@ -468,7 +547,7 @@ fn build_path_session(
                 messages.push(message);
             }
             "custom_message" => {
-                messages.push(parse_custom_message_entry(entry)?);
+                messages.push(parse_custom_message_entry(entry, omissions)?);
             }
             "compaction" => {
                 let summary = required_string(entry.value, "summary", entry.line)?;
@@ -477,7 +556,7 @@ fn build_path_session(
                 }
                 let mut blocks = Vec::new();
                 if let Some(system_message) = entry.value.get("systemMessage") {
-                    blocks.extend(system_message_blocks(system_message, entry.line)?);
+                    blocks.extend(system_message_blocks(system_message, entry.line, omissions)?);
                 }
                 blocks.push(ContentBlock::Text {
                     text: format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"),
@@ -505,12 +584,7 @@ fn build_path_session(
                 }
             }
             "thinking_level_change" | "custom" | "context_edit" | "label" | "session_info" => {}
-            other => {
-                return Err(ReaderError::Parse(format!(
-                    "line {}: unsupported pi entry type {other}",
-                    entry.line
-                )));
-            }
+            other => omissions.entry(entry.line, other),
         }
     }
 
@@ -584,6 +658,7 @@ fn build_path_session(
 fn parse_agent_message(
     entry: &PiEntry<'_>,
     provenance: &SourceProvenance,
+    omissions: &mut Omissions,
 ) -> Result<(Message, Option<PendingUsage>, Option<String>), ReaderError> {
     let message_value = entry.value.get("message").ok_or_else(|| {
         ReaderError::Parse(format!(
@@ -600,11 +675,11 @@ fn parse_agent_message(
     let mut model = None;
 
     let (role, blocks) = match role {
-        "system" => ("system", system_message_blocks(message_value, entry.line)?),
+        "system" => ("system", system_message_blocks(message_value, entry.line, omissions)?),
         "user" => {
             let blocks = match message_value.get("content") {
                 None | Some(Value::Null) => Vec::new(),
-                Some(content) => text_and_image_blocks(content, entry.line)?,
+                Some(content) => text_and_image_blocks(content, entry.line, omissions)?,
             };
             ("user", blocks)
         },
@@ -621,7 +696,7 @@ fn parse_agent_message(
                 }
             };
             let mut blocks = Vec::new();
-            for block in content {
+            for (position, block) in content.iter().enumerate() {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         let text = required_string(block, "text", entry.line)?;
@@ -649,18 +724,8 @@ fn parse_agent_message(
                             files,
                         });
                     }
-                    Some(other) => {
-                        return Err(ReaderError::Parse(format!(
-                            "line {}: unsupported pi assistant content block {other}",
-                            entry.line
-                        )));
-                    }
-                    None => {
-                        return Err(ReaderError::Parse(format!(
-                            "line {}: pi assistant content block has no type",
-                            entry.line
-                        )));
-                    }
+                    Some(other) => omissions.content_block(entry.line, other, position),
+                    None => omissions.content_block(entry.line, "<missing>", position),
                 }
             }
             let stop_reason = required_string(message_value, "stopReason", entry.line)?;
@@ -828,7 +893,7 @@ fn parse_agent_message(
                     entry.line
                 ))
             })?;
-            ("system", text_and_image_blocks(content, entry.line)?)
+            ("system", text_and_image_blocks(content, entry.line, omissions)?)
         }
         "branchSummary" => {
             let summary = required_string(message_value, "summary", entry.line)?;
@@ -889,12 +954,12 @@ fn entry_usage(entry: &PiEntry<'_>) -> Option<PendingUsage> {
     })
 }
 
-fn system_message_blocks(message: &Value, line: u32) -> Result<Vec<ContentBlock>, ReaderError> {
+fn system_message_blocks(message: &Value, line: u32, omissions: &mut Omissions) -> Result<Vec<ContentBlock>, ReaderError> {
     let mut blocks = Vec::new();
     if let Some(content) = message.get("content") {
         // Pi writes an empty string here when the prompt is carried by `sections`.
         if !content.is_null() && content.as_str() != Some("") {
-            blocks.extend(text_and_image_blocks(content, line)?);
+            blocks.extend(text_and_image_blocks(content, line, omissions)?);
         }
     }
     if let Some(sections) = message.get("sections").and_then(Value::as_object) {
@@ -924,7 +989,7 @@ fn system_message_blocks(message: &Value, line: u32) -> Result<Vec<ContentBlock>
     Ok(blocks)
 }
 
-fn parse_custom_message_entry(entry: &PiEntry<'_>) -> Result<Message, ReaderError> {
+fn parse_custom_message_entry(entry: &PiEntry<'_>, omissions: &mut Omissions) -> Result<Message, ReaderError> {
     let content = entry.value.get("content").ok_or_else(|| {
         ReaderError::Parse(format!(
             "line {}: pi custom_message has no content",
@@ -938,7 +1003,7 @@ fn parse_custom_message_entry(entry: &PiEntry<'_>) -> Result<Message, ReaderErro
         seq: entry.line,
         role: "system".into(),
         at: entry.timestamp,
-        blocks: text_and_image_blocks(content, entry.line)?,
+        blocks: text_and_image_blocks(content, entry.line, omissions)?,
     })
 }
 
@@ -954,7 +1019,7 @@ fn metadata_message(entry: &PiEntry<'_>, text: String) -> Message {
     }
 }
 
-fn text_and_image_blocks(content: &Value, line: u32) -> Result<Vec<ContentBlock>, ReaderError> {
+fn text_and_image_blocks(content: &Value, line: u32, omissions: &mut Omissions) -> Result<Vec<ContentBlock>, ReaderError> {
     if let Some(text) = content.as_str() {
         return Ok(vec![ContentBlock::Text {
             text: text.to_string(),
@@ -966,7 +1031,7 @@ fn text_and_image_blocks(content: &Value, line: u32) -> Result<Vec<ContentBlock>
         )));
     };
     let mut blocks = Vec::new();
-    for item in items {
+    for (position, item) in items.iter().enumerate() {
         match item.get("type").and_then(Value::as_str) {
             Some("text") => {
                 blocks.push(ContentBlock::Text {
@@ -983,16 +1048,8 @@ fn text_and_image_blocks(content: &Value, line: u32) -> Result<Vec<ContentBlock>
                     label: Some("image".into()),
                 });
             }
-            Some(other) => {
-                return Err(ReaderError::Parse(format!(
-                    "line {line}: unsupported pi content block {other}"
-                )));
-            }
-            None => {
-                return Err(ReaderError::Parse(format!(
-                    "line {line}: pi content block has no type"
-                )));
-            }
+            Some(other) => omissions.content_block(line, other, position),
+            None => omissions.content_block(line, "<missing>", position),
         }
     }
     Ok(blocks)

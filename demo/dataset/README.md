@@ -115,7 +115,7 @@ should keep only the sessions it wants to show.
 | Cline | `~/.cline/data/sessions/<id>/<id>.json` + `.messages.json` | |
 | Amp | `~/.local/share/amp/threads/T-<id>.json` | |
 
-Pi is not part of this demo dataset. Its importer reads `~/.pi/agent/sessions/<encoded cwd>/<time>_<session id>.jsonl`, append-only JSONL entry trees in versions 1 to 3.
+Pi is not part of this demo dataset. Its importer reads `~/.pi/agent/sessions/<encoded cwd>/<time>_<session id>.jsonl`, JSONL entry trees in versions 1 to 3. Pi normally appends, but its version migrations rewrite a file in place.
 
 ## Adapter limits found while building this (data is not faked around them)
 
@@ -142,8 +142,9 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
 - **Aider format.** The module and this renderer follow aider 0.86.2's real history (`#### ` is the user,
   `> ` is tool output, `Tokens:` lines are rounded per-message usage). `/run` output never reaches the real file, so the dataset writes only the
   command and the `Added N lines of output` note. A session's native id is `<file>#<start time>`. The format has no ids or escaping:
-  assistant text that exactly looks like a session header or user marker can still be split or classified wrongly. A custom
-  `--chat-history-file` is not discovered. Project folders in macOS-protected locations are skipped in background imports.
+  assistant text that exactly looks like a session header or user marker can still be split or classified wrongly. Aider prefixes
+  only the first line of a multi-line tool output with `> `, so the following lines are still read as assistant text. A custom
+  `--chat-history-file` is not discovered. Project folders in macOS-protected locations are not read.
 - **Pi.** Versions 1 to 3 are read. Pi does not persist its current leaf, so the first written path keeps the unqualified session id
   for stable identity and every other leaf path becomes a branch session. Shared prefix messages and their token counts are repeated
   in those branch copies. Assistant thinking blocks and inline image data are not copied. Cache-read, cache-write, reasoning-token and

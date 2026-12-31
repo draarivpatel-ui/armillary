@@ -52,8 +52,12 @@ pub fn parse_batches(
     let mut batches = Vec::new();
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     let fixture = context.store.canonical_root.starts_with("fixture://");
-    if fixture {
-        // Fixtures can hold several invented projects under one root.
+    // The legacy home store is a folder of Aider's own, not the project a chat happened in.
+    // Released 0.1.11 walked it recursively and accepted every name ending in the history name.
+    let legacy_home_store = !fixture && root.file_name().and_then(|name| name.to_str()) == Some(".aider");
+    if fixture || legacy_home_store {
+        // Fixtures can hold several invented projects under one root. The legacy home folder keeps
+        // the recursive shape 0.1.11 read, including nested and prefixed names that end the same way.
         for entry in WalkDir::new(root).follow_links(false) {
             let entry = match entry {
                 Ok(e) => e,
@@ -73,16 +77,16 @@ pub fn parse_batches(
             if entry.file_type().is_dir() || is_credential_file(path) {
                 continue;
             }
-            if path.file_name().and_then(|s| s.to_str()) == Some(".aider.chat.history.md") {
+            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if file_name.ends_with(".aider.chat.history.md") {
                 let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
                 files.push((relative, path.to_path_buf()));
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
     } else {
-        // Aider keeps no project list. A production root is one project folder (or the legacy
-        // home folder), and only its own history file may be opened: never a disk search and
-        // never a nested checkout that happens to use the same file name.
+        // Aider keeps no project list. A production project root may contribute only its own exact
+        // history file: never a disk search and never a nested checkout with the same file name.
         let path = root.join(".aider.chat.history.md");
         match path.try_exists() {
             Ok(true) => files.push((".aider.chat.history.md".into(), path)),
@@ -129,9 +133,7 @@ pub fn parse_batches(
             // A real store keeps the file's own identity (device and inode) so rotation is detected.
             provenance.file_identity = bytes.file_identity.clone();
         }
-        // The legacy home store is a folder of Aider's own, not the project a chat happened in.
-        // Project roots added from other agents' archived chats do name the project exactly.
-        let legacy_home_store = root.file_name().and_then(|name| name.to_str()) == Some(".aider");
+        // Project roots added from other agents' archived chats name the project exactly.
         let project_root = (!fixture && !legacy_home_store).then(|| root.to_string_lossy().to_string());
         let sessions = parse_history(adapter, &provenance, content, project_root);
         provenance.checkpoint.records = sessions.iter().map(|s| s.messages.len() as u64).sum();
@@ -157,6 +159,25 @@ pub fn parse_batches(
     Ok(batches)
 }
 
+fn session_header_rest(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix(HEADER)?;
+    let bytes = rest.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || !bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16) || byte.is_ascii_digit()
+        })
+    {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(rest)
+}
+
 fn parse_history(
     adapter: &AdapterDef,
     provenance: &SourceProvenance,
@@ -177,7 +198,7 @@ fn parse_history(
     };
     for line in content.lines() {
         let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.trim_end().strip_prefix(HEADER) {
+        if let Some(rest) = session_header_rest(line) {
             finish(header, &mut body, &mut sessions);
             header = Some(rest);
         } else if header.is_some() {
@@ -262,9 +283,10 @@ struct Event {
 }
 
 /// Splits a session's lines into user, tool and assistant events the way aider's own
-/// `split_chat_history_markdown` does, with two refinements: lines inside an assistant code fence
-/// stay assistant text (code comments start with "# " and diffs may start with "> "), and a "# "
-/// line inside an assistant reply is kept.
+/// `split_chat_history_markdown` does, with one refinement: lines inside an assistant code fence
+/// stay assistant text (code comments start with "# " and diffs may start with "> "). Real session
+/// headers are removed before this point, so every other "# " line is assistant text, including a
+/// heading on the first line of a reply.
 fn split_events(lines: &[&str]) -> Vec<Event> {
     let mut events: Vec<Event> = Vec::new();
     let mut mode = Mode::None;
@@ -316,9 +338,6 @@ fn split_events(lines: &[&str]) -> Vec<Event> {
             // With cache write and cache hit tokens the report spans two lines and io.tool_output
             // blockquotes only the first, so the cost line follows the "> Tokens:" line bare.
             buf.push(line.trim_end().to_string());
-            continue;
-        }
-        if line.starts_with("# ") && mode != Mode::Assistant {
             continue;
         }
         if mode != Mode::Assistant {
@@ -618,6 +637,38 @@ mod tests {
         let text = serde_json::to_string(&user.blocks).unwrap();
         assert!(text.contains("# aider chat started at 1999-01-01 00:00:00"));
         assert!(text.contains("#### not a new prompt marker"));
+    }
+
+    #[test]
+    fn an_answer_can_start_with_a_heading_and_only_exact_headers_split_sessions() {
+        let adapter = AdapterDef::from_toml(include_str!("../builtins/aider.toml")).unwrap();
+        let provenance = SourceProvenance {
+            store: crate::model::StoreIdentity::new("aider-history", "fixture://aider-history", "synthetic"),
+            source_id: "aider-chat-history".into(),
+            adapter_id: "aider".into(),
+            adapter_version: adapter.adapter_version.clone(),
+            source_path: ".aider.chat.history.md".into(),
+            file_identity: "synthetic:.aider.chat.history.md".into(),
+            generation: 1,
+            checkpoint: crate::model::Checkpoint {
+                revision: 1,
+                offset: 1,
+                records: 1,
+                digest: "0".repeat(64),
+            },
+        };
+        let sessions = parse_history(
+            &adapter,
+            &provenance,
+            "\n# aider chat started at 2026-12-30 10:00:00\n\n#### question  \n\n# Title\nanswer\n# aider chat started at soon\n# aider chat started at 2026-12-30 10:00:00 \nstill the same answer\n\n",
+            None,
+        );
+        assert_eq!(sessions.len(), 1, "only an exact date-time header starts a session");
+        let assistant = sessions[0].messages.iter().find(|m| m.role == "assistant").expect("assistant message");
+        let text = serde_json::to_string(&assistant.blocks).unwrap();
+        assert!(text.contains("# Title"), "{text}");
+        assert!(text.contains("# aider chat started at soon"), "{text}");
+        assert!(text.contains("still the same answer"), "{text}");
     }
 
     #[test]

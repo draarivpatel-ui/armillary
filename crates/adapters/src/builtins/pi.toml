@@ -6,16 +6,18 @@
 #     (PI_CODING_AGENT_DIR overrides ~/.pi/agent)
 #   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/providers.md
 #     (credentials live in auth.json and are never opened)
-# Pi stores append-only JSONL session trees. The dedicated Rust module reads versions 1 to 3,
-# keeps the first written path and every other leaf as a branch session, keeps tool calls and token
-# counts, and never treats a reply as completion. Thinking blocks and inline image data are not stored.
+# Pi stores JSONL session trees, ordinarily append-only but rewritten in place by its own version
+# migrations. The dedicated Rust module reads versions 1 to 3, keeps the first written path and every
+# other content-bearing leaf as a branch session, keeps tool calls and token counts, and never treats
+# a reply as completion. Thinking blocks and inline image data are not stored. Entry types and content
+# blocks the adapter does not know are left out with a diagnostic instead of keeping the chat out.
 # Live activity is not covered: there is no pi live watcher in this adapter.
 id = "pi"
 name = "Pi"
 vendor = "Earendil Works"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.0.1"
+adapter_version = "1.1.0"
 store_namespace = "pi-history"
 coverage = "history"
 homepage = "https://github.com/earendil-works/pi"

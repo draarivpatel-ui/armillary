@@ -495,6 +495,52 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     delete (window as any).__TAURI_INTERNALS__;
   });
 
+  it("turns Aider project files on and off from the Aider entry", async () => {
+    const calls: Array<{ cmd: string; args: any }> = [];
+    let allowed = false;
+    (window as any).__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any) => {
+        calls.push({ cmd, args });
+        if (cmd === "agents_list") {
+          return [
+            {
+              id: "aider",
+              name: "Aider",
+              vendor: "Paul Gauthier (Aider-AI)",
+              family: "open-source-clis",
+              kind: "cli",
+              installed: true,
+              data_paths: ["/mock/.aider"],
+              coverage: ["detect", "history"],
+            },
+          ];
+        }
+        if (cmd === "aider_project_files_status") return allowed;
+        if (cmd === "aider_project_files_set") {
+          allowed = args.allowed === true;
+          return allowed;
+        }
+        if (cmd === "import_diagnostics") return [];
+        return null;
+      },
+    };
+
+    render(<FieldGuideView />);
+    const button = await screen.findByTestId("aider-project-files-button");
+    expect(button).toHaveTextContent("Read Aider's chat file in my projects");
+    expect(screen.getByText("Aider's chat file in project folders is not read.")).toBeInTheDocument();
+
+    await userEvent.click(button);
+    expect(calls.some((call) => call.cmd === "aider_project_files_set" && call.args.allowed === true)).toBe(true);
+    expect(await screen.findByText("Stop reading Aider's chat file in my projects")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId("aider-project-files-button"));
+    expect(calls.some((call) => call.cmd === "aider_project_files_set" && call.args.allowed === false)).toBe(true);
+    expect(await screen.findByText("Read Aider's chat file in my projects")).toBeInTheDocument();
+
+    delete (window as any).__TAURI_INTERNALS__;
+  });
+
   it("disables Import now button when core is not available", () => {
     delete (window as any).__TAURI_INTERNALS__;
     delete (window as any).__TAURI__;

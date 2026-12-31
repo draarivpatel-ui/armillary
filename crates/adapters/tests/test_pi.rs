@@ -181,6 +181,70 @@ fn test_pi_orphan_entry_is_a_root_like_pis_own_tree() {
         .contains("orphaned but shown"));
 }
 
+fn dispatch_pi_dir(dir: &std::path::Path) -> Vec<orrery_adapters::model::ImportBatch> {
+    let adapter = pi_adapter();
+    let source = adapter.history_sources[0].clone();
+    let context = SourceContext {
+        store: StoreIdentity::new("pi-history", "fixture://pi-history", "synthetic"),
+        approved_roots: vec![dir.to_path_buf()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+    dispatch_module_batches("pi", &adapter, &source, &context, &boundary, dir).unwrap()
+}
+
+#[test]
+fn test_pi_metadata_only_branch_is_not_a_chat() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("metadata-branch.jsonl");
+    std::fs::write(
+        &file,
+        r#"{"type":"session","version":3,"id":"metadata-session","timestamp":"2026-12-30T00:00:00.000Z","cwd":"/tmp"}
+{"type":"message","id":"u1000001","parentId":null,"timestamp":"2026-12-30T00:00:01.000Z","message":{"role":"user","content":"start","timestamp":1798642801000}}
+{"type":"message","id":"u2000001","parentId":"u1000001","timestamp":"2026-12-30T00:00:02.000Z","message":{"role":"user","content":"main continuation","timestamp":1798642802000}}
+{"type":"model_change","id":"m1000001","parentId":"u1000001","timestamp":"2026-12-30T00:00:03.000Z","provider":"mock","modelId":"other"}
+{"type":"context_edit","id":"c1000001","parentId":"m1000001","timestamp":"2026-12-30T00:00:03.500Z","edits":[]}
+{"type":"label","id":"l1000001","parentId":"c1000001","timestamp":"2026-12-30T00:00:04.000Z","label":"branch label"}
+"#,
+    )
+    .unwrap();
+    let batches = dispatch_pi_dir(dir.path());
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].read_status, ReadStatus::Complete);
+    assert_eq!(
+        batches[0].sessions.len(),
+        1,
+        "a branch whose own entries have no chat content must not duplicate the prefix"
+    );
+    assert_eq!(batches[0].sessions[0].session.native_id.as_deref(), Some("metadata-session"));
+}
+
+#[test]
+fn test_pi_metadata_branch_with_later_words_is_a_chat() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("metadata-then-message.jsonl");
+    std::fs::write(
+        &file,
+        r#"{"type":"session","version":3,"id":"metadata-growth","timestamp":"2026-12-30T00:00:00.000Z","cwd":"/tmp"}
+{"type":"message","id":"u1000001","parentId":null,"timestamp":"2026-12-30T00:00:01.000Z","message":{"role":"user","content":"start","timestamp":1798642801000}}
+{"type":"message","id":"u2000001","parentId":"u1000001","timestamp":"2026-12-30T00:00:02.000Z","message":{"role":"user","content":"main continuation","timestamp":1798642802000}}
+{"type":"model_change","id":"m1000001","parentId":"u1000001","timestamp":"2026-12-30T00:00:03.000Z","provider":"mock","modelId":"other"}
+{"type":"message","id":"u3000001","parentId":"m1000001","timestamp":"2026-12-30T00:00:04.000Z","message":{"role":"user","content":"real branch words","timestamp":1798642804000}}
+"#,
+    )
+    .unwrap();
+    let batches = dispatch_pi_dir(dir.path());
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].read_status, ReadStatus::Complete);
+    assert_eq!(batches[0].sessions.len(), 2, "real words after the metadata fork are a branch chat");
+    assert!(batches[0]
+        .sessions
+        .iter()
+        .any(|s| s.session.native_id.as_deref() == Some("metadata-growth#branch-m1000001")));
+}
+
 #[test]
 fn test_pi_malformed_files_fail_loudly() {
     let cases = [
@@ -192,10 +256,6 @@ fn test_pi_malformed_files_fail_loudly() {
         (
             "missing-tree-id",
             "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"message\",\"parentId\":null,\"timestamp\":\"2026-12-30T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1798642801000}}\n",
-        ),
-        (
-            "unknown-entry",
-            "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-12-30T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"future_entry\",\"id\":\"e1000001\",\"parentId\":null,\"timestamp\":\"2026-12-30T00:00:01.000Z\"}\n",
         ),
         (
             "disconnected-cycle",

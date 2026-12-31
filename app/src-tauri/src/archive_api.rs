@@ -36,11 +36,15 @@ pub mod consent {
         pub consented_at: Option<i64>,
         pub completed_at: Option<i64>,
         pub declined_at: Option<i64>,
+        /// True after the person was told that Aider project files can be read and agreed to it.
+        /// Older consent files do not have this field, and older app versions ignore it when it is there.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_project_files: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None }
         }
     }
 
@@ -62,6 +66,11 @@ pub mod consent {
     pub fn services_allowed_at_launch(data_dir: &Path) -> bool {
         let state = read(data_dir);
         state.consented_at.is_some() && state.completed_at.is_some()
+    }
+
+    /// Whether the consent text the person accepted covered Aider's project-local history file.
+    pub fn project_files_told(data_dir: &Path) -> bool {
+        read(data_dir).told_project_files == Some(true)
     }
 
     pub fn required_error() -> ApiError {
@@ -1329,6 +1338,7 @@ pub fn import_now_in(
         let _start = START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
         consent::require(data_dir)?;
         Importer::new(state.archive.clone())
+            .with_aider_project_files(consent::project_files_told(data_dir))
     };
     // Discover on every Import now: an agent installed, or a history folder created, since launch
     // is imported without a restart (and after consent discovery may never have run at all).
@@ -1350,7 +1360,12 @@ pub fn import_now(
             &state,
             || {
                 let (env, fs) = scope::detection_env();
-                crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &state.archive)
+                crate::importer::discover_targets_with_archive(
+                    env.as_ref(),
+                    fs.as_ref(),
+                    &state.archive,
+                    consent::project_files_told(&data_dir),
+                )
             },
             agent_id.as_deref(),
             &|p| {
