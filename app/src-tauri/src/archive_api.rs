@@ -2063,6 +2063,8 @@ mod tests {
         let id = search("discarded")[0].session_id.clone();
         assert_ne!(search("current")[0].session_id,id);
         let counts = (summary.sessions,summary.messages,recorded.sessions,recorded.messages);
+        let replay = import_now_core(&state,None,&|_|{}).unwrap();
+        assert_eq!((replay.sessions,replay.messages),(2,2));
         session_remove_core(&state.archive,&id).unwrap();
         state.archive.sweep_removed(|| false).unwrap();
         assert!(search("discarded").is_empty());
