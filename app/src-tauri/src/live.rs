@@ -1262,7 +1262,10 @@ impl LiveDetector {
             let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()) {
                 Ok(p) if orrery_adapters::path_expansion::env_rooted(pattern)
                     && !orrery_adapters::path_expansion::absolute_any_os(&p) => continue,
-                Ok(p) => p.to_string_lossy().to_string(),
+                Ok(p) => match orrery_adapters::engine::glob_text_for(pattern, &p, os) {
+                    Some(text) => text,
+                    None => continue,
+                },
                 Err(_) => continue,
             };
 

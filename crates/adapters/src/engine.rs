@@ -455,7 +455,7 @@ fn leading_env_token_end(pattern: &str) -> Option<usize> {
 /// Escape only the part of a glob that came from a moved-home variable. The wildcards in the
 /// adapter's own pattern must stay wildcards, while a real folder named `work[1]` must stay one
 /// literal folder instead of becoming a character class or a pattern error.
-fn glob_text_for(pattern: &str, full: &Path, os: crate::env::TargetOs) -> Option<String> {
+pub fn glob_text_for(pattern: &str, full: &Path, os: crate::env::TargetOs) -> Option<String> {
     let text = full.to_str()?;
     let Some(end) = leading_env_token_end(pattern) else {
         return Some(text.to_string());
