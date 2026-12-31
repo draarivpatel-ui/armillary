@@ -32,7 +32,11 @@ jobs:
           cargo test -p orrery-adapters --lib readers::codex::tests::a_rollout_changed_since_the_import_decision_is_an_error
           cargo test -p orrery-adapters --no-fail-fast             --test gemini_current --test qwen_current --test kimi_current_format             --test crush_current --test real_databases --test kilo_current             --test claude_code_current --test codex_current --test open_interpreter_current
       - name: Run the Crush discovery regression tests
-        run: cargo test --manifest-path app/src-tauri/Cargo.toml --test crush_projects
+        run: |
+          for test in             the_chats_of_every_listed_project_are_read             the_project_list_is_read_through_the_discovery_file_system             the_project_list_is_capped             an_oversized_project_list_leaves_a_note             a_damaged_project_list_leaves_an_import_diagnostic
+          do
+            cargo test --manifest-path app/src-tauri/Cargo.toml --test crush_projects "$test" || exit 1
+          done
 
   web:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
