@@ -528,7 +528,7 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     render(<FieldGuideView />);
     const button = await screen.findByTestId("aider-project-files-button");
     expect(button).toHaveTextContent("Read Aider's chat file in my projects");
-    expect(screen.getByText("Aider's chat file in project folders is not read.")).toBeInTheDocument();
+    expect(screen.getByText("Aider's chat files in project folders are not read.")).toBeInTheDocument();
 
     await userEvent.click(button);
     expect(calls.some((call) => call.cmd === "aider_project_files_set" && call.args.allowed === true)).toBe(true);
