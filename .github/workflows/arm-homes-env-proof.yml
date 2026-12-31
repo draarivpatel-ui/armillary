@@ -34,7 +34,7 @@ jobs:
           <key>CFBundleIdentifier</key><string>local.armillary.envproof</string>
           <key>CFBundlePackageType</key><string>APPL</string>
           </dict></plist>
-PLIST
+          PLIST
           cat > /tmp/proof.c <<'CEND'
           #include <stdio.h>
           #include <stdlib.h>
@@ -47,7 +47,7 @@ PLIST
               fclose(out);
               return 0;
           }
-CEND
+          CEND
           cc /tmp/proof.c -o /tmp/ArmillaryEnvProof.app/Contents/MacOS/proof
           chmod +x /tmp/ArmillaryEnvProof.app/Contents/MacOS/proof
 
