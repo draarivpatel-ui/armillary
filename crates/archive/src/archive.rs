@@ -1332,12 +1332,12 @@ impl Archive {
     /// Moved-home copies of one chat can otherwise appear once per root.
     pub fn session_id_for_native(&self, agent_id: &str, native_id: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
+        Ok(conn.query_row(
             "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC LIMIT 1",
             params![agent_id, native_id],
             |r| r.get(0),
         )
-        .optional()
+        .optional()?)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
