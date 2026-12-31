@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -281,23 +282,29 @@ fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
     rest == package || rest.strip_prefix(package).is_some_and(|tail| tail.starts_with(' '))
 }
 
-fn joined_npm_script_path(script: &OsStr, process_cwd: Option<&Path>) -> Option<PathBuf> {
-    let typed = PathBuf::from(script);
+fn joined_npm_script_path<'a>(
+    script: &'a OsStr,
+    process_cwd: Option<&Path>,
+) -> Option<Cow<'a, Path>> {
+    let typed = Path::new(script);
     if typed.is_absolute() {
-        Some(typed)
+        Some(Cow::Borrowed(typed))
     } else {
-        process_cwd.map(|cwd| cwd.join(typed))
+        process_cwd.map(|cwd| Cow::Owned(cwd.join(typed)))
     }
 }
 
-fn resolve_npm_script_link(path: PathBuf) -> PathBuf {
-    let is_link = fs::symlink_metadata(&path)
+fn resolve_npm_script_link(path: Cow<'_, Path>) -> Cow<'_, Path> {
+    let is_link = fs::symlink_metadata(path.as_ref())
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false);
     if !is_link {
         return path;
     }
-    fs::canonicalize(&path).unwrap_or(path)
+    match fs::canonicalize(path.as_ref()) {
+        Ok(real) => Cow::Owned(real),
+        Err(_) => path,
+    }
 }
 
 fn tail_matches_binary_name(tail: &str, binary: &str) -> bool {
@@ -305,21 +312,26 @@ fn tail_matches_binary_name(tail: &str, binary: &str) -> bool {
         || tail.strip_suffix(".exe").is_some_and(|stem| stem.eq_ignore_ascii_case(binary))
 }
 
-fn npm_script_evidence_path(
-    script: &OsStr,
+fn path_tail_matches_binary_name(path: &OsStr, binary: &str) -> bool {
+    let text = path.to_string_lossy();
+    let tail = text.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    tail_matches_binary_name(tail, binary)
+}
+
+fn npm_script_evidence_path<'a>(
+    script: &'a OsStr,
     process_cwd: Option<&Path>,
     known_agents: &[ProcessMatchRule],
-) -> Option<PathBuf> {
+) -> Option<Cow<'a, Path>> {
     let path = joined_npm_script_path(script, process_cwd)?;
     let already_inside_package = path_has_node_modules_part(path.as_os_str())
         && known_agents.iter().any(|known| path_inside_any_npm_package(path.as_os_str(), &known.npm_packages));
     if already_inside_package {
         return Some(path);
     }
-    let tail = path_tail_lower(path.as_os_str());
     let may_be_npm_bin = known_agents
         .iter()
-        .any(|known| tail_matches_binary_name(&tail, &known.binary));
+        .any(|known| path_tail_matches_binary_name(path.as_os_str(), &known.binary));
     if may_be_npm_bin {
         Some(resolve_npm_script_link(path))
     } else {
@@ -361,8 +373,7 @@ fn option_takes_separate_value(text: &str) -> bool {
 /// the script and are never evidence. Eval and module forms have no script path.
 fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
     let mut index = 1;
-    let runtime_lower = runtime.to_lowercase();
-    let runtime = strip_exe_suffix(&runtime_lower);
+    let runtime = strip_exe_suffix(runtime);
     if matches!(runtime, "bun" | "deno")
         && cmd.get(1).is_some_and(|arg| arg.to_string_lossy() == "run")
     {
