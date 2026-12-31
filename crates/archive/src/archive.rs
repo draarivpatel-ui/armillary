@@ -1293,6 +1293,13 @@ impl Archive {
         )?;
         Ok(count > 0)
     }
+    /// Every content-free stable id whose session was removed, ordered by id. Live detection uses
+    /// these markers without reading the removed conversation back.
+    pub fn removed_sessions(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare_cached("SELECT session_id FROM removed_sessions ORDER BY session_id")?;
+        Ok(s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
         load_messages(&self.conn.lock().unwrap(), id)
     }

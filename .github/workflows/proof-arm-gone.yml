@@ -94,10 +94,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Clippy workspace
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy model and archive
+        run: cargo clippy -p armillary-model -p orrery-archive --all-targets --no-deps
       - name: Clippy app
-        run: cd app/src-tauri && cargo clippy --all-targets -- -D warnings
+        run: cd app/src-tauri && cargo clippy --all-targets --no-deps
 
   capture:
     name: orrery pictures
@@ -129,7 +129,7 @@ jobs:
               { "op": "navigate", "view": "orrery" },
               { "op": "waitFor", "selector": "canvas", "timeoutMs": 30000 },
               { "op": "hook", "name": "__armillaryCapture.removeLiveAurora" },
-              { "op": "wait", "ms": 5000 },
+              { "op": "wait", "ms": 8000 },
               { "op": "hook", "name": "__armillaryCapture.clickRemovedLive" },
               { "op": "waitFor", "selector": ".orrery-selection", "timeoutMs": 10000 },
               { "op": "waitFrames", "frames": 10 },

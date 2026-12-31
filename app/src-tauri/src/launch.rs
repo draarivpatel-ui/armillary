@@ -175,7 +175,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         });
     }
 
-    crate::live::start_background_detector(app.clone(), stop);
+    crate::live::start_background_detector(app.clone(), stop, archive.clone());
 
     // One initial import of everything discovered. A stop cancels it before its next file read.
     // The importer uses the epoch read when the services started (above), so a stop that comes

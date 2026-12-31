@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -14,6 +14,9 @@ pub const BUILTIN_CLAUDE_CODE: &str = include_str!("../../../crates/adapters/src
 pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/builtins/codex-cli.toml");
 
 pub use orrery_adapters::{Confidence, Evidence, Live, LiveState, ProcessIdentity};
+
+/// Evidence kind for a live chat whose archive copy was removed. It carries no archived content.
+pub const REMOVED_FROM_ARCHIVE: &str = "removed_from_archive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeTarget {
@@ -1269,13 +1272,15 @@ impl LiveDetector {
         &mut self,
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
+        archive: &orrery_archive::Archive,
     ) -> Result<bool, String> {
         let now = Instant::now();
         if !self.rate_limiter.can_emit(now) {
             return Ok(false);
         }
 
-        let list = self.scan(now_ms);
+        let mut list = self.scan(now_ms);
+        mark_removed_sessions(&mut list, || archive.removed_sessions()).map_err(|e| e.to_string())?;
         app_handle
             .emit("live:update", &list)
             .map_err(|e| e.to_string())?;
@@ -1290,9 +1295,10 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        archive: &orrery_archive::Archive,
     ) -> Result<bool, String> {
         let never = std::sync::atomic::AtomicBool::new(false);
-        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, &never)
+        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, archive, &never)
     }
 
     pub fn maybe_emit_if_changed_until<R: tauri::Runtime>(
@@ -1300,6 +1306,7 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        archive: &orrery_archive::Archive,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, String> {
         let now = Instant::now();
@@ -1307,9 +1314,10 @@ impl LiveDetector {
             return Ok(false);
         }
 
-        let Some(list) = self.scan_until(now_ms, stop) else {
+        let Some(mut list) = self.scan_until(now_ms, stop) else {
             return Ok(false);
         };
+        mark_removed_sessions(&mut list, || archive.removed_sessions()).map_err(|e| e.to_string())?;
         if !gate.should_emit(&list) {
             return Ok(false);
         }
@@ -1978,16 +1986,51 @@ impl EmitGate {
     }
 }
 
+/// Add content-free removal evidence to a scan. The caller passes the archive read as a
+/// one-shot closure so one scan can never reread the marker table by accident.
+fn mark_removed_sessions(
+    list: &mut [Live],
+    read_removed: impl FnOnce() -> orrery_archive::Result<Vec<String>>,
+) -> Result<(), crate::archive_api::ApiError> {
+    let removed: BTreeSet<String> = read_removed()
+        .map_err(|e| crate::archive_api::ApiError::archive_failed(e.to_string()))?
+        .into_iter()
+        .collect();
+    for live in list {
+        if removed.contains(&live.session_id) {
+            live.evidence.push(Evidence {
+                kind: REMOVED_FROM_ARCHIVE.into(),
+                detail: "Session was removed from the archive".into(),
+                native_event_id: None,
+                at: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn live_list_from_reading(
+    detector: &Mutex<LiveDetector>,
+    read_removed: impl FnOnce() -> orrery_archive::Result<Vec<String>>,
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+    let mut list = {
+        let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
+            code: "live_failed".to_string(),
+            message: format!("Detector lock error: {}", e),
+        })?;
+        d.get_live_list()
+    };
+    mark_removed_sessions(&mut list, read_removed)?;
+    Ok(list)
+}
+
 /// Runs the list command against a given detector; a poisoned lock is the typed
 /// `live_failed` error.
 pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
-    let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
-        code: "live_failed".to_string(),
-        message: format!("Detector lock error: {}", e),
-    })?;
-    Ok(d.get_live_list())
+    live_list_from_reading(detector, || archive.removed_sessions())
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -1995,6 +2038,7 @@ pub fn live_list_from(
 pub fn start_background_detector<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    archive: std::sync::Arc<orrery_archive::Archive>,
 ) {
     std::thread::spawn(move || {
         let mut gate = EmitGate::new();
@@ -2005,7 +2049,7 @@ pub fn start_background_detector<R: tauri::Runtime>(
             }
             let now_ms = now_unix_ms();
             if let Ok(mut detector) = get_global_detector().lock() {
-                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &stop);
+                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &archive, &stop);
             }
         }
     });
@@ -2016,15 +2060,19 @@ pub fn start_background_detector<R: tauri::Runtime>(
 pub fn live_list_in(
     data_dir: &Path,
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    live_list_from(detector)
+    live_list_from(detector, archive)
 }
 
 #[tauri::command]
-pub fn live_list(app: tauri::AppHandle) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+pub fn live_list(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::archive_api::CoreState>,
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let data_dir = crate::archive_api::app_data_dir_of(&app)?;
-    live_list_in(&data_dir, get_global_detector())
+    live_list_in(&data_dir, get_global_detector(), &state.archive)
 }
 
 #[cfg(test)]
@@ -2266,12 +2314,14 @@ mod tests {
             if declined {
                 write_declined(data.path());
             }
-            let err = live_list_in(data.path(), &detector).unwrap_err();
+            let archive = orrery_archive::Archive::in_memory().unwrap();
+            let err = live_list_in(data.path(), &detector, &archive).unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0, "no process scan");
         }
         write_consented(data.path());
-        let list = live_list_in(data.path(), &detector).unwrap();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
         assert_eq!(list.len(), 1, "control: consent reads the fake history");
         assert!(scans.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
@@ -2584,7 +2634,8 @@ mod tests {
 
     #[test]
     fn test_live_list_command() {
-        let list = live_list_from(get_global_detector());
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_from(get_global_detector(), &archive);
         assert!(list.is_ok());
     }
 
@@ -2689,7 +2740,7 @@ mod tests {
         let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
         let detector = Mutex::new(detector);
 
-        let list = live_list_in(data.path(), &detector).unwrap();
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
 
         let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
         assert_eq!(removed.state, LiveState::Working);
@@ -2703,6 +2754,25 @@ mod tests {
         assert!(!kept.evidence.iter().any(|e| e.kind == "removed_from_archive"));
     }
 
+    #[test]
+    fn live_list_reads_removed_markers_once_per_scan() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "one.jsonl", "one", "/proj", false, now - Duration::from_secs(30));
+        let detector = scan_disabled_detector(dir.path(), 600);
+        let id = expected_session_id(&detector, &path, "one");
+        let detector = Mutex::new(detector);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reads.clone();
+        let list = live_list_from_reading(&detector, move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![id])
+        })
+        .unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn test_process_without_cwd_is_never_evidence() {
@@ -2981,7 +3051,8 @@ mod tests {
                 })
                 .join();
         });
-        let err = live_list_from(&detector).unwrap_err();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let err = live_list_from(&detector, &archive).unwrap_err();
         assert_eq!(err.code, "live_failed");
         assert!(!err.message.is_empty());
     }

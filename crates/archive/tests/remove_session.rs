@@ -55,6 +55,8 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
 
         assert!(a.get_session(&target).unwrap().is_none());
         assert!(a.session_removed(&target).unwrap());
+        assert!(a.removed_sessions().unwrap().contains(&target));
+        assert!(!a.removed_sessions().unwrap().contains(&other_id));
         assert!(!a.session_removed(&other_id).unwrap());
         assert!(a.session_messages(&target).unwrap().is_empty());
         assert!(a.search(secret, &SearchFilter::default()).unwrap().is_empty());
@@ -68,6 +70,7 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
     {
         let probe = Archive::open(&path).unwrap();
         assert!(probe.get_session(&target).unwrap().is_none());
+        assert!(probe.removed_sessions().unwrap().contains(&target));
     }
     assert_eq!(read_raw(&path), bytes_before_open, "an ordinary open with no rows to purge changes no byte");
     {
@@ -93,6 +96,33 @@ fn removal_deletes_only_that_chat_and_blocks_reimport_after_a_restart() {
     assert!(a.get_session(&target).unwrap().is_none(), "the next import must not bring the chat back");
     assert!(a.search("canary6", &SearchFilter::default()).unwrap().is_empty());
     assert_eq!(a.stats().unwrap().sessions, 1);
+}
+
+#[test]
+fn removed_session_ids_are_exact_and_absent_rows_leave_no_marker() {
+    let a = archive();
+    let first = batch(2, 1, "first");
+    let second = batch(2, 1, "second");
+    let first_id = first.sessions[0].session.id.clone();
+    let second_id = second.sessions[0].session.id.clone();
+    a.import_batch(&first).unwrap();
+    a.import_batch(&second).unwrap();
+    assert!(a.removed_sessions().unwrap().is_empty());
+
+    let first_back = stable_session_id(&first.source.store.id, &taken_back_id("1"));
+    let second_back = stable_session_id(&second.source.store.id, &taken_back_id("1"));
+    assert!(a.remove_session(&first_id).unwrap());
+    let mut expected = vec![first_id.clone(), first_back];
+    expected.sort();
+    assert_eq!(a.removed_sessions().unwrap(), expected);
+    assert!(a.remove_session(&second_id).unwrap());
+    expected.extend([second_id, second_back]);
+    expected.sort();
+    assert_eq!(a.removed_sessions().unwrap(), expected);
+
+    let missing = stable_session_id("test-history", "absent");
+    assert!(!a.remove_session(&missing).unwrap());
+    assert_eq!(a.removed_sessions().unwrap(), expected);
 }
 
 fn taken_back_read(n: u32, back: &[u32], revision: u64) -> ImportBatch {
@@ -152,6 +182,23 @@ fn removal_remembers_only_content_free_ids_and_covers_what_was_taken_back() {
     a.import_batch(&now).unwrap();
     assert!(a.get_session(&main).unwrap().is_none());
     assert!(a.get_session(&back_id).unwrap().is_none(), "a later reading of the same chat stays away");
+}
+
+#[test]
+fn removing_only_taken_back_does_not_mark_the_conversation() {
+    let a = archive();
+    let b = taken_back_read(6, &[3, 4], 1);
+    a.import_batch(&b).unwrap();
+    let store = &b.source.store.id;
+    let main = stable_session_id(store, "1");
+    let back_id = stable_session_id(store, &taken_back_id("1"));
+
+    assert!(a.remove_session(&back_id).unwrap());
+
+    let removed = a.removed_sessions().unwrap();
+    assert!(removed.contains(&back_id));
+    assert!(!removed.contains(&main), "the running conversation itself is not marked removed");
+    assert!(a.get_session(&main).unwrap().is_some());
 }
 
 #[test]
