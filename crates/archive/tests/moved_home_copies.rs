@@ -5,7 +5,7 @@ mod common;
 use common::agent;
 use orrery_archive::*;
 
-fn source(root: &str, revision: u64) -> SourceProvenance {
+fn source_at(root: &str, revision: u64, generation: u64) -> SourceProvenance {
     SourceProvenance {
         store: StoreIdentity::new("goose-history", root, "default"),
         source_id: "history".into(),
@@ -13,14 +13,18 @@ fn source(root: &str, revision: u64) -> SourceProvenance {
         adapter_version: "1".into(),
         source_path: "sessions.db".into(),
         file_identity: format!("synthetic:{root}"),
-        generation: 1,
+        generation,
         checkpoint: Checkpoint {
             revision,
-            offset: revision * 100,
+            offset: generation * 1000 + revision * 100,
             records: revision,
-            digest: stable_id("checkpoint", &[root, &revision.to_string()]),
+            digest: stable_id("checkpoint", &[root, &generation.to_string(), &revision.to_string()]),
         },
     }
+}
+
+fn source(root: &str, revision: u64) -> SourceProvenance {
+    source_at(root, revision, 1)
 }
 
 fn message(session_id: &str, seq: u32, text: &str) -> Message {
@@ -66,6 +70,17 @@ fn normalized(source: &SourceProvenance, native: &str, words: &[&str]) -> Normal
     }
 }
 
+fn fallback_normalized(source: &SourceProvenance, native: &str, words: &[&str]) -> NormalizedSession {
+    let mut out = normalized(source, native, words);
+    let session_id = out.session.id.clone();
+    let key = source.key();
+    for message in &mut out.messages {
+        message.native_id = None;
+        message.id = normalized_message_id(&session_id, None, &key, source.generation, message.seq);
+    }
+    out
+}
+
 fn taken_back(source: &SourceProvenance, native: &str, words: &[&str]) -> NormalizedSession {
     let back_native = taken_back_id(native);
     let id = stable_session_id(&source.store.id, &back_native);
@@ -108,13 +123,15 @@ fn a_copy_and_a_conflict_do_not_stop_a_new_chat_in_the_same_database() {
     a.import_batch(&batch(default, vec![copied])).unwrap();
 
     let moved1 = source("fixture://moved", 1);
-    let conflict_before = normalized(&moved1, "conflict", &["before"]);
+    let conflict_before = fallback_normalized(&moved1, "conflict", &["before"]);
     let conflict_id = conflict_before.session.id.clone();
     a.import_batch(&batch(moved1, vec![conflict_before])).unwrap();
 
-    let moved2 = source("fixture://moved", 2);
+    // A rotated database gives fallback message ids a new generation. The conflict chat is the
+    // kind of rotation conflict the archive already knows how to isolate.
+    let moved2 = source_at("fixture://moved", 1, 2);
     let copy = normalized(&moved2, "copied", &["same one", "same two"]);
-    let conflict_after = normalized(&moved2, "conflict", &["after"]);
+    let conflict_after = fallback_normalized(&moved2, "conflict", &["after"]);
     let fresh = normalized(&moved2, "fresh", &["fresh chat"]);
     let fresh_id = fresh.session.id.clone();
     let outcome = a.import_batch(&batch(moved2, vec![copy, conflict_after, fresh])).unwrap();
@@ -137,7 +154,7 @@ fn copies_that_later_diverge_become_two_chats_and_the_copy_still_grows() {
     assert_eq!(a.stats().unwrap().sessions, 1);
 
     let default2 = source("fixture://default", 2);
-    a.import_batch(&batch(default2, vec![normalized(&default2, native, &["one", "two", "default three"])])).unwrap();
+    a.import_batch(&batch(default2.clone(), vec![normalized(&default2, native, &["one", "two", "default three"])])).unwrap();
 
     let moved2 = source("fixture://moved", 2);
     let diverged = normalized(&moved2, native, &["one", "two", "moved three"]);
@@ -148,7 +165,7 @@ fn copies_that_later_diverge_become_two_chats_and_the_copy_still_grows() {
     assert_eq!(a.stats().unwrap().sessions, 2);
 
     let moved3 = source("fixture://moved", 3);
-    a.import_batch(&batch(moved3, vec![normalized(&moved3, native, &["one", "two", "moved three", "moved four"])])).unwrap();
+    a.import_batch(&batch(moved3.clone(), vec![normalized(&moved3, native, &["one", "two", "moved three", "moved four"])])).unwrap();
     assert_eq!(a.session_messages(&diverged_id).unwrap().len(), 4, "the copy must keep receiving its own new messages");
 }
 
@@ -169,7 +186,7 @@ fn removal_fingerprint_keeps_an_unrelated_same_native_chat_alive() {
 
     assert!(a.remove_session(&default_id).unwrap());
     let moved2 = source("fixture://moved", 2);
-    a.import_batch(&batch(moved2, vec![normalized(&moved2, native, &["different first", "different second", "different third"])])).unwrap();
+    a.import_batch(&batch(moved2.clone(), vec![normalized(&moved2, native, &["different first", "different second", "different third"])])).unwrap();
     assert!(a.get_session(&moved_id).unwrap().is_some(), "the unrelated chat must not be removed");
     assert_eq!(a.session_messages(&moved_id).unwrap().len(), 3, "and it must keep growing");
 }
@@ -184,12 +201,12 @@ fn a_removed_chat_does_not_return_from_a_content_identical_moved_copy() {
     a.import_batch(&batch(default1, vec![default_chat])).unwrap();
 
     let moved1 = source("fixture://moved", 1);
-    a.import_batch(&batch(moved1, vec![normalized(&moved1, native, &["same first", "same second"])])).unwrap();
+    a.import_batch(&batch(moved1.clone(), vec![normalized(&moved1, native, &["same first", "same second"])])).unwrap();
     assert_eq!(a.stats().unwrap().sessions, 1);
 
     assert!(a.remove_session(&default_id).unwrap());
     let moved2 = source("fixture://moved", 2);
-    a.import_batch(&batch(moved2, vec![normalized(&moved2, native, &["same first", "same second", "same third"])])).unwrap();
+    a.import_batch(&batch(moved2.clone(), vec![normalized(&moved2, native, &["same first", "same second", "same third"])])).unwrap();
     assert_eq!(a.stats().unwrap().sessions, 0, "the moved copy must not resurrect the removed chat");
 }
 

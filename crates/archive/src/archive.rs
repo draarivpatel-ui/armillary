@@ -516,7 +516,7 @@ impl Archive {
         // Recursive conflict and replay calls inherit `unified`, so they never validate those
         // adopted ids against the store-scoped formula a second time.
         let unchanged_source = accepted_source_unchanged(tx, &key, &batch.source)?;
-        let mut unified_storage = if pass.unified {
+        let unified_storage = if pass.unified {
             None
         } else {
             unify_moved_home_copies(tx, batch, unchanged_source)?
