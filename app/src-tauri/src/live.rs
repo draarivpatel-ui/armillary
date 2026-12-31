@@ -525,14 +525,16 @@ impl ProcessScanner for SysinfoProcessScanner {
                         known.npm_packages.iter().any(|package| npm_exec_title_matches(arg0, package))
                     });
                 let matches_packaged_executable = !interpreter
+                    && !known.npm_packages.is_empty()
                     && (process.exe().is_some_and(|exe| {
-                        path_tail_matches_packaged_agent(exe, &known_lower)
+                        path_tail_matches_packaged_agent(exe.as_os_str(), &known_lower)
                             && path_inside_any_npm_package(exe.as_os_str(), &known.npm_packages)
                     }) || process.cmd().first().is_some_and(|arg0| {
                         path_tail_matches_packaged_agent(arg0, &known_lower)
                             && path_inside_any_npm_package(arg0, &known.npm_packages)
                     }));
                 let matches_install_executable = !interpreter
+                    && !known.install_paths.is_empty()
                     && (process.exe().is_some_and(|exe| {
                         path_inside_any_install_path(exe.as_os_str(), &known.install_paths)
                     }) || process.cmd().first().is_some_and(|arg0| {
