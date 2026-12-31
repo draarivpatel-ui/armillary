@@ -349,8 +349,15 @@ fn option_takes_separate_value(text: &str) -> bool {
 
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
-fn interpreter_script_index(cmd: &[OsString]) -> Option<usize> {
+fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
     let mut index = 1;
+    let runtime_lower = runtime.to_lowercase();
+    let runtime = strip_exe_suffix(&runtime_lower);
+    if matches!(runtime, "bun" | "deno")
+        && cmd.get(1).is_some_and(|arg| arg.to_string_lossy() == "run")
+    {
+        index = 2;
+    }
     while index < cmd.len() {
         let text = cmd[index].to_string_lossy();
         if text == "--" {
@@ -371,8 +378,8 @@ fn interpreter_script_index(cmd: &[OsString]) -> Option<usize> {
     None
 }
 
-fn interpreter_script(cmd: &[OsString]) -> Option<&OsStr> {
-    interpreter_script_index(cmd).map(|index| cmd[index].as_os_str())
+fn interpreter_script<'a>(cmd: &'a [OsString], runtime: &str) -> Option<&'a OsStr> {
+    interpreter_script_index(cmd, runtime).map(|index| cmd[index].as_os_str())
 }
 
 fn resume_target(text: &str) -> ResumeTarget {
@@ -536,8 +543,13 @@ impl ProcessScanner for SysinfoProcessScanner {
             }
             let javascript_interpreter = is_javascript_interpreter_name(&proc_name)
                 || is_javascript_interpreter_name(&exe_name);
+            let interpreter_runtime = if is_interpreter_name(&proc_name) {
+                proc_name.as_str()
+            } else {
+                exe_name.as_str()
+            };
             let script_evidence_path = if javascript_interpreter {
-                interpreter_script(process.cmd())
+                interpreter_script(process.cmd(), interpreter_runtime)
                     .and_then(|script| npm_script_evidence_path(script, process.cwd(), known_agents))
             } else {
                 None
@@ -566,7 +578,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                             normalized_parts_inside_any_npm_package(parts, &known.npm_packages)
                         })
                     } else {
-                        interpreter_script(process.cmd())
+                        interpreter_script(process.cmd(), interpreter_runtime)
                             .is_some_and(|script| path_tail_matches_agent(script, &known_lower))
                     });
                 let matches_npm_exec = javascript_interpreter
@@ -592,7 +604,7 @@ impl ProcessScanner for SysinfoProcessScanner {
 
                 if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
-                    let script_index = interpreter.then(|| interpreter_script_index(process.cmd())).flatten();
+                    let script_index = interpreter.then(|| interpreter_script_index(process.cmd(), interpreter_runtime)).flatten();
                     let agent_args_start = if interpreter {
                         script_index.map(|index| index + 1).unwrap_or(1)
                     } else {
@@ -4108,6 +4120,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sysinfo_scanner_reads_bun_and_deno_run_package_command_lines() {
+        for runtime in ["bun", "deno"] {
+            let dir = tempdir().unwrap();
+            let project = dir.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli.js");
+            let program = compile_sleep_program(dir.path(), runtime);
+            let child = std::process::Command::new(program)
+                .arg("run")
+                .arg(&entry)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = ChildGuard(child);
+            print_real_process_shape(&format!("{runtime}-run-package-positive"), child.id());
+            let scanner = SysinfoProcessScanner::new();
+            let rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+            scan_for_pid_with_rule(&scanner, &rule, child.id())
+                .unwrap_or_else(|| panic!("{runtime} run inside @anthropic-ai/claude-code must match claude"));
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sysinfo_scanner_never_counts_a_bare_javascript_script_name() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
@@ -4870,15 +4910,27 @@ fn main() {
     fn interpreter_script_uses_only_the_script_position() {
         let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
         assert_eq!(
-            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"])),
+            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("server.js")),
         );
         assert_eq!(
-            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"])),
+            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("/tmp/claude")),
         );
-        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"])), None);
-        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"])), None);
+        assert_eq!(
+            interpreter_script(&cmd(&["deno", "run", "/tmp/claude"]), "deno"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["bun", "run", "/tmp/claude"]), "bun"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "run", "/tmp/claude"]), "node"),
+            Some(OsStr::new("run")),
+        );
+        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"]), "python3"), None);
+        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"]), "python3"), None);
         assert!(is_interpreter_name("node"));
         assert!(is_interpreter_name("bun"));
         assert!(is_interpreter_name("deno"));
