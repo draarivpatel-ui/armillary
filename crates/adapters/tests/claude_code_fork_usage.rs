@@ -13,8 +13,7 @@ fn assistant(
     uuid: &str,
     session: &str,
     message_id: &str,
-    input: u64,
-    output: u64,
+    tokens: (u64, u64),
     second: u64,
     copied: bool,
     subagent: Option<&str>,
@@ -30,7 +29,7 @@ fn assistant(
             "role": "assistant",
             "model": "claude-sonnet-5-5",
             "content": [{"type": "text", "text": format!("invented {uuid}")}],
-            "usage": {"input_tokens": input, "output_tokens": output}
+            "usage": {"input_tokens": tokens.0, "output_tokens": tokens.1}
         }
     });
     if copied {
@@ -66,7 +65,15 @@ fn a_subagent_file_names_its_parent_and_holds_only_its_own_usage() {
     let sessions = import_files(&[
         (
             "main.jsonl",
-            vec![assistant("m1", "main", "msg-main", 100, 10, 1, false, None)],
+            vec![assistant(
+                "m1",
+                "main",
+                "msg-main",
+                (100, 10),
+                1,
+                false,
+                None,
+            )],
         ),
         (
             "agent-a1.jsonl",
@@ -75,8 +82,7 @@ fn a_subagent_file_names_its_parent_and_holds_only_its_own_usage() {
                     "c1",
                     "main",
                     "msg-child-1",
-                    30,
-                    4,
+                    (30, 4),
                     2,
                     false,
                     Some("agent-a1"),
@@ -85,8 +91,7 @@ fn a_subagent_file_names_its_parent_and_holds_only_its_own_usage() {
                     "c2",
                     "main",
                     "msg-child-2",
-                    45,
-                    8,
+                    (45, 8),
                     3,
                     false,
                     Some("agent-a1"),
@@ -115,9 +120,9 @@ fn a_fork_copy_has_no_parent_id_and_copied_usage_is_not_counted_again() {
     let sessions = import_files(&[(
         "fork.jsonl",
         vec![
-            assistant("f1", "fork", "msg-parent-1", 100, 10, 1, true, None),
-            assistant("f2", "fork", "msg-parent-2", 200, 20, 2, true, None),
-            assistant("f3", "fork", "msg-own", 40, 6, 3, false, None),
+            assistant("f1", "fork", "msg-parent-1", (100, 10), 1, true, None),
+            assistant("f2", "fork", "msg-parent-2", (200, 20), 2, true, None),
+            assistant("f3", "fork", "msg-own", (40, 6), 3, false, None),
         ],
     )]);
     let fork = native(&sessions, "fork");
