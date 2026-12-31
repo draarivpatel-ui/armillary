@@ -2845,8 +2845,10 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
     }
     let rows = {
         let mut stmt = tx.prepare_cached("SELECT id,payload FROM import_diagnostics")?;
-        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
     let mut delete = BTreeSet::new();
     let mut conflict_sources = BTreeSet::new();
