@@ -167,6 +167,14 @@ fn path_tail_matches_agent(arg: &OsStr, known_lower: &str) -> bool {
     tail == known_lower || tail == format!("{known_lower}.exe")
 }
 
+fn path_tail_matches_packaged_agent(arg: &OsStr, known_lower: &str) -> bool {
+    let tail = path_tail_lower(arg);
+    path_tail_matches_agent(arg, known_lower)
+        || tail.starts_with(&format!("{known_lower}."))
+        || tail.starts_with(&format!("{known_lower}-"))
+        || tail.starts_with(&format!("{known_lower}_"))
+}
+
 fn normalized_path_parts(path: &OsStr) -> Vec<String> {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -201,6 +209,12 @@ fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
 
 fn path_inside_any_npm_package(path: &OsStr, packages: &[String]) -> bool {
     packages.iter().any(|package| path_inside_npm_package(path, package))
+}
+
+fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
+    let text = arg0.to_string_lossy();
+    let prefix = format!("npm exec {package}");
+    text == prefix || text.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(' '))
 }
 
 fn npm_script_evidence_path(script: &OsStr, process_cwd: Option<&Path>) -> Option<PathBuf> {
@@ -467,14 +481,20 @@ impl ProcessScanner for SysinfoProcessScanner {
                         interpreter_script(process.cmd())
                             .is_some_and(|script| path_tail_matches_agent(script, &known_lower))
                     });
+                let matches_npm_exec = javascript_interpreter
+                    && process.cmd().first().is_some_and(|arg0| {
+                        known.npm_packages.iter().any(|package| npm_exec_title_matches(arg0, package))
+                    });
                 let matches_packaged_executable = !interpreter
                     && (process.exe().is_some_and(|exe| {
                         path_inside_any_npm_package(exe.as_os_str(), &known.npm_packages)
+                            && path_tail_matches_packaged_agent(exe, &known_lower)
                     }) || process.cmd().first().is_some_and(|arg0| {
                         path_inside_any_npm_package(arg0, &known.npm_packages)
+                            && path_tail_matches_packaged_agent(arg0, &known_lower)
                     }));
 
-                if matches_name || matches_exe || matches_argv0 || matches_script || matches_packaged_executable {
+                if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
                     let script_index = interpreter.then(|| interpreter_script_index(process.cmd())).flatten();
                     let agent_args_start = if interpreter {
@@ -3876,10 +3896,10 @@ mod tests {
             ("codex", "@openai/codex", "bin/codex.js"),
             ("gemini", "@google/gemini-cli", "bundle/gemini.js"),
         ];
+        let node = compile_sleep_program(dir.path(), "node");
         for (binary, package, script_relative) in cases {
             let entry = write_npm_script(dir.path(), package, script_relative);
-            let node = compile_sleep_program(dir.path(), "node");
-            let child = std::process::Command::new(node)
+            let child = std::process::Command::new(&node)
                 .arg(&entry)
                 .current_dir(&project)
                 .stdin(std::process::Stdio::null())
@@ -3931,6 +3951,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sysinfo_scanner_reads_an_npm_exec_process_title() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg0("npm exec @openai/codex")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-npm-exec-title", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("npm's own exec process title for the exact package must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_npm_exec_package() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg0("npm exec @openai/codex-cli")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "another npm package with the same first letters is not this agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sysinfo_scanner_never_counts_a_bare_javascript_script_name() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
@@ -3942,11 +4018,11 @@ mod tests {
             ("codex", "@openai/codex", "codex.js"),
             ("claude", "@anthropic-ai/claude-code", "claude"),
         ];
+        let node = compile_sleep_program(dir.path(), "node");
         for (binary, package, script_name) in cases {
             let entry = entry_dir.join(script_name);
             fs::write(&entry, b"").unwrap();
-            let node = compile_sleep_program(dir.path(), "node");
-            let child = std::process::Command::new(node)
+            let child = std::process::Command::new(&node)
                 .arg(&entry)
                 .current_dir(&project)
                 .stdin(std::process::Stdio::null())
@@ -4000,6 +4076,37 @@ mod tests {
         let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
             .expect("a platform-named executable inside the agent package must match");
         assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_tool_inside_the_agent_package() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let bin_dir = dir.path().join("node_modules/@openai/codex/vendor/bin");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let tool = copy_first_binary(&bin_dir, "rg", &["/bin/sleep", "/usr/bin/sleep"]);
+        let child = std::process::Command::new(tool)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "another tool only packaged with the agent is not the agent itself"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         child.end();
     }
 
@@ -4605,6 +4712,13 @@ fn main() {
             OsStr::new("/Users/runner/project/node_modules/@openai/codex"),
             "@openai/codex",
         ));
+
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("npm exec @openai/codex-cli"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
+        assert!(path_tail_matches_packaged_agent(OsStr::new("/x/bin/codex-aarch64-apple-darwin"), "codex"));
+        assert!(!path_tail_matches_packaged_agent(OsStr::new("/x/bin/rg"), "codex"));
     }
 
     #[test]
