@@ -1,3 +1,7 @@
+# Unreleased
+
+- **Very large HTML exports finish sooner.** The file written is the same as before.
+
 # Armillary 0.1.12: release notes
 
 Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.12, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.12.dmg` and `Armillary-0.1.12.app.zip` from the [v0.1.12 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.12).

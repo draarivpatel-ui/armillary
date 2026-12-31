@@ -68,6 +68,15 @@ function inlineNodes(nodes: Inline[], base: string, find: FindState): ReactNode[
   });
 }
 
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#x27;");
+}
+
 export function CodeBlock({
   lang,
   text: source,
@@ -80,11 +89,27 @@ export function CodeBlock({
   find?: FindState;
 }) {
   const codeKey = keys.code(blockKey);
+  const tokens = highlight(source, lang);
+  if (find === EMPTY_FIND) {
+    const html = tokens
+      .map((token) => {
+        const className = tokenClass(token.kind);
+        return `<span${className ? ` class="${className}"` : ""}>${escapeHtmlText(token.text)}</span>`;
+      })
+      .join("");
+    return (
+      <div className="folio-code" role="region" aria-label="Code snippet" data-lang={lang || "text"} tabIndex={0}>
+        <pre>
+          <code dangerouslySetInnerHTML={{ __html: html }} />
+        </pre>
+      </div>
+    );
+  }
   return (
     <div className="folio-code" role="region" aria-label="Code snippet" data-lang={lang || "text"} tabIndex={0}>
       <pre>
         <code>
-          {highlight(source, lang).map((token, index) => {
+          {tokens.map((token, index) => {
             const key = keys.token(codeKey, index);
             const className = tokenClass(token.kind);
             return (
