@@ -355,9 +355,15 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     let start = Instant::now();
     let scanning = archive.clone();
     let scan_clock = start;
+    let (scan_started, scan_is_running) = std::sync::mpsc::channel();
     let scan = std::thread::spawn(move || {
+        let mut intervals = Vec::new();
         let mut last = None;
-        for _ in 0..4 {
+        for round in 0..8 {
+            let scan_start = scan_clock.elapsed();
+            if round == 0 {
+                scan_started.send(scan_start).unwrap();
+            }
             last = Some(
                 scanning
                     .usage_report(&UsageFilter {
@@ -366,23 +372,31 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
                     })
                     .unwrap(),
             );
+            intervals.push((scan_start, scan_clock.elapsed()));
         }
-        (scan_clock.elapsed(), last.unwrap())
+        (intervals, last.unwrap())
     });
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    scan_is_running.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
     archive
         .import_batch(&large_usage_batch(&store, "large-extra.jsonl", 50_000, 1))
         .unwrap();
     archive.live_list().unwrap();
     let archive_work_end = start.elapsed();
-    let (scan_elapsed, report) = scan.join().unwrap();
+    let (scan_intervals, report) = scan.join().unwrap();
     assert!(
-        archive_work_end < scan_elapsed,
-        "import and live_list waited for the scan: archive work ended at {archive_work_end:?}, scan at {scan_elapsed:?}"
+        scan_intervals
+            .iter()
+            .any(|(before, after)| *before < archive_work_end && archive_work_end < *after),
+        "import and live_list did not overlap a scan: archive work ended at {archive_work_end:?}, scan intervals {scan_intervals:?}"
     );
+    let scan_elapsed = scan_intervals
+        .last()
+        .map(|(_, end)| *end)
+        .unwrap_or_default();
     assert!(
         scan_elapsed.as_secs() < 20,
-        "four 50k-chat scans took {scan_elapsed:?}"
+        "eight 50k-chat scans took {scan_elapsed:?}"
     );
     assert_eq!(
         (report.sessions_total, report.sessions_with_usage),

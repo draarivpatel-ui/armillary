@@ -90,6 +90,10 @@ fn read_only_connection(path: &std::path::Path) -> Result<Connection> {
 }
 
 fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageReport> {
+    // One deferred read transaction gives the filter query and the usage scan one SQLite snapshot.
+    // In WAL mode a writer can still commit while this snapshot is open.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
     let where_sql = session_filter_where(conn, filter)?;
     let mut id_stmt = conn.prepare(&format!("SELECT id FROM sessions {where_sql}"))?;
     let filtered: HashSet<String> = id_stmt

@@ -726,7 +726,7 @@ export class MockArchiveClient implements ArchiveClient {
   }
 
   async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
-    const page = await this.sessions_query({ ...filter, limit: MAX_PAGE, offset: 0 });
+    const page = await this.sessions_query({ ...filter, limit: this.sessions.length, offset: 0 });
     const sessions_with_usage = page.items.filter(
       (s) => s.usage.input_tokens != null || s.usage.output_tokens != null,
     ).length;
