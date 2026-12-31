@@ -74,7 +74,7 @@ jobs:
   app:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     permissions:
       contents: read
@@ -107,7 +107,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             app/src-tauri/target
-          key: app-${{ matrix.part }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+          key: app-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
       # Cargo goes by file times. This way changed code always counts as newer than the restored build.
       - name: Make the checked out files newer than the restored build
         run: git ls-files -z | xargs -0 touch -c
