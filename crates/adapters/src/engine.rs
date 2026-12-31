@@ -86,7 +86,7 @@ impl AdapterEngine {
             }
             let files = select_files(&root, &patterns)?;
             for file in &files {
-                if codex::shadowed(&adapter.id, file) {
+                if codex::shadowed(&adapter.id, file) || codex::read_with_the_first(&adapter.id, file, &files, &boundary) {
                     continue;
                 }
                 let relative = file
@@ -207,7 +207,7 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !codex::shadowed(&adapter.id, file) {
+            if !codex::shadowed(&adapter.id, file) && !codex::read_with_the_first(&adapter.id, file, files, &boundary) {
                 manifest.push((file, relative));
             }
         }
@@ -274,8 +274,12 @@ impl AdapterEngine {
                     bytes.bytes = codex::decompress(&bytes.bytes)?;
                 }
                 if codex::keeps_rollouts(&adapter.id) {
-                    let (joined, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
-                    bytes.bytes = joined;
+                    let shortened;
+                    if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary) {
+                        (bytes.bytes, taken_back, shortened) = whole;
+                    } else {
+                        (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    }
                     if shortened {
                         // No parent copy has the part this fork starts from. The child's own rows
                         // still come in, and a later scan drops the notice when the parent is back.
@@ -297,6 +301,7 @@ impl AdapterEngine {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
                         if codex::keeps_rollouts(&adapter.id) {
+                            taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
                         }
                         if adapter.id == "gemini-cli" {
@@ -603,6 +608,11 @@ fn normalize_apart(
         ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
         _ => None,
     });
+    // A running total counts the turns before these, too. It cannot say what these alone used.
+    for o in back.session.usage.observations.iter_mut().filter(|o| o.semantics == UsageSemantics::Cumulative) {
+        o.semantics = UsageSemantics::Unknown;
+    }
+    back.session.usage = Usage::from_observations(back.session.usage.observations).map_err(ReaderError::Parse)?;
     back.session.title = Some(match asked {
         Some(line) if line.chars().count() > 60 => {
             format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())

@@ -348,3 +348,100 @@ fn searches_made_pictures_and_old_shell_calls_are_read() {
         }
     }
 }
+
+const THREAD: &str = "01a2ccd1-0000-7000-8000-000000000001";
+
+/// The first rollout of a thread, or the one that follows when turns are taken back. `base`: the rollout that goes
+/// on, and after how many of its lines. Every word is a turn, and the running total grows by 100 with each.
+fn rollout(id: &str, base: Option<(&str, &str, usize)>, before: u64, words: &[&str]) -> (String, String) {
+    use serde_json::json;
+    let mut ordinal = 0;
+    let mut meta = json!({"id": THREAD, "session_id": THREAD, "cwd": "/blue", "cli_version": "0.180.0", "history_mode": "paginated"});
+    if let Some((name, text, lines)) = base {
+        let kept: Vec<&str> = text.split_inclusive('\n').take(lines).collect();
+        let last: serde_json::Value = serde_json::from_str(kept[lines - 1]).unwrap();
+        ordinal = last["ordinal"].as_u64().unwrap() + 1;
+        meta["history_base"] = json!({"thread_id": name, "end_ordinal_exclusive": ordinal, "end_byte_offset": kept.concat().len()});
+    }
+    let mut lines = vec![json!({"type": "session_meta", "payload": meta})];
+    for (i, word) in words.iter().enumerate() {
+        let total = (before + i as u64 + 1) * 100;
+        lines.push(json!({"type": "event_msg", "payload": {"type": "user_message", "message": word}}));
+        lines.push(json!({"type": "event_msg", "payload": {"type": "agent_message", "message": format!("{word}!")}}));
+        lines.push(json!({"type": "event_msg", "payload": {"type": "token_count",
+            "info": {"total_token_usage": {"input_tokens": total, "output_tokens": total / 10}}}}));
+    }
+    let mut text = String::new();
+    for line in &mut lines {
+        line["timestamp"] = json!(format!("2026-12-01T12:{:02}:{:02}.000Z", u32::from_str_radix(&id[id.len() - 1..], 16).unwrap(), ordinal % 60));
+        line["ordinal"] = json!(ordinal);
+        ordinal += 1;
+        text += &format!("{line}\n");
+    }
+    let name = if id == THREAD { id.to_string() } else { format!("{THREAD}_{id}") };
+    (format!("rollout-2026-12-01T12-00-00-{name}.jsonl"), text)
+}
+
+/// Id, words and input tokens of the sessions.
+fn told(batches: &[ImportBatch]) -> Vec<(String, String, Option<u64>)> {
+    batches.iter().flat_map(|b| &b.sessions).map(|n| {
+        let words = n.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        (n.session.native_id.clone().unwrap(), words.collect::<Vec<_>>().join(" "), n.session.usage.input_tokens)
+    }).collect()
+}
+
+#[test]
+fn turns_taken_back_go_on_in_another_rollout_of_the_thread() {
+    let (second, third) = ("01a2ccd2-0000-7000-8000-000000000002", "01a2ccd3-0000-7000-8000-000000000003");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let write = |(name, text): &(String, String)| fs::write(dir.join(name), text).unwrap();
+    let expect = |now: (&str, u64), back: &str| {
+        vec![
+            (THREAD.to_string(), now.0.to_string(), Some(now.1)),
+            // The running total counts the turns before, too, so it is not the count of these turns.
+            (format!("{THREAD}#taken-back"), back.to_string(), None),
+        ]
+    };
+
+    let one = rollout(THREAD, None, 0, &["Amber", "Bronze", "Cobalt"]);
+    write(&one);
+    assert_eq!(told(&read(temp.path())), [(THREAD.to_string(), "Amber Amber! Bronze Bronze! Cobalt Cobalt!".to_string(), Some(300))]);
+
+    // Cobalt is taken back.
+    let two = rollout(second, Some((THREAD, &one.1, 7)), 2, &["Denim"]);
+    write(&two);
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 1, "one conversation, one source");
+    assert!(batches[0].source.source_path.ends_with(&one.0));
+    assert_eq!(told(&batches), expect(("Amber Amber! Bronze Bronze! Denim Denim!", 300), "Cobalt Cobalt!"));
+
+    // Then Bronze and Denim, too: Codex goes back to the first rollout and leaves the second.
+    write(&rollout(third, Some((THREAD, &one.1, 4)), 1, &["Emerald", "Fuchsia"]));
+    let batches = read(temp.path());
+    assert_eq!(told(&batches), expect(("Amber Amber! Emerald Emerald! Fuchsia Fuchsia!", 300), "Bronze Bronze! Cobalt Cobalt! Denim Denim!"));
+    let mut places: Vec<_> = batches[0].sessions.iter().flat_map(|n| &n.messages).map(|m| m.seq).collect();
+    places.sort();
+    places.dedup();
+    assert_eq!(places.len(), 12, "each message has a place of its own");
+}
+
+#[test]
+fn a_rollout_that_does_not_fit_the_first_one_is_read_by_itself() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let one = rollout(THREAD, None, 0, &["Amber"]);
+    let two = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Denim"]);
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    // The place where it goes on is in the middle of a line.
+    fs::write(dir.join(&two.0), two.1.replacen(&format!("\"end_byte_offset\":{}", one.1.len()), "\"end_byte_offset\":40", 1)).unwrap();
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 2);
+    assert_eq!(told(&batches)[0].1, "Amber Amber!");
+}

@@ -235,7 +235,7 @@ fn reference_adapter_to_archive_preserves_tools_and_hit_timestamps() {
 #[test]
 fn failed_reader_batch_preserves_archive_and_records_its_source_diagnostic() {
     let d = tempfile::tempdir().unwrap();
-    fs_fixture(d.path(),b"{\"sessionId\":\"s\",\"uuid\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"archivecanary\"}}\n");
+    fs_fixture(d.path(),b"{\"type\":\"user\",\"sessionId\":\"s\",\"uuid\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"archivecanary\"}}\n");
     let a = Archive::in_memory().unwrap();
     a.register_agent(&agent("claude-code")).unwrap();
     let def = orrery_adapters::get_builtin_adapter("claude-code").unwrap();
@@ -243,7 +243,7 @@ fn failed_reader_batch_preserves_archive_and_records_its_source_diagnostic() {
         .unwrap()
         .remove(0);
     a.import_batch(&first).unwrap();
-    fs_fixture(d.path(),b"{\"sessionId\":\"s\",\"uuid\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"prefix\"}}\n\xff\n");
+    fs_fixture(d.path(),b"{\"type\":\"user\",\"sessionId\":\"s\",\"uuid\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"prefix\"}}\n\xff\n");
     let failed = orrery_adapters::AdapterEngine::fixture_batches(&def, d.path())
         .unwrap()
         .remove(0);
