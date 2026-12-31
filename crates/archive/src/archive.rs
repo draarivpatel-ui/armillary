@@ -3289,14 +3289,21 @@ fn moved_home_agent(agent_id: &str) -> bool {
     )
 }
 
-/// Store roots that already hold sessions of one agent. An empty answer, or only the store of the
-/// file being read, proves that no archived cross-store copy can exist for that agent.
+/// Store roots whose files already proved sessions of one agent. An empty answer, or only the store
+/// of the file being read, proves that no archived cross-store copy can exist for that agent. The
+/// source link matters here: an adopted session can keep the provenance of one store under another
+/// store's session id.
 fn stores_with_sessions(tx: &Transaction<'_>, agent_id: &str) -> Result<Vec<String>> {
-    let mut rows = tx.prepare_cached("SELECT DISTINCT store_id FROM sessions WHERE agent_id=?1")?;
+    let mut rows = tx.prepare_cached(
+        "SELECT DISTINCT json_extract(src.provenance,'$.store.id') FROM source_sessions links
+         JOIN sessions existing ON existing.id=links.session_id
+         JOIN sources src ON src.source_key=links.source_key
+         WHERE existing.agent_id=?1",
+    )?;
     let stores = rows
-        .query_map(params![agent_id], |r| r.get::<_, String>(0))?
+        .query_map(params![agent_id], |r| r.get::<_, Option<String>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(stores)
+    Ok(stores.into_iter().flatten().collect())
 }
 
 /// Sessions with one native id, newest first. The ordered id-only lookup is cheap enough to run
