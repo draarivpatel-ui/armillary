@@ -1,7 +1,8 @@
 //! Claude Code subagents and forked sessions both continue another conversation, but their files
 //! are different. A subagent file holds only that subagent's records and names its parent. A fork
-//! copies earlier message records under a new session id; those copies carry `forkedFrom`, so the
-//! importer keeps their text but does not count their token records again. The records are invented.
+//! copies earlier message records under a new session id. A branch copy carries `forkedFrom`, while
+//! a resume copy can only be told by its own head and shared record ids. The importer keeps their
+//! text but does not count their token records again. The records are invented.
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
@@ -40,6 +41,28 @@ fn assistant(
         line["agentId"] = json!(agent);
     }
     line.to_string()
+}
+
+fn user(uuid: &str, session: &str, second: u64) -> String {
+    json!({
+        "type": "user",
+        "uuid": uuid,
+        "sessionId": session,
+        "timestamp": format!("2026-10-12T14:10:{second:02}.000Z"),
+        "cwd": "/Users/developer/code/app",
+        "message": {"role": "user", "content": format!("invented {uuid}")}
+    })
+    .to_string()
+}
+
+fn queue_operation(session: &str, second: u64) -> String {
+    json!({
+        "type": "queue-operation",
+        "sessionId": session,
+        "timestamp": format!("2026-10-12T14:10:{second:02}.000Z"),
+        "operation": "enqueue"
+    })
+    .to_string()
 }
 
 fn import_files(files: &[(&str, Vec<String>)]) -> Vec<NormalizedSession> {
@@ -135,5 +158,47 @@ fn a_fork_copy_has_no_parent_id_and_copied_usage_is_not_counted_again() {
         ),
         (Some(40), Some(6)),
         "only the record written after the fork counts there"
+    );
+}
+
+#[test]
+fn a_resume_fork_without_pointers_keeps_copied_usage_out() {
+    let copied_user = user("u1", "main", 1);
+    let copied_answer = assistant("a1", "main", "msg-parent-1", (100, 10), 2, false, None);
+    let fork_user = copied_user.replace("\"main\"", "\"fork\"");
+    let fork_answer = copied_answer.replace("\"main\"", "\"fork\"");
+    let sessions = import_files(&[
+        (
+            "main.jsonl",
+            vec![queue_operation("main", 0), copied_user, copied_answer],
+        ),
+        (
+            "fork.jsonl",
+            vec![
+                queue_operation("fork", 50),
+                fork_user,
+                fork_answer,
+                assistant("n1", "fork", "msg-own", (40, 6), 55, false, None),
+            ],
+        ),
+    ]);
+    let parent = native(&sessions, "main");
+    let fork = native(&sessions, "fork");
+    assert_eq!(fork.session.native_parent_id, None);
+    assert_eq!(fork.session.parent_id, None);
+    assert_eq!(
+        (
+            parent.session.usage.input_tokens,
+            parent.session.usage.output_tokens
+        ),
+        (Some(100), Some(10))
+    );
+    assert_eq!(
+        (
+            fork.session.usage.input_tokens,
+            fork.session.usage.output_tokens
+        ),
+        (Some(40), Some(6)),
+        "the copied answer has no forkedFrom pointer in a resume fork"
     );
 }
