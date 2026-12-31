@@ -3289,21 +3289,20 @@ fn moved_home_agent(agent_id: &str) -> bool {
     )
 }
 
-/// Store roots whose files already proved sessions of one agent. An empty answer, or only the store
-/// of the file being read, proves that no archived cross-store copy can exist for that agent. The
-/// source link matters here: an adopted session can keep the provenance of one store under another
-/// store's session id.
-fn stores_with_sessions(tx: &Transaction<'_>, agent_id: &str) -> Result<Vec<String>> {
-    let mut rows = tx.prepare_cached(
-        "SELECT DISTINCT json_extract(src.provenance,'$.store.id') FROM source_sessions links
-         JOIN sessions existing ON existing.id=links.session_id
-         JOIN sources src ON src.source_key=links.source_key
-         WHERE existing.agent_id=?1",
-    )?;
-    let stores = rows
-        .query_map(params![agent_id], |r| r.get::<_, Option<String>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(stores.into_iter().flatten().collect())
+/// Members of a batch of session ids that already exist. One `IN` query per chunk replaces a
+/// native-id lookup for every unchanged session, while every id that is absent still takes the
+/// ordered cross-store path below.
+fn existing_session_ids(tx: &Transaction<'_>, ids: &[String]) -> Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    for chunk in ids.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut rows = tx.prepare(&format!("SELECT id FROM sessions WHERE id IN ({marks})"))?;
+        let rows = rows.query_map(params_from_iter(chunk.iter().map(String::as_str)), |r| r.get::<_, String>(0))?;
+        for id in rows {
+            found.insert(id?);
+        }
+    }
+    Ok(found)
 }
 
 /// Sessions with one native id, newest first. The ordered id-only lookup is cheap enough to run
@@ -3358,7 +3357,13 @@ fn accepted_source_unchanged(tx: &Transaction<'_>, key: &str, source: &SourcePro
 fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_source: bool) -> Result<Option<ImportBatch>> {
     let mut unified: Option<ImportBatch> = None;
     let mut renamed = HashMap::new();
-    let mut stores_for_agent: HashMap<String, Vec<String>> = HashMap::new();
+    let wanted: Vec<String> = batch
+        .sessions
+        .iter()
+        .filter(|n| moved_home_agent(&n.session.agent_id) && n.session.native_id.is_some())
+        .map(|n| n.session.id.clone())
+        .collect();
+    let existing_natural = existing_session_ids(tx, &wanted)?;
     for index in 0..batch.sessions.len() {
         let candidate = &batch.sessions[index];
         if !moved_home_agent(&candidate.session.agent_id) {
@@ -3367,12 +3372,7 @@ fn unify_moved_home_copies(tx: &Transaction<'_>, batch: &ImportBatch, unchanged_
         let Some(native) = candidate.session.native_id.as_deref() else {
             continue;
         };
-        let agent = candidate.session.agent_id.clone();
-        if !stores_for_agent.contains_key(&agent) {
-            stores_for_agent.insert(agent.clone(), stores_with_sessions(tx, &agent)?);
-        }
-        let stores = stores_for_agent.get(&agent).map_or(&[][..], Vec::as_slice);
-        if stores.iter().all(|store| store == &candidate.session.provenance.store.id) {
+        if existing_natural.contains(&candidate.session.id) {
             continue;
         }
         let native_ids = native_ids_ordered(tx, &candidate.session.agent_id, native)?;
