@@ -2749,26 +2749,26 @@ fn first_message_fingerprint(agent_id: &str, native_id: &str, messages: &[Messag
     )
 }
 
-fn insert_removed_native(tx: &Transaction<'_>, agent_id: &str, native_id: &str, fingerprint: &str) -> Result<()> {
+fn insert_removed_native(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str, fingerprint: &str) -> Result<()> {
     if moved_home_agent(agent_id) {
         tx.run(
-            "INSERT OR IGNORE INTO removed_native_sessions(agent_id,native_id,fingerprint) VALUES(?1,?2,?3)",
-            params![agent_id, native_id, fingerprint],
+            "INSERT OR IGNORE INTO removed_native_sessions(agent_id,native_id,profile_id,fingerprint) VALUES(?1,?2,?3,?4)",
+            params![agent_id, native_id, profile_id, fingerprint],
         )?;
     }
     Ok(())
 }
 
-fn removed_native_markers_exist(tx: &Transaction<'_>, agent_id: &str, native_id: &str) -> Result<bool> {
+fn removed_native_markers_exist(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str) -> Result<bool> {
     if !moved_home_agent(agent_id) {
         return Ok(false);
     }
     Ok(tx
-        .prepare_cached("SELECT 1 FROM removed_native_sessions WHERE agent_id=?1 AND native_id=?2")?
-        .exists(params![agent_id, native_id])?)
+        .prepare_cached("SELECT 1 FROM removed_native_sessions WHERE agent_id=?1 AND native_id=?2 AND profile_id=?3")?
+        .exists(params![agent_id, native_id, profile_id])?)
 }
 
-fn removed_native_matches(tx: &Transaction<'_>, agent_id: &str, native_id: &str, fingerprint: &str) -> Result<bool> {
+fn removed_native_matches(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str, fingerprint: &str) -> Result<bool> {
     if !moved_home_agent(agent_id) {
         return Ok(false);
     }
@@ -2777,28 +2777,30 @@ fn removed_native_matches(tx: &Transaction<'_>, agent_id: &str, native_id: &str,
     Ok(tx
         .prepare_cached(
             "SELECT 1 FROM removed_native_sessions
-             WHERE agent_id=?1 AND native_id=?2 AND (fingerprint='' OR fingerprint=?3)",
+             WHERE agent_id=?1 AND native_id=?2 AND profile_id=?3 AND (fingerprint='' OR fingerprint=?4)",
         )?
-        .exists(params![agent_id, native_id, fingerprint])?)
+        .exists(params![agent_id, native_id, profile_id, fingerprint])?)
 }
 
 /// Compatibility with removals written by 0.1.11/0.1.12. Those archives know only the exact
 /// store-scoped removed id. If any store that ever held this agent is known, calculate what that
 /// id would have been there. This conservative path is used only when no fingerprinted native
 /// marker exists; fingerprinted removals do not block an unrelated chat that reuses a native id.
-fn removed_in_a_known_store(tx: &Transaction<'_>, agent_id: &str, native_id: &str) -> Result<bool> {
+fn removed_in_a_known_store(tx: &Transaction<'_>, agent_id: &str, native_id: &str, profile_id: &str) -> Result<bool> {
     if !moved_home_agent(agent_id) {
         return Ok(false);
     }
     let mut stores = tx.prepare_cached(
-        "SELECT DISTINCT store_id FROM sources UNION SELECT DISTINCT store_id FROM sessions",
+        "SELECT DISTINCT store_id, json_extract(provenance,'$.store.profile_id') FROM sources
+         UNION
+         SELECT DISTINCT store_id, json_extract(payload,'$.provenance.store.profile_id') FROM sessions",
     )?;
     let store_ids = stores
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
-    for store in store_ids {
-        if removed.exists(params![stable_session_id(&store, native_id)])? {
+    for (store, profile) in store_ids {
+        if profile.as_deref() == Some(profile_id) && removed.exists(params![stable_session_id(&store, native_id)])? {
             return Ok(true);
         }
     }
@@ -2839,6 +2841,12 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
         return Ok(false);
     };
     let mut ids = BTreeSet::from([id.to_owned()]);
+    if let Some(native) = session.native_id.as_deref().filter(|native| !native.ends_with("#taken-back")) {
+        // The structural taken-back id is content-free and was reserved by the first removal
+        // implementation even before that part existed. Keep that exact marker: released tests and
+        // archives rely on it, while real related rows in every store are added below.
+        ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
+    }
     for back in related_taken_back_sessions(&tx, &session)? {
         ids.insert(back.id);
     }
@@ -2859,12 +2867,13 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
             .find(|(row, _)| row.id == session.id)
             .map(|(_, messages)| messages.as_slice())
             .unwrap_or(&[]);
+        let profile = &session.provenance.store.profile_id;
         let fingerprint = first_message_fingerprint(&session.agent_id, native, primary_messages);
-        insert_removed_native(&tx, &session.agent_id, native, &fingerprint)?;
+        insert_removed_native(&tx, &session.agent_id, native, profile, &fingerprint)?;
         if !native.ends_with("#taken-back") {
             // A future rewind does not tell us now which message will become the first taken-back
             // row. Use the empty wildcard for this structural id rather than leaving a gap.
-            insert_removed_native(&tx, &session.agent_id, &taken_back_id(native), "")?;
+            insert_removed_native(&tx, &session.agent_id, &taken_back_id(native), profile, "")?;
         }
     }
 
@@ -2907,7 +2916,31 @@ fn restored_removed_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut stmt = conn.prepare_cached(
         "SELECT r.session_id FROM removed_sessions r JOIN sessions s ON s.id=r.session_id",
     )?;
-    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut ids: BTreeSet<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    // A released build does not know the native marker and can put a moved copy back. Purge that
+    // row too when its first-message fingerprint proves it is the removed conversation. Profiles
+    // stay isolated even when their messages happen to be identical.
+    let mut rows = conn.prepare_cached(
+        "SELECT r.profile_id,r.fingerprint,s.id,s.payload FROM removed_native_sessions r
+         JOIN sessions s ON s.agent_id=r.agent_id AND s.native_id=r.native_id",
+    )?;
+    let candidates = rows
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (profile, marker, id, payload) in candidates {
+        let session: Session = serde_json::from_str(&payload)?;
+        if session.provenance.store.profile_id != profile {
+            continue;
+        }
+        if marker.is_empty() {
+            ids.insert(id);
+            continue;
+        }
+        let messages = load_messages(conn, &id)?;
+        if first_message_fingerprint(&session.agent_id, session.native_id.as_deref().unwrap_or(""), &messages) == marker {
+            ids.insert(id);
+        }
+    }
     Ok(ids)
 }
 
@@ -3257,12 +3290,13 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSe
         }
         if let Some(native) = n.session.native_id.as_deref() {
             let fingerprint = first_message_fingerprint(&n.session.agent_id, native, &n.messages);
+            let profile = &n.session.provenance.store.profile_id;
             let native_removed = if fingerprint.is_empty() {
                 // Without even one message there is nothing with which to distinguish a collision.
                 // An empty shell is cheap to suppress and dangerous to resurrect.
-                removed_native_markers_exist(tx, &n.session.agent_id, native)?
+                removed_native_markers_exist(tx, &n.session.agent_id, native, profile)?
             } else {
-                removed_native_matches(tx, &n.session.agent_id, native, &fingerprint)?
+                removed_native_matches(tx, &n.session.agent_id, native, profile, &fingerprint)?
             };
             if native_removed {
                 removed.insert(n.session.id.clone());
@@ -3271,8 +3305,8 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSe
             // Before native fingerprints existed, a removal knew only its original store id. Apply
             // that legacy marker across the stores this archive knows, but only when there is no
             // fingerprinted removal for the same native conversation.
-            if !removed_native_markers_exist(tx, &n.session.agent_id, native)?
-                && removed_in_a_known_store(tx, &n.session.agent_id, native)?
+            if !removed_native_markers_exist(tx, &n.session.agent_id, native, profile)?
+                && removed_in_a_known_store(tx, &n.session.agent_id, native, profile)?
             {
                 removed.insert(n.session.id.clone());
             }
@@ -3767,7 +3801,7 @@ fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<(
     let id = stable_session_id(&s.provenance.store.id, &native);
     let fingerprint = first_message_fingerprint(&s.agent_id, &native, &gone);
     if tx.one("SELECT count(*) FROM removed_sessions WHERE session_id=?1", params![id], |r| r.get::<_, i64>(0))? > 0
-        || removed_native_matches(tx, &s.agent_id, &native, &fingerprint)?
+        || removed_native_matches(tx, &s.agent_id, &native, &s.provenance.store.profile_id, &fingerprint)?
     {
         // The person removed this session alone and kept the conversation. It stays away.
         return Ok(());

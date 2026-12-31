@@ -5,9 +5,9 @@ mod common;
 use common::agent;
 use orrery_archive::*;
 
-fn source_at(root: &str, revision: u64, generation: u64) -> SourceProvenance {
+fn source_in_profile(root: &str, revision: u64, generation: u64, profile: &str) -> SourceProvenance {
     SourceProvenance {
-        store: StoreIdentity::new("goose-history", root, "default"),
+        store: StoreIdentity::new("goose-history", root, profile),
         source_id: "history".into(),
         adapter_id: "goose".into(),
         adapter_version: "1".into(),
@@ -21,6 +21,10 @@ fn source_at(root: &str, revision: u64, generation: u64) -> SourceProvenance {
             digest: stable_id("checkpoint", &[root, &generation.to_string(), &revision.to_string()]),
         },
     }
+}
+
+fn source_at(root: &str, revision: u64, generation: u64) -> SourceProvenance {
+    source_in_profile(root, revision, generation, "default")
 }
 
 fn source(root: &str, revision: u64) -> SourceProvenance {
@@ -208,6 +212,28 @@ fn a_removed_chat_does_not_return_from_a_content_identical_moved_copy() {
     let moved2 = source("fixture://moved", 2);
     a.import_batch(&batch(moved2.clone(), vec![normalized(&moved2, native, &["same first", "same second", "same third"])])).unwrap();
     assert_eq!(a.stats().unwrap().sessions, 0, "the moved copy must not resurrect the removed chat");
+}
+
+#[test]
+fn removal_in_one_profile_does_not_remove_the_same_copy_in_another_profile() {
+    let a = archive();
+    let native = "profile-copy";
+    let one = source_in_profile("fixture://same-root", 1, 1, "one");
+    let first = normalized(&one, native, &["same first", "same second"]);
+    let first_id = first.session.id.clone();
+    a.import_batch(&batch(one, vec![first])).unwrap();
+
+    let two = source_in_profile("fixture://same-root", 1, 1, "two");
+    let second = normalized(&two, native, &["same first", "same second"]);
+    let second_id = second.session.id.clone();
+    a.import_batch(&batch(two, vec![second])).unwrap();
+    assert_eq!(a.stats().unwrap().sessions, 2, "profiles never unify into each other");
+
+    assert!(a.remove_session(&first_id).unwrap());
+    let two_next = source_in_profile("fixture://same-root", 2, 1, "two");
+    a.import_batch(&batch(two_next.clone(), vec![normalized(&two_next, native, &["same first", "same second", "same third"])])).unwrap();
+    assert!(a.get_session(&second_id).unwrap().is_some());
+    assert_eq!(a.session_messages(&second_id).unwrap().len(), 3);
 }
 
 #[test]

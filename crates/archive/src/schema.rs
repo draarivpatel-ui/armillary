@@ -252,8 +252,9 @@ pub const REMOVED_NATIVE_SESSIONS: &str = "
 CREATE TABLE IF NOT EXISTS removed_native_sessions (
     agent_id TEXT NOT NULL,
     native_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
-    PRIMARY KEY(agent_id,native_id,fingerprint)
+    PRIMARY KEY(agent_id,native_id,profile_id,fingerprint)
 );
 ";
 
