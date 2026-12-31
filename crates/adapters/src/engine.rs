@@ -428,6 +428,47 @@ fn canonical_pattern(full: &Path) -> PathBuf {
         Err(_) => full.to_path_buf(),
     }
 }
+
+/// The end of a variable token at the start of a pattern, for `$NAME`, `${NAME}` or `%NAME%`.
+fn leading_env_token_end(pattern: &str) -> Option<usize> {
+    if pattern.starts_with("${") {
+        return pattern.find('}').map(|end| end + 1);
+    }
+    if pattern.starts_with('$') {
+        let end = pattern
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take_while(|(_, b)| b.is_ascii_alphanumeric() || **b == b'_')
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap_or(1);
+        return (end > 1).then_some(end);
+    }
+    if pattern.starts_with('%') {
+        return pattern[1..].find('%').map(|end| end + 2);
+    }
+    None
+}
+
+/// Escape only the part of a glob that came from a moved-home variable. The wildcards in the
+/// adapter's own pattern must stay wildcards, while a real folder named `work[1]` must stay one
+/// literal folder instead of becoming a character class or a pattern error.
+fn glob_text_for(pattern: &str, full: &Path, os: crate::env::TargetOs) -> Option<String> {
+    let text = full.to_str()?;
+    let Some(end) = leading_env_token_end(pattern) else {
+        return Some(text.to_string());
+    };
+    let mut remainder = pattern[end..].to_string();
+    if os == crate::env::TargetOs::Windows {
+        remainder = remainder.replace('/', "\\");
+    }
+    let Some(root) = text.strip_suffix(&remainder) else {
+        return Some(text.to_string());
+    };
+    Some(format!("{}{}", glob::Pattern::escape(root), remainder))
+}
 fn matches_source(
     source: &HistorySourceDef,
     context: &SourceContext,
@@ -459,7 +500,12 @@ fn matches_source(
         // The walk yields canonical paths, so the pattern's literal prefix must be canonical too
         // (a HOME reached through a symlink, such as /tmp on macOS, would never match otherwise).
         let full = canonical_pattern(&full);
-        let pattern = glob::Pattern::new(full.to_str().ok_or("non-UTF-8 path pattern")?)?;
+        let Some(pattern_text) = glob_text_for(pattern, &full, env.os()) else {
+            continue;
+        };
+        let Ok(pattern) = glob::Pattern::new(&pattern_text) else {
+            continue;
+        };
         if pattern.matches_path_with(
             file,
             glob::MatchOptions {

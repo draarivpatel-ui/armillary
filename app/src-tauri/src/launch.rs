@@ -126,17 +126,32 @@ fn search_upkeep(archive: &orrery_archive::Archive, stopped: impl Fn() -> bool +
 /// Start everything that reads the user's agent folders: discovery, the file watcher, the live
 /// detector and one initial import. Idempotent: a second call does nothing until a stop. Must only
 /// be called after consent (the caller checks `consent_recorded` or `services_allowed_at_launch`).
+/// Discovery itself runs here on a worker too: a missing network disk must never hold the window.
 pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if !SERVICES.claim() {
+        return;
+    }
+    let app = app.clone();
+    let worker = std::thread::Builder::new()
+        .name("agent-discovery".into())
+        .spawn(move || start_background_services_worker(&app));
+    if worker.is_err() {
+        SERVICES.stop();
+    }
+}
+
+fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::{Emitter, Manager};
     let Some(state) = app.try_state::<CoreState>() else {
         // The archive state is registered in setup; without it there is nothing to start.
         trace("services_start skipped: no archive state");
+        SERVICES.stop();
         return;
     };
-    if !SERVICES.claim() {
-        return;
+    let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) {
+        orrery_adapters::shell_env::prepare();
     }
-    orrery_adapters::shell_env::prepare();
     // Read first: a stop from here on cancels the initial import below (R2P-2).
     let epoch = crate::importer::current_epoch();
     let archive = state.archive.clone();

@@ -4,14 +4,13 @@ use thiserror::Error;
 
 /// Documented variables that move an agent's data or history folder. They are additional
 /// locations: the default folders stay supported whether these variables are set or not.
-pub const MOVED_HOME_VARS: [&str; 14] = [
+pub const MOVED_HOME_VARS: [&str; 13] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GEMINI_CLI_HOME",
     "QWEN_HOME",
     "QWEN_RUNTIME_DIR",
     "XDG_DATA_HOME",
-    "OPENCODE_DB",
     "GOOSE_PATH_ROOT",
     "CRUSH_DATA_DIR",
     "KIMI_CODE_HOME",

@@ -107,7 +107,6 @@ fn documented_moved_home_variables_are_listed() {
         ("qwen-code", "QWEN_HOME"),
         ("qwen-code", "QWEN_RUNTIME_DIR"),
         ("opencode", "XDG_DATA_HOME"),
-        ("opencode", "OPENCODE_DB"),
         ("goose", "GOOSE_PATH_ROOT"),
         ("crush", "CRUSH_DATA_DIR"),
         ("kimi-code-cli", "KIMI_CODE_HOME"),

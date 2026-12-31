@@ -139,8 +139,8 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
                             .unwrap_or(prefix)
                     };
                     if prefix == pattern && orrery_adapters::path_expansion::env_rooted(pattern) {
-                        // An exact file variable such as OPENCODE_DB has no wildcard prefix. Its parent
-                        // is the store root; the file itself must not become a data directory.
+                        // An exact env-rooted path has no wildcard prefix. If one ever names a file,
+                        // its parent is the store root; the file itself must not become a data directory.
                         if let Ok(expanded_file) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
                             if orrery_adapters::path_expansion::absolute_any_os(&expanded_file) && fs.is_file(&expanded_file) {
                                 if let Some(parent) = expanded_file.parent() {
@@ -291,10 +291,50 @@ impl<'a> Environment for CanonicalHomeEnvironment<'a> {
     }
 }
 
+/// Whether a target folder is explained by a documented moved-home variable. Such a folder is
+/// often outside the real home on purpose; it must never be mistaken for a test sandbox whose
+/// first component is the home folder.
+fn inside_moved_home_value(dir: &Path, base_env: &dyn Environment) -> bool {
+    for name in orrery_adapters::path_expansion::MOVED_HOME_VARS {
+        let Some(value) = base_env.var(name) else {
+            continue;
+        };
+        let mut text = value.trim_end_matches(['/', '\\']).to_string();
+        if text.is_empty() {
+            continue;
+        }
+        if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+            let Some(home) = base_env.home_dir() else {
+                continue;
+            };
+            let rest = if text == "~" { "" } else { &text[2..] };
+            let home = home.to_string_lossy();
+            text = if rest.is_empty() {
+                home.to_string()
+            } else {
+                format!("{}/{}", home.trim_end_matches(['/', '\\']), rest)
+            };
+        }
+        let root = PathBuf::from(&text);
+        if !orrery_adapters::path_expansion::absolute_any_os(&root) {
+            continue;
+        }
+        let root = canonical_or_same(root);
+        let dir = canonical_or_same(dir.to_path_buf());
+        if dir.starts_with(root) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Infer the effective home directory from target data directories if they live in a test sandbox.
 fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Option<PathBuf> {
     for target in targets {
         for dir in &target.data_dirs {
+            if inside_moved_home_value(dir, base_env) {
+                continue;
+            }
             if let Some(sys_home) = base_env.home_dir() {
                 if let (Ok(can_dir), Ok(can_home)) = (dir.canonicalize(), sys_home.canonicalize()) {
                     if can_dir.starts_with(&can_home) {
@@ -698,12 +738,12 @@ impl Importer {
     }
 
 
-    /// Drop exact or stale copies another root of this same adapter has already brought in.
-    /// A moved agent home is additional, not a second copy of the chat. The native id alone is
-    /// not proof: two independently started homes can use the same id, so the words themselves
-    /// must form one lineage. When the copy already in the archive is longer, the shorter stale
-    /// copy is dropped; when both are the same length, the first declared root wins.
-    fn drop_duplicate_native_sessions(&self, batches: &mut [ImportBatch]) -> Result<(), String> {
+    /// Give a copy in another root of this same adapter the archived id of the chat it continues.
+    /// The archive already knows how to compare several files of one session, keep the longer
+    /// reading, fill gaps and honour a removal. Those rules only run when the session id is the
+    /// same. The native id alone is not proof: two independently started homes can use it too,
+    /// so the words themselves must form one lineage before an id is adopted.
+    fn unify_duplicate_native_sessions(&self, batches: &mut [ImportBatch]) -> Result<(), String> {
         fn same_message(a: &Message, b: &Message) -> bool {
             a.seq == b.seq
                 && a.role == b.role
@@ -711,8 +751,8 @@ impl Importer {
                 && a.at == b.at
                 && a.blocks == b.blocks
         }
-        fn stale_copy(stored: &[Message], candidate: &[Message]) -> bool {
-            if stored.is_empty() || candidate.is_empty() || candidate.len() > stored.len() {
+        fn one_lineage(stored: &[Message], candidate: &[Message]) -> bool {
+            if stored.is_empty() || candidate.is_empty() {
                 return false;
             }
             let shared = stored
@@ -720,32 +760,57 @@ impl Importer {
                 .zip(candidate.iter())
                 .take_while(|(a, b)| same_message(a, b))
                 .count();
-            shared > 0 && shared == candidate.len()
+            shared > 0 && (shared == stored.len() || shared == candidate.len())
         }
         for batch in batches.iter_mut() {
-            let mut keep = Vec::with_capacity(batch.sessions.len());
-            for session in &batch.sessions {
-                let duplicate = match session.session.native_id.as_deref() {
-                    Some(native) => match self
-                        .archive
-                        .session_id_for_native(&session.session.agent_id, native)
-                        .map_err(|e| e.to_string())?
-                    {
-                        Some(existing) if existing != session.session.id => {
-                            let stored = self
-                                .archive
-                                .session_messages(&existing)
-                                .map_err(|e| e.to_string())?;
-                            stale_copy(&stored, &session.messages)
-                        }
-                        _ => false,
-                    },
-                    None => false,
+            let source_key = batch.source.key();
+            let generation = batch.source.generation;
+            let mut renamed = HashMap::new();
+            for session in &mut batch.sessions {
+                let Some(native) = session.session.native_id.as_deref() else {
+                    continue;
                 };
-                keep.push(!duplicate);
+                let existing_ids = self
+                    .archive
+                    .session_ids_for_native(&session.session.agent_id, native)
+                    .map_err(|e| e.to_string())?;
+                let mut adopt = None;
+                for existing in existing_ids {
+                    if existing == session.session.id {
+                        break;
+                    }
+                    let stored = self
+                        .archive
+                        .session_messages(&existing)
+                        .map_err(|e| e.to_string())?;
+                    if one_lineage(&stored, &session.messages) {
+                        adopt = Some(existing);
+                        break;
+                    }
+                }
+                let Some(existing) = adopt else {
+                    continue;
+                };
+                let old = std::mem::replace(&mut session.session.id, existing.clone());
+                renamed.insert(old, existing.clone());
+                for message in &mut session.messages {
+                    message.session_id.clone_from(&existing);
+                    message.id = armillary_model::normalized_message_id(
+                        &existing,
+                        message.native_id.as_deref(),
+                        &source_key,
+                        generation,
+                        message.seq,
+                    );
+                }
             }
-            let mut keep = keep.into_iter();
-            batch.sessions.retain(|_| keep.next().unwrap_or(false));
+            if !renamed.is_empty() {
+                for update in &mut batch.live_updates {
+                    if let Some(existing) = renamed.get(&update.session_id) {
+                        update.session_id.clone_from(existing);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1087,7 +1152,7 @@ impl Importer {
                             batches = wanted;
                         } else {
                             if target.data_dirs.len() > 1 {
-                                self.drop_duplicate_native_sessions(&mut batches)?;
+                                self.unify_duplicate_native_sessions(&mut batches)?;
                             }
                             // What an earlier version read of a file is brought up to date before other files
                             // are compared with it. A rollout that gets a session of its own only now comes first:
@@ -2189,27 +2254,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn discover_targets_uses_the_parent_of_an_exact_database_variable() {
-        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
-            .with_var("OPENCODE_DB", "/fakehome/custom/opencode.db");
-        let mut fs = MockFileSystem::new();
-        fs.add_file("/fakehome/custom/opencode.db", b"sqlite");
-        fs.add_binary("opencode", PathBuf::from("/usr/local/bin/opencode"));
-
-        let targets = discover_targets(&env, &fs);
-        let opencode = targets
-            .iter()
-            .find(|t| t.adapter.id == "opencode")
-            .expect("opencode target");
-        assert!(
-            opencode.data_dirs.contains(&PathBuf::from("/fakehome/custom")),
-            "OPENCODE_DB contributes its parent store root, not the database file: {:?}",
-            opencode.data_dirs
-        );
-        assert!(!opencode.data_dirs.contains(&PathBuf::from("/fakehome/custom/opencode.db")));
-    }
-
     #[cfg(unix)]
     #[test]
     fn discover_targets_merges_aliases_of_one_data_folder() {
@@ -2430,6 +2474,88 @@ mod tests {
         let summary = result.expect("import copied Claude chat");
         assert_eq!(summary.sessions, 1, "one native session in both homes is imported once");
         assert_eq!(archive.stats().unwrap().sessions, 1);
+    }
+
+
+    fn claude_copy_pair(home: &Path) -> (Vec<ImportTarget>, MockEnvironment, PathBuf, PathBuf) {
+        let default_projects = home.join(".claude/projects");
+        let moved_config = home.join("moved-claude");
+        let moved_projects = moved_config.join("projects");
+        std::fs::create_dir_all(default_projects.join("app")).unwrap();
+        std::fs::create_dir_all(moved_projects.join("app")).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved_config.to_str().unwrap());
+        let targets = vec![ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![default_projects.clone(), moved_projects.clone()],
+        }];
+        (targets, env, default_projects, moved_projects)
+    }
+
+    #[test]
+    fn a_longer_moved_copy_continues_the_same_archived_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!((archive.stats().unwrap().sessions, archive.stats().unwrap().messages), (1, 1));
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("continued in the moved home", "two"),
+        );
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        let stats = archive.stats().unwrap();
+        assert_eq!((stats.sessions, stats.messages), (1, 2), "the moved copy continues the one chat");
+    }
+
+    #[test]
+    fn unrelated_chats_with_one_native_id_stay_apart_across_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        std::fs::write(
+            default_projects.join("app/session.jsonl"),
+            format!("{}\n", appended_user_record_with_uuid("default home words", "one")),
+        ).unwrap();
+        std::fs::write(
+            moved_projects.join("app/session.jsonl"),
+            format!("{}\n", appended_user_record_with_uuid("different moved home words", "two")),
+        ).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 2, "the shared native id is not enough proof");
+    }
+
+    #[test]
+    fn a_removed_chat_does_not_return_from_a_moved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let id = page.items[0].id.clone();
+        assert!(archive.remove_session(&id).unwrap());
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("must not come back", "two"),
+        );
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 0, "the removal is honoured in every home");
     }
 
     // ---- run_reporting: the import:progress payload stream ----

@@ -1331,13 +1331,18 @@ impl Archive {
     /// The archived stable id of a session with this agent-native id, whatever store root it came from.
     /// Moved-home copies of one chat can otherwise appear once per root.
     pub fn session_id_for_native(&self, agent_id: &str, native_id: &str) -> Result<Option<String>> {
+        Ok(self.session_ids_for_native(agent_id, native_id)?.into_iter().next())
+    }
+
+    /// Every archived stable id with this agent-native id. Native ids are unique only inside one
+    /// store, so a moved-home comparison must look at each collision and use content as proof.
+    pub fn session_ids_for_native(&self, agent_id: &str, native_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
-            "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC LIMIT 1",
-            params![agent_id, native_id],
-            |r| r.get(0),
-        )
-        .optional()?)
+        let mut s = conn.prepare(
+            "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC",
+        )?;
+        let rows = s.query_map(params![agent_id, native_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
