@@ -647,10 +647,15 @@ fn an_edited_reading_from_the_removed_chats_own_copy_stays_removed() {
     );
     assert!(a.get_session(&default_id).unwrap().is_none());
     assert!(a.get_session(&moved_id).unwrap().is_none());
+    assert!(a
+        .session_ids_for_native("goose", native)
+        .unwrap()
+        .is_empty());
 
     // A different source that merely reuses the native id is not caught by that source lineage.
     let third = source("fixture://third", 1);
     let third_id = stable_session_id(&third.store.id, native);
     put(&a, third, &[(native, &["other"])]);
     assert!(a.get_session(&third_id).unwrap().is_some());
+    assert_eq!(a.session_ids_for_native("goose", native).unwrap().len(), 1);
 }
