@@ -106,7 +106,13 @@ def stream_metrics(observations):
         values = [o[key] for o in observations if key in o]
         if sem not in ("delta", "cumulative") or not values: answer[key] = None
         elif sem == "delta": answer[key] = sum(values)
-        else: answer[key] = values[-1]
+        else:
+            total = None
+            fell = False
+            for value in values:
+                if total is not None and value < total: fell = True
+                total = value
+            answer[key] = None if fell else total
     return sem, answer["input_tokens"], answer["output_tokens"]
 
 def clear_totals(s):

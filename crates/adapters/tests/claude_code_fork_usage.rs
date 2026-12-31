@@ -10,12 +10,12 @@ use orrery_adapters::model::NormalizedSession;
 use serde_json::json;
 use tempfile::tempdir;
 
-fn assistant(
+fn assistant_at(
     uuid: &str,
     session: &str,
     message_id: &str,
     tokens: (u64, u64),
-    second: u64,
+    timestamp: &str,
     copied: bool,
     subagent: Option<&str>,
 ) -> String {
@@ -23,7 +23,7 @@ fn assistant(
         "type": "assistant",
         "uuid": uuid,
         "sessionId": session,
-        "timestamp": format!("2026-10-12T14:10:{second:02}.000Z"),
+        "timestamp": timestamp,
         "cwd": "/Users/developer/code/app",
         "message": {
             "id": message_id,
@@ -41,6 +41,60 @@ fn assistant(
         line["agentId"] = json!(agent);
     }
     line.to_string()
+}
+
+fn assistant(
+    uuid: &str,
+    session: &str,
+    message_id: &str,
+    tokens: (u64, u64),
+    second: u64,
+    copied: bool,
+    subagent: Option<&str>,
+) -> String {
+    assistant_at(
+        uuid,
+        session,
+        message_id,
+        tokens,
+        &format!("2026-10-12T14:10:{second:02}.000Z"),
+        copied,
+        subagent,
+    )
+}
+
+fn user_at(uuid: &str, session: &str, timestamp: &str) -> String {
+    json!({
+        "type": "user",
+        "uuid": uuid,
+        "sessionId": session,
+        "timestamp": timestamp,
+        "cwd": "/Users/developer/code/app",
+        "message": {"role": "user", "content": format!("invented {uuid}")}
+    })
+    .to_string()
+}
+
+fn queue_operation_at(session: &str, timestamp: &str) -> String {
+    json!({
+        "type": "queue-operation",
+        "sessionId": session,
+        "timestamp": timestamp,
+        "operation": "enqueue"
+    })
+    .to_string()
+}
+
+fn compact_boundary(uuid: &str, session: &str, second: u64) -> String {
+    json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": uuid,
+        "parentUuid": null,
+        "sessionId": session,
+        "timestamp": format!("2026-10-12T14:10:{second:02}.000Z")
+    })
+    .to_string()
 }
 
 fn user(uuid: &str, session: &str, second: u64) -> String {
@@ -193,12 +247,93 @@ fn a_resume_fork_without_pointers_keeps_copied_usage_out() {
         ),
         (Some(100), Some(10))
     );
+    assert!(
+        fork.session.usage.observations.is_empty(),
+        "a copy-looking resume file gives the importer no usage at all"
+    );
     assert_eq!(
         (
             fork.session.usage.input_tokens,
             fork.session.usage.output_tokens
         ),
-        (Some(40), Some(6)),
+        (None, None),
         "the copied answer has no forkedFrom pointer in a resume fork"
+    );
+}
+
+#[test]
+fn an_ordinary_chat_resumed_after_days_counts_exactly() {
+    let sessions = import_files(&[(
+        "ordinary.jsonl",
+        vec![
+            queue_operation("ordinary", 0),
+            user("u1", "ordinary", 1),
+            assistant("a1", "ordinary", "msg-one", (100, 10), 2, false, None),
+            queue_operation_at("ordinary", "2026-10-15T09:00:00.000Z"),
+            user_at("u2", "ordinary", "2026-10-15T09:00:01.000Z"),
+            assistant_at(
+                "a2",
+                "ordinary",
+                "msg-two",
+                (40, 6),
+                "2026-10-15T09:00:02.000Z",
+                false,
+                None,
+            ),
+        ],
+    )]);
+    let ordinary = native(&sessions, "ordinary");
+    assert_eq!(
+        (
+            ordinary.session.usage.input_tokens,
+            ordinary.session.usage.output_tokens
+        ),
+        (Some(140), Some(16))
+    );
+}
+
+#[test]
+fn an_ordinary_compact_boundary_in_the_middle_counts_exactly() {
+    let sessions = import_files(&[(
+        "boundary.jsonl",
+        vec![
+            queue_operation("boundary", 0),
+            user("u1", "boundary", 1),
+            assistant("a1", "boundary", "msg-one", (100, 10), 2, false, None),
+            compact_boundary("b1", "boundary", 20),
+            user("u2", "boundary", 21),
+            assistant("a2", "boundary", "msg-two", (40, 6), 22, false, None),
+        ],
+    )]);
+    let boundary = native(&sessions, "boundary");
+    assert_eq!(
+        (
+            boundary.session.usage.input_tokens,
+            boundary.session.usage.output_tokens
+        ),
+        (Some(140), Some(16))
+    );
+}
+
+#[test]
+fn an_ordinary_chat_with_two_queue_records_counts_exactly() {
+    let sessions = import_files(&[(
+        "two-queue.jsonl",
+        vec![
+            queue_operation("two-queue", 0),
+            user("u1", "two-queue", 1),
+            assistant("a1", "two-queue", "msg-one", (100, 10), 2, false, None),
+            queue_operation("two-queue", 3),
+            user("u2", "two-queue", 4),
+            assistant("a2", "two-queue", "msg-two", (40, 6), 5, false, None),
+        ],
+    )]);
+    let ordinary = native(&sessions, "two-queue");
+    assert_eq!(
+        (
+            ordinary.session.usage.input_tokens,
+            ordinary.session.usage.output_tokens
+        ),
+        (Some(140), Some(16))
     );
 }
