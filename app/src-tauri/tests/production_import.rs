@@ -84,7 +84,7 @@ fn setup_fake_home() -> (tempfile::TempDir, PathBuf, MockEnvironment) {
 }
 
 #[test]
-fn test_all_23_history_adapters_are_wired() {
+fn test_all_24_history_adapters_are_wired() {
     let adapters = importer::builtin_adapters();
     let history_adapters: Vec<String> = adapters
         .iter()
@@ -92,23 +92,23 @@ fn test_all_23_history_adapters_are_wired() {
         .map(|a| a.id.clone())
         .collect();
 
-    // SPEC section 4/5: All 23 adapters with history must be wired
+    // SPEC section 4/5: All 24 adapters with history must be wired
     assert_eq!(
         history_adapters.len(),
-        23,
-        "All 23 adapters with history must be wired in builtin_adapters, got {:?}",
+        24,
+        "All 24 adapters with history must be wired in builtin_adapters, got {:?}",
         history_adapters
     );
 
-    let expected_23 = [
+    let expected_24 = [
         "aider", "amp", "antigravity-cli", "claude-code", "cline", "codex-cli",
         "continue", "crush", "cursor-cli", "factory-droid", "gemini-cli",
         "github-copilot-cli", "goose", "hermes-agent-cli", "iflow-cli",
         "kilo-code", "kimi-code-cli", "open-interpreter", "opencode",
-        "qoder-cli", "qwen-code", "roo-code", "t3-code",
+        "pi", "qoder-cli", "qwen-code", "roo-code", "t3-code",
     ];
 
-    for expected in &expected_23 {
+    for expected in &expected_24 {
         assert!(
             history_adapters.contains(&expected.to_string()),
             "Missing history adapter: {}",
@@ -276,7 +276,7 @@ fn test_production_importer_incomplete_read_keeps_old_data() {
     assert!(!diags.is_empty(), "diagnostic recorded for incomplete/failed read");
 }
 
-const ALL_23_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
+const ALL_24_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
     ("aider", 2, 13),
     ("amp", 1, 2),
     ("antigravity-cli", 1, 2),
@@ -296,6 +296,7 @@ const ALL_23_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
     ("kimi-code-cli", 1, 5),
     ("open-interpreter", 1, 3),
     ("opencode", 1, 2),
+    ("pi", 4, 26),
     ("qoder-cli", 2, 6),
     ("qwen-code", 1, 2),
     ("roo-code", 1, 2),
@@ -348,8 +349,8 @@ fn stage_adapter_real_layout(home: &Path, adapter_id: &str, os: TargetOs) {
             fs::copy(fix.join(".crush/crush.db"), dir.join("crush.db")).unwrap();
         }
         "aider" => {
-            // aider writes its history into each project folder, so there is no fixed global
-            // store to find; the adapter looks in ~/.aider (a configured history location).
+            // Aider writes its history into each project folder. This staged copy is the
+            // legacy home file; project folders are inferred from the archive in production.
             let dir = home.join(".aider");
             fs::create_dir_all(&dir).unwrap();
             importer::testutil::copy_dir_recursive(&fix.join("etl-sandbox"), &dir);
@@ -450,6 +451,11 @@ fn stage_adapter_real_layout(home: &Path, adapter_id: &str, os: TargetOs) {
             fs::create_dir_all(&dir).unwrap();
             importer::testutil::copy_dir_recursive(&fix.join(".openinterpreter/sessions"), &dir);
         }
+        "pi" => {
+            let dir = home.join(".pi/agent/sessions");
+            fs::create_dir_all(&dir).unwrap();
+            importer::testutil::copy_dir_recursive(&fix.join("sessions"), &dir);
+        }
         "t3-code" => {
             importer::testutil::copy_dir_recursive(&fix.join("userdata"), &home.join(".t3/userdata"));
         }
@@ -458,13 +464,13 @@ fn stage_adapter_real_layout(home: &Path, adapter_id: &str, os: TargetOs) {
 }
 
 #[test]
-fn test_real_layout_all_23_history_adapters_together() {
+fn test_real_layout_all_24_history_adapters_together() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let home_str = home.to_str().unwrap();
 
     let os = TargetOs::current();
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         stage_adapter_real_layout(&home, adapter_id, os);
     }
 
@@ -473,7 +479,7 @@ fn test_real_layout_all_23_history_adapters_together() {
     let targets = discover_targets(&env, &fs);
 
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "discover_targets must find adapter {} staged at real layout, discovered: {:?}",
@@ -483,8 +489,8 @@ fn test_real_layout_all_23_history_adapters_together() {
     }
     assert_eq!(
         targets.len(),
-        23,
-        "all 23 adapters must be discovered in full fake home"
+        24,
+        "all 24 adapters must be discovered in full fake home"
     );
 
     let archive = Arc::new(Archive::in_memory().unwrap());
@@ -492,14 +498,14 @@ fn test_real_layout_all_23_history_adapters_together() {
 
     let summary = importer
         .run_with_env(&targets, None, &env, &|_| {})
-        .expect("importer run should succeed for all 23 adapters");
+        .expect("importer run should succeed for all 24 adapters");
 
-    assert_eq!(summary.adapters, 23, "all 23 adapters must report import completion");
-    assert_eq!(summary.sessions, 28, "total sessions must equal 28 (sum of all fixtures)");
-    assert_eq!(summary.messages, 86, "total messages must equal 86 (sum of all fixtures)");
+    assert_eq!(summary.adapters, 24, "all 24 adapters must report import completion");
+    assert_eq!(summary.sessions, 32, "total sessions must equal 32 (sum of all fixtures)");
+    assert_eq!(summary.messages, 112, "total messages must equal 112 (sum of all fixtures)");
 
     let page = archive.sessions_query(&SessionFilter::default()).unwrap();
-    assert_eq!(page.total, 28, "archive must contain all 28 sessions");
+    assert_eq!(page.total, 32, "archive must contain all 32 sessions");
 
     for session in &page.items {
         let store = &session.provenance.store;
@@ -528,13 +534,13 @@ fn test_real_layout_all_23_history_adapters_together() {
         );
     }
 
-    // Idempotent re-import check over all 23 adapters
+    // Idempotent re-import check over all 24 adapters
     let sum2 = importer
         .run_with_env(&targets, None, &env, &|_| {})
         .expect("second import run should succeed");
     let page2 = archive.sessions_query(&SessionFilter::default()).unwrap();
     assert_eq!(
-        page2.total, 28,
+        page2.total, 32,
         "idempotent import must not duplicate sessions"
     );
     assert_eq!(
@@ -546,7 +552,7 @@ fn test_real_layout_all_23_history_adapters_together() {
 #[test]
 fn test_real_layout_every_adapter_individually() {
     let os = TargetOs::current();
-    for (adapter_id, expected_sessions, expected_messages) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, expected_sessions, expected_messages) in ALL_24_HISTORY_ADAPTERS {
         let tmp = tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let home_str = home.to_str().unwrap();
@@ -634,7 +640,7 @@ fn test_real_layout_simulated_linux() {
     let home_str = home.to_str().unwrap();
 
     let os = TargetOs::Linux;
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         stage_adapter_real_layout(&home, adapter_id, os);
     }
 
@@ -643,7 +649,7 @@ fn test_real_layout_simulated_linux() {
     let targets = discover_targets(&env, &fs);
 
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "Linux simulation: discover_targets must find adapter {}, found: {:?}",
@@ -658,9 +664,9 @@ fn test_real_layout_simulated_linux() {
         .run_with_env(&targets, None, &env, &|_| {})
         .expect("Linux simulation import should succeed");
 
-    assert_eq!(summary.adapters, 23);
-    assert_eq!(summary.sessions, 28);
-    assert_eq!(summary.messages, 86);
+    assert_eq!(summary.adapters, 24);
+    assert_eq!(summary.sessions, 32);
+    assert_eq!(summary.messages, 112);
 }
 
 #[test]
@@ -668,8 +674,8 @@ fn test_real_layout_simulated_windows_discovery() {
     let env = MockEnvironment::new(TargetOs::Windows, "C:\\Users\\testuser");
     let mut fs = MockFileSystem::new();
 
-    // Stage all 23 history adapters in the mock Windows environment
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    // Stage all 24 history adapters in the mock Windows environment
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         let adapter = importer::builtin_adapters()
             .into_iter()
             .find(|a| a.id == *adapter_id)
@@ -714,7 +720,7 @@ fn test_real_layout_simulated_windows_discovery() {
 
     let targets = discover_targets(&env, &fs);
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_24_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "Windows simulation: discover_targets must find adapter {}, found: {:?}",
@@ -724,8 +730,8 @@ fn test_real_layout_simulated_windows_discovery() {
     }
     assert_eq!(
         targets.len(),
-        23,
-        "all 23 history adapters must be discovered in simulated Windows environment"
+        24,
+        "all 24 history adapters must be discovered in simulated Windows environment"
     );
 }
 
@@ -750,7 +756,7 @@ fn replace_every_file(dir: &Path) {
 fn a_replaced_history_file_is_imported_again_for_every_adapter() {
     let os = TargetOs::current();
     let mut refused = Vec::new();
-    for (adapter_id, _, expected_messages) in ALL_23_HISTORY_ADAPTERS {
+    for (adapter_id, _, expected_messages) in ALL_24_HISTORY_ADAPTERS {
         let tmp = tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         stage_adapter_real_layout(&home, adapter_id, os);
@@ -868,7 +874,7 @@ fn beside(path: &Path) -> PathBuf {
 #[test]
 fn a_moved_history_stays_what_it_was_for_every_adapter() {
     let mut wrong = Vec::new();
-    for (agent, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (agent, _, _) in ALL_24_HISTORY_ADAPTERS {
         let lab = Lab::staged(agent);
         assert_eq!(lab.import(), [""; 0], "{agent}");
         let before = lab.sessions();
@@ -888,7 +894,7 @@ fn a_moved_history_stays_what_it_was_for_every_adapter() {
 #[test]
 fn a_copied_history_adds_nothing_for_every_adapter() {
     let mut wrong = Vec::new();
-    for (agent, _, _) in ALL_23_HISTORY_ADAPTERS {
+    for (agent, _, _) in ALL_24_HISTORY_ADAPTERS {
         let lab = Lab::staged(agent);
         lab.import();
         let before = lab.sessions();

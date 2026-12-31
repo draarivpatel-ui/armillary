@@ -13,6 +13,7 @@ The check is in the core, not only in the screens. Every command that reads agen
 After consent, the plaque tells you it reads (`ui/firstrun/src/host/ConsentPlaque.tsx`):
 
 - Session histories your agents already keep.
+- The one Aider history file in projects already named by imported chats.
 - Agent settings, rules and MCP config files.
 - Which agents are installed (it checks for their apps and commands).
 - Running agent processes, for the live Orrery.

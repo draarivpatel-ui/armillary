@@ -114,7 +114,8 @@ should keep only the sessions it wants to show.
 | GitHub Copilot CLI | `~/.copilot/session-state/<id>/events.jsonl` | |
 | Cline | `~/.cline/data/sessions/<id>/<id>.json` + `.messages.json` | |
 | Amp | `~/.local/share/amp/threads/T-<id>.json` | |
-| Pi | `~/.pi/agent/sessions/<encoded cwd>/<time>_<session id>.jsonl` | append-only JSONL entry tree, versions 1 to 3 |
+
+Pi is not part of this demo dataset. Its importer reads `~/.pi/agent/sessions/<encoded cwd>/<time>_<session id>.jsonl`, append-only JSONL entry trees in versions 1 to 3.
 
 ## Adapter limits found while building this (data is not faked around them)
 
