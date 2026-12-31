@@ -305,6 +305,9 @@ impl Archive {
         // If the disk is full or another copy of the app writes, the archive opens without pins and the next write
         // makes the table.
         let _ = conn.execute_batch(schema::SESSION_PINS);
+        // Cross-store duplicate detection by an agent's native session id. An index is additive:
+        // released builds can still open the archive, and a failed optional index only costs time.
+        let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_agent_native ON sessions(agent_id,native_id)");
         // The list of sessions, and the first and last time of each, without reading records and messages. Made once
         // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
         // copy of the app writes, a later start tries again: without them the list is only slower.
@@ -1325,6 +1328,18 @@ impl Archive {
             .map(|(_, d)| d)
             .collect())
     }
+    /// The archived stable id of a session with this agent-native id, whatever store root it came from.
+    /// Moved-home copies of one chat can otherwise appear once per root.
+    pub fn session_id_for_native(&self, agent_id: &str, native_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM sessions WHERE agent_id=?1 AND native_id=?2 ORDER BY started_at DESC LIMIT 1",
+            params![agent_id, native_id],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         let conn = self.conn.lock().unwrap();
         let p: Option<String> = conn

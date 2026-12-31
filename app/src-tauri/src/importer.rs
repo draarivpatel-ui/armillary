@@ -697,6 +697,30 @@ impl Importer {
         self.cancelled()
     }
 
+
+    /// Drop sessions another root of this same adapter has already brought in. A moved agent
+    /// home is additional, not a second copy of the chat. The first declared root wins; adapter
+    /// specs put the documented moved location before the compatibility default.
+    fn drop_duplicate_native_sessions(&self, batches: &mut [ImportBatch]) -> Result<(), String> {
+        for batch in batches.iter_mut() {
+            let mut keep = Vec::with_capacity(batch.sessions.len());
+            for session in &batch.sessions {
+                let duplicate = match session.session.native_id.as_deref() {
+                    Some(native) => self
+                        .archive
+                        .session_id_for_native(&session.session.agent_id, native)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|existing| existing != session.session.id),
+                    None => false,
+                };
+                keep.push(!duplicate);
+            }
+            let mut keep = keep.into_iter();
+            batch.sessions.retain(|_| keep.next().unwrap_or(false));
+        }
+        Ok(())
+    }
+
     /// Run (a subset of) the targets and write their batches into the archive.
     /// `agent_filter` limits the run to one adapter id when set.
     pub fn run(
@@ -1033,6 +1057,9 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
+                            if target.data_dirs.len() > 1 {
+                                self.drop_duplicate_native_sessions(&mut batches)?;
+                            }
                             // What an earlier version read of a file is brought up to date before other files
                             // are compared with it. A rollout that gets a session of its own only now comes first:
                             // its messages can still be in the session of the thread that started it.
@@ -2353,6 +2380,27 @@ mod tests {
             progress.iter().any(|p| p.agent_id == "claude-code" && p.phase == "finished"),
             "watcher emitted the changed agent's finished event"
         );
+    }
+
+
+    #[test]
+    fn the_same_claude_chat_in_default_and_moved_homes_stays_one_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        let moved = home.join("moved-claude");
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        let summary = result.expect("import copied Claude chat");
+        assert_eq!(summary.sessions, 1, "one native session in both homes is imported once");
+        assert_eq!(archive.stats().unwrap().sessions, 1);
     }
 
     // ---- run_reporting: the import:progress payload stream ----

@@ -34,7 +34,7 @@ struct Shared {
     ready: Condvar,
 }
 
-fn shared() -> &'static Shared {
+fn shared_state() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| Shared {
         state: Mutex::new(State::New),
@@ -49,7 +49,7 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, State> {
 /// Start the one shell lookup. It is the caller's duty to call this only after consent.
 /// Calling it more than once is cheap and never starts a second shell.
 pub fn prepare() {
-    let shared = shared();
+    let shared = shared_state();
     {
         let mut state = lock_state(shared);
         match *state {
@@ -61,12 +61,12 @@ pub fn prepare() {
         .name("agent-folder-env".into())
         .spawn(|| {
             let found = found_in_login_shell();
-            let shared = shared();
+            let shared = shared_state();
             *lock_state(shared) = State::Done(found);
             shared.ready.notify_all();
         });
     if spawned.is_err() {
-        let shared = shared();
+        let shared = shared_state();
         *lock_state(shared) = State::Done(Vec::new());
         shared.ready.notify_all();
     }
@@ -74,7 +74,7 @@ pub fn prepare() {
 
 /// Wait for the shell answer by at most `limit`. This never starts the shell by itself.
 pub fn wait_ready(limit: Duration) -> bool {
-    let shared = shared();
+    let shared = shared_state();
     let deadline = Instant::now() + limit;
     let mut state = lock_state(shared);
     loop {
@@ -101,7 +101,7 @@ pub fn wait_ready(limit: Duration) -> bool {
 
 /// A variable already found by the finished lookup. This function never waits or starts a shell.
 fn cached_var(name: &str) -> Option<String> {
-    let shared = shared();
+    let shared = shared_state();
     match &*lock_state(shared) {
         State::Done(found) => found.iter().find(|(n, _)| *n == name).map(|(_, value)| value.clone()),
         _ => None,
@@ -373,7 +373,7 @@ mod tests {
             }
         }
         output.push_str(MARK);
-        executable(&shell, &format!("#!/bin/sh\ncat <<'ARMILLARY_TEST_OUTPUT'\n{output}\nARMILLARY_TEST_OUTPUT\n"));
+        executable(&shell, &format!("#!/bin/sh\nprintf '%s' '{output}'\n"));
         assert_eq!(
             ask(&shell, Duration::from_secs(2)),
             vec![
@@ -388,7 +388,7 @@ mod tests {
     fn a_shell_that_hangs_is_stopped_after_the_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("hanging-shell");
-        executable(&shell, "#!/bin/sh\nsleep 30\n");
+        executable(&shell, "#!/bin/sh\n/bin/sleep 30\n");
         let started = Instant::now();
         assert!(ask(&shell, Duration::from_millis(60)).is_empty());
         assert!(started.elapsed() < Duration::from_secs(2), "the shell was not stopped: {:?}", started.elapsed());

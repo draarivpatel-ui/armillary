@@ -2,7 +2,6 @@ use crate::env::{Environment, TargetOs};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-#[derive(Debug, Error, PartialEq, Eq)]
 /// Documented variables that move an agent's data or history folder. They are additional
 /// locations: the default folders stay supported whether these variables are set or not.
 pub const MOVED_HOME_VARS: [&str; 14] = [
@@ -35,13 +34,14 @@ pub fn env_rooted(pattern: &str) -> bool {
 /// True for an absolute path on any supported OS, whatever OS the process runs on.
 pub fn absolute_any_os(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with('/') || s.starts_with("\\") || (s.len() > 2 && s.as_bytes()[1] == b':')
+    s.starts_with('/') || s.starts_with("\\\\") || (s.len() > 2 && s.as_bytes()[1] == b':')
 }
 
 fn nonempty_var(env: &dyn Environment, key: &str) -> Option<String> {
     env.var(key).filter(|value| !value.is_empty())
 }
 
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathError {
     #[error("Missing home directory")]
     MissingHome,

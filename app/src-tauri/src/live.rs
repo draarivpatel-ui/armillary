@@ -1254,7 +1254,7 @@ impl LiveDetector {
             return out;
         }
 
-        let sys_env = orrery_adapters::env::SystemEnvironment;
+        let sys_env = orrery_adapters::shell_env::ShellPathEnvironment::new(orrery_adapters::env::SystemEnvironment);
         let os = orrery_adapters::env::TargetOs::current();
 
         for pattern in &agent.history_patterns {
