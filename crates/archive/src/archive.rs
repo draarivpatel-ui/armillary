@@ -4320,7 +4320,7 @@ mod tests {
         assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
 
         let calls = AtomicUsize::new(0);
-        let was_read = |_| {
+        let was_read = |_: Option<&str>| {
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 panic!("a synthetic fault while diagnostic retention holds the archive lock");
             }
