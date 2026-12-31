@@ -113,7 +113,7 @@ fn a_compressed_chat_keeps_its_turns_once() {
 
 fn compressed(copies: &[Value], removed: &[&str]) -> Vec<Value> {
     let mut lines = vec![
-        from_history("c1", "user", json!([{"text": "<state_snapshot>"}])),
+        from_history("c1", "user", json!([{"text": "<state_snapshot>summary</state_snapshot>"}])),
         from_history("c2", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}])),
     ];
     lines.extend_from_slice(copies);
@@ -129,7 +129,7 @@ fn a_reply_with_a_comment_or_an_emoji_is_there_once() {
     let start = [user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", saved)];
     let copies = [from_history("c3", "user", json!([{"text": "Two"}])), from_history("c4", "gemini", json!([{"text": raw}]))];
     let lines = [&start[..], &compressed(&copies, &["u1", "a1", "u2", "a2"])].concat();
-    let whole = ["One", "First", "Two", saved, "<state_snapshot>", "Got it. Thanks for the additional context!"];
+    let whole = ["One", "First", "Two", saved, "<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"];
     assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
     // The next sync writes the reply over the saved one. That is no summary, so a cancel in it still counts.
     let sync = json!({"$patch": {"updates": [{"id": "a2", "content": [{"text": raw}]}], "removeIds": ["u3"]}});
@@ -156,7 +156,7 @@ fn turns_of_one_side_in_a_row_are_there_once() {
     ].concat();
     let start = ["One", "First"].map(str::to_owned);
     let turn = ["The editor shows a.rs", "Two"].map(str::to_owned);
-    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"].map(str::to_owned);
+    let summary = ["<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"].map(str::to_owned);
     assert_eq!(read(&lines), ([&start[..], &turn, &summary].concat(), vec![]));
     let back = read(&[&lines[..], &[json!({"$rewindTo": "c3"})]].concat());
     assert_eq!(back, ([&start[..], &summary].concat(), turn.to_vec()));
@@ -181,7 +181,7 @@ fn a_prompt_after_an_interrupted_reply_is_there_once() {
         from_history("c7", "user", json!([{"text": "Three"}])), from_history("c8", "gemini", json!([{"text": "Third"}])),
     ];
     let before = ["One", "First", "Two", note];
-    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"];
+    let summary = ["<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"];
     for kept in [&copies[4..], &copies[..]] {
         let lines = [&start[..], &compressed(kept, &["u1", "a1", "u2", "a2", "r2", "n2", "u3", "a3"])].concat();
         let whole = [&before[..], &["Three", "Third"], &summary].concat();
@@ -202,7 +202,7 @@ fn only_what_came_with_the_summary_is_a_copy() {
         &compressed(&same("c3", "c4"), &["u1", "a1", "u2", "a2"]),
         &[user("u5", "Two"), reply("a5", "Second"), json!({"$patch": {"removeIds": ["c3", "c4"]}})],
     ].concat();
-    let whole = ["One", "First", "Two", "Second", "<state_snapshot>", "Got it. Thanks for the additional context!", "Two", "Second"];
+    let whole = ["One", "First", "Two", "Second", "<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!", "Two", "Second"];
     assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
     // Another tool was called, so the turns are not the same.
     let call = |id: &str| json!([{"functionCall": {"id": id, "name": "ls", "args": {}}}]);
@@ -218,7 +218,7 @@ fn only_what_came_with_the_summary_is_a_copy() {
 fn a_compressed_subagent_chat_keeps_its_words() {
     let lines = [
         user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", "Second"),
-        json!({"$patch": {"updates": [{"id": "u1", "content": [{"text": "<state_snapshot>"}]},
+        json!({"$patch": {"updates": [{"id": "u1", "content": [{"text": "<state_snapshot>summary</state_snapshot>"}]},
             {"id": "a1", "content": [{"text": "Got it. Thanks for the additional context!"}]}], "removeIds": ["u2", "a2"]}}),
         user("u3", "Three"),
     ];
@@ -301,6 +301,46 @@ fn gemini_context_notices_and_the_state_snapshot_are_not_the_persons_words() {
     assert_eq!(role_for("U-short1"), Some("user"));
     assert_eq!(role_for("U-short2"), Some("user"));
     assert_eq!(sessions[0].session.turns, 2);
+}
+
+
+/// A person's words that merely begin with a machine prefix, quote one in a longer prompt, or sit
+/// before the fixed acknowledgement are still the person's words.
+#[test]
+fn gemini_machine_prefixes_do_not_relabel_typed_words() {
+    let typed_prefix = user("u1", "<session_context>project files</session_context> is the XML I mean");
+    let pasted_open = user("u2", "<hook_context>
+this paste has no closing block");
+    let typed_stop = user("u3", "You have stopped calling tools without finishing. Why does that happen?");
+    let before_ack = user("u4", "a real prompt before the acknowledgement");
+    let ack = from_history("a_ack", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}]));
+    let lines = [typed_prefix.clone(), pasted_open.clone(), typed_stop.clone(), before_ack.clone(), ack.clone()];
+    let got = read(&lines).0;
+    for expected in [
+        "<session_context>project files</session_context> is the XML I mean",
+        "<hook_context>
+this paste has no closing block",
+        "You have stopped calling tools without finishing. Why does that happen?",
+        "a real prompt before the acknowledgement",
+    ] {
+        assert!(got.iter().any(|text| text == expected), "missing or changed: {expected}: {got:?}");
+    }
+    let sessions = read_at("tmp/abc/chats/session-roles.jsonl", &[header("s", "main"), typed_prefix, pasted_open, typed_stop, before_ack, ack]);
+    assert!(sessions[0].messages.iter().all(|m| m.role != "system"), "{:?}", sessions[0].messages);
+}
+
+/// One machine-shaped part does not decide about a typed sibling part.
+#[test]
+fn gemini_mixed_machine_and_typed_parts_stay_the_persons_row() {
+    let row = json!({"id":"u_mix","type":"user","content":[
+        {"text":"<session_context>
+project files
+</session_context>"},
+        {"text":"and these typed words stay mine"}
+    ]});
+    let sessions = read_at("tmp/abc/chats/session-mixed.jsonl", &[header("s", "main"), row, reply("a1", "answer")]);
+    let mixed = sessions[0].messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "and these typed words stay mine"))).unwrap();
+    assert_eq!(mixed.role, "user");
 }
 
 /// Gemini writes the project folder in `.project_root` beside the chat folder. A new sidecar must

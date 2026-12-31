@@ -117,14 +117,49 @@ fn claude_machine_rows_and_commands_are_separated() {
     let read = sessions(&[("chat.jsonl", &[compact, caveat, command, stdout, real, answer])]);
     assert_eq!(read.len(), 1);
     assert_eq!(words(&read[0]), [
-        ("system", "The command below was run directly in Claude Code"),
-        ("user", "/compact focus"),
-        ("system", "Compacted."),
+        ("system", "<system-reminder>\nsummary for the model\n</system-reminder>"),
+        ("system", "<local-command-caveat>The command below was run directly in Claude Code</local-command-caveat>"),
+        ("user", "<command-name>/compact</command-name><command-message>compact</command-message><command-args>focus</command-args>"),
+        ("system", "<local-command-stdout>Compacted.</local-command-stdout>"),
         ("user", "U-short1 typed"),
         ("assistant", "R-101 answer"),
     ].map(|(r, t)| (r.to_string(), t.to_string())));
     assert_eq!(read[0].session.title, None);
     assert_eq!(read[0].session.turns, 2);
+}
+
+
+/// Tags inside typed or pasted words are only characters. They are not cut out, the row is not
+/// relabelled, and one machine-shaped part never decides for typed text or an image beside it.
+#[test]
+fn claude_typed_wrapper_text_is_preserved_as_the_persons_words() {
+    let text = |t: &str| json!([{"type": "text", "text": t}]);
+    let middle = "Please explain <system-reminder>x</system-reminder> carefully";
+    let start = "<system-reminder>x</system-reminder> is what I pasted";
+    let log = "log: <local-command-stdout>failed</local-command-stdout> and <command-name>/compact</command-name> in one paste";
+    let command = "<command-name>/compact</command-name><command-message>compact</command-message><command-args>focus on tests</command-args>";
+    let rows = [
+        message("user", "u1", "2026-12-31T10:00:00.000Z", json!(middle)),
+        message("user", "u2", "2026-12-31T10:00:01.000Z", json!(start)),
+        message("user", "u3", "2026-12-31T10:00:02.000Z", json!(log)),
+        message("user", "u4", "2026-12-31T10:00:03.000Z", json!(command)),
+        message("user", "u5", "2026-12-31T10:00:04.000Z", json!([
+            {"type": "text", "text": "<system-reminder>context</system-reminder>"},
+            {"type": "text", "text": "but these typed words stay mine"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aa"}}
+        ])),
+        message("assistant", "a1", "2026-12-31T10:00:05.000Z", text("R-101 answer")),
+    ];
+    let read = sessions(&[("chat.jsonl", &rows)]);
+    let got = words(&read[0]);
+    for expected in [middle, start, log, command, "but these typed words stay mine"] {
+        assert!(got.iter().any(|(role, text)| role == "user" && text == expected), "missing user text {expected:?}: {got:?}");
+    }
+    assert!(got.iter().all(|(role, text)| role != "system" || !text.contains("typed words")), "{got:?}");
+    // A pasted tag never disappears, even when it starts the message or stands in a pasted log.
+    for pasted in ["<system-reminder>x</system-reminder>", "<local-command-stdout>failed</local-command-stdout>", "<command-name>/compact</command-name>"] {
+        assert!(got.iter().any(|(_, text)| text.contains(pasted)), "pasted text was cut: {pasted}: {got:?}");
+    }
 }
 
 /// Claude Code writes its generated title as `ai-title`; an explicit `/rename` is a
