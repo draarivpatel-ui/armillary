@@ -697,9 +697,11 @@ mod tests {
         let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
         begin_import();
         assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        // Codex appends to the continuation after the manifest decision but before the first
-        // rollout is read. The import must say so, never skip the continuation silently.
-        std::fs::write(&second, second_rollout(&first_text) + "\n").unwrap();
+        // A continuation that loses a byte after the manifest decision no longer begins with the
+        // bytes that were planned. The import must say so, never skip the difference silently.
+        let mut shrunk = second_rollout(&first_text);
+        shrunk.pop();
+        std::fs::write(&second, shrunk).unwrap();
         let err = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap_err();
         assert!(matches!(err, ReaderError::Changed(_)), "{err}");
     }
