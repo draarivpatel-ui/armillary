@@ -416,8 +416,7 @@ pub(crate) fn project(rows: &mut [Value]) {
             }
         }
     }
-    let mut visible_in_turn = HashSet::new();
-    let mut visible_without_turn: HashMap<(String, String), usize> = HashMap::new();
+    let mut visible: HashMap<(String, String), usize> = HashMap::new();
     for row in rows.iter().filter(|row| row["type"] == "event_msg") {
         let payload = &row["payload"];
         let (role, text) = match payload["type"].as_str() {
@@ -436,11 +435,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         if text.is_empty() {
             continue;
         }
-        if let Some(turn) = payload["turn_id"].as_str() {
-            visible_in_turn.insert((role.to_string(), text, turn.to_string()));
-        } else {
-            *visible_without_turn.entry((role.to_string(), text)).or_insert(0) += 1;
-        }
+        *visible.entry((role.to_string(), text)).or_insert(0) += 1;
     }
     for row in rows.iter_mut() {
         if row["type"] != "response_item" || row["payload"]["type"] != "message" {
@@ -455,22 +450,16 @@ pub(crate) fn project(rows: &mut [Value]) {
         if text.is_empty() {
             continue;
         }
-        let turn = payload
-            .pointer("/internal_chat_message_metadata_passthrough/turn_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if visible_in_turn.contains(&(role.to_string(), text.clone(), turn.to_string())) {
-            continue;
-        }
-        if turn.is_empty() {
-            let key = (role.to_string(), text.clone());
-            if let Some(count) = visible_without_turn.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
-                    visible_without_turn.remove(&key);
-                }
-                continue;
+        // Turn ids are provenance, not part of the visible message's identity: either side can
+        // omit them or name another compacted turn. Match visible messages by their role and exact
+        // words, with a count so two real equal prompts remain two and only the unmatched rest fills in.
+        let key = (role.to_string(), text.clone());
+        if let Some(count) = visible.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                visible.remove(&key);
             }
+            continue;
         }
         let turn_aborted = role == "user" && text.starts_with("<turn_aborted>");
         if role == "user" && !turn_aborted {
