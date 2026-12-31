@@ -5,12 +5,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      head_sha:
-        description: Commit to check out instead of the dispatch ref
-        required: false
-        type: string
 
 permissions: {}
 
@@ -36,9 +30,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.head_sha || github.sha }}
-      - name: Verify the requested checkout
-        run: test "$(git rev-parse HEAD)" = "${{ inputs.head_sha || github.sha }}"
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -60,9 +51,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.head_sha || github.sha }}
-      - name: Verify the requested checkout
-        run: test "$(git rev-parse HEAD)" = "${{ inputs.head_sha || github.sha }}"
       - name: Run the crate and release script tests
         run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
 
@@ -81,9 +69,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.head_sha || github.sha }}
-      - name: Verify the requested checkout
-        run: test "$(git rev-parse HEAD)" = "${{ inputs.head_sha || github.sha }}"
       - name: Name the compiler for the cache
         id: rust
         run: echo "version=$(rustc -V | tr -d '() ' )" >> "$GITHUB_OUTPUT"
@@ -114,49 +99,10 @@ jobs:
             app/src-tauri/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # Temporary proof-only evidence for the moved-home importer. The final proof commit restores this file.
-  perf:
-    name: moved-home unchanged import performance
-    runs-on: macos-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      CARGO_TARGET_DIR: /tmp/arm-homes-perf-target
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.head_sha || github.sha }}
-      - name: Verify the requested checkout
-        run: test "$(git rev-parse HEAD)" = "${{ inputs.head_sha || github.sha }}"
-      - name: Check out the release base and prepare the example
-        run: |
-          set -e
-          git clone -q --depth 1 --branch release-0.1.12 https://github.com/draarivpatel-ui/armillary.git base
-          mkdir -p base/app/src-tauri/examples app/src-tauri/examples
-          if [ -f tools/moved_home_perf.rs ]; then
-            cp tools/moved_home_perf.rs base/app/src-tauri/examples/moved_home_perf.rs
-            cp tools/moved_home_perf.rs app/src-tauri/examples/moved_home_perf.rs
-          fi
-      - name: Measure the release base
-        if: hashFiles('tools/moved_home_perf.rs') != ''
-        env:
-          ARMILLARY_PERF_LABEL: base
-          ARMILLARY_PERF_DIRS: "1"
-        run: cd base/app/src-tauri && cargo run --example moved_home_perf
-      - name: Measure the proof head
-        if: hashFiles('tools/moved_home_perf.rs') != ''
-        env:
-          ARMILLARY_PERF_LABEL: head
-          ARMILLARY_PERF_DIRS: "2"
-        run: cd app/src-tauri && cargo run --example moved_home_perf
-
   # One name to look at, and to require, however many jobs there are.
   test:
     name: test
-    needs: [web, crates, app, perf]
+    needs: [web, crates, app]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -167,5 +113,4 @@ jobs:
           WEB: ${{ needs.web.result }}
           CRATES: ${{ needs.crates.result }}
           APP: ${{ needs.app.result }}
-          PERF: ${{ needs.perf.result }}
-        run: test "$WEB $CRATES $APP $PERF" = "success success success success"
+        run: test "$WEB $CRATES $APP" = "success success success"
