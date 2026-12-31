@@ -2971,13 +2971,14 @@ fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> 
     )?.exists(params![key, copy])?)
 }
 /// The stored documents an unchanged reading stands for. A copy that went another way keeps that
-/// identity in a replay, before the copy split is considered again for a changed reading.
+/// identity in a replay of one chat, before the copy split is considered again for a changed reading.
 fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    let one_chat = batch.sessions.len() == 1;
     for n in &batch.sessions {
         let copy = copy_id(&n.session);
-        if n.session.native_id.is_some() && copy != n.session.id {
+        if one_chat && n.session.native_id.is_some() && copy != n.session.id {
             if removed.exists(params![copy])? {
                 continue;
             }

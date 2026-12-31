@@ -984,8 +984,6 @@ impl LiveDetector {
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
             let mut exact_owner_pids = HashSet::new();
-            let mut resume_native_mtimes = HashMap::new();
-            let mut resume_paths = Vec::new();
             for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return None;
@@ -1006,11 +1004,6 @@ impl LiveDetector {
                     &mut stores,
                 );
                 let project_root = header_info.cwd;
-                resume_native_mtimes
-                    .entry(native_id.clone())
-                    .and_modify(|old: &mut i64| *old = (*old).max(mtime_ms))
-                    .or_insert(mtime_ms);
-                resume_paths.push((file_path.to_string_lossy().to_string(), mtime_ms));
 
                 if seen_sessions.contains_key(&session_id) {
                     continue;
@@ -1056,9 +1049,9 @@ impl LiveDetector {
             // Most specific project first, newest transcript first within a project.
             // Keep the original file order for the resulting live list.
             claims.sort_by_key(|(depth, _, _)| *depth);
-            // Match exact resume arguments first, then writes that could belong to each process.
-            // An untargeted process younger than that write is accepted in the second pass only
-            // when its command line still shows a resume.
+            // First match writes that could belong to each process. A process younger than
+            // that write is accepted in the second pass only when its command line really
+            // resumes the chat.
             let mut safety_blocked = Vec::new();
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
@@ -1066,14 +1059,7 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let order = |p: &ProcessInfo| (
-                        p.cwd.as_ref().map(|cwd| cwd.components().count()),
-                        std::cmp::Reverse(p.started_at),
-                    );
-                    let mut explicit = Vec::new();
-                    let mut by_write = Vec::new();
-                    let mut mistargeted = Vec::new();
-                    for p in candidates.iter().copied()
+                    let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
                         .filter(|p| {
                             !exact_owner_pids.contains(&p.pid)
@@ -1084,56 +1070,36 @@ impl LiveDetector {
                                     &self.path_cache,
                                 )
                         })
-                    {
-                        let targeted = matches!(p.resume, Some(ResumeTarget::Session(_) | ResumeTarget::TranscriptPath(_)));
-                        let names_this = resume_target_matches_session(
-                            p.resume.as_ref(),
-                            &session.native_id,
-                            &session.file_path,
-                            now_ms,
-                            &self.path_cache,
-                        );
-                        if targeted && names_this {
-                            explicit.push(p);
-                            continue;
-                        }
                         // Process starts have whole seconds. A two-second filesystem clock
                         // can round a write down to the second before that start.
-                        let has_write_evidence = p.started_at.is_none_or(|start| {
-                            start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
-                                // If the parent process exits, its unchanged transcript
-                                // must not take the process we saw resume in the child.
-                                || self.previous_claims.get(&p.pid).is_some_and(|old|
-                                    old.started_at == start && old.session_id == session.session_id
-                                        && old.newest_write == newest_write[&p.pid])
-                        });
-                        if targeted {
-                            // A clear or fork leaves the old id in the command line while the new
-                            // transcript is the one being written. It may follow that write only
-                            // when the named transcript was not written later.
-                            if has_write_evidence
-                                && p.resume.as_ref().is_some_and(|target| {
-                                    resume_target_not_written_later(
-                                        target,
-                                        session.mtime_ms,
-                                        &resume_native_mtimes,
-                                        &resume_paths,
-                                        now_ms,
-                                        &self.path_cache,
-                                    )
-                                })
-                            {
-                                mistargeted.push(p);
-                            }
-                            continue;
-                        }
-                        if has_write_evidence || (allow_resume && names_this) {
-                            by_write.push(p);
-                        }
-                    }
-                    let process = explicit.into_iter().min_by_key(|p| order(p))
-                        .or_else(|| by_write.into_iter().min_by_key(|p| order(p)))
-                        .or_else(|| mistargeted.into_iter().min_by_key(|p| order(p)));
+                        .filter(|p| {
+                            let has_write_evidence = p.started_at.is_none_or(|start| {
+                                start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
+                                    // If the parent process exits, its unchanged transcript
+                                    // must not take the process we saw resume in the child.
+                                    || self.previous_claims.get(&p.pid).is_some_and(|old|
+                                        old.started_at == start && old.session_id == session.session_id
+                                            && old.newest_write == newest_write[&p.pid])
+                            });
+                            has_write_evidence || (allow_resume && resume_target_matches_session(
+                                p.resume.as_ref(),
+                                &session.native_id,
+                                &session.file_path,
+                                now_ms,
+                                &self.path_cache,
+                            ))
+                        })
+                        .min_by_key(|p| (
+                            resume_choice_rank(
+                                p.resume.as_ref(),
+                                &session.native_id,
+                                &session.file_path,
+                                now_ms,
+                                &self.path_cache,
+                            ),
+                            p.cwd.as_ref().map(|cwd| cwd.components().count()),
+                            std::cmp::Reverse(p.started_at),
+                        ));
                     if let Some(p) = process {
                         claimed_pids.insert(p.pid);
                         if let Some(started_at) = p.started_at {
@@ -1150,20 +1116,6 @@ impl LiveDetector {
                         } else {
                             deferred.push((depth, session, candidates));
                         }
-                    } else if candidates.iter().any(|p| {
-                        claimed_pids.contains(&p.pid)
-                            && matches!(p.resume, Some(ResumeTarget::Session(_) | ResumeTarget::TranscriptPath(_)))
-                            && resume_target_matches_session(
-                                p.resume.as_ref(),
-                                &session.native_id,
-                                &session.file_path,
-                                now_ms,
-                                &self.path_cache,
-                            )
-                    }) {
-                        // The process that named this chat was evidence for its newer follower instead.
-                        // The named chat really is over, so it remains visible as Done.
-                        sessions.push((session, None));
                     }
                 }
                 claims = deferred;
@@ -1633,28 +1585,18 @@ fn process_exactly_in_root(
     })
 }
 
-/// Whether the transcript named in a mismatched resume argument was not written after this one.
-/// A target absent from this scan was not written later here, so it qualifies.
-fn resume_target_not_written_later(
-    target: &ResumeTarget,
-    this_mtime: i64,
-    native_mtimes: &HashMap<String, i64>,
-    transcript_paths: &[(String, i64)],
+fn resume_choice_rank(
+    target: Option<&ResumeTarget>,
+    native_id: &str,
+    file_path: &Path,
     now_ms: i64,
     cache: &RefCell<CanonicalPathCache>,
-) -> bool {
+) -> u8 {
     match target {
-        ResumeTarget::Session(id) => native_mtimes.get(id).is_none_or(|mtime| *mtime <= this_mtime),
-        ResumeTarget::TranscriptPath(path) => {
-            let mut newest_seen = None;
-            for (transcript, mtime) in transcript_paths {
-                if same_path_text_or_real_cached(path, transcript, now_ms, cache) {
-                    newest_seen = Some(newest_seen.map_or(*mtime, |old: i64| old.max(*mtime)));
-                }
-            }
-            newest_seen.is_none_or(|mtime| mtime <= this_mtime)
-        }
-        ResumeTarget::Any => false,
+        None => 1,
+        Some(ResumeTarget::Any) => 2,
+        Some(_) if resume_target_matches_session(target, native_id, file_path, now_ms, cache) => 0,
+        Some(_) => 2,
     }
 }
 
