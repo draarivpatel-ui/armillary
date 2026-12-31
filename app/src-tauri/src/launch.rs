@@ -161,8 +161,14 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
         return;
     }
     let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
-    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) {
+    let told_login_shell = crate::archive_api::app_data_dir_of(app)
+        .map(|dir| crate::archive_api::consent::told_login_shell(&dir))
+        .unwrap_or(false);
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) && told_login_shell {
         orrery_adapters::shell_env::prepare();
+        // This is already the discovery worker, never the window. Give a normal shell one short
+        // chance to answer before the first discovery instead of waiting for the minute refresh.
+        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_secs(5));
     }
     // The epoch came from the claiming thread: a stop before this worker woke cannot start
     // the shell or discovery after consent was withdrawn. A stale worker does not call
@@ -239,6 +245,7 @@ fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>
 pub fn stop_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
     crate::importer::cancel_running_imports();
+    orrery_adapters::shell_env::cancel();
     crate::live::clear_cached_live_scan();
     let stopped = SERVICES.stop();
     if let Some(state) = app.try_state::<CoreState>() {

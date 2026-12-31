@@ -1,16 +1,17 @@
 //! The documented folder variables of the agents, when a Mac app does not inherit the user's shell.
 //!
 //! A terminal-started Armillary already has these variables. A Finder or Dock start normally does
-//! not. After consent, and only after consent, one login-shell lookup asks for the names in
-//! [`NAMES`]. The lookup never becomes part of startup or the live view: it runs on its own
-//! thread, callers use only what is already cached, and a bounded wait exists solely for the
-//! user-started first scan. No other environment variable is kept, shown or logged.
+//! not. After consent, and only after consent, one login-shell lookup per app run asks for the
+//! names in [`NAMES`]. The lookup runs on its own thread, callers use only what is already cached,
+//! and bounded waits exist for the first discovery and the user-started first scan. No other
+//! environment variable is kept, shown or logged.
 
 use crate::env::{Environment, TargetOs};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,9 @@ enum State {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    child: Mutex<Option<u32>>,
+    generation: AtomicU64,
+    cancelled: AtomicBool,
 }
 
 fn shared_state() -> &'static Shared {
@@ -39,6 +43,9 @@ fn shared_state() -> &'static Shared {
     SHARED.get_or_init(|| Shared {
         state: Mutex::new(State::New),
         ready: Condvar::new(),
+        child: Mutex::new(None),
+        generation: AtomicU64::new(0),
+        cancelled: AtomicBool::new(false),
     })
 }
 
@@ -50,26 +57,50 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, State> {
 /// Calling it more than once is cheap and never starts a second shell.
 pub fn prepare() {
     let shared = shared_state();
-    {
+    let generation = {
         let mut state = lock_state(shared);
         match *state {
-            State::New => *state = State::Running,
+            State::New => {
+                let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                shared.cancelled.store(false, Ordering::SeqCst);
+                *state = State::Running;
+                generation
+            }
             _ => return,
         }
-    }
+    };
     let spawned = std::thread::Builder::new()
         .name("agent-folder-env".into())
-        .spawn(|| {
-            let found = found_in_login_shell();
+        .spawn(move || {
+            let found = found_in_login_shell(generation);
             let shared = shared_state();
-            *lock_state(shared) = State::Done(found);
-            shared.ready.notify_all();
+            let mut state = lock_state(shared);
+            if generation == shared.generation.load(Ordering::SeqCst)
+                && !shared.cancelled.load(Ordering::SeqCst)
+            {
+                *state = State::Done(found);
+                drop(state);
+                shared.ready.notify_all();
+            }
         });
     if spawned.is_err() {
         let shared = shared_state();
         *lock_state(shared) = State::Done(Vec::new());
         shared.ready.notify_all();
     }
+}
+
+/// End the running login shell, as when consent is withdrawn. A later accepted first screen may
+/// start a fresh lookup; the cancelled lookup never publishes partial values.
+pub fn cancel() {
+    let shared = shared_state();
+    shared.cancelled.store(true, Ordering::SeqCst);
+    shared.generation.fetch_add(1, Ordering::SeqCst);
+    if let Some(pid) = *shared.child.lock().unwrap_or_else(|e| e.into_inner()) {
+        kill_process_group(pid);
+    }
+    *lock_state(shared) = State::New;
+    shared.ready.notify_all();
 }
 
 /// Wait for the shell answer by at most `limit`. This never starts the shell by itself.
@@ -103,7 +134,10 @@ pub fn wait_ready(limit: Duration) -> bool {
 fn cached_var(name: &str) -> Option<String> {
     let shared = shared_state();
     match &*lock_state(shared) {
-        State::Done(found) => found.iter().find(|(n, _)| *n == name).map(|(_, value)| value.clone()),
+        State::Done(found) => found
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, value)| value.clone()),
         _ => None,
     }
 }
@@ -146,7 +180,12 @@ fn must_ask(macos: bool, get: &dyn Fn(&str) -> Option<OsString>) -> bool {
     macos && get("TERM").is_none() && NAMES.iter().any(|n| get(n).is_none())
 }
 
-fn found_in_login_shell() -> Found {
+fn found_in_login_shell(generation: u64) -> Found {
+    if shared_state().cancelled.load(Ordering::SeqCst)
+        || generation != shared_state().generation.load(Ordering::SeqCst)
+    {
+        return Vec::new();
+    }
     if !must_ask(cfg!(target_os = "macos"), &|key| std::env::var_os(key)) {
         return Vec::new();
     }
@@ -205,6 +244,22 @@ fn printenv_script() -> String {
     script
 }
 
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn set_shell_child(pid: Option<u32>) {
+    *shared_state()
+        .child
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = pid;
+}
+
 /// Ask the user's login shell for the named variables and stop it after `limit`.
 /// Interactive startup output is discarded. Only values between the exact marks are read.
 fn ask(shell: &Path, limit: Duration) -> Found {
@@ -244,9 +299,15 @@ fn ask(shell: &Path, limit: Duration) -> Found {
         Ok(child) => child,
         Err(_) => return Vec::new(),
     };
+    let child_id = child.id();
+    set_shell_child(Some(child_id));
+    if shared_state().cancelled.load(Ordering::SeqCst) {
+        kill_process_group(child_id);
+    }
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        set_shell_child(None);
         return Vec::new();
     };
 
@@ -263,7 +324,11 @@ fn ask(shell: &Path, limit: Duration) -> Found {
                 Ok(n) => {
                     let room = MAX_OUTPUT.saturating_sub(all.len());
                     all.extend_from_slice(&buf[..n.min(room)]);
-                    let done = all.windows(MARK.len()).filter(|w| *w == MARK.as_bytes()).count() >= NAMES.len() + 1;
+                    let done = all
+                        .windows(MARK.len())
+                        .filter(|w| *w == MARK.as_bytes())
+                        .count()
+                        >= NAMES.len() + 1;
                     if done || all.len() >= MAX_OUTPUT {
                         let _ = tx.send(String::from_utf8_lossy(&all).to_string());
                         break;
@@ -291,7 +356,12 @@ fn ask(shell: &Path, limit: Duration) -> Found {
         let _ = child.kill();
     }
     let _ = child.wait();
-    parse(&text)
+    set_shell_child(None);
+    if shared_state().cancelled.load(Ordering::SeqCst) {
+        Vec::new()
+    } else {
+        parse(&text)
+    }
 }
 
 #[cfg(test)]
@@ -300,9 +370,14 @@ mod tests {
 
     #[test]
     fn a_terminal_start_never_runs_the_shell() {
-        let env = |set: &'static [&'static str]| move |k: &str| set.contains(&k).then(|| OsString::from("/x"));
+        let env = |set: &'static [&'static str]| {
+            move |k: &str| set.contains(&k).then(|| OsString::from("/x"))
+        };
         assert!(must_ask(true, &env(&[])));
-        assert!(must_ask(true, &env(&["CODEX_HOME"])), "one moved folder variable is still unknown");
+        assert!(
+            must_ask(true, &env(&["CODEX_HOME"])),
+            "one moved folder variable is still unknown"
+        );
         assert!(!must_ask(true, &env(&["TERM"])));
         assert!(!must_ask(true, &env(&NAMES[..])));
         assert!(!must_ask(false, &env(&[])));
@@ -347,7 +422,11 @@ mod tests {
             .with_var("PATH", "/bin");
         let env = ShellPathEnvironment::new(base);
         assert_eq!(env.var("PATH").as_deref(), Some("/bin"));
-        assert_eq!(env.var("CLAUDE_CONFIG_DIR"), None, "no cache means a relative value is ignored");
+        assert_eq!(
+            env.var("CLAUDE_CONFIG_DIR"),
+            None,
+            "no cache means a relative value is ignored"
+        );
     }
 
     #[cfg(unix)]
@@ -391,6 +470,10 @@ mod tests {
         executable(&shell, "#!/bin/sh\n/bin/sleep 30\n");
         let started = Instant::now();
         assert!(ask(&shell, Duration::from_millis(60)).is_empty());
-        assert!(started.elapsed() < Duration::from_secs(2), "the shell was not stopped: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the shell was not stopped: {:?}",
+            started.elapsed()
+        );
     }
 }

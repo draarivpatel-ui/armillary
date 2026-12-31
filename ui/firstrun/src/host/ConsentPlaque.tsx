@@ -108,6 +108,9 @@ export const ConsentPlaque: React.FC<ConsentPlaqueProps> = ({ plan, interactive,
               Armillary gathers the history your AI agents already keep into one private archive on {where}. Nothing is
               scanned until you continue, and nothing leaves {where}.
             </p>
+            <p className="fr-plaque__lede">
+              On a Mac started outside a terminal, Armillary asks your login shell where your agents keep their folders.
+            </p>
             <div className="fr-plaque__lists">
               <section aria-label="Armillary reads">
                 <h3 className="fr-plaque__head fr-plaque__head--reads">Reads</h3>

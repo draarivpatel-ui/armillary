@@ -36,11 +36,14 @@ pub mod consent {
         pub consented_at: Option<i64>,
         pub completed_at: Option<i64>,
         pub declined_at: Option<i64>,
+        /// Whether the consent text the person accepted told them about the login-shell lookup.
+        /// Missing means an older consent, and the shell is not asked.
+        pub told_login_shell: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_login_shell: None }
         }
     }
 
@@ -55,6 +58,11 @@ pub mod consent {
     /// True only when `consentedAt` is a number.
     pub fn recorded(data_dir: &Path) -> bool {
         read(data_dir).consented_at.is_some()
+    }
+
+    /// True only when the accepted first screen included the login-shell sentence.
+    pub fn told_login_shell(data_dir: &Path) -> bool {
+        read(data_dir).told_login_shell == Some(true)
     }
 
     /// Background services may start at launch only when the user consented AND finished the first

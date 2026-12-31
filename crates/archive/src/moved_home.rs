@@ -2,15 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use armillary_model::{ContentBlock, ImportBatch, Message, StoreIdentity};
+use armillary_model::{ImportBatch, Message, StoreIdentity};
 
 use crate::{Archive, Result};
 
 /// Drop sessions from `batch` when a paired default or moved home already holds every
 /// message they contain. A reading with anything new stays untouched, so it is archived
-/// under its own store-scoped id. A removed session id in either paired home blocks the
-/// same native id from the other home. `other_stores` is deliberately small: the importer
-/// passes only stores of the same agent that form a default/moved pair.
+/// under its own store-scoped id. A removed session id in either paired home blocks a
+/// reading that is not already stored under its own id. `other_stores` is deliberately
+/// small: the importer passes only stores of the same agent that form a default/moved pair.
 pub fn suppress_moved_home_copies(
     archive: &Archive,
     batch: &mut ImportBatch,
@@ -34,8 +34,13 @@ pub fn suppress_moved_home_copies(
             }
             let other_id = armillary_model::stable_session_id(&other_store.id, native_id);
             if removed_ids.contains(&other_id) {
-                dropped.insert(reading.session.id.clone());
-                break;
+                // Removal is only a reason to keep out a copy that never became a chat of
+                // its own. Once this store has the session, ordinary archive updates decide
+                // what happens to it, whichever paired copy was removed.
+                if archive.get_session(&reading.session.id)?.is_none() {
+                    dropped.insert(reading.session.id.clone());
+                    break;
+                }
             }
             let Some(stored) = archive.get_session(&other_id)? else {
                 continue;
@@ -44,6 +49,12 @@ pub fn suppress_moved_home_copies(
                 || stored.native_id.as_deref() != Some(native_id)
                 || stored.provenance.store.profile_id != batch.source.store.profile_id
             {
+                continue;
+            }
+            // A longer reading cannot be contained. Counting the stored messages uses the
+            // SQLite index and avoids decoding what can be a very large chat.
+            let stored_count = archive.session_message_count(&stored.id)? as usize;
+            if reading.messages.len() > stored_count {
                 continue;
             }
             let stored_messages = archive.session_messages(&stored.id)?;
@@ -66,9 +77,9 @@ pub fn suppress_moved_home_copies(
     Ok(count)
 }
 
-/// Whether every message of `reading` already occurs in `stored`, in the same order.
-/// Native message ids are the strongest identity. Where either side does not always
-/// have them, role and text are compared in order instead.
+/// Whether every message of `reading` already occurs in `stored`, in the same order. Message
+/// ids deliberately play no part: the same is role plus every content block, exactly and in
+/// order. Any difference, including a tool input, result, edit or attachment, keeps the reading.
 fn reading_within_stored(reading: &[Message], stored: &[Message]) -> bool {
     if reading.is_empty() {
         return true;
@@ -76,14 +87,8 @@ fn reading_within_stored(reading: &[Message], stored: &[Message]) -> bool {
     if stored.is_empty() {
         return false;
     }
-    if reading.iter().all(|m| m.native_id.is_some()) && stored.iter().all(|m| m.native_id.is_some())
-    {
-        return contained_in_order(reading, stored, |a, b| {
-            a.native_id.as_deref() == b.native_id.as_deref()
-        });
-    }
     contained_in_order(reading, stored, |a, b| {
-        a.role == b.role && message_text(a) == message_text(b)
+        a.role == b.role && a.blocks == b.blocks
     })
 }
 
@@ -108,16 +113,4 @@ fn contained_in_order(
         }
     }
     true
-}
-
-fn message_text(message: &Message) -> String {
-    message
-        .blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }

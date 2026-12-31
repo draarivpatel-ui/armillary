@@ -231,10 +231,7 @@ fn adapter_folders(adapter: &AdapterDef, os_key: &str) -> Vec<String> {
         }
     }
     for source in &adapter.history_sources {
-        let patterns = source
-            .paths
-            .get(os_key)
-            .or_else(|| source.paths.get("default"));
+        let patterns = source.paths.get(os_key).or_else(|| source.paths.get("default"));
         for pattern in patterns.into_iter().flatten() {
             if let Some(base) = history_base(pattern) {
                 folders.insert(display_pattern(&base));
@@ -267,22 +264,12 @@ pub fn plan_core(env: &dyn Environment) -> FirstRunPlan {
     let os_key = env.os().as_str();
     let adapters = sorted_adapters();
     let entries = catalogue_entries(&adapters, os_key);
-    let folders: BTreeSet<String> = entries
-        .iter()
-        .flat_map(|e| e.folders.iter().cloned())
-        .collect();
-    FirstRunPlan {
-        platform: os_key.to_string(),
-        entries,
-        folders: folders.into_iter().collect(),
-    }
+    let folders: BTreeSet<String> = entries.iter().flat_map(|e| e.folders.iter().cloned()).collect();
+    FirstRunPlan { platform: os_key.to_string(), entries, folders: folders.into_iter().collect() }
 }
 
 /// Every session in the archive (optionally one agent's), read in pages of 200.
-fn all_sessions(
-    archive: &Archive,
-    agent: Option<&str>,
-) -> Result<Vec<armillary_model::Session>, String> {
+fn all_sessions(archive: &Archive, agent: Option<&str>) -> Result<Vec<armillary_model::Session>, String> {
     let mut sessions = Vec::new();
     let mut offset = 0u32;
     loop {
@@ -315,11 +302,7 @@ fn constellations(sessions: &[armillary_model::Session]) -> Vec<Constellation> {
     let mut by_root: BTreeMap<&str, BTreeMap<&str, u32>> = BTreeMap::new();
     for s in sessions {
         if let Some(root) = s.project_root.as_deref() {
-            *by_root
-                .entry(root)
-                .or_default()
-                .entry(s.agent_id.as_str())
-                .or_default() += 1;
+            *by_root.entry(root).or_default().entry(s.agent_id.as_str()).or_default() += 1;
         }
     }
     let mut out: Vec<Constellation> = by_root
@@ -327,33 +310,15 @@ fn constellations(sessions: &[armillary_model::Session]) -> Vec<Constellation> {
         .map(|(root, per_agent)| {
             let mut members: Vec<ConstellationMember> = per_agent
                 .into_iter()
-                .map(|(agent, sessions)| ConstellationMember {
-                    agent_id: agent.to_string(),
-                    sessions,
-                })
+                .map(|(agent, sessions)| ConstellationMember { agent_id: agent.to_string(), sessions })
                 .collect();
             let total = members.iter().map(|m| m.sessions).sum();
             let agents: Vec<String> = members.iter().map(|m| m.agent_id.clone()).collect(); // BTreeMap order: sorted
-            members.sort_by(|a, b| {
-                b.sessions
-                    .cmp(&a.sessions)
-                    .then_with(|| a.agent_id.cmp(&b.agent_id))
-            });
-            Constellation {
-                name: basename(root),
-                root: root.to_string(),
-                agents,
-                members,
-                sessions: total,
-            }
+            members.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| a.agent_id.cmp(&b.agent_id)));
+            Constellation { name: basename(root), root: root.to_string(), agents, members, sessions: total }
         })
         .collect();
-    out.sort_by(|a, b| {
-        b.sessions
-            .cmp(&a.sessions)
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.root.cmp(&b.root))
-    });
+    out.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| a.name.cmp(&b.name)).then_with(|| a.root.cmp(&b.root)));
     out
 }
 
@@ -413,11 +378,7 @@ fn scan_core_with_importer(
     }));
 
     // Detection is passive. A target exists when the agent is installed or has a data folder.
-    let targets = if importer.is_cancelled() {
-        Vec::new()
-    } else {
-        importer::discover_targets(env, fs)
-    };
+    let targets = if importer.is_cancelled() { Vec::new() } else { importer::discover_targets(env, fs) };
     let mut found: Vec<bool> = Vec::with_capacity(adapters.len());
     for (adapter, entry) in adapters.iter().zip(&entries) {
         if importer.is_cancelled() {
@@ -442,12 +403,7 @@ fn scan_core_with_importer(
     }
     let agents_found = found.iter().filter(|f| **f).count() as u32;
 
-    let import_event = |agent_id: &str,
-                        phase: &str,
-                        imported: u32,
-                        known: u32,
-                        error: Option<String>,
-                        projects: Vec<String>| {
+    let import_event = |agent_id: &str, phase: &str, imported: u32, known: u32, error: Option<String>, projects: Vec<String>| {
         emit(FirstRunEvent::Import(ImportPayload {
             agent_id: agent_id.to_string(),
             phase: phase.to_string(),
@@ -489,14 +445,7 @@ fn scan_core_with_importer(
                 return;
             }
             *last_emitted.borrow_mut() = (b.sessions_known, b.sessions_imported);
-            import_event(
-                id,
-                "progress",
-                b.sessions_imported,
-                b.sessions_known,
-                error,
-                Vec::new(),
-            );
+            import_event(id, "progress", b.sessions_imported, b.sessions_known, error, Vec::new());
         };
         let outcome = importer.run_observed(&targets, Some(id), env, &|_| {}, &observer);
         match outcome {
@@ -521,24 +470,10 @@ fn scan_core_with_importer(
                 let (imported, known) = *last.borrow();
                 if importer.is_cancelled() {
                     // A stop ends the whole scan: no further agent is read (R-1).
-                    import_event(
-                        id,
-                        "error",
-                        imported,
-                        known,
-                        Some("Import stopped".to_string()),
-                        Vec::new(),
-                    );
+                    import_event(id, "error", imported, known, Some("Import stopped".to_string()), Vec::new());
                     break;
                 }
-                import_event(
-                    id,
-                    "error",
-                    imported,
-                    known,
-                    Some(redact.apply(&e)),
-                    Vec::new(),
-                );
+                import_event(id, "error", imported, known, Some(redact.apply(&e)), Vec::new());
             }
         }
     }
@@ -577,10 +512,7 @@ pub fn scan_if_consented(
 use crate::archive_api::consent::{ConsentFile, CONSENT_FILE};
 
 fn status_of(state: &ConsentFile) -> FirstRunStatus {
-    FirstRunStatus {
-        consented: state.consented_at.is_some(),
-        completed: state.completed_at.is_some(),
-    }
+    FirstRunStatus { consented: state.consented_at.is_some(), completed: state.completed_at.is_some() }
 }
 
 /// A missing or corrupt file is the default state. Never panics. One reader: archive_api::consent.
@@ -590,8 +522,7 @@ fn read_consent(data_dir: &Path) -> ConsentFile {
 
 fn write_consent(data_dir: &Path, state: &ConsentFile) -> Result<(), String> {
     use std::io::Write;
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("could not create the data folder: {e}"))?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("could not create the data folder: {e}"))?;
     let tmp = data_dir.join("firstrun.json.tmp");
     let target = data_dir.join(CONSENT_FILE);
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
@@ -630,19 +561,17 @@ pub fn status_in(data_dir: &Path) -> FirstRunStatus {
 
 /// Accepting records consent. Declining ("Not now") records the decline, marks the first run
 /// completed so the app opens with an empty archive, and withdraws any earlier consent.
-pub fn record_consent_in(
-    data_dir: &Path,
-    accepted: bool,
-    now_ms: i64,
-) -> Result<FirstRunStatus, String> {
+pub fn record_consent_in(data_dir: &Path, accepted: bool, now_ms: i64) -> Result<FirstRunStatus, String> {
     let mut state = read_consent(data_dir);
     if accepted {
         state.consented_at = Some(now_ms);
         state.declined_at = None;
+        state.told_login_shell = Some(true);
     } else {
         state.consented_at = None;
         state.declined_at = Some(now_ms);
         state.completed_at = Some(now_ms);
+        state.told_login_shell = None;
     }
     write_consent(data_dir, &state)?;
     Ok(status_of(&state))
@@ -713,11 +642,7 @@ pub fn fps_report_line(line: &str) {
     println!("{text}");
     if let FpsSink::StdoutAndFile(path) = sink {
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{text}");
         }
     }
@@ -747,22 +672,25 @@ pub fn firstrun_plan() -> FirstRunPlan {
     plan_core(&SystemEnvironment)
 }
 
-fn prepare_shell_env_unless_scoped() {
+fn prepare_shell_env_unless_scoped(data_dir: &Path) {
     let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
-    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) {
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref())
+        && crate::archive_api::consent::told_login_shell(data_dir)
+    {
         orrery_adapters::shell_env::prepare();
     }
 }
 
 #[tauri::command]
 pub fn firstrun_consent(app: tauri::AppHandle, accepted: bool) -> Result<FirstRunStatus, String> {
-    let status = record_consent_in(&app_data_dir(&app)?, accepted, now_ms())?;
+    let data_dir = app_data_dir(&app)?;
+    let status = record_consent_in(&data_dir, accepted, now_ms())?;
     if !accepted {
         // Withdrawing consent (Not now, also on a Replay) stops the watcher, the live detector and
         // any running import at once; nothing reads the agent folders after this.
         crate::launch::stop_background_services(&app);
     } else {
-        prepare_shell_env_unless_scoped();
+        prepare_shell_env_unless_scoped(&data_dir);
     }
     Ok(status)
 }
@@ -790,7 +718,7 @@ pub async fn firstrun_scan(
         if !consent_recorded(&data_dir) {
             return Err("consent not recorded".to_string());
         }
-        prepare_shell_env_unless_scoped();
+        prepare_shell_env_unless_scoped(&data_dir);
         orrery_adapters::shell_env::wait_ready(std::time::Duration::from_millis(1500));
         // Detection and discovery honour ARMILLARY_DETECT_SCOPE=home (captures and tests never see
         // this machine's installed apps or PATH outside the temporary HOME).
@@ -798,16 +726,9 @@ pub async fn firstrun_scan(
         if !consent_recorded(&data_dir) {
             return Err("consent not recorded".to_string());
         }
-        let done = scan_core_with_epoch(
-            env.as_ref(),
-            fs.as_ref(),
-            archive,
-            epoch,
-            live_sessions,
-            &|ev| {
-                let _ = emitter.emit(ev.name(), ev.payload_json());
-            },
-        )?;
+        let done = scan_core_with_epoch(env.as_ref(), fs.as_ref(), archive, epoch, live_sessions, &|ev| {
+            let _ = emitter.emit(ev.name(), ev.payload_json());
+        })?;
         let discovered = if importer::current_epoch() != epoch {
             Vec::new()
         } else {
@@ -849,9 +770,9 @@ pub fn firstrun_fps_report(line: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orrery_adapters::env::SystemFileSystem;
     use crate::importer::testutil::{stage_history_adapter_to_home, staged_targets};
     use crate::importer::{BatchProgress, Importer};
-    use orrery_adapters::env::SystemFileSystem;
     use orrery_adapters::env::{MockEnvironment, TargetOs};
     use orrery_adapters::{builtin_adapters, FileSystem};
     use std::path::PathBuf;
@@ -877,10 +798,7 @@ mod tests {
 
     impl CountingFs {
         fn new() -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                inner: SystemFileSystem,
-            }
+            Self { calls: AtomicUsize::new(0), inner: SystemFileSystem }
         }
         fn count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -964,11 +882,7 @@ mod tests {
     fn stage_corrupt_claude_session(home: &Path) {
         let dir = home.join(".claude/projects/broken-project");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("broken.jsonl"),
-            b"{ this is not json\n{\"also\": \n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("broken.jsonl"), b"{ this is not json\n{\"also\": \n").unwrap();
     }
 
     fn collect() -> (Mutex<Vec<FirstRunEvent>>,) {
@@ -982,20 +896,12 @@ mod tests {
         // plan_core takes no FileSystem at all, so it cannot touch one; the home below does not
         // exist and must never show up in the output either.
         for os in [TargetOs::Macos, TargetOs::Linux, TargetOs::Windows] {
-            let home = if os == TargetOs::Windows {
-                "C:\\Users\\secret-person"
-            } else {
-                "/Users/secret-person"
-            };
+            let home = if os == TargetOs::Windows { "C:\\Users\\secret-person" } else { "/Users/secret-person" };
             let env = MockEnvironment::new(os, home);
             let plan = plan_core(&env);
 
             assert_eq!(plan.platform, os.as_str());
-            assert_eq!(
-                plan.entries.len(),
-                builtin_adapters().len(),
-                "one entry per builtin"
-            );
+            assert_eq!(plan.entries.len(), builtin_adapters().len(), "one entry per builtin");
             assert!(!plan.entries.is_empty());
 
             let ids: Vec<&str> = plan.entries.iter().map(|e| e.id.as_str()).collect();
@@ -1005,19 +911,10 @@ mod tests {
             assert_eq!(ids, sorted, "ids unique and sorted");
 
             for e in &plan.entries {
-                assert!(
-                    FAMILIES.contains(&e.family.as_str()),
-                    "{} has family {}",
-                    e.id,
-                    e.family
-                );
+                assert!(FAMILIES.contains(&e.family.as_str()), "{} has family {}", e.id, e.family);
                 assert!(!e.name.is_empty() && !e.kind.is_empty());
             }
-            let claude = plan
-                .entries
-                .iter()
-                .find(|e| e.id == "claude-code")
-                .expect("claude-code");
+            let claude = plan.entries.iter().find(|e| e.id == "claude-code").expect("claude-code");
             assert_eq!(claude.family, "anthropic");
             assert!(claude.history);
 
@@ -1036,10 +933,7 @@ mod tests {
                     os.as_str()
                 );
                 if os == TargetOs::Windows {
-                    assert!(
-                        !f.contains("%USERPROFILE%"),
-                        "windows home must show as ~: {f}"
-                    );
+                    assert!(!f.contains("%USERPROFILE%"), "windows home must show as ~: {f}");
                 }
             }
             // Per-agent folders: home-relative, $VAR or %VAR% only (never cwd-relative), sorted, unique.
@@ -1050,64 +944,30 @@ mod tests {
                 sorted.dedup();
                 assert_eq!(e.folders, sorted, "{} folders sorted and unique", e.id);
                 for f in &e.folders {
-                    assert!(
-                        f.starts_with(['~', '$', '%']) || f.starts_with('/'),
-                        "{} has non-absolute folder {f}",
-                        e.id
-                    );
-                    assert!(
-                        !f.starts_with("./") && !f.starts_with('.'),
-                        "{} has relative folder {f}",
-                        e.id
-                    );
+                    assert!(f.starts_with(['~', '$', '%']) || f.starts_with('/'), "{} has non-absolute folder {f}", e.id);
+                    assert!(!f.starts_with("./") && !f.starts_with('.'), "{} has relative folder {f}", e.id);
                     assert!(!f.contains("secret-person"));
                 }
                 union.extend(e.folders.iter().cloned());
             }
             union.sort();
             union.dedup();
-            assert_eq!(
-                plan.folders, union,
-                "flat list is the sorted union of every entry's folders"
-            );
+            assert_eq!(plan.folders, union, "flat list is the sorted union of every entry's folders");
             let claude = plan.entries.iter().find(|e| e.id == "claude-code").unwrap();
-            let want = if os == TargetOs::Windows {
-                "~\\.claude\\projects"
-            } else {
-                "~/.claude/projects"
-            };
-            assert!(
-                claude.folders.iter().any(|f| f == want),
-                "claude-code folders: {:?}",
-                claude.folders
-            );
-            assert!(
-                claude.folders.len() >= 2,
-                "detection folders and history bases both count"
-            );
+            let want = if os == TargetOs::Windows { "~\\.claude\\projects" } else { "~/.claude/projects" };
+            assert!(claude.folders.iter().any(|f| f == want), "claude-code folders: {:?}", claude.folders);
+            assert!(claude.folders.len() >= 2, "detection folders and history bases both count");
             for f in &plan.folders {
-                assert!(
-                    !f.starts_with('.'),
-                    "relative pattern in the flat list: {f}"
-                );
+                assert!(!f.starts_with('.'), "relative pattern in the flat list: {f}");
             }
 
             if os == TargetOs::Windows {
                 assert!(plan.folders.iter().any(|f| f.starts_with("~\\.claude")));
-                assert!(
-                    plan.folders.iter().any(|f| f.starts_with("%APPDATA%")),
-                    "other %VARS% stay as written"
-                );
+                assert!(plan.folders.iter().any(|f| f.starts_with("%APPDATA%")), "other %VARS% stay as written");
             } else {
                 assert!(plan.folders.iter().any(|f| f == "~/.claude/projects"));
-                assert!(
-                    plan.folders.iter().any(|f| f.starts_with('$')),
-                    "$VAR patterns are kept"
-                );
-                assert!(
-                    !plan.folders.iter().any(|f| f == ".aider.chat.history.md"),
-                    "relative patterns are excluded"
-                );
+                assert!(plan.folders.iter().any(|f| f.starts_with('$')), "$VAR patterns are kept");
+                assert!(!plan.folders.iter().any(|f| f == ".aider.chat.history.md"), "relative patterns are excluded");
             }
         }
     }
@@ -1128,17 +988,12 @@ mod tests {
             events.lock().unwrap().push(e)
         });
         assert_eq!(result.unwrap_err(), "consent not recorded");
-        assert!(
-            events.lock().unwrap().is_empty(),
-            "no events before consent"
-        );
+        assert!(events.lock().unwrap().is_empty(), "no events before consent");
         assert_eq!(fs.count(), 0, "no filesystem call before consent");
 
         // "Not now" is also not consent.
         record_consent_in(data.path(), false, 5).unwrap();
-        let again = scan_if_consented(data.path(), &env, &fs, archive, 0, &|e| {
-            events.lock().unwrap().push(e)
-        });
+        let again = scan_if_consented(data.path(), &env, &fs, archive, 0, &|e| events.lock().unwrap().push(e));
         assert_eq!(again.unwrap_err(), "consent not recorded");
         assert!(events.lock().unwrap().is_empty());
         assert_eq!(fs.count(), 0);
@@ -1188,10 +1043,7 @@ mod tests {
         }
         for a in &agent_events {
             for f in &a.folders {
-                assert!(
-                    f.starts_with("~/") || f == "~",
-                    "folder must be home-relative: {f}"
-                );
+                assert!(f.starts_with("~/") || f == "~", "folder must be home-relative: {f}");
             }
         }
 
@@ -1199,24 +1051,14 @@ mod tests {
         let home_str = home.to_string_lossy().to_string();
         for e in &events {
             let json = e.payload_json().to_string();
-            assert!(
-                !json.contains(&home_str),
-                "{} leaked the home path: {json}",
-                e.name()
-            );
+            assert!(!json.contains(&home_str), "{} leaked the home path: {json}", e.name());
         }
 
         // Then imports, then exactly one Done, last.
         let rest = &events[entries.len() + 1..];
-        let dones = rest
-            .iter()
-            .filter(|e| matches!(e, FirstRunEvent::Done(_)))
-            .count();
+        let dones = rest.iter().filter(|e| matches!(e, FirstRunEvent::Done(_))).count();
         assert_eq!(dones, 1, "exactly one done event");
-        assert!(
-            matches!(rest.last(), Some(FirstRunEvent::Done(_))),
-            "done is last"
-        );
+        assert!(matches!(rest.last(), Some(FirstRunEvent::Done(_))), "done is last");
         let imports: Vec<&ImportPayload> = rest
             .iter()
             .filter_map(|e| match e {
@@ -1224,11 +1066,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            rest.len(),
-            imports.len() + 1,
-            "only import events sit between agents and done"
-        );
+        assert_eq!(rest.len(), imports.len() + 1, "only import events sit between agents and done");
 
         let found_with_history: Vec<&str> = agent_events
             .iter()
@@ -1238,37 +1076,20 @@ mod tests {
         let mut finished_total = 0u32;
         let mut seen_agents: Vec<&str> = Vec::new();
         for p in &imports {
-            assert!(
-                found_with_history.contains(&p.agent_id.as_str()),
-                "import for a not-found agent: {}",
-                p.agent_id
-            );
+            assert!(found_with_history.contains(&p.agent_id.as_str()), "import for a not-found agent: {}", p.agent_id);
             if !seen_agents.contains(&p.agent_id.as_str()) {
                 seen_agents.push(&p.agent_id);
             }
         }
         for id in &seen_agents {
             let seq: Vec<&&ImportPayload> = imports.iter().filter(|p| p.agent_id == *id).collect();
-            assert_eq!(
-                seq.first().unwrap().phase,
-                "started",
-                "{id} starts with started"
-            );
+            assert_eq!(seq.first().unwrap().phase, "started", "{id} starts with started");
             let last = seq.last().unwrap();
-            assert!(
-                last.phase == "finished" || last.phase == "error",
-                "{id} ends with finished or error"
-            );
+            assert!(last.phase == "finished" || last.phase == "error", "{id} ends with finished or error");
             let mut prev = 0;
             for p in &seq {
-                assert!(
-                    p.sessions_imported >= prev,
-                    "{id} sessionsImported must not decrease"
-                );
-                assert!(
-                    p.sessions_known >= p.sessions_imported,
-                    "{id} known >= imported"
-                );
+                assert!(p.sessions_imported >= prev, "{id} sessionsImported must not decrease");
+                assert!(p.sessions_known >= p.sessions_imported, "{id} known >= imported");
                 prev = p.sessions_imported;
             }
             if last.phase == "finished" {
@@ -1276,48 +1097,27 @@ mod tests {
             }
         }
         for id in ["claude-code", "codex-cli", "gemini-cli"] {
-            let last = imports
-                .iter()
-                .rev()
-                .find(|p| p.agent_id == id)
-                .unwrap_or_else(|| panic!("{id} has import events"));
+            let last = imports.iter().rev().find(|p| p.agent_id == id).unwrap_or_else(|| panic!("{id} has import events"));
             assert_eq!(last.phase, "finished", "{id} import finishes");
         }
 
         // The malformed session file is reported (finished with an error, home hidden), and the
         // good sessions beside it still import.
-        let claude_last = imports
-            .iter()
-            .rev()
-            .find(|p| p.agent_id == "claude-code")
-            .unwrap();
+        let claude_last = imports.iter().rev().find(|p| p.agent_id == "claude-code").unwrap();
         assert_eq!(claude_last.phase, "finished");
-        assert!(
-            claude_last.error.is_some(),
-            "corrupt source must be reported: {claude_last:?}"
-        );
+        assert!(claude_last.error.is_some(), "corrupt source must be reported: {claude_last:?}");
         assert!(claude_last.sessions_imported >= 1);
-        assert!(
-            done.errors >= 1,
-            "the corrupt source counts as an error: {done:?}"
-        );
+        assert!(done.errors >= 1, "the corrupt source counts as an error: {done:?}");
 
         // Done totals.
         assert_eq!(done.catalogue_size as usize, entries.len());
-        assert_eq!(
-            done.agents_found as usize,
-            agent_events.iter().filter(|a| a.found).count()
-        );
+        assert_eq!(done.agents_found as usize, agent_events.iter().filter(|a| a.found).count());
         assert_eq!(done.sessions_imported, finished_total);
         assert!(done.sessions_imported > 0);
         assert_eq!(done.live_sessions, 3);
         assert!(!done.constellations.is_empty());
         for c in &done.constellations {
-            assert!(
-                !c.name.contains('/') && !c.name.contains('\\'),
-                "name must be a basename: {}",
-                c.name
-            );
+            assert!(!c.name.contains('/') && !c.name.contains('\\'), "name must be a basename: {}", c.name);
             assert!(!c.agents.is_empty() && c.sessions > 0);
             for a in &c.agents {
                 let found = agent_events.iter().any(|e| &e.id == a && e.found);
@@ -1325,34 +1125,21 @@ mod tests {
             }
         }
         match rest.last() {
-            Some(FirstRunEvent::Done(d)) => {
-                assert_eq!(d, &done, "emitted done equals returned done")
-            }
+            Some(FirstRunEvent::Done(d)) => assert_eq!(d, &done, "emitted done equals returned done"),
             _ => unreachable!(),
         }
         // Members: this agent's share per project.
         for c in &done.constellations {
             assert!(!c.members.is_empty(), "{} has members", c.name);
-            assert_eq!(
-                c.members.iter().map(|m| m.sessions).sum::<u32>(),
-                c.sessions,
-                "{} member sum",
-                c.name
-            );
+            assert_eq!(c.members.iter().map(|m| m.sessions).sum::<u32>(), c.sessions, "{} member sum", c.name);
             for m in &c.members {
-                assert!(
-                    c.agents.contains(&m.agent_id),
-                    "member {} missing from agents of {}",
-                    m.agent_id,
-                    c.name
-                );
+                assert!(c.agents.contains(&m.agent_id), "member {} missing from agents of {}", m.agent_id, c.name);
                 assert!(m.sessions > 0);
             }
             assert_eq!(c.members.len(), c.agents.len());
             for w in c.members.windows(2) {
                 assert!(
-                    w[0].sessions > w[1].sessions
-                        || (w[0].sessions == w[1].sessions && w[0].agent_id < w[1].agent_id),
+                    w[0].sessions > w[1].sessions || (w[0].sessions == w[1].sessions && w[0].agent_id < w[1].agent_id),
                     "members out of order in {}: {:?}",
                     c.name,
                     c.members
@@ -1360,15 +1147,11 @@ mod tests {
             }
         }
         let wire = serde_json::to_value(&done.constellations[0]).unwrap();
-        assert!(
-            wire["members"][0].get("agentId").is_some()
-                && wire["members"][0].get("sessions").is_some()
-        );
+        assert!(wire["members"][0].get("agentId").is_some() && wire["members"][0].get("sessions").is_some());
         // Sorted by sessions desc, then name asc.
         for w in done.constellations.windows(2) {
             assert!(
-                w[0].sessions > w[1].sessions
-                    || (w[0].sessions == w[1].sessions && w[0].name <= w[1].name),
+                w[0].sessions > w[1].sessions || (w[0].sessions == w[1].sessions && w[0].name <= w[1].name),
                 "constellations out of order"
             );
         }
@@ -1380,10 +1163,7 @@ mod tests {
     fn consent_file_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        let s = |consented, completed| FirstRunStatus {
-            consented,
-            completed,
-        };
+        let s = |consented, completed| FirstRunStatus { consented, completed };
 
         assert_eq!(status_in(d), s(false, false));
         assert!(!consent_recorded(d));
@@ -1392,55 +1172,35 @@ mod tests {
         assert_eq!(status_in(d), s(true, false));
         assert_eq!(mark_completed_in(d, 200).unwrap(), s(true, true));
         assert_eq!(reset_for_replay_in(d).unwrap(), s(true, false));
-        assert_eq!(
-            status_in(d),
-            s(true, false),
-            "consent survives replay reset"
-        );
+        assert_eq!(status_in(d), s(true, false), "consent survives replay reset");
 
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(d.join("firstrun.json")).unwrap()).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("firstrun.json")).unwrap()).unwrap();
         assert_eq!(raw["version"], 1);
         assert_eq!(raw["consentedAt"], 100);
         assert!(raw["completedAt"].is_null());
         assert!(raw["declinedAt"].is_null());
-        assert!(
-            !d.join("firstrun.json.tmp").exists(),
-            "no temp file left behind"
-        );
+        assert!(!d.join("firstrun.json.tmp").exists(), "no temp file left behind");
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(d.join("firstrun.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(d.join("firstrun.json")).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
 
         // "Not now" on a fresh dir: completed, but not consented.
         let fresh = tempfile::tempdir().unwrap();
-        assert_eq!(
-            record_consent_in(fresh.path(), false, 50).unwrap(),
-            s(false, true)
-        );
+        assert_eq!(record_consent_in(fresh.path(), false, 50).unwrap(), s(false, true));
         assert!(!consent_recorded(fresh.path()));
         let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(fresh.path().join("firstrun.json")).unwrap())
-                .unwrap();
+            serde_json::from_slice(&std::fs::read(fresh.path().join("firstrun.json")).unwrap()).unwrap();
         assert_eq!(raw["declinedAt"], 50);
         assert_eq!(raw["completedAt"], 50);
         assert!(raw["consentedAt"].is_null());
         // Saying yes later (replay) clears the decline.
-        assert_eq!(
-            record_consent_in(fresh.path(), true, 60).unwrap().consented,
-            true
-        );
+        assert_eq!(record_consent_in(fresh.path(), true, 60).unwrap().consented, true);
         let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(fresh.path().join("firstrun.json")).unwrap())
-                .unwrap();
+            serde_json::from_slice(&std::fs::read(fresh.path().join("firstrun.json")).unwrap()).unwrap();
         assert!(raw["declinedAt"].is_null());
         assert!(!fresh.path().join("firstrun.json.tmp").exists());
 
@@ -1450,10 +1210,7 @@ mod tests {
         assert_eq!(status_in(bad.path()), s(false, false));
         assert!(!consent_recorded(bad.path()));
         // And a good write recovers it.
-        assert_eq!(
-            record_consent_in(bad.path(), true, 1).unwrap(),
-            s(true, false)
-        );
+        assert_eq!(record_consent_in(bad.path(), true, 1).unwrap(), s(true, false));
     }
 
     #[test]
@@ -1472,6 +1229,10 @@ mod tests {
             raw.get("toldLoginShell").is_none(),
             "an old consent has no shell disclosure field"
         );
+        assert!(
+            !crate::archive_api::consent::told_login_shell(old.path()),
+            "an old consent does not allow the shell lookup"
+        );
 
         let accepted = tempfile::tempdir().unwrap();
         record_consent_in(accepted.path(), true, 300).unwrap();
@@ -1482,6 +1243,7 @@ mod tests {
             raw["toldLoginShell"], true,
             "accepting the new first screen records the shell disclosure"
         );
+        assert!(crate::archive_api::consent::told_login_shell(accepted.path()));
 
         let declined = tempfile::tempdir().unwrap();
         record_consent_in(declined.path(), false, 400).unwrap();
@@ -1492,6 +1254,7 @@ mod tests {
             raw["toldLoginShell"], true,
             "Not now never records the shell disclosure"
         );
+        assert!(!crate::archive_api::consent::told_login_shell(declined.path()));
     }
 
     // 5 ------------------------------------------------------------------------------------
@@ -1503,37 +1266,23 @@ mod tests {
         let _ = staged_targets(&home); // claude-code and codex-cli in real layouts
         let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap());
         let targets = importer::discover_targets(&env, &SystemFileSystem);
-        assert!(
-            targets.iter().any(|t| t.adapter.id == "claude-code"),
-            "claude-code discovered"
-        );
+        assert!(targets.iter().any(|t| t.adapter.id == "claude-code"), "claude-code discovered");
 
         let seen: Mutex<Vec<BatchProgress>> = Mutex::new(Vec::new());
         let archive = Arc::new(Archive::in_memory().unwrap());
         let summary = Importer::new(archive)
-            .run_observed(&targets, Some("claude-code"), &env, &|_| {}, &|b| {
-                seen.lock().unwrap().push(b)
-            })
+            .run_observed(&targets, Some("claude-code"), &env, &|_| {}, &|b| seen.lock().unwrap().push(b))
             .expect("observed run");
         let seen = seen.into_inner().unwrap();
 
         assert!(!seen.is_empty(), "observer must be called");
         assert!(seen.iter().all(|b| b.agent_id == "claude-code"));
-        assert!(
-            seen.iter().any(|b| b.sessions_imported > 0),
-            "some batch reports imported sessions"
-        );
+        assert!(seen.iter().any(|b| b.sessions_imported > 0), "some batch reports imported sessions");
         let mut prev_imported = 0;
         let mut prev_known = 0;
         for b in &seen {
-            assert!(
-                b.sessions_known >= b.sessions_imported,
-                "known >= imported: {b:?}"
-            );
-            assert!(
-                b.sessions_imported >= prev_imported && b.sessions_known >= prev_known,
-                "monotonic: {b:?}"
-            );
+            assert!(b.sessions_known >= b.sessions_imported, "known >= imported: {b:?}");
+            assert!(b.sessions_imported >= prev_imported && b.sessions_known >= prev_known, "monotonic: {b:?}");
             prev_imported = b.sessions_imported;
             prev_known = b.sessions_known;
         }
@@ -1554,10 +1303,9 @@ mod tests {
     #[test]
     #[ignore]
     fn record_demo_event_log() {
-        let (Ok(out), Ok(demo_home)) = (
-            std::env::var("ARMILLARY_RECORD_FIRSTRUN_LOG"),
-            std::env::var("ARMILLARY_DEMO_HOME"),
-        ) else {
+        let (Ok(out), Ok(demo_home)) =
+            (std::env::var("ARMILLARY_RECORD_FIRSTRUN_LOG"), std::env::var("ARMILLARY_DEMO_HOME"))
+        else {
             eprintln!("record_demo_event_log: set ARMILLARY_RECORD_FIRSTRUN_LOG and ARMILLARY_DEMO_HOME to run");
             return;
         };
@@ -1572,10 +1320,7 @@ mod tests {
         let home = home.canonicalize().expect("demo home must exist");
         let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap());
         // Only the demo home is visible: the log must not depend on this machine's installed apps.
-        let fs = HomeOnlyFs {
-            home: home.clone(),
-            inner: SystemFileSystem,
-        };
+        let fs = HomeOnlyFs { home: home.clone(), inner: SystemFileSystem };
         let archive = Arc::new(Archive::in_memory().unwrap());
         let start = std::time::Instant::now();
         let recorded: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
@@ -1607,25 +1352,15 @@ mod tests {
         let h = home.to_string_lossy();
 
         assert_eq!(r.path(&home.join(".claude/projects")), "~/.claude/projects");
-        let err = format!(
-            "unable to open database file {h}/.local/share/opencode/opencode.db (os error 2)"
-        );
+        let err = format!("unable to open database file {h}/.local/share/opencode/opencode.db (os error 2)");
         let shown = r.apply(&err);
         assert!(!shown.contains(h.as_ref()), "leaked: {shown}");
         assert!(shown.contains("~/.local/share/opencode/opencode.db"));
         // Two spellings of one home (symlinked tmp on macOS): the longer one must not be half-eaten.
         let two = MockEnvironment::new(TargetOs::Macos, "/tmp/armillary-redact-check");
-        let r2 = Redactor {
-            homes: vec![
-                "/private/tmp/armillary-redact-check".into(),
-                "/tmp/armillary-redact-check".into(),
-            ],
-        };
+        let r2 = Redactor { homes: vec!["/private/tmp/armillary-redact-check".into(), "/tmp/armillary-redact-check".into()] };
         let _ = two;
-        assert_eq!(
-            r2.apply("/private/tmp/armillary-redact-check/a and /tmp/armillary-redact-check/b"),
-            "~/a and ~/b"
-        );
+        assert_eq!(r2.apply("/private/tmp/armillary-redact-check/a and /tmp/armillary-redact-check/b"), "~/a and ~/b");
         // A bare "/" home must never turn every slash into "~".
         let root = MockEnvironment::new(TargetOs::Linux, "/");
         assert_eq!(Redactor::new(&root).apply("/etc/hosts"), "/etc/hosts");
@@ -1635,34 +1370,13 @@ mod tests {
 
     #[test]
     fn history_base_trims_to_a_folder() {
-        assert_eq!(
-            history_base("~/.claude/projects/*/*.jsonl").as_deref(),
-            Some("~/.claude/projects")
-        );
-        assert_eq!(
-            history_base("~/.codex/sessions/**/rollout-*.jsonl").as_deref(),
-            Some("~/.codex/sessions")
-        );
-        assert_eq!(
-            history_base("~/.local/share/amp/threads/T-*.json").as_deref(),
-            Some("~/.local/share/amp/threads")
-        );
-        assert_eq!(
-            history_base("~/.hermes/state.db").as_deref(),
-            Some("~/.hermes")
-        );
-        assert_eq!(
-            history_base("%USERPROFILE%\\.gemini\\tmp\\*\\chats\\x.jsonl").as_deref(),
-            Some("%USERPROFILE%\\.gemini\\tmp")
-        );
-        assert_eq!(
-            history_base("$GOOSE_PATH_ROOT/data/sessions/sessions.db").as_deref(),
-            Some("$GOOSE_PATH_ROOT/data/sessions")
-        );
-        assert_eq!(
-            history_base(".aider.chat.history.md").as_deref(),
-            Some(".aider.chat.history.md")
-        );
+        assert_eq!(history_base("~/.claude/projects/*/*.jsonl").as_deref(), Some("~/.claude/projects"));
+        assert_eq!(history_base("~/.codex/sessions/**/rollout-*.jsonl").as_deref(), Some("~/.codex/sessions"));
+        assert_eq!(history_base("~/.local/share/amp/threads/T-*.json").as_deref(), Some("~/.local/share/amp/threads"));
+        assert_eq!(history_base("~/.hermes/state.db").as_deref(), Some("~/.hermes"));
+        assert_eq!(history_base("%USERPROFILE%\\.gemini\\tmp\\*\\chats\\x.jsonl").as_deref(), Some("%USERPROFILE%\\.gemini\\tmp"));
+        assert_eq!(history_base("$GOOSE_PATH_ROOT/data/sessions/sessions.db").as_deref(), Some("$GOOSE_PATH_ROOT/data/sessions"));
+        assert_eq!(history_base(".aider.chat.history.md").as_deref(), Some(".aider.chat.history.md"));
         assert_eq!(history_base("**/.aider.chat.history.md"), None);
     }
 
@@ -1670,22 +1384,13 @@ mod tests {
 
     #[test]
     fn fps_helpers_format_and_route() {
-        assert_eq!(
-            fps_line("scene fps=59.8 frames=600"),
-            "[armillary-fps] scene fps=59.8 frames=600"
-        );
+        assert_eq!(fps_line("scene fps=59.8 frames=600"), "[armillary-fps] scene fps=59.8 frames=600");
         assert_eq!(fps_line("a\nb\r\tc"), "[armillary-fps] a b  c");
-        assert_eq!(
-            fps_line(&"x".repeat(1000)).len(),
-            "[armillary-fps] ".len() + 400
-        );
+        assert_eq!(fps_line(&"x".repeat(1000)).len(), "[armillary-fps] ".len() + 400);
         assert_eq!(fps_sink(None), FpsSink::Off);
         assert_eq!(fps_sink(Some("")), FpsSink::Off);
         assert_eq!(fps_sink(Some("1")), FpsSink::StdoutOnly);
-        assert_eq!(
-            fps_sink(Some("/tmp/fps.log")),
-            FpsSink::StdoutAndFile("/tmp/fps.log".into())
-        );
+        assert_eq!(fps_sink(Some("/tmp/fps.log")), FpsSink::StdoutAndFile("/tmp/fps.log".into()));
     }
 
     // 10 -----------------------------------------------------------------------------------
@@ -1702,14 +1407,7 @@ mod tests {
         });
         assert_eq!(e.name(), "firstrun:import");
         let v = e.payload_json();
-        for key in [
-            "agentId",
-            "phase",
-            "sessionsImported",
-            "sessionsKnown",
-            "error",
-            "projects",
-        ] {
+        for key in ["agentId", "phase", "sessionsImported", "sessionsKnown", "error", "projects"] {
             assert!(v.get(key).is_some(), "missing {key}");
         }
         assert!(v["error"].is_null());
@@ -1721,14 +1419,7 @@ mod tests {
             catalogue_size: 4,
             errors: 0,
         });
-        for key in [
-            "constellations",
-            "liveSessions",
-            "sessionsImported",
-            "agentsFound",
-            "catalogueSize",
-            "errors",
-        ] {
+        for key in ["constellations", "liveSessions", "sessionsImported", "agentsFound", "catalogueSize", "errors"] {
             assert!(d.payload_json().get(key).is_some(), "missing {key}");
         }
     }
@@ -1755,15 +1446,8 @@ mod tests {
             "expected 40 to 45 progress events, got {}",
             emitted.len()
         );
-        assert_eq!(
-            *emitted.last().unwrap(),
-            (1000, 1000),
-            "the last event reaches known"
-        );
-        assert!(
-            emitted.windows(2).all(|w| w[1].1 >= w[0].1),
-            "imported never decreases"
-        );
+        assert_eq!(*emitted.last().unwrap(), (1000, 1000), "the last event reaches known");
+        assert!(emitted.windows(2).all(|w| w[1].1 >= w[0].1), "imported never decreases");
 
         // Same input, same output.
         let mut again = 0;
@@ -1777,27 +1461,12 @@ mod tests {
         assert_eq!(again, emitted.len());
 
         // Rules in isolation.
-        assert!(
-            progress_due(true, 10, 3, (10, 3)),
-            "an error always goes out"
-        );
+        assert!(progress_due(true, 10, 3, (10, 3)), "an error always goes out");
         assert!(progress_due(false, 11, 3, (10, 3)), "known changed");
-        assert!(
-            progress_due(false, 10, 10, (10, 9)),
-            "imported reached known"
-        );
-        assert!(
-            !progress_due(false, 100, 51, (100, 50)),
-            "advance of 1 < max(1, 100/40)"
-        );
-        assert!(
-            progress_due(false, 100, 53, (100, 50)),
-            "advance of 3 >= 100/40 = 2"
-        );
+        assert!(progress_due(false, 10, 10, (10, 9)), "imported reached known");
+        assert!(!progress_due(false, 100, 51, (100, 50)), "advance of 1 < max(1, 100/40)");
+        assert!(progress_due(false, 100, 53, (100, 50)), "advance of 3 >= 100/40 = 2");
         assert!(!progress_due(false, 5, 3, (5, 3)), "nothing changed");
-        assert!(
-            progress_due(false, 3, 1, (3, 0)),
-            "small histories advance by at least 1"
-        );
+        assert!(progress_due(false, 3, 1, (3, 0)), "small histories advance by at least 1");
     }
 }
