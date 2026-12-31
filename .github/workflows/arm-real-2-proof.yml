@@ -12,7 +12,7 @@ env:
 jobs:
   regression:
     name: real-file regression tests
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 35
     permissions:
       contents: read
@@ -53,7 +53,7 @@ jobs:
   crates:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: crate tests
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: read
@@ -68,7 +68,7 @@ jobs:
   app:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
@@ -182,7 +182,7 @@ jobs:
   upgrade_0_1_11:
     if: github.ref == 'refs/heads/proof/arm-real-2-final'
     name: direct upgrade from released 0.1.11
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     permissions:
       contents: read
