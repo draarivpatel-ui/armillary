@@ -139,6 +139,22 @@ fn process_npm_packages_are_exact_package_names() {
 }
 
 #[test]
+fn process_install_paths_are_relative_lowercase_paths() {
+    for spec in builtin_adapters() {
+        for path in &spec.detection.process_install_paths {
+            assert!(
+                !path.starts_with('/')
+                    && !path.starts_with('~')
+                    && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+                    && path.chars().all(|c| !c.is_ascii_uppercase()),
+                "{}: process_install_paths entry {path} is not a relative lowercase install path",
+                spec.id
+            );
+        }
+    }
+}
+
+#[test]
 fn every_generic_name_is_one_of_the_specs_binaries() {
     for (spec, bin) in generic_entries() {
         assert!(

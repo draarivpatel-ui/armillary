@@ -37,6 +37,7 @@ pub struct ProcessInfo {
 pub struct ProcessMatchRule {
     pub binary: String,
     pub npm_packages: Vec<String>,
+    pub install_paths: Vec<String>,
 }
 
 impl ProcessMatchRule {
@@ -44,6 +45,7 @@ impl ProcessMatchRule {
         Self {
             binary: binary.into(),
             npm_packages,
+            install_paths: Vec::new(),
         }
     }
 }
@@ -176,12 +178,23 @@ fn path_tail_matches_packaged_agent(arg: &OsStr, known_lower: &str) -> bool {
 }
 
 fn normalized_path_parts(path: &OsStr) -> Vec<String> {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect()
+    let text = path.to_string_lossy().replace('\\', "/");
+    let absolute = text.starts_with('/') || (text.len() > 2 && text.as_bytes()[1] == b':');
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|last| last != "..") {
+                    out.pop();
+                } else if !absolute {
+                    out.push(part.to_string());
+                }
+            }
+            _ => out.push(part.to_string()),
+        }
+    }
+    out
 }
 
 fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
@@ -193,7 +206,7 @@ fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
         return false;
     }
     let parts = normalized_path_parts(path);
-    if parts.len() <= package_parts.len() + 1 {
+    if parts.iter().any(|part| part == "..") || parts.len() <= package_parts.len() + 1 {
         return false;
     }
     let width = package_parts.len() + 1;
@@ -209,6 +222,32 @@ fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
 
 fn path_inside_any_npm_package(path: &OsStr, packages: &[String]) -> bool {
     packages.iter().any(|package| path_inside_npm_package(path, package))
+}
+
+fn path_inside_install_path(path: &OsStr, install_path: &str) -> bool {
+    let install_text = install_path.replace('\\', "/");
+    let install_parts = install_text
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if install_parts.is_empty() {
+        return false;
+    }
+    let parts = normalized_path_parts(path);
+    if parts.iter().any(|part| part == "..") || parts.len() <= install_parts.len() {
+        return false;
+    }
+    (0..=parts.len() - install_parts.len()).any(|start| {
+        parts[start..start + install_parts.len()]
+            .iter()
+            .map(String::as_str)
+            .eq(install_parts.iter().copied())
+            && start + install_parts.len() < parts.len()
+    })
+}
+
+fn path_inside_any_install_path(path: &OsStr, install_paths: &[String]) -> bool {
+    install_paths.iter().any(|install_path| path_inside_install_path(path, install_path))
 }
 
 fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
@@ -487,14 +526,20 @@ impl ProcessScanner for SysinfoProcessScanner {
                     });
                 let matches_packaged_executable = !interpreter
                     && (process.exe().is_some_and(|exe| {
-                        path_inside_any_npm_package(exe.as_os_str(), &known.npm_packages)
-                            && path_tail_matches_packaged_agent(exe, &known_lower)
+                        path_tail_matches_packaged_agent(exe, &known_lower)
+                            && path_inside_any_npm_package(exe.as_os_str(), &known.npm_packages)
                     }) || process.cmd().first().is_some_and(|arg0| {
-                        path_inside_any_npm_package(arg0, &known.npm_packages)
-                            && path_tail_matches_packaged_agent(arg0, &known_lower)
+                        path_tail_matches_packaged_agent(arg0, &known_lower)
+                            && path_inside_any_npm_package(arg0, &known.npm_packages)
+                    }));
+                let matches_install_executable = !interpreter
+                    && (process.exe().is_some_and(|exe| {
+                        path_inside_any_install_path(exe.as_os_str(), &known.install_paths)
+                    }) || process.cmd().first().is_some_and(|arg0| {
+                        path_inside_any_install_path(arg0, &known.install_paths)
                     }));
 
-                if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable {
+                if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
                     let script_index = interpreter.then(|| interpreter_script_index(process.cmd())).flatten();
                     let agent_args_start = if interpreter {
@@ -577,6 +622,7 @@ pub struct KnownAgentConfig {
     pub agent_id: String,
     pub binaries: Vec<String>,
     pub process_npm_packages: Vec<String>,
+    pub process_install_paths: Vec<String>,
     pub history_patterns: Vec<String>,
 }
 
@@ -763,6 +809,7 @@ impl LiveDetector {
                     agent_id: spec.id,
                     binaries: spec.detection.binaries,
                     process_npm_packages: spec.detection.process_npm_packages,
+                    process_install_paths: spec.detection.process_install_paths,
                     history_patterns: patterns,
                 });
             }
@@ -784,7 +831,9 @@ impl LiveDetector {
             .iter()
             .flat_map(|agent| {
                 agent.binaries.iter().map(|binary| {
-                    ProcessMatchRule::new(binary.clone(), agent.process_npm_packages.clone())
+                    let mut rule = ProcessMatchRule::new(binary.clone(), agent.process_npm_packages.clone());
+                    rule.install_paths = agent.process_install_paths.clone();
+                    rule
                 })
             })
             .collect();
@@ -2495,6 +2544,7 @@ mod tests {
             agent_id: "claude-code".to_string(),
             binaries: vec!["claude".to_string()],
             process_npm_packages: vec!["@anthropic-ai/claude-code".to_string()],
+            process_install_paths: vec![".local/share/claude/versions".to_string()],
             history_patterns: Vec::new(),
         }
     }
@@ -4081,6 +4131,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sysinfo_scanner_reads_a_versioned_native_install_binary() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&versions).unwrap();
+        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let child = std::process::Command::new(versioned)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("versioned-native-install", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("a numeric version executable in the native install folder must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sysinfo_scanner_never_counts_another_tool_inside_the_agent_package() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
@@ -4712,6 +4790,14 @@ fn main() {
             OsStr::new("/Users/runner/project/node_modules/@openai/codex"),
             "@openai/codex",
         ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex/../codex/bin/codex.js"),
+            "@openai/codex",
+        ));
+        assert!(!path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex/../../codex/bin/codex.js"),
+            "@openai/codex",
+        ));
 
         assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
         assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
@@ -4719,6 +4805,14 @@ fn main() {
         assert!(!npm_exec_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
         assert!(path_tail_matches_packaged_agent(OsStr::new("/x/bin/codex-aarch64-apple-darwin"), "codex"));
         assert!(!path_tail_matches_packaged_agent(OsStr::new("/x/bin/rg"), "codex"));
+        assert!(path_inside_install_path(
+            OsStr::new("/Users/runner/.local/share/claude/versions/2.1.358"),
+            ".local/share/claude/versions",
+        ));
+        assert!(!path_inside_install_path(
+            OsStr::new("/Users/runner/project/versions/2.1.358"),
+            ".local/share/claude/versions",
+        ));
     }
 
     #[test]
