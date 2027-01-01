@@ -447,6 +447,8 @@ struct CodexTurn {
     turn: Turn,
     /// The calls of an open turn that have no output yet.
     calls: Vec<String>,
+    /// The turn is one of `codex exec`. It runs in that process and never in the server.
+    exec: bool,
     /// The end of the last whole line, and what stands right before it. Empty without a whole line.
     read_to: u64,
     mark: Vec<u8>,
@@ -462,13 +464,13 @@ impl CodexTurn {
             read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
                 .is_some_and(|bytes| bytes == before.mark)
         });
-        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), read_to: 0, mark: Vec::new() });
+        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), exec: false, read_to: 0, mark: Vec::new() });
         for window in [64 << 10, 1 << 20, 16 << 20] {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
-            let (turn, calls) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
-                (Turn::NotKnown, _) if from > start.read_to && window < 16 << 20 => continue,
+            let (turn, calls, exec) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                (Turn::NotKnown, ..) if from > start.read_to && window < 16 << 20 => continue,
                 found => found,
             };
             let mark = if lines.is_empty() && from == start.read_to {
@@ -476,7 +478,7 @@ impl CodexTurn {
             } else {
                 lines[lines.len().saturating_sub(64)..].to_vec()
             };
-            return Some(Self { turn, calls, read_to: from + lines.len() as u64, mark });
+            return Some(Self { turn, calls, exec, read_to: from + lines.len() as u64, mark });
         }
         None
     }
@@ -492,9 +494,10 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 == size).then_some(bytes)
 }
 
-/// The state of the last turn in these lines and its calls without an output. `before` is what is
+/// The state of the last turn in these lines, its calls without an output, and whether it is one of
+/// `codex exec`. `before` is what is
 /// known of the lines in front of them, if anything is.
-fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
+fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>, bool) {
     let mut answered = HashSet::new();
     let mut open = Vec::new();
     for line in lines.rsplit(|byte| *byte == b'\n') {
@@ -502,8 +505,11 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
             continue;
         };
         match (record.as_str(), payload.payload_type.as_deref().unwrap_or_default(), payload.call_id) {
-            ("event_msg", "task_started" | "turn_started", _) => return (Turn::Open, open),
-            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new()),
+            ("event_msg", "task_started" | "turn_started", _) => {
+                let trigger = payload.turn_attribution.as_ref().and_then(|turn| turn.get("turn_trigger"));
+                return (Turn::Open, open, trigger.is_some_and(|trigger| trigger == "exec"));
+            }
+            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new(), false),
             ("response_item", kind, Some(id)) if kind.ends_with("_output") => {
                 answered.insert(id);
             }
@@ -514,10 +520,10 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
     match before {
         Some(before) if before.turn == Turn::Open => {
             open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
-            (Turn::Open, open)
+            (Turn::Open, open, before.exec)
         }
-        Some(before) => (before.turn, Vec::new()),
-        None => (Turn::NotKnown, Vec::new()),
+        Some(before) => (before.turn, Vec::new(), before.exec),
+        None => (Turn::NotKnown, Vec::new(), false),
     }
 }
 
@@ -1052,6 +1058,8 @@ struct Learned {
     /// `None` when the file could not be read. Then the next look tries again.
     header: Option<SessionHeader>,
     waiting: Option<bool>,
+    /// Whether the answer of a Claude Code subagent is there.
+    answered: Option<bool>,
     /// The last turn of a Codex chat, and whether it was read for this stamp.
     turn: Option<CodexTurn>,
     turn_is_read: bool,
@@ -1075,6 +1083,7 @@ impl Learned {
                 first_seen_ms,
                 header: parse_session_header(agent_id, path),
                 waiting: None,
+                answered: None,
                 turn: before.filter(|known| stamp.grew_from(&known.stamp))
                     .and_then(|known| known.turn)
                     .filter(|turn| !turn.mark.is_empty()),
@@ -1094,6 +1103,18 @@ impl Learned {
             self.waiting = is_waiting_record(agent_id, path);
         }
         self.waiting == Some(true)
+    }
+
+    fn subagent_has_answered(&mut self, path: &Path) -> bool {
+        if self.answered.is_none() {
+            self.answered = claude_has_answered(path);
+        }
+        self.answered == Some(true)
+    }
+
+    /// Whether the last turn can go on in Codex's server when no window has the chat.
+    fn may_run_in_server(&mut self, path: &Path) -> bool {
+        self.codex_turn(path) != Turn::Ended && !self.turn.as_ref().is_some_and(|read| read.exec)
     }
 
     fn codex_turn(&mut self, path: &Path) -> Turn {
@@ -1582,14 +1603,14 @@ impl LiveDetector {
                         return None;
                     }
                     *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms)
-                        .filter(|_| files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended);
+                        .filter(|_| files_seen[session.index].1.may_run_in_server(&session.file_path));
                 }
                 for session in behind_another {
                     if stop() {
                         return None;
                     }
                     let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms);
-                    if server.is_some() && files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended {
+                    if server.is_some() && files_seen[session.index].1.may_run_in_server(&session.file_path) {
                         sessions.push((session, server));
                     }
                 }
@@ -1626,9 +1647,16 @@ impl LiveDetector {
                 let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
-                // A subagent has no state of its own. It is listed only while its file is being written.
-                if shares_parent_process && quiet_ms >= idle_threshold_ms {
-                    continue;
+                // A subagent has no state of its own. It is listed only while its file is being written,
+                // and not after its answer: the window it ran in can stay open for hours.
+                // One that a window before this one left behind ended with that window.
+                if shares_parent_process {
+                    let could_write = running_processes.iter().any(|p| {
+                        own_processes.contains(&p.pid) && (started_before(p, mtime_ms) || starts_later(p, now_ms))
+                    });
+                    if !could_write || quiet_ms >= idle_threshold_ms || files_seen[index].1.subagent_has_answered(&file_path) {
+                        continue;
+                    }
                 }
                 let own_status = own_status.filter(|_| !shares_parent_process);
                 let expires_at = Some(mtime_ms + active_window_ms);
@@ -2363,12 +2391,40 @@ struct PayloadTypeProbe {
     payload_type: Option<String>,
     call_id: Option<String>,
     item: Option<ItemTypeProbe>,
+    turn_attribution: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct ItemTypeProbe {
     #[serde(rename = "type")]
     item_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeTurnProbe {
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    message: Option<ClaudeStopProbe>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStopProbe {
+    stop_reason: Option<String>,
+}
+
+/// Whether the last message of a Claude Code transcript is an answer that ends the turn. Notes that
+/// Claude Code makes for itself can stand behind it. `None` when the file could not be read.
+fn claude_has_answered(path: &Path) -> Option<bool> {
+    let mut file = open_history_file(path)?;
+    let len = file.metadata().ok()?.len();
+    let lines = read_part(&mut file, len.saturating_sub(256 << 10), len)?;
+    let last = lines.rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<ClaudeTurnProbe>(line).ok())
+        .find(|probe| matches!(probe.record_type.as_deref(), Some("user" | "assistant")));
+    Some(last.is_some_and(|probe| {
+        probe.record_type.as_deref() == Some("assistant")
+            && probe.message.and_then(|message| message.stop_reason).as_deref() == Some("end_turn")
+    }))
 }
 
 /// `None` when the file has no line that could be read.
@@ -4744,6 +4800,55 @@ mod tests {
     }
 
     #[test]
+    fn a_subagent_with_its_answer_is_not_working() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("parent", 30)], now);
+        claude_status(dir.path(), 41, "parent", start, "idle");
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", now);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        // What Claude Code 2.1.358 wrote, one after the other. The note came behind the answer in one of seven.
+        let call = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"tool_use"}}"#;
+        let result = r#"{"type":"user","message":{"role":"user","content":[]}}"#;
+        let note = r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#;
+        let answer = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"end_turn"}}"#;
+        let working = Some((LiveState::Working, Some(41)));
+        for (line, expected) in [
+            (call, working), (result, working), (note, working), (answer, None), (note, None),
+            // The parent can send it another message.
+            (result, working), (answer, None),
+        ] {
+            let mut text = fs::read_to_string(&subagent).unwrap();
+            text.push_str(line);
+            text.push('\n');
+            fs::write(&subagent, text).unwrap();
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), expected, "after {line}");
+        }
+    }
+
+    #[test]
+    fn a_subagent_left_by_a_killed_window_is_not_working_when_the_chat_is_resumed() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let wrote = now - Duration::from_secs(20);
+        claude_folder(dir.path(), &[("parent", 20)], now);
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", wrote);
+        let resumed = now - Duration::from_secs(5);
+        let older = now - Duration::from_secs(300);
+        claude_status(dir.path(), 41, "parent", older, "busy");
+        claude_status(dir.path(), 42, "parent", resumed, "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(42, "/proj", resumed)]);
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now), None);
+        // While the window that started it is open too, it can still be at work.
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![
+            started_process(41, "/proj", older),
+            started_process(42, "/proj", resumed),
+        ]));
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now).map(|(state, _)| state), Some(LiveState::Working));
+    }
+
+    #[test]
     fn a_subagent_without_its_parent_uses_the_old_done_window() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
@@ -6260,6 +6365,38 @@ mod tests {
         let mut server = started_process(77, home.canonicalize().unwrap().to_str().unwrap(), start);
         server.binary = CODEX_SERVER.to_string();
         server
+    }
+
+    #[test]
+    fn a_killed_codex_exec_is_not_held_open_by_the_server() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("sessions");
+        fs::create_dir(&history).unwrap();
+        let now = SystemTime::now();
+        let write = now - Duration::from_secs(20);
+        let start = now - Duration::from_secs(300);
+        // The line Codex 0.180.0 writes: a turn of `codex exec` says so, one of a window says "user".
+        for (trigger, without_process) in [("exec", (LiveState::Done, None)), ("user", (LiveState::Working, Some(77)))] {
+            let path = write_codex_session(&history, &format!("{trigger}.jsonl"), trigger, "/proj", write);
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str(&format!(r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_attribution":{{"turn_trigger":"{trigger}"}}}}}}"#));
+            text.push('\n');
+            fs::write(&path, text).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
+            let mut process = started_process(41, "/proj", start);
+            process.binary = "codex".to_string();
+            let mut detector = codex_claim_detector(&history, vec![process, codex_server(dir.path(), start)]);
+            let wanted = expected_codex_session_id(&detector, &path, trigger);
+            let mut state = |detector: &mut LiveDetector| {
+                let list = detector.scan(ms(now));
+                let live = list.iter().find(|live| live.session_id == wanted).unwrap();
+                (live.state, live.process.as_ref().map(|p| p.pid))
+            };
+            assert_eq!(state(&mut detector), (LiveState::Working, Some(41)), "{trigger}");
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![codex_server(dir.path(), start)]));
+            assert_eq!(state(&mut detector), without_process, "{trigger}");
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
