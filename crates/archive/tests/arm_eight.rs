@@ -107,3 +107,53 @@ fn fuller_archived_continuation_copy_is_used() {
     read(&a, "codex-cli", p, 1);
     assert!(display(&a).iter().any(|s| s == "newanswer"));
 }
+#[test]
+fn unrelated_claude_chat_survives_a_damaged_meta_row() {
+    use orrery_adapters::{engine::SourceContext, MockEnvironment, TargetOs};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join(".claude/projects");
+    let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap());
+    let a = Archive::in_memory().unwrap();
+    let adapter = get_builtin_adapter("claude-code").unwrap();
+    a.register_agent(&common::agent("claude-code")).unwrap();
+    let context = SourceContext {
+        store: StoreIdentity::new("claude-history", root.to_str().unwrap(), "synthetic"),
+        approved_roots: vec![root.clone()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    write(&root, "app/a.jsonl", &[ask("a"), json!({"type":"user","sessionId":"a","uuid":"bad","isMeta":true,"message":"damaged"})]);
+    write(&root, "other/b.jsonl", &[ask("b"), answer("b", "good", "sonnet", counts(100, 12))]);
+    let mut saw_reader_panic = false;
+    AdapterEngine::source_batches_in_parts(&adapter, &adapter.history_sources[0], &context, &env, &|_| None, &mut |batches| {
+        for b in batches {
+            saw_reader_panic |= b.diagnostics.iter().any(|d| d.code == "reader_panic");
+            if b.read_status == ReadStatus::Complete {
+                a.import_batch(&b).unwrap();
+            }
+        }
+        true
+    })
+    .unwrap();
+    let healthy = stable_session_id(&context.store.id, "b");
+    assert_eq!(a.session_message_count(&healthy).unwrap(), 2);
+    assert!(!saw_reader_panic, "the repaired row is skipped inside the reader, not a panic");
+}
+
+fn fork(root: &Path) {
+    let p = answer("parent", "original", "sonnet", counts(100, 12));
+    write(root, "projects/app/parent.jsonl", &[ask("parent"), p.clone()]);
+    let mut q = ask("parent");
+    let mut c = p;
+    for row in [&mut q, &mut c] {
+        row["sessionId"] = json!("fork");
+        row["forkedFrom"] = json!({"sessionId":"parent","messageUuid":row["uuid"]});
+    }
+    write(root, "projects/app/fork.jsonl", &[q, c, ask("fork"), answer("fork", "own", "opus", counts(40, 6))]);
+}
+
+fn report(a: &Archive, id: &str) -> UsageReport {
+    a.usage_report(&SessionFilter { agent: Some(id.into()), ..Default::default() }).unwrap()
+}

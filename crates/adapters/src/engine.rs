@@ -12,6 +12,7 @@ use crate::readers::{
 use serde_json::Value;
 use std::{
     collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -94,7 +95,7 @@ impl AdapterEngine {
                     .strip_prefix(&root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                batches.push(Self::read_source(
+                batches.push(Self::read_source_guarded(
                     adapter, source, &context, &boundary, file, &relative, &files,
                 ));
             }
@@ -215,11 +216,64 @@ impl AdapterEngine {
         }
         let mut batches = vec![];
         for (file, relative) in manifest {
-            batches.push(Self::read_source(
+            batches.push(Self::read_source_guarded(
                 adapter, source, context, &boundary, file, &relative, files,
             ));
         }
         Ok(batches)
+    }
+    /// Read one file without letting a reader panic stop the rest of the pass. The file gets a
+    /// failed batch with a loud diagnostic; every other file is still read and delivered.
+    fn read_source_guarded(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        boundary: &ReadBoundary,
+        file: &Path,
+        relative: &str,
+        files: &[PathBuf],
+    ) -> ImportBatch {
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            Self::read_source(adapter, source, context, boundary, file, relative, files)
+        }));
+        match read {
+            Ok(batch) => batch,
+            Err(panic) => {
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                let provenance = SourceProvenance {
+                    store: context.store.clone(),
+                    source_id: source.id.clone().unwrap_or_else(|| source.format.clone()),
+                    adapter_id: adapter.id.clone(),
+                    adapter_version: adapter.adapter_version.clone(),
+                    source_path: relative.into(),
+                    file_identity: "unread".into(),
+                    generation: context.generation,
+                    checkpoint: Checkpoint {
+                        revision: context.revision,
+                        offset: 0,
+                        records: 0,
+                        digest: String::new(),
+                    },
+                };
+                ImportBatch {
+                    source: provenance.clone(),
+                    mode: ImportMode::Snapshot,
+                    read_status: ReadStatus::Failed,
+                    sessions: vec![],
+                    diagnostics: vec![ImportDiagnostic {
+                        source_key: provenance.key(),
+                        code: "reader_panic".into(),
+                        message: format!("Not updated, reader failed unexpectedly in {relative}: {detail}"),
+                        retryable: false,
+                    }],
+                    live_updates: vec![],
+                }
+            }
+        }
     }
     fn read_source(
         adapter: &AdapterDef,

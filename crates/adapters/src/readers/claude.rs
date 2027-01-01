@@ -85,8 +85,8 @@ pub(crate) fn project(rows: &mut [Value]) {
     let real_model = attached_model.or(answering_model);
     for row in rows.iter_mut() {
         if row["type"] == "assistant" && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
-            if let Some(model) = &real_model {
-                row["message"]["model"] = model.clone().into();
+            if let (Some(model), Some(message)) = (&real_model, row.get_mut("message").and_then(Value::as_object_mut)) {
+                message.insert("model".into(), model.clone().into());
             }
         }
     }
@@ -98,11 +98,15 @@ pub(crate) fn project(rows: &mut [Value]) {
         let machine = machine_row(row)
             || row.pointer("/message/content").is_some_and(machine_content);
         if machine {
-            row["message"]["role"] = "system".into();
+            if let Some(message) = row.get_mut("message").and_then(Value::as_object_mut) {
+                message.insert("role".into(), "system".into());
+            }
         }
     }
     if let (Some(title), Some(first)) = (custom_title.or(generated_title), rows.first_mut()) {
-        first["sessionTitle"] = title.into();
+        if let Some(object) = first.as_object_mut() {
+            object.insert("sessionTitle".into(), title.into());
+        }
     }
 }
 
