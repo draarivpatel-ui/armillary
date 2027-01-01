@@ -538,6 +538,10 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         if let Some(owner) = owner {
             let owner_session = &sessions[owner];
             for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
+                if copy_message_index >= sessions[copy].messages.len() {
+                    eprintln!("missing copy message copy={copy} index={copy_message_index} len={} id={}", sessions[copy].messages.len(), sessions[copy].session_id);
+                    continue;
+                }
                 let copy_message = &sessions[copy].messages[copy_message_index];
                 let owner_message_index = places.iter().find(|(session_index, _)| *session_index == owner).map(|(_, message_index)| *message_index).unwrap();
                 let owner_message = &owner_session.messages[owner_message_index];
@@ -569,7 +573,8 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
                             && (owner_observations[0].input_tokens, owner_observations[0].output_tokens)
                                 != (copy_event.input_tokens, copy_event.output_tokens)
                         {
-                            decision.uncountable = true;
+                            // Another count at the same time is not the copied count. In a fresh
+                            // fork this is the fork's own next answer and it stays countable.
                         } else if let (Some(input), Some(output)) = (copy_event.input_tokens, copy_event.output_tokens) {
                             decision.deductions.push((input, output));
                         } else {

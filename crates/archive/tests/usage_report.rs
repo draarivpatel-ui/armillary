@@ -810,7 +810,11 @@ fn a_continuing_parent_keeps_disjoint_usage_in_either_import_order() {
         for session in sessions {
             assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
         }
+        for session in archive.sessions_query(&Default::default()).unwrap().items {
+            eprintln!("continuing reverse={reverse} native={:?} messages={} usage={:?}", session.native_id, archive.session_message_count(&session.id).unwrap(), session.usage);
+        }
         let report = archive.usage_report(&UsageFilter::default()).unwrap();
+        eprintln!("continuing reverse={reverse} report={report:?}");
         assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 0), "reverse={reverse}");
         assert!(report.rows.is_empty(), "reverse={reverse}: {:?}", report.rows);
     }

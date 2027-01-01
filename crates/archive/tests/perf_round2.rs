@@ -77,14 +77,30 @@ fn batch(native: &str, messages: usize) -> ImportBatch {
 }
 
 #[test]
-fn import_five_thousand_chats_measurement() {
-    let archive = Archive::in_memory().unwrap();
-    archive.register_agent(&agent("test")).unwrap();
-    let start = Instant::now();
+fn import_five_thousand_chat_files_measurement() {
+    use orrery_adapters::{engine::AdapterEngine, get_builtin_adapter};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
     for i in 0..5_000 {
-        assert!(archive.import_batch(&batch(&format!("chat-{i}"), 2)).unwrap().applied);
+        let dir = root.join("projects/app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = serde_json::json!({"sessionId":format!("chat-{i}"),"uuid":format!("q-{i}"),"type":"user","timestamp":"2026-12-31T23:59:59.000Z","cwd":"/perf","message":{"role":"user","content":"ask"}});
+        let answer = serde_json::json!({"sessionId":format!("chat-{i}"),"uuid":format!("a-{i}"),"type":"assistant","timestamp":"2027-01-01T00:00:01.000Z","cwd":"/perf","message":{"id":format!("m-{i}"),"role":"assistant","model":"sonnet","content":[{"type":"text","text":"reply"}],"usage":{"input_tokens":10,"output_tokens":2}}});
+        std::fs::write(dir.join(format!("chat-{i}.jsonl")), format!("{ask}\n{answer}\n")).unwrap();
     }
-    println!("round2-import-5000-ms={}", start.elapsed().as_millis());
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let adapter = get_builtin_adapter("claude-code").unwrap();
+    let read_started = Instant::now();
+    let batches = AdapterEngine::fixture_batches(&adapter, root).unwrap();
+    let read_ms = read_started.elapsed().as_millis();
+    assert_eq!(batches.len(), 5_000);
+    let import_started = Instant::now();
+    for batch in &batches {
+        assert!(archive.import_batch(batch).unwrap().applied);
+    }
+    let import_ms = import_started.elapsed().as_millis();
+    println!("round2-file-read-5000-ms={read_ms} round2-import-5000-ms={import_ms}");
 }
 
 fn copied_fork_batches(native_a: &str, native_b: &str, shared: usize, extra: usize) -> [ImportBatch; 2] {
