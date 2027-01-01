@@ -1013,22 +1013,19 @@ fn pass_may_exec_to_same_binary_ancestors(
         })
         .map(|(index, _)| index)
         .collect();
+    // The mark climbs only along links that the filter drops: each step is the same agent in the
+    // same folder, so it ends at the row that stands for the dropped child and never reaches a
+    // window in another folder.
     for start in starts {
-        let binary = candidates[start].0.binary.clone();
         let mut seen = HashSet::from([candidates[start].0.pid]);
-        let mut parent = candidates[start].1;
-        while let Some(pid) = parent {
-            if !seen.insert(pid) {
-                break;
-            }
-            let Some(&index) = index_by_pid.get(&pid) else {
-                break;
-            };
-            if candidates[index].0.binary != binary {
+        let mut child = start;
+        while same_agent_child_in_same_folder(&candidates[child].0, candidates[child].1, candidates_by_pid) {
+            let Some(&index) = candidates[child].1.and_then(|pid| index_by_pid.get(&pid)) else { break };
+            if !seen.insert(candidates[index].0.pid) {
                 break;
             }
             candidates[index].0.may_exec = true;
-            parent = candidates[index].1;
+            child = index;
         }
     }
 }
