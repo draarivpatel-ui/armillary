@@ -1825,7 +1825,11 @@ fn a_divergent_codex_backup_is_refused_and_the_first_reading_stays() {
         let mut short = vec![header, &lines[0], &lines[1], &padding, &padding, &padding];
         lab.write(&primary, &short);
         let problems = lab.import();
-        assert!(problems.iter().any(|problem| problem.starts_with("conflicting_sequence")), "{problems:?}");
+        assert!(
+            problems.iter().any(|problem| problem.starts_with("conflicting_sequence")),
+            "problems {problems:?}; sessions {:?}; owner {}|{}|{}",
+            lab.sessions(), owner.generation, owner.checkpoint.revision, owner.checkpoint.offset,
+        );
         assert_eq!(lab.sessions(), [("shared".into(), 5, None, None)]);
         let more = ["freshone", "freshtwo"].map(said);
         for line in &more {

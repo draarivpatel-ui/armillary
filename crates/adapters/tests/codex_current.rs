@@ -414,6 +414,30 @@ fn continuations_are_read_with_the_first_rollout() {
 }
 
 #[test]
+fn a_divergent_continuation_copy_is_delivered_for_archive_comparison() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    let archived = temp.path().join("archived_sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&archived).unwrap();
+    let one = rollout(THREAD, None, 0, &["Amber", "Bronze", "Cobalt"]);
+    let live = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Live"]);
+    let stored = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Stored"]);
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&live.0), &live.1).unwrap();
+    fs::write(archived.join(&stored.0), &stored.1).unwrap();
+
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 2, "the copy not chosen for the join reaches the archive");
+    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&one.0)));
+    assert!(batches.iter().any(|b| b.source.source_path.contains("archived_sessions")));
+    let words = told(&batches).iter().map(|(_, words, _)| words.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(words.contains("Live Live!"), "{words}");
+    assert!(words.contains("Stored Stored!"), "{words}");
+}
+
+#[test]
 fn a_rollout_that_does_not_fit_the_first_one_is_read_by_itself() {
     let second = "01a2ccd2-0000-7000-8000-000000000002";
     let temp = tempfile::tempdir().unwrap();
@@ -586,8 +610,7 @@ fn a_response_item_behind_equal_visible_words_belongs_to_that_message() {
         response_user("r2", " continue
 ").to_string(),
     ];
-    fs::write(dir.join(NAME), rows.join("
-") + "
+    fs::write(dir.join(NAME), rows.join("\n") + "
 ").unwrap();
     let session = &read(temp.path())[0].sessions[0];
     let ids: Vec<_> = session.messages.iter().filter(|m| m.role == "user").map(|m| m.native_id.as_deref()).collect();

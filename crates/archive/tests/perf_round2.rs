@@ -141,3 +141,104 @@ fn copied_fork_report_measurements_stay_linear() {
         println!("fork-report-n{size}-ms={} rows={}", start.elapsed().as_millis(), report.rows.len());
     }
 }
+
+
+#[test]
+#[ignore = "a 400 MB scale measurement for the explicit proof run"]
+fn report_two_hundred_thousand_two_kb_messages_measurement() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(&dir.path().join("archive.sqlite")).unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let text = "x".repeat(2_048);
+    let store = StoreIdentity::new("perf-history", "fixture://perf", "large-messages");
+    let import_started = Instant::now();
+    for first in (0..200usize).step_by(20) {
+        let mut sessions = Vec::new();
+        for session_index in first..first + 20 {
+            let native = format!("large-{session_index}");
+            let path = format!("{native}.jsonl");
+            let source = SourceProvenance {
+                store: store.clone(),
+                source_id: "perf-large".into(),
+                adapter_id: "claude-code".into(),
+                adapter_version: "1.9.2".into(),
+                source_path: path,
+                file_identity: format!("synthetic:{native}:1"),
+                generation: 1,
+                checkpoint: Checkpoint {
+                    revision: 1,
+                    offset: 1_000,
+                    records: 1_000,
+                    digest: stable_id("checkpoint", &[&native, "1000"]),
+                },
+            };
+            let session_id = normalized_session_id(&source.store.id, Some(native.as_str()), &source.source_path);
+            let messages: Vec<Message> = (1..=1_000usize)
+                .map(|seq| {
+                    let pair = session_index / 2;
+                    let copied = seq == 2;
+                    let native_message = if copied {
+                        format!("shared-{pair}")
+                    } else {
+                        format!("{native}-m{seq}")
+                    };
+                    Message {
+                        id: stable_message_id(&session_id, &native_message),
+                        session_id: session_id.clone(),
+                        native_id: Some(native_message),
+                        seq: seq as u32,
+                        role: if seq % 2 == 0 { "assistant" } else { "user" }.into(),
+                        at: Some(1_700_000_000_000 + if copied { pair as i64 } else { seq as i64 }),
+                        blocks: vec![ContentBlock::Text { text: text.clone() }],
+                    }
+                })
+                .collect();
+            let usage = Usage::from_observations(vec![UsageObservation {
+                event_id: format!("u-{native}"),
+                semantics: UsageSemantics::Delta,
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                at: Some(1_700_000_000_000 + (session_index / 2) as i64),
+            }])
+            .unwrap();
+            sessions.push(NormalizedSession {
+                session: Session {
+                    id: session_id,
+                    agent_id: "claude-code".into(),
+                    installation_id: None,
+                    native_id: Some(native.clone()),
+                    provenance: source.clone(),
+                    project_root: Some("/perf".into()),
+                    title: Some(native),
+                    started_at: Some(1_700_000_000_000 + session_index as i64),
+                    ended_at: Some(1_700_000_001_000),
+                    model: Some("perf-model".into()),
+                    status: "done".into(),
+                    completion: None,
+                    turns: 500,
+                    usage,
+                    parent_id: None,
+                    native_parent_id: None,
+                },
+                messages,
+            });
+        }
+        let source = sessions[0].session.provenance.clone();
+        let batch = ImportBatch {
+            source,
+            mode: ImportMode::Snapshot,
+            read_status: ReadStatus::Complete,
+            sessions,
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        assert!(archive.import_batch(&batch).unwrap().applied);
+    }
+    let import_ms = import_started.elapsed().as_millis();
+    let started = Instant::now();
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    let report_ms = started.elapsed().as_millis();
+    println!("import-200k-2kb-ms={import_ms} report-200k-2kb-ms={report_ms} rows={}", report.rows.len());
+    assert_eq!(report.sessions_total, 200);
+    assert_eq!(archive.stats().unwrap().messages, 200_000);
+}

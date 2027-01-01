@@ -101,10 +101,18 @@ impl Archive {
         }
         let conn = self.to_write();
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS adapter_usage_rules(adapter_id TEXT NOT NULL, adapter_version TEXT NOT NULL, children_count_own_usage INTEGER NOT NULL, PRIMARY KEY(adapter_id, adapter_version))",
+            "CREATE TABLE IF NOT EXISTS adapter_usage_rules(
+                adapter_id TEXT NOT NULL,
+                adapter_version TEXT NOT NULL,
+                children_count_own_usage INTEGER NOT NULL,
+                PRIMARY KEY(adapter_id, adapter_version)
+            )",
         )?;
         conn.execute(
-            "INSERT INTO adapter_usage_rules(adapter_id,adapter_version,children_count_own_usage) VALUES(?1,?2,?3) ON CONFLICT(adapter_id,adapter_version) DO UPDATE SET children_count_own_usage=excluded.children_count_own_usage",
+            "INSERT INTO adapter_usage_rules(adapter_id,adapter_version,children_count_own_usage)
+             VALUES(?1,?2,?3)
+             ON CONFLICT(adapter_id,adapter_version) DO UPDATE SET
+             children_count_own_usage=excluded.children_count_own_usage",
             rusqlite::params![adapter_id, adapter_version, children_count_own_usage],
         )?;
         Ok(())
@@ -210,8 +218,16 @@ fn usage_rules(conn: &Connection) -> Result<UsageRules> {
     if !exists {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare_cached("SELECT adapter_id,adapter_version,children_count_own_usage FROM adapter_usage_rules")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT adapter_id,adapter_version,children_count_own_usage FROM adapter_usage_rules",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })?;
     let mut out = UsageRules::new();
     for row in rows {
         let (adapter, version, children_own) = row?;
@@ -232,7 +248,16 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool, messages: b
     for (index, ids) in rowids.chunks(CHUNK).enumerate() {
         let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT sessions.id, sessions.agent_id, sessions.model, json_extract(sessions.payload,'$.parent_id'), json_extract(sessions.payload,'$.provenance.adapter_id'), json_extract(sessions.payload,'$.provenance.adapter_version'), sessions.started_at, json_extract(sessions.payload,'$.usage.semantics'), json_extract(sessions.payload,'$.usage.input_tokens'), json_extract(sessions.payload,'$.usage.output_tokens'), json_extract(sessions.payload,'$.usage.observations') FROM sessions WHERE sessions.rowid IN ({marks})"
+            "SELECT sessions.id, sessions.agent_id, sessions.model,
+                    json_extract(sessions.payload,'$.parent_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_version'),
+                    sessions.started_at,
+                    json_extract(sessions.payload,'$.usage.semantics'),
+                    json_extract(sessions.payload,'$.usage.input_tokens'),
+                    json_extract(sessions.payload,'$.usage.output_tokens'),
+                    json_extract(sessions.payload,'$.usage.observations')
+             FROM sessions WHERE sessions.rowid IN ({marks})"
         );
         let mut chunk = {
             let mut stmt = conn.prepare(&sql)?;
@@ -274,6 +299,10 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool, messages: b
     Ok(out)
 }
 
+/// The few fields the report needs, read only for rows selected by the session filter itself.
+/// First take the matching row ids without their payloads. The payload reads then end every few
+/// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
+/// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
 fn read_usage_summaries(
     conn: &Connection,
     filter: &UsageFilter,
@@ -339,7 +368,16 @@ fn read_stored_messages(
     register_words_hash(conn)?;
     let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
-        "SELECT m.session_id, m.seq, json_extract(m.payload,'$.native_id'), json_extract(m.payload,'$.role'), m.at, COALESCE((SELECT arm_words_hash(group_concat(arm_words_hash(json_extract(blocks.value,'$.text')), char(10))) FROM json_each(json_extract(m.payload,'$.blocks')) blocks),''), COALESCE((SELECT sum(length(json_extract(blocks.value,'$.text'))) FROM json_each(json_extract(m.payload,'$.blocks')) blocks),0) FROM messages m WHERE m.session_id IN ({marks}) ORDER BY m.session_id, m.seq"
+        "SELECT m.session_id, m.seq,
+                json_extract(m.payload,'$.native_id'),
+                json_extract(m.payload,'$.role'),
+                m.at,
+                COALESCE((SELECT arm_words_hash(group_concat(arm_words_hash(json_extract(blocks.value,'$.text')), char(10)))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),''),
+                COALESCE((SELECT sum(length(json_extract(blocks.value,'$.text')))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),0)
+         FROM messages m WHERE m.session_id IN ({marks})
+         ORDER BY m.session_id, m.seq"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(session_ids.iter()), |r| {

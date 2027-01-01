@@ -36,18 +36,16 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
     (thread.len() == 36 && id.len() == 36).then_some((thread, id))
 }
 
-/// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
-/// record of an earlier one the conversation still counts. Put these rollouts behind the first one of the thread,
-/// in the order they were started, so that no record changes its place. The flags say which records were taken back.
-/// `None`: this is not the first rollout, there is no other one, or they do not fit together.
-pub(crate) fn with_reverts(
-    file: &Path,
-    bytes: &[u8],
-    files: &[PathBuf],
+/// The readable copy chosen for a continuation, preferring the live folder and a plain file.
+type ChosenCopy<'a> = (&'a PathBuf, Vec<u8>, Value);
+
+/// Copies that can take part in a rewind chain, one chosen copy for each continuation id.
+fn continuation_copies<'a>(
+    thread: &str,
+    files: &'a [PathBuf],
     boundary: &ReadBoundary,
     shadowed: &HashSet<PathBuf>,
-) -> Option<(Vec<u8>, Vec<bool>, bool)> {
-    let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
+) -> Option<BTreeMap<&'a str, ChosenCopy<'a>>> {
     // The ids are UUIDs that start with the time. Of several copies the best one counts, as for a fork.
     let mut later: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
     for (path, id) in files.iter().filter_map(|f| {
@@ -65,16 +63,41 @@ pub(crate) fn with_reverts(
         let first: Value = serde_json::from_slice(line).ok()?;
         (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
     };
-    let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
+    let mut chosen = BTreeMap::new();
     for (id, mut copies) in later {
         copies.sort_by_key(|file| {
             (file.to_string_lossy().contains("archived_sessions"), file.extension().is_some_and(|e| e == "zst"))
         });
-        parts.push(copies.iter().find_map(|file| {
+        chosen.insert(id, copies.iter().find_map(|file| {
             let plain = plain_file(file, boundary).ok()?;
             let first = header(&plain)?;
-            Some((id, plain, first))
+            Some((*file, plain, first))
         })?);
+    }
+    Some(chosen)
+}
+
+/// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
+/// record of an earlier one the conversation still counts. Put these rollouts behind the first one of the thread,
+/// in the order they were started, so that no record changes its place. The flags say which records were taken back.
+/// `None`: this is not the first rollout, there is no other one, or they do not fit together.
+pub(crate) fn with_reverts(
+    file: &Path,
+    bytes: &[u8],
+    files: &[PathBuf],
+    boundary: &ReadBoundary,
+    shadowed: &HashSet<PathBuf>,
+) -> Option<(Vec<u8>, Vec<bool>, bool)> {
+    let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
+    let continuations = continuation_copies(thread, files, boundary, shadowed)?;
+    let header = |bytes: &[u8]| -> Option<Value> {
+        let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
+        let first: Value = serde_json::from_slice(line).ok()?;
+        (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
+    };
+    let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
+    for (id, (_, plain, first)) in continuations {
+        parts.push((id, plain, first));
     }
     // The last one is the conversation. Follow it back to see how much of the others is still in it.
     let last = parts.len() - 1;
@@ -130,9 +153,14 @@ pub(crate) fn read_with_the_first(
     if !keeps_rollouts(agent) {
         return false;
     }
-    let Some((thread, _)) = rollout(file).filter(|(thread, id)| thread != id) else { return false };
+    let Some((thread, id)) = rollout(file).filter(|(thread, id)| thread != id) else { return false };
     files.iter().filter(|f| rollout(f) == Some((thread, thread))).any(|first| {
-        plain_file(first, boundary).is_ok_and(|bytes| with_reverts(first, &bytes, files, boundary, shadowed).is_some())
+        let Ok(bytes) = plain_file(first, boundary) else { return false };
+        continuation_copies(thread, files, boundary, shadowed)
+            .is_some_and(|copies| {
+                copies.get(id).is_some_and(|chosen| chosen.0.as_path() == file)
+                    && with_reverts(first, &bytes, files, boundary, shadowed).is_some()
+            })
     })
 }
 
