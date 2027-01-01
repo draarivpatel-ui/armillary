@@ -461,29 +461,36 @@ pub(crate) fn project(rows: &mut [Value]) {
                 .push(index);
         }
     }
-    for response in &mut responses {
-        if response.matched {
-            continue;
-        }
+    let mut pairs = Vec::new();
+    for (response_index, response) in responses.iter().enumerate().filter(|(_, response)| !response.matched) {
         let key = (response.role.clone(), response.part, response.text.trim().to_string());
-        let Some(candidates) = by_words.get_mut(&key) else { continue };
-        let mut chosen = None;
-        for (at, index) in candidates.iter().enumerate() {
+        let Some(candidates) = by_words.get(&key) else { continue };
+        for (candidate_index, index) in candidates.iter().enumerate() {
             let compatible = visibles[*index].as_ref().is_some_and(|visible| {
                 !visible.matched
                     && (response.turn.is_empty() || visible.turn.is_empty() || visible.turn == response.turn)
             });
             if compatible {
-                chosen = Some((at, *index));
-                break;
+                // Equal word evidence does not say which copy belongs to which visible message.
+                // Take the closest pairs first; a provider row after its visible message wins a tie.
+                pairs.push((
+                    response.index.abs_diff(*index),
+                    response.index <= *index,
+                    response_index,
+                    candidate_index,
+                    *index,
+                ));
             }
         }
-        if let Some((at, index)) = chosen {
-            candidates.remove(at);
-            if let Some(visible) = visibles[index].as_mut() {
-                visible.matched = true;
-                response.matched = true;
-            }
+    }
+    pairs.sort();
+    for (_, _, response_index, _, visible_index) in pairs {
+        if responses[response_index].matched {
+            continue;
+        }
+        if let Some(visible) = visibles[visible_index].as_mut().filter(|visible| !visible.matched) {
+            visible.matched = true;
+            responses[response_index].matched = true;
         }
     }
 

@@ -394,40 +394,24 @@ fn told(batches: &[ImportBatch]) -> Vec<(String, String, Option<u64>)> {
 }
 
 #[test]
-fn turns_taken_back_go_on_in_another_rollout_of_the_thread() {
-    let (second, third) = ("01a2ccd2-0000-7000-8000-000000000002", "01a2ccd3-0000-7000-8000-000000000003");
+fn continuations_are_delivered_as_independent_rollouts() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("sessions/2026/12/01");
     fs::create_dir_all(&dir).unwrap();
-    let write = |(name, text): &(String, String)| fs::write(dir.join(name), text).unwrap();
-    let expect = |now: (&str, u64), back: &str| {
-        vec![
-            (THREAD.to_string(), now.0.to_string(), Some(now.1)),
-            // The running total counts the turns before, too, so it is not the count of these turns.
-            (format!("{THREAD}#taken-back"), back.to_string(), None),
-        ]
-    };
-
     let one = rollout(THREAD, None, 0, &["Amber", "Bronze", "Cobalt"]);
-    write(&one);
-    assert_eq!(told(&read(temp.path())), [(THREAD.to_string(), "Amber Amber! Bronze Bronze! Cobalt Cobalt!".to_string(), Some(300))]);
-
-    // Cobalt is taken back.
     let two = rollout(second, Some((THREAD, &one.1, 7)), 2, &["Denim"]);
-    write(&two);
-    let batches = read(temp.path());
-    assert_eq!(batches.len(), 1, "one conversation, one source");
-    assert!(batches[0].source.source_path.ends_with(&one.0));
-    assert_eq!(told(&batches), expect(("Amber Amber! Bronze Bronze! Denim Denim!", 300), "Cobalt Cobalt!"));
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&two.0), &two.1).unwrap();
 
-    // Then Bronze and Denim, too: Codex goes back to the first rollout and leaves the second.
-    write(&rollout(third, Some((THREAD, &one.1, 4)), 1, &["Emerald", "Fuchsia"]));
     let batches = read(temp.path());
-    assert_eq!(told(&batches), expect(("Amber Amber! Emerald Emerald! Fuchsia Fuchsia!", 300), "Bronze Bronze! Cobalt Cobalt! Denim Denim!"));
-    let mut places: Vec<_> = batches[0].sessions.iter().flat_map(|n| &n.messages).map(|m| m.seq).collect();
-    places.sort();
-    places.dedup();
-    assert_eq!(places.len(), 12, "each message has a place of its own");
+    assert_eq!(batches.len(), 2, "every rollout copy is delivered for the archive to compare");
+    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&one.0)));
+    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&two.0)));
+    let told = told(&batches);
+    assert!(told.iter().any(|(_, words, _)| words == "Amber Amber! Bronze Bronze! Cobalt Cobalt!"), "{told:?}");
+    assert!(told.iter().any(|(_, words, _)| words == "Amber Amber! Bronze Bronze! Denim Denim!"), "{told:?}");
+    assert!(told.iter().all(|(id, _, _)| !id.ends_with("#taken-back")), "{told:?}");
 }
 
 #[test]
@@ -485,8 +469,8 @@ fn response_item_text_fills_only_missing_visible_messages() {
 }
 
 
-/// Turn ids are metadata, not part of whether a visible message is already shown. Missing or
-/// different ids never make one message two, while equal real prompts still keep their own count.
+/// Turn ids are evidence only together with the same words. A missing id is neutral, while two
+/// known different turns never make one message two; equal real prompts keep their own count.
 #[test]
 fn response_item_dedupe_counts_equal_visible_text_without_turn_ids() {
     use serde_json::json;
@@ -520,7 +504,7 @@ fn response_item_dedupe_counts_equal_visible_text_without_turn_ids() {
     for (name, event_turn, response_turn, events, responses, want) in [
         ("event has a turn id", Some("t"), None, 1, 1, 1),
         ("response has a turn id", None, Some("t"), 1, 1, 1),
-        ("the ids differ", Some("event-turn"), Some("response-turn"), 1, 1, 1),
+        ("the ids differ", Some("event-turn"), Some("response-turn"), 1, 1, 2),
         ("two equal prompts are in both lists", None, None, 2, 2, 2),
         ("the response list has one more", None, None, 1, 2, 2),
         ("the event list has one more", None, None, 2, 1, 2),

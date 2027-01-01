@@ -14,6 +14,12 @@ fn write(root: &Path, file: &str, rows: &[Value]) {
     fs::write(path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
 }
 
+fn write_text(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
 fn ask(s: &str) -> Value {
     json!({"sessionId":s,"uuid":format!("q-{s}"),"type":"user","timestamp":"2026-12-31T23:59:59.000Z","cwd":"/work/app","message":{"role":"user","content":format!("ask {s}")}})
 }
@@ -95,6 +101,19 @@ fn display(a: &Archive) -> Vec<String> {
     main
 }
 
+fn all_display(a: &Archive) -> Vec<String> {
+    let mut out = vec![];
+    for s in a.sessions_query(&Default::default()).unwrap().items {
+        out.extend(a
+            .session_messages(&s.id)
+            .unwrap()
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| if let ContentBlock::Text { text } = b { Some(text.clone()) } else { None }));
+    }
+    out
+}
+
 #[test]
 fn fuller_archived_continuation_copy_is_used() {
     let tmp = tempfile::tempdir().unwrap();
@@ -120,6 +139,75 @@ fn repeated_prompt_after_rewind_stays_live() {
     read(&a, "codex-cli", p, 1);
     assert_eq!(display(&a), ["start", "ready", "retry", "newanswer"]);
     assert_eq!(a.stats().unwrap().messages, 6);
+}
+
+
+#[test]
+fn divergent_copies_reach_the_archive_and_archived_growth_survives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let rows = [h, visible(5, "new", "next"), reply(6, "new", "newanswer"), meter(7, 2)];
+    let active = rows[..2].iter().map(|r| r.to_string().replacen("\":", "\" :", 1) + "\n").collect::<String>();
+    let archived = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+    write_text(p, "sessions/2026/12/01/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &active);
+    write_text(p, "archived_sessions/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &archived);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    assert!(all_display(&a).iter().any(|s| s == "newanswer"), "{:?}", all_display(&a));
+
+    let grown = format!("{archived}{}\n", visible(8, "later", "laterwords"));
+    write_text(p, "archived_sessions/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &grown);
+    read(&a, "codex-cli", p, 2);
+    let shown = all_display(&a);
+    assert!(shown.iter().any(|s| s == "newanswer"), "{shown:?}");
+    assert!(shown.iter().any(|s| s == "laterwords"), "{shown:?}");
+}
+
+#[test]
+fn a_damaged_longer_copy_does_not_suppress_the_intact_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let rows = [h, visible(5, "new", "next")];
+    let good = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+    write_text(p, "sessions/2026/12/01/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &good);
+    write_text(p, "archived_sessions/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &format!("{good}{{not json}}\n"));
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    assert!(all_display(&a).iter().any(|s| s == "next"), "{:?}", all_display(&a));
+}
+
+#[test]
+fn provider_progress_survives_a_later_visible_answer_in_the_same_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let progress = line(1, "response_item", json!({"type":"message","role":"assistant","id":"answer-a","turn_id":"turn","content":[{"type":"output_text","text":"working on it"}]}));
+    let final_answer = line(2, "event_msg", json!({"type":"item_completed","thread_id":THREAD,"turn_id":"turn",
+      "item":{"type":"AgentMessage","id":"answer-b","content":[{"type":"Text","text":"finished"}]}}));
+    let file = format!("sessions/2026/12/01/rollout-2026-12-01T12-00-00-{THREAD}.jsonl");
+    write(p, &file, &[header(), progress.clone()]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    write(p, &file, &[header(), progress, final_answer]);
+    read(&a, "codex-cli", p, 2);
+    let shown = all_display(&a);
+    assert!(shown.iter().any(|s| s == "working on it"), "{shown:?}");
+    assert!(shown.iter().any(|s| s == "finished"), "{shown:?}");
+}
+
+#[test]
+fn equal_words_in_known_different_turns_are_not_paired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let inherited = line(1, "event_msg", json!({"type":"item_completed","thread_id":THREAD,"turn_id":"old",
+      "item":{"type":"UserMessage","id":"old-yes","content":[{"type":"text","text":"yes"}]}}));
+    let provider = line(2, "response_item", json!({"type":"message","role":"user","id":"new-yes","turn_id":"new","content":[{"type":"input_text","text":"yes"}],
+      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}));
+    write(p, &format!("sessions/2026/12/01/rollout-2026-12-01T12-00-00-{THREAD}.jsonl"), &[header(), inherited, provider]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    assert_eq!(all_display(&a).iter().filter(|s| s.as_str() == "yes").count(), 2, "{:?}", all_display(&a));
 }
 
 #[test]
