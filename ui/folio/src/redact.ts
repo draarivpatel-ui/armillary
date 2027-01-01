@@ -20,10 +20,6 @@ interface Span {
   label: RedactionLabel;
 }
 
-interface NamedSpan extends Span {
-  name: number;
-}
-
 interface RedactionPattern {
   label: RedactionLabel;
   /** A first group, where there is one, is text in front of the secret that stays. */
@@ -48,7 +44,7 @@ const REDACTION_PATTERNS: RedactionPattern[] = [
   },
   // JSON web token: two parts that start like JSON in base64, and a signature
   { label: "token", pattern: /(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,100000}\.eyJ[A-Za-z0-9_-]{10,100000}\.[A-Za-z0-9_-]{1,10000}/g },
-  { label: "token", pattern: /(\bauthorization\\{0,8}["']?\s*[:=]\s*\\{0,8}["']?Basic\s+)[A-Za-z0-9+/=_-]{6,}/gi },
+  { label: "token", pattern: /(\bauthorization\\{0,8}["']?\s*[:=]\s*\\{0,8}["']?Basic[ \t]+)[A-Za-z0-9+/=_-]{6,}/gi },
   // the password in scheme://user:password@host
   { label: "key", pattern: /(\b[a-z][a-z0-9+]{1,20}:\/\/[^\s/:@"'`]{0,200}:)[^\s/"'`]{1,200}(?=@)/gi },
   { label: "key", pattern: /(\bhooks\.slack\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9/_-]+/gi },
@@ -69,9 +65,29 @@ const NAME =
  * Or only a blank, which counts for a flag (--password value).
  */
 const NAMED = new RegExp(`(${NAME})(?:(\\\\{0,8}["']|\\*\\*|\`)?\\s*(:=(?!=)|=>|={2,3}(?!=)|::|[:=])(?:\\*\\*)?|[ \\t]+(?=\\S))`, "gi");
-/** The names, and below the signs of a value, that version 0.1.12 knew. What it hid stays hidden. */
-const FIRST_NAMES = /^(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)$/i;
-const FIRST_VALUE = /[A-Za-z0-9._~+/=-]*/y;
+
+/**
+ * The rules of version 0.1.12, all but the one for addresses. What it hid stays hidden, so its matches are
+ * looked up and not guessed: they went from left to right, and none began inside the one before it.
+ */
+const RELEASED = new RegExp(
+  [
+    /\b(?<bearer>Bearer)\s+[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}/,
+    /\b(?<name>api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]*["']?/,
+    /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/,
+    /\b(?:AKIA|ASIA|SA)[0-9A-Z]{16,}\b/,
+    /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+    /[A-Za-z]:\\[^\\/:*?"<>|\s][^/:*?"<>|\s]*?(?=\\\\|[/:*?"<>|\s]|$)\\?/,
+    /\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;)]+/,
+    /(?:^|[\s"'`([{<])\/(?!(?:dev|Users|home|var|opt|private|mnt|Volumes)\/)[^\s"'`,;:)\\/]+\/[^\s"'`,;:)\\/][^\s"'`,;:)\\]*?(?=\/(?:[\s"'`,;:)\\/]|$)|[\s"'`,;:)\\]|$)/,
+    /~\/[^\s"'`,;:)]+/,
+  ]
+    .map((rule) => rule.source)
+    .join("|"),
+  "gi",
+);
+const WORD = /[A-Za-z0-9._~+/=-]*/y;
 
 const TYPE = "&?str|&?string|bytes|bool|boolean|number|int|integer|any|unknown|object";
 /** Words that are code and no secret when they stand alone behind a name. */
@@ -126,10 +142,40 @@ function isFlag(text: string, at: number): boolean {
   return text.startsWith("--", start);
 }
 
-/** The values behind names. Reads the text once from left to right. `first` are the ones 0.1.12 took, with the place of the name. */
-function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
+/** Where 0.1.12 found a name with its value, and a Bearer with its key: the start and the end of each. */
+interface Released {
+  names: Map<number, number>;
+  bearers: Map<number, number>;
+}
+
+function released(text: string): Released {
+  const found: Released = { names: new Map(), bearers: new Map() };
+  const addresses = emails(text);
+  let address = 0;
+  let at = 0;
+  let match: RegExpExecArray | null = null;
+  for (;;) {
+    if (!match || match.index < at) {
+      RELEASED.lastIndex = at;
+      match = RELEASED.exec(text);
+      if (!match) return found;
+    }
+    // an address that begins in front of the match came first
+    while (address < addresses.length && addresses[address].sign <= at) address += 1;
+    const next = addresses[address];
+    if (next && Math.max(next.start, at) < match.index) {
+      at = next.end;
+      continue;
+    }
+    at = match.index + match[0].length;
+    if (match.groups?.name) found.names.set(match.index, at);
+    if (match.groups?.bearer) found.bearers.set(match.index, at);
+  }
+}
+
+/** The values behind names. Reads the text once from left to right. `first` holds the names 0.1.12 found. */
+function namedSecrets(text: string, first: Map<number, number>): Span[] {
   const spans: Span[] = [];
-  const firstSpans: NamedSpan[] = [];
   // open quotes of the line so far, by sign and number of backslashes in front
   let counted = 0;
   let quotes = new Map<string, number>();
@@ -149,7 +195,6 @@ function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
   // ends already found, so that many names inside one long value do not read it again and again
   let line = -1;
   let run = { end: -1, trimmed: -1 };
-  let first = -1;
 
   const lineEnd = (at: number): number => {
     if (line < at) {
@@ -166,15 +211,6 @@ function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
       run = { end, trimmed };
     }
     return run;
-  };
-  /** The end of what 0.1.12 took as the value. */
-  const firstEnd = (at: number): number => {
-    const from = text[at] === "\"" || text[at] === "'" ? at + 1 : at;
-    if (first <= from) {
-      first = past(FIRST_VALUE, text, from);
-      if (text[first] === "\"" || text[first] === "'") first += 1;
-    }
-    return first;
   };
   /** The place behind the quote that closes the one at `at`, on the same line. */
   const closing = (at: number, sign: string, slashes: number): number => {
@@ -235,14 +271,14 @@ function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
     // further names inside the value are looked at as well
     NAMED.lastIndex = at + name.length + (mark?.length ?? 0);
 
-    if (FIRST_NAMES.test(name) && mark === undefined && !isAlnum(text[at - 1]) && text[at - 1] !== "_") {
+    const end = first.get(at);
+    if (end !== undefined) {
       const signAt = text.indexOf(sign[0], at + name.length);
       const from = past(ANY_BLANKS, text, signAt + 1);
-      const end = firstEnd(from);
       // password == x compares and password := x assigns. Without both blanks the second sign is part of the value.
       const operator = sign.length > 1 && /\s/.test(text[signAt - 1]) && /\s/.test(text[signAt + sign.length] ?? "");
       const closes = end - from === 1 && QUOTES.includes(text[from]) && openQuotes(from, text[from]);
-      if (from < end && !operator && !closes) firstSpans.push({ name: at, start: from, end, label: "key" });
+      if (from < end && !operator && !closes) spans.push({ start: from, end, label: "key" });
     }
 
     // the value stands on the line of its name, a::b and a == b give none, and the shell's own PWD is a folder
@@ -255,14 +291,10 @@ function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
     const value = valueAt(start, blank, false, mark);
     if (value) spans.push({ start: value[0], end: value[1], label: "key" });
   }
-  return { named: [...firstSpans, ...spans], first: firstSpans };
+  return spans;
 }
 
 const BEARER = /\bBearer\s+/gi;
-/** What 0.1.12 took as the key, which can go on in the next line, and one word of eight letters, which it missed. */
-const BEARER_KEY = /[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}/y;
-const SHORT_BEARER_KEY = /[A-Za-z0-9._~+/=-]{8,}/y;
-
 /** Tells for places given from left to right whether one of the spans covers them. */
 function coveredBy(spans: Span[]): (at: number) => boolean {
   const sorted = [...spans].sort((a, b) => a.start - b.start);
@@ -275,37 +307,22 @@ function coveredBy(spans: Span[]): (at: number) => boolean {
 }
 
 /**
- * Bearer and its key. Inside a named value (API_KEY=Bearer abc) that is the next word of the line.
- * Elsewhere it is what 0.1.12 took, which can go on in the next line. A name inside another secret
- * was no name for 0.1.12, so a Bearer behind it stands on its own. A Bearer inside the key of the one
- * before it was none for 0.1.12 either: it hides its own word and no other line.
+ * Bearer and its key. What 0.1.12 took can go on in the next line. Anywhere else, as in a named value
+ * (API_KEY=Bearer abc) or inside the key of the Bearer before it, it is the next word of the line.
  */
-function bearerTokens(text: string, named: Span[], first: NamedSpan[], others: Span[]): Span[] {
+function bearerTokens(text: string, named: Span[], first: Map<number, number>): Span[] {
   const spans: Span[] = [];
   const isNamed = coveredBy(named);
-  const isOther = coveredBy(others);
-  let next = 0;
-  let claimed = 0; // the end of the last value 0.1.12 took
-  let taken = 0; // the end of anything that can hide a name
-  let key = 0; // the end of the last Bearer key 0.1.12 took
+  let taken = 0;
   for (const match of text.matchAll(BEARER)) {
     const start = match.index;
     const from = start + match[0].length;
-    for (; next < first.length && first[next].name < start; next += 1) {
-      if (!isOther(first[next].name) && first[next].name >= taken) claimed = taken = first[next].end;
-    }
-    const sameLine = !/[\r\n]/.test(match[0]);
-    if (sameLine && (start < key || isNamed(start))) {
-      const word = past(FIRST_VALUE, text, from);
-      if (word > from) spans.push({ start, end: word, label: "token" });
-    }
-    if (start < claimed || start < key) continue;
-    let end = past(BEARER_KEY, text, from);
-    if (end > from) {
-      // a Bearer in a path (D:\Bearer) was no Bearer for 0.1.12
-      if (!isOther(start)) key = taken = end;
-    } else if (sameLine) end = past(SHORT_BEARER_KEY, text, from);
-    if (end > from) spans.push({ start, end, label: "token" });
+    const end = first.get(start);
+    if (end !== undefined) spans.push({ start, end: (taken = end), label: "token" });
+    if (/[\r\n]/.test(match[0])) continue;
+    const word = past(WORD, text, from);
+    // on its own, a short word behind it is a sentence: "the bearer of this"
+    if (word - from >= 8 || (word > from && (start < taken || isNamed(start)))) spans.push({ start, end: word, label: "token" });
   }
   return spans;
 }
@@ -362,13 +379,13 @@ const EMAIL_SIGN = /[A-Za-z0-9._%+-]/;
 const EMAIL_HOST = /[A-Za-z0-9.-]+\.[A-Za-z]{2,}/y;
 
 /** Looks for the @ first: trying every letter of a long line as the start of an address takes seconds. */
-function emails(text: string): Span[] {
-  const spans: Span[] = [];
+function emails(text: string): (Span & { sign: number })[] {
+  const spans: (Span & { sign: number })[] = [];
   for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
     let start = at;
     while (start > 0 && at - start < 320 && EMAIL_SIGN.test(text[start - 1])) start -= 1;
     const end = start < at ? past(EMAIL_HOST, text, at + 1) : at;
-    if (end > at + 1) spans.push({ start, end, label: "email" });
+    if (end > at + 1) spans.push({ start, end, sign: at, label: "email" });
   }
   return spans;
 }
@@ -390,8 +407,9 @@ function findSecrets(text: string, root?: RegExp): Span[] {
     }
   }
   if (root) for (const match of text.matchAll(root)) others.push({ start: match.index, end: match.index + match[0].length, label: "path" });
-  const { named, first } = namedSecrets(text);
-  const found = [...named, ...bearerTokens(text, named, first, others), ...privateKeys(text), ...cutKey(text), ...others];
+  const { names, bearers } = released(text);
+  const named = namedSecrets(text, names);
+  const found = [...named, ...bearerTokens(text, named, bearers), ...privateKeys(text), ...cutKey(text), ...others];
 
   found.sort((a, b) => a.start - b.start);
   const joined: Span[] = [];
