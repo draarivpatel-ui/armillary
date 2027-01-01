@@ -379,6 +379,29 @@ fn test_pi_malformed_files_fail_loudly() {
 }
 
 #[test]
+fn pi_late_parent_changes_the_forks_checkpoint_once() {
+    let dir = tempdir().unwrap();
+    let child = r#"{"type":"session","version":3,"id":"fork","parentSession":"renamed.jsonl"}
+{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"child"}}
+"#;
+    std::fs::write(dir.path().join("child.jsonl"), child).unwrap();
+    let read = || dispatch_pi_dir(dir.path()).remove(0);
+    let before = read();
+    assert!(before.sessions[0].session.parent_id.is_none());
+    let parent = r#"{"type":"session","version":3,"id":"origin"}
+{"type":"message","id":"p1","parentId":null,"message":{"role":"user","content":"parent"}}
+"#;
+    let path = dir.path().join("renamed.jsonl");
+    std::fs::write(&path, parent).unwrap();
+    let after = read();
+    assert_eq!(after.sessions[0].session.native_parent_id.as_deref(), Some("origin"));
+    assert_ne!(before.source.checkpoint.digest, after.source.checkpoint.digest);
+    assert_eq!(after.source, after.sessions[0].session.provenance);
+    std::fs::write(path, parent.replace("parent\"", "edited\"")).unwrap();
+    assert_eq!(read().source, after.source);
+}
+
+#[test]
 fn test_pi_fork_parent_comes_from_a_renamed_parent_files_own_header() {
     let dir = tempdir().unwrap();
     let parent_path = dir.path().join("notes.jsonl");

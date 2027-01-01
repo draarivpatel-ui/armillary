@@ -77,7 +77,7 @@ pub fn parse_batches(
         let batch = guarded(|| {
             let bytes = boundary.read(&path)?;
             let rows = parse_jsonl(&bytes.bytes[..])?;
-            let provenance = make_provenance(
+            let mut provenance = make_provenance(
                 context,
                 adapter,
                 source,
@@ -89,7 +89,7 @@ pub fn parse_batches(
             if let Some(header) = rows.first() {
                 parent_ids.entry(path).or_insert_with(|| header_id(header));
             }
-            let parsed = parse_pi_file(adapter, &provenance, &rows, root, boundary, &mut parent_ids)?;
+            let parsed = parse_pi_file(adapter, &mut provenance, &rows, root, boundary, &mut parent_ids)?;
             let diagnostics = parsed.omissions.diagnostics(&provenance);
             Ok(ImportBatch {
                 source: provenance,
@@ -176,7 +176,7 @@ struct PendingUsage {
 
 fn parse_pi_file(
     adapter: &AdapterDef,
-    provenance: &SourceProvenance,
+    provenance: &mut SourceProvenance,
     rows: &[Value],
     root: &Path,
     boundary: &ReadBoundary,
@@ -285,6 +285,11 @@ fn parse_pi_file(
         .or_else(|| header.get("branchedFrom"))
         .and_then(Value::as_str)
         .and_then(|path| parent_native_id(path, root, boundary, parent_ids));
+    // The parent header can arrive without a single byte changing in the fork.
+    // Only its resolved id matters, not later edits to the parent's messages.
+    if let Some(parent) = &file_parent {
+        super::shared::fold_digest(&mut provenance.checkpoint.digest, &digest(parent.as_bytes()));
+    }
 
     let mut omissions = Omissions::default();
     let mut sessions = Vec::new();

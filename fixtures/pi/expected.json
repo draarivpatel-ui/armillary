@@ -14,7 +14,7 @@
         },
         "source_id": "pi-sessions",
         "adapter_id": "pi",
-        "adapter_version": "1.2.3",
+        "adapter_version": "1.2.4",
         "source_path": "sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
         "file_identity": "synthetic:sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
         "generation": 1,
@@ -22,7 +22,7 @@
           "revision": 1,
           "offset": 4179,
           "records": 17,
-          "digest": "d7cb07109fa0975ba39063792aab39c75297588453ccb03613c11acf16c3861d"
+          "digest": "a144148c52c257f29580d336891249c0f8156e466ef10ab39d026922ac27e55a"
         }
       },
       "project_root": "/tmp/pi-proof",
@@ -246,7 +246,7 @@
         },
         "source_id": "pi-sessions",
         "adapter_id": "pi",
-        "adapter_version": "1.2.3",
+        "adapter_version": "1.2.4",
         "source_path": "sessions/--tmp-legacy--/2026-12-28T09-00-00-000Z_cccccccccccccccccccccccccccccccc.jsonl",
         "file_identity": "synthetic:sessions/--tmp-legacy--/2026-12-28T09-00-00-000Z_cccccccccccccccccccccccccccccccc.jsonl",
         "generation": 1,
@@ -254,7 +254,7 @@
           "revision": 1,
           "offset": 1318,
           "records": 6,
-          "digest": "5a11d27acbdd6f431658815fb36190b00688d569b10646a0b7f46b813e3c85c9"
+          "digest": "85ab670213c5e43364e642b7146fe4134bda1747a66eed344685173d641100f6"
         }
       },
       "project_root": "/tmp/pi-legacy",
@@ -388,7 +388,7 @@
         },
         "source_id": "pi-sessions",
         "adapter_id": "pi",
-        "adapter_version": "1.2.3",
+        "adapter_version": "1.2.4",
         "source_path": "sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
         "file_identity": "synthetic:sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
         "generation": 1,
@@ -396,7 +396,7 @@
           "revision": 1,
           "offset": 4179,
           "records": 17,
-          "digest": "d7cb07109fa0975ba39063792aab39c75297588453ccb03613c11acf16c3861d"
+          "digest": "a144148c52c257f29580d336891249c0f8156e466ef10ab39d026922ac27e55a"
         }
       },
       "project_root": "/tmp/pi-proof",
@@ -624,7 +624,7 @@
         },
         "source_id": "pi-sessions",
         "adapter_id": "pi",
-        "adapter_version": "1.2.3",
+        "adapter_version": "1.2.4",
         "source_path": "sessions/parent/2026-12-29T10-00-00-000Z_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl",
         "file_identity": "synthetic:sessions/parent/2026-12-29T10-00-00-000Z_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl",
         "generation": 1,
