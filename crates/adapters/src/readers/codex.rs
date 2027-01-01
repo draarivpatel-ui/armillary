@@ -426,11 +426,11 @@ fn task_failure(row: &mut Value) {
     });
 }
 
-/// An assistant response may have a second spelling in the visible history. A standalone
+/// Default mode hides citations, plan mode also hides the plan block. A standalone
 /// plan pairs with a Plan item, not with an unrelated answer or an absent row.
-fn without_hidden_markup(text: &str) -> Option<(&'static str, String)> {
+fn without_hidden_markup(text: &str) -> [Option<(&'static str, String)>; 2] {
     if !text.contains("<oai-mem-citation>") && !text.contains("<proposed_plan>") {
-        return None;
+        return [None, None];
     }
     let mut citations = String::with_capacity(text.len());
     let mut rest = text;
@@ -459,11 +459,13 @@ fn without_hidden_markup(text: &str) -> Option<(&'static str, String)> {
             out.push_str(line);
         }
     }
-    if out.trim().is_empty() && !plan.trim().is_empty() {
+    let default_mode = (citations != text && citations.contains("<proposed_plan>")).then_some(("assistant", citations));
+    let plan_mode = if out.trim().is_empty() && !plan.trim().is_empty() {
         Some(("plan", plan))
     } else {
         (out != text).then_some(("assistant", out))
-    }
+    };
+    [default_mode, plan_mode]
 }
 
 pub(crate) fn project(rows: &mut [Value]) {
@@ -594,7 +596,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         index: usize,
         role: String,
         text: String,
-        comparison: Option<(&'static str, String)>,
+        comparisons: [Option<(&'static str, String)>; 2],
         id: String,
         turn: String,
         part: usize,
@@ -602,9 +604,9 @@ pub(crate) fn project(rows: &mut [Value]) {
         matched: bool,
     }
     impl ResponseMessage {
-        fn words(&self, fallback: bool) -> Option<(&str, &str)> {
-            if fallback {
-                self.comparison.as_ref().map(|(role, text)| (*role, text.trim()))
+        fn words(&self, fallback: Option<usize>) -> Option<(&str, &str)> {
+            if let Some(index) = fallback {
+                self.comparisons[index].as_ref().map(|(role, text)| (*role, text.trim()))
             } else {
                 Some((&self.role, self.text.trim()))
             }
@@ -632,13 +634,13 @@ pub(crate) fn project(rows: &mut [Value]) {
             .as_str()
             .or_else(|| payload.pointer("/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str))
             .unwrap_or_default();
-        let comparison = if role == "assistant" { without_hidden_markup(&text) } else { None };
-        let hidden_only = comparison.as_ref().is_some_and(|(_, words)| words.trim().is_empty());
+        let comparisons = if role == "assistant" { without_hidden_markup(&text) } else { [None, None] };
+        let hidden_only = comparisons[1].as_ref().is_some_and(|(_, words)| words.trim().is_empty());
         responses.push(ResponseMessage {
             index,
             role: role.to_string(),
             text,
-            comparison,
+            comparisons,
             id: payload["id"].as_str().unwrap_or_default().to_string(),
             turn: turn.to_string(),
             part: part_of[index],
@@ -686,8 +688,9 @@ pub(crate) fn project(rows: &mut [Value]) {
             }
         }
     }
-    // Spend every literal match before trying a spelling Codex may have shown in plan mode.
-    for fallback in [false, true] {
+    // Literal words first, then default mode, then plan mode.
+    let spellings = [None, Some(0), Some(1)];
+    for fallback in spellings {
         for response in responses.iter_mut().filter(|r| !r.matched && !r.turn.is_empty()) {
             let Some((role, text)) = response.words(fallback) else { continue };
             let key = (role.to_owned(), response.turn.clone(), text.to_owned());
@@ -714,7 +717,7 @@ pub(crate) fn project(rows: &mut [Value]) {
                 .push(index);
         }
     }
-    for fallback in [false, true] {
+    for fallback in spellings {
         let mut pairs = Vec::new();
         for (response_index, response) in responses.iter().enumerate().filter(|(_, r)| !r.matched) {
             let Some((role, text)) = response.words(fallback) else { continue };
