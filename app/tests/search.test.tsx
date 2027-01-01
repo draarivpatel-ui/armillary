@@ -559,6 +559,8 @@ describe("Search View (SPEC 2.7)", () => {
     const css = readFileSync(path.resolve(__dirname, "../src/views/Search/Search.css"), "utf8");
     expect(css).toMatch(/\.search-group__meta \{[^}]*flex: none/);
     expect(css).toMatch(/\.search-group__meta \{[^}]*max-width: 35%/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*overflow: hidden/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*white-space: nowrap/);
     expect(css).toMatch(/\.search-group__meta \{[^}]*text-overflow: ellipsis/);
     expect(css).toMatch(/\.search-group__count \{[^}]*flex: none/);
   });
