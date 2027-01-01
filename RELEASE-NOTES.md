@@ -1,4 +1,10 @@
-# Unreleased
+# Armillary 0.1.13
+
+2 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.1.13.dmg` or `Armillary-0.1.13.app.zip` from the [v0.1.13 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.13). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
+
+## What changed since 0.1.12
 
 - **Aider can read project history.** Armillary looks only for `.aider.chat.history.md` in projects already named by imported chats. The Field Guide lets you turn this on or off. Turning it off leaves chats already copied in the archive. A renamed project can keep its old entry without adding a copy. Two projects that still exist stay separate.
 - **A shorter Aider history no longer cuts off an archived chat.** If you go on from an earlier point with different words, you see both versions, each with the part they share. If the file ends in the middle of a new chat's first line, that line comes in with a later import.
