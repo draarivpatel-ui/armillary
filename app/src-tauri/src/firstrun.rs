@@ -238,6 +238,11 @@ fn adapter_folders(adapter: &AdapterDef, os_key: &str) -> Vec<String> {
             }
         }
     }
+    // For a running Claude Code the live view reads `sessions/<process number>.json` beside `projects`.
+    if adapter.id == "claude-code" {
+        let beside: Vec<String> = folders.iter().filter_map(|f| f.strip_suffix("projects")).map(|home| format!("{home}sessions")).collect();
+        folders.extend(beside);
+    }
     folders.into_iter().filter(|f| is_anchored(f)).collect()
 }
 
@@ -581,12 +586,14 @@ pub fn record_consent_in(data_dir: &Path, accepted: bool, now_ms: i64) -> Result
         // without this field is not upgraded silently; the Field Guide button is the other opt-in.
         state.told_project_files = Some(true);
         state.told_login_shell = Some(true);
+        state.told_claude_status = Some(true);
     } else {
         state.consented_at = None;
         state.declined_at = Some(now_ms);
         state.completed_at = Some(now_ms);
         state.told_project_files = None;
         state.told_login_shell = None;
+        state.told_claude_status = None;
     }
     write_consent(data_dir, &state)?;
     Ok(status_of(&state))
@@ -753,7 +760,8 @@ pub async fn firstrun_scan(
         return Err("consent not recorded".to_string());
     }
     let archive = state.archive.clone();
-    let live_sessions = crate::live::live_list_from(crate::live::get_global_detector(), &archive)
+    let stopped = || importer::current_epoch() != epoch;
+    let live_sessions = crate::live::live_list_in(&data_dir, crate::live::get_global_detector(), &archive, &stopped)
         .map(|list| {
             list.iter()
                 .filter(|l| l.state != crate::live::LiveState::Done)
@@ -1326,6 +1334,34 @@ mod tests {
             record_consent_in(d, false, 4).unwrap();
             assert!(!told_login_shell(d) && !project_files_told(d));
         }
+    }
+
+    #[test]
+    fn claude_status_files_are_named_in_the_plan_and_need_a_new_consent() {
+        use crate::archive_api::consent::told_claude_status;
+        use orrery_adapters::env::{MockEnvironment, TargetOs};
+        for (os, usual, moved) in [
+            (TargetOs::Macos, "~/.claude/sessions", "$CLAUDE_CONFIG_DIR/sessions"),
+            (TargetOs::Linux, "~/.claude/sessions", "$CLAUDE_CONFIG_DIR/sessions"),
+            (TargetOs::Windows, "~\\.claude\\sessions", "%CLAUDE_CONFIG_DIR%\\sessions"),
+        ] {
+            let plan = plan_core(&MockEnvironment::new(os, "/home/dev"));
+            let claude = plan.entries.iter().find(|entry| entry.id == "claude-code").unwrap();
+            for folder in [usual, moved] {
+                assert!(claude.folders.iter().any(|f| f == folder), "{folder}: {:?}", claude.folders);
+                assert!(plan.folders.iter().any(|f| f == folder));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("firstrun.json"), r#"{"version":1,"consentedAt":1,"completedAt":2,"toldLoginShell":true}"#).unwrap();
+        assert!(!told_claude_status(d), "an older consent does not cover them");
+        record_project_files_in(d, true).unwrap();
+        assert!(!told_claude_status(d));
+        record_consent_in(d, true, 3).unwrap();
+        assert!(told_claude_status(d));
+        record_consent_in(d, false, 4).unwrap();
+        assert!(!told_claude_status(d));
     }
 
     #[test]

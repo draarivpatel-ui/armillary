@@ -113,6 +113,12 @@
   padding: calc(34 * var(--fr-u)) calc(44 * var(--fr-u)) calc(26 * var(--fr-u));
   border: 0.75px solid rgba(138, 106, 34, 0.55);
   margin: calc(10 * var(--fr-u));
+  /* Never taller than the window: what does not fit scrolls, and the two buttons stay in sight. */
+  box-sizing: border-box;
+  max-height: calc(100vh - 20 * var(--fr-u) - 32px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(138, 106, 34, 0.6) transparent;
 }
 .fr-eyelet {
   position: absolute;
@@ -327,7 +333,12 @@
   display: flex;
   justify-content: flex-end;
   gap: 12px;
-  margin-top: 18px;
+  margin-top: 8px;
+  padding: 10px 0;
+  position: sticky;
+  /* The edge of the card, below its padding. */
+  bottom: calc(-26 * var(--fr-u));
+  background: var(--fr-parchment);
 }
 .fr-btn {
   min-width: calc(128 * var(--fr-u));

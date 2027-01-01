@@ -114,14 +114,14 @@ impl SysinfoProcessScanner {
 }
 
 fn live_process_refresh_kind() -> sysinfo::ProcessRefreshKind {
-    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The working
-    // folder and command line are read every time: either can be wrong for a process first
-    // seen between fork and exec, and a process can change its folder while it runs.
+    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The program, the
+    // working folder and the command line are read every time: each can be wrong for a process
+    // first seen between fork and exec, and a process can change its folder while it runs.
     sysinfo::ProcessRefreshKind::nothing()
         .with_memory()
         .with_cpu()
         .with_disk_usage()
-        .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_exe(sysinfo::UpdateKind::Always)
         .with_tasks()
         .with_user(sysinfo::UpdateKind::OnlyIfNotSet)
         .with_cwd(sysinfo::UpdateKind::Always)
@@ -384,6 +384,217 @@ fn is_search_tool_run(cmd: &[OsString]) -> bool {
     cmd.first().is_some_and(|arg0| matches!(path_tail_lower(arg0).as_str(), "bfs" | "ugrep" | "rg"))
 }
 
+/// Codex starts one shared server and its updater beside the first window, in that window's folder.
+/// Both stay when the window ends, so neither shows that a chat is open. An app-server that another
+/// program starts for itself is not meant.
+fn is_codex_background_run(args: &[OsString]) -> bool {
+    let positional = codex_positionals(args);
+    let word = |at: usize| positional.get(at).map(|index| args[*index].to_string_lossy());
+    word(0).as_deref() == Some("app-server")
+        && (word(1).as_deref() == Some("daemon") || is_codex_server(args))
+}
+
+fn is_codex_server(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--managed-daemon")
+}
+
+/// How a scan lists Codex's shared server. This is the name of no agent, so the server is never the
+/// process of a chat by its folder. Its `cwd` is the Codex home whose chats it runs.
+const CODEX_SERVER: &str = "codex app-server";
+
+/// Codex runs its server from a copy in `<Codex home>/packages/app-server-daemon/`. Windows can name
+/// the program in a short form, so the real folder is asked for.
+fn codex_server_home(exe: Option<&Path>) -> Option<PathBuf> {
+    let home = exe?.ancestors()
+        .find(|dir| dir.ends_with("packages/app-server-daemon"))
+        .and_then(|dir| dir.parent()?.parent())?;
+    Some(home.canonicalize().unwrap_or_else(|_| home.to_path_buf()))
+}
+
+/// Process starts have whole seconds, and a coarse file clock can round a write down to the second before.
+fn started_before(process: &ProcessInfo, mtime_ms: i64) -> bool {
+    process.started_at.is_some_and(|start| start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1)
+}
+
+/// A start in the future: the clock was set back since, so nothing says which came first.
+fn starts_later(process: &ProcessInfo, now_ms: i64) -> bool {
+    process.started_at.is_some_and(|start| start > now_ms)
+}
+
+/// The server that can have written this chat last. A turn goes on there when its window is closed.
+/// A server that started after the last write had no part in it, and an archived chat is at rest.
+fn codex_server_of<'a>(processes: &'a [ProcessInfo], file_path: &Path, mtime_ms: i64, now_ms: i64) -> Option<&'a ProcessInfo> {
+    processes.iter().filter(|p| p.binary == CODEX_SERVER && (started_before(p, mtime_ms) || starts_later(p, now_ms))).find(|server| {
+        let sessions = server.cwd.as_ref().and_then(|home| home.join("sessions").canonicalize().ok());
+        sessions.is_some_and(|sessions| file_path.canonicalize().is_ok_and(|real| real.starts_with(sessions)))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The chat names the start of its last turn and no end. A crash leaves the same behind.
+    Open,
+    /// The same, and a call in this turn has no output yet: it runs, or Codex asks for an approval.
+    InCall,
+    /// The last turn has an end, or the chat names no turn at all.
+    Ended,
+    /// Neither was found in the part that is read.
+    NotKnown,
+}
+
+/// The last turn of a rollout, as far as its whole lines were read.
+struct CodexTurn {
+    turn: Turn,
+    /// The calls of an open turn that have no output yet.
+    calls: Vec<String>,
+    /// The end of the last whole line, and what stands right before it. Empty without a whole line.
+    read_to: u64,
+    mark: Vec<u8>,
+}
+
+impl CodexTurn {
+    /// Long output can lie between the start and now, so a larger part of the file is read when the
+    /// end of it names neither. `before` is the place in a file that only grew since.
+    fn read(path: &Path, before: Option<Self>) -> Option<Self> {
+        let mut file = open_history_file(path)?;
+        let len = file.metadata().ok()?.len();
+        let before = before.filter(|before| {
+            read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
+                .is_some_and(|bytes| bytes == before.mark)
+        });
+        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), read_to: 0, mark: Vec::new() });
+        for window in [64 << 10, 1 << 20, 16 << 20] {
+            let from = len.saturating_sub(window).max(start.read_to);
+            let mut lines = read_part(&mut file, from, len)?;
+            lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
+            let (turn, calls) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                (Turn::NotKnown, _) if from > start.read_to && window < 16 << 20 => continue,
+                found => found,
+            };
+            let mark = if lines.is_empty() && from == start.read_to {
+                start.mark
+            } else {
+                lines[lines.len().saturating_sub(64)..].to_vec()
+            };
+            return Some(Self { turn, calls, read_to: from + lines.len() as u64, mark });
+        }
+        None
+    }
+}
+
+/// `None` when not all of it could be read.
+fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let size = to.checked_sub(from)?;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(from)).ok()?;
+    file.take(size).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
+/// The state of the last turn in these lines and its calls without an output. `before` is what is
+/// known of the lines in front of them, if anything is.
+fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
+    let mut answered = HashSet::new();
+    let mut open = Vec::new();
+    for line in lines.rsplit(|byte| *byte == b'\n') {
+        let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
+            continue;
+        };
+        match (record.as_str(), payload.payload_type.as_deref().unwrap_or_default(), payload.call_id) {
+            ("event_msg", "task_started" | "turn_started", _) => return (Turn::Open, open),
+            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new()),
+            ("response_item", kind, Some(id)) if kind.ends_with("_output") => {
+                answered.insert(id);
+            }
+            ("response_item", kind, Some(id)) if kind.ends_with("_call") && !answered.contains(&id) => open.push(id),
+            _ => {}
+        }
+    }
+    match before {
+        Some(before) if before.turn == Turn::Open => {
+            open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
+            (Turn::Open, open)
+        }
+        Some(before) => (before.turn, Vec::new()),
+        None => (Turn::NotKnown, Vec::new()),
+    }
+}
+
+/// What Claude Code says about one of its own processes, in `<its folder>/sessions/<pid>.json`.
+/// The chat there is exact, where folder and time are only a guess, and a permission prompt is
+/// named nowhere else: the transcript is silent while Claude waits for an answer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeSays {
+    pid: u32,
+    session_id: String,
+    started_at: i64,
+    status: Option<String>,
+    /// Which of the Claude Code folders the file is in. A copied folder has the same chat ids.
+    #[serde(skip)]
+    home: usize,
+    #[serde(skip)]
+    written_at: i64,
+}
+
+/// Claude Code's folder for a transcript or a history folder: what holds `projects`.
+fn claude_home(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|dir| dir.ends_with("projects"))?.parent()
+}
+
+/// The status files are read through the boundary of the whole folder, so a link at `sessions` to
+/// another place is refused and a link at the folder itself is not.
+struct ClaudeHome {
+    real: PathBuf,
+    boundary: orrery_adapters::boundary::ReadBoundary,
+}
+
+impl ClaudeHome {
+    fn open(home: &Path) -> Option<Self> {
+        let real = home.canonicalize().ok()?;
+        let boundary = orrery_adapters::boundary::ReadBoundary::new(std::slice::from_ref(&real)).ok()?;
+        Some(Self { real, boundary })
+    }
+}
+
+/// Claude Code writes its file once it is ready, 1 to 6 seconds after the process began.
+const CLAUDE_LAUNCH_MS: i64 = 120_000;
+
+impl ClaudeSays {
+    fn read(home: &ClaudeHome, process: &ProcessInfo) -> Option<Self> {
+        use std::io::Read;
+        let started = process.started_at?;
+        let path = home.real.join("sessions").join(format!("{}.json", process.pid));
+        let source = home.boundary.open(&path).ok()?;
+        let mut says: Self = serde_json::from_reader(source.file.take(64 << 10)).ok()?;
+        says.written_at = Stamp::of(&source.metadata).mtime_ms;
+        // A killed process leaves its file behind, and its number can be given to a new one.
+        let of_this_run = (started..=started + CLAUDE_LAUNCH_MS).contains(&says.started_at);
+        (says.pid == process.pid && of_this_run).then_some(says)
+    }
+
+    /// Of two processes with one chat the one at work counts, and only when no other says something
+    /// else does the chat wait for the person.
+    fn rank(&self) -> u8 {
+        match self.status.as_deref() {
+            Some("busy") => 0,
+            Some("idle") => 1,
+            Some("waiting") => 3,
+            _ => 2,
+        }
+    }
+
+    fn is_about(&self, home: Option<usize>, id: Option<&str>, path: &Path) -> bool {
+        Some(self.home) == home
+            && match id {
+                Some(id) => id == self.session_id,
+                // The first lines can come without an id, but the file always has its name.
+                None => path.file_stem().is_some_and(|name| name == self.session_id.as_str()),
+            }
+    }
+}
+
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
 fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
@@ -497,6 +708,26 @@ fn codex_positionals(args: &[OsString]) -> Vec<usize> {
         index += 1;
     }
     positional
+}
+
+/// The folder a Codex command line names for its chat with `-C` or `--cd`. The process itself stays
+/// in the folder it was started in.
+fn codex_folder(args: &[OsString]) -> Option<PathBuf> {
+    let mut folder = None;
+    let mut index = 0;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if text == "-C" || text == "--cd" {
+            folder = args.get(index + 1).map(PathBuf::from);
+        } else if let Some(value) = text.strip_prefix("--cd=") {
+            folder = Some(PathBuf::from(value));
+        }
+        index += if text.starts_with('-') && codex_option_takes_value(&text) { 2 } else { 1 };
+    }
+    folder
 }
 
 fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
@@ -645,14 +876,14 @@ impl ProcessScanner for SysinfoProcessScanner {
                     }));
 
                 if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
-                    let cwd = process.cwd().map(|p| p.to_path_buf());
+                    let mut cwd = process.cwd().map(|p| p.to_path_buf());
                     let script_index = interpreter.then(|| interpreter_script_index(process.cmd(), interpreter_runtime)).flatten();
                     let agent_args_start = if interpreter {
                         script_index.map(|index| index + 1).unwrap_or(1)
                     } else {
                         1
                     };
-                    let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
+                    let agent_args = process.cmd().get(agent_args_start..).unwrap_or(&[]);
                     let started_at = {
                         let st = process.start_time();
                         if st > 0 {
@@ -661,6 +892,23 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
+                    if known_lower == "codex" && is_codex_background_run(agent_args) {
+                        if let Some(home) = codex_server_home(process.exe()).filter(|_| is_codex_server(agent_args)) {
+                            let server = ProcessInfo {
+                                pid: pid.as_u32(),
+                                binary: CODEX_SERVER.to_string(),
+                                cwd: Some(home),
+                                started_at,
+                                resume: None,
+                            };
+                            candidates.push((server, None));
+                        }
+                        break;
+                    }
+                    if let Some(folder) = (known_lower == "codex").then(|| codex_folder(agent_args)).flatten() {
+                        cwd = cwd.map(|cwd| cwd.join(folder));
+                    }
+                    let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     if matches_npm_exec {
                         npm_titles.insert(pid.as_u32(), known.binary.clone());
                     }
@@ -748,6 +996,110 @@ struct PreviousClaim {
     newest_write: i64,
 }
 
+/// Which state of a file was seen: when two looks find the same stamp, the file did not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    mtime_ms: i64,
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, file number, and the time of the last change of any kind, which no program can set back.
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let modified = meta.modified().ok();
+        let since_1970 = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        Self {
+            mtime_ms: since_1970.unwrap_or_default().as_millis() as i64,
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    /// Whether this is the same file as before, only longer. Windows gives no file number here.
+    fn grew_from(&self, before: &Self) -> bool {
+        #[cfg(unix)]
+        let same_file = (self.unix.0, self.unix.1) == (before.unix.0, before.unix.1);
+        #[cfg(not(unix))]
+        let same_file = false;
+        same_file && self.len > before.len
+    }
+}
+
+/// What a look learned of one history file. The next look uses it again when the stamp is the same,
+/// so that old chats are listed every two seconds but not read.
+struct Learned {
+    stamp: Stamp,
+    /// The file was written so lately that a clock with coarse steps could hide another write.
+    fresh: bool,
+    /// When a look first found this stamp, by the clock of the looks.
+    first_seen_ms: i64,
+    /// `None` when the file could not be read. Then the next look tries again.
+    header: Option<SessionHeader>,
+    waiting: Option<bool>,
+    /// The last turn of a Codex chat, and whether it was read for this stamp.
+    turn: Option<CodexTurn>,
+    turn_is_read: bool,
+}
+
+/// Files beyond this number are read at every look. One takes about 1.4 KB here, so all 28 MB.
+const MAX_LEARNED: usize = 20_000;
+/// Longer ids and folder names are no usual ones and are not kept.
+const MAX_LEARNED_TEXT: usize = 1024;
+const COARSE_CLOCK_MS: i64 = 3_000;
+
+impl Learned {
+    fn look(agent_id: &str, path: &Path, stamp: &Stamp, now_ms: i64, before: Option<Learned>) -> Self {
+        let same = before.as_ref().filter(|known| known.stamp == *stamp);
+        let first_seen_ms = same.map_or(now_ms, |known| known.first_seen_ms.min(now_ms));
+        match before {
+            Some(known) if known.stamp == *stamp && !known.fresh && known.header.is_some() => Self { first_seen_ms, ..known },
+            before => Self {
+                stamp: stamp.clone(),
+                fresh: now_unix_ms() - stamp.mtime_ms < COARSE_CLOCK_MS,
+                first_seen_ms,
+                header: parse_session_header(agent_id, path),
+                waiting: None,
+                turn: before.filter(|known| stamp.grew_from(&known.stamp))
+                    .and_then(|known| known.turn)
+                    .filter(|turn| !turn.mark.is_empty()),
+                turn_is_read: false,
+            },
+        }
+    }
+
+    fn is_short(&self) -> bool {
+        let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
+        let calls = self.turn.iter().flat_map(|turn| &turn.calls);
+        header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
+    }
+
+    fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
+        if self.waiting.is_none() {
+            self.waiting = is_waiting_record(agent_id, path);
+        }
+        self.waiting == Some(true)
+    }
+
+    fn codex_turn(&mut self, path: &Path) -> Turn {
+        if !self.turn_is_read {
+            self.turn = CodexTurn::read(path, self.turn.take());
+            self.turn_is_read = self.turn.is_some();
+        }
+        match &self.turn {
+            Some(read) if read.turn == Turn::Open && !read.calls.is_empty() => Turn::InCall,
+            Some(read) => read.turn,
+            None => Turn::NotKnown,
+        }
+    }
+}
+
 struct SessionFile {
     index: usize,
     file_path: PathBuf,
@@ -756,6 +1108,8 @@ struct SessionFile {
     session_id: String,
     elapsed_secs: i64,
     project_root: Option<String>,
+    /// The processes that say of themselves that they have this chat.
+    own_processes: HashSet<u32>,
 }
 
 type CanonicalResolver = fn(&str) -> Option<String>;
@@ -891,7 +1245,12 @@ pub struct LiveDetector {
     pub rate_limiter: RateLimiter,
     /// False when process scanning is switched off: nobody looked at processes.
     pub process_scan: bool,
+    /// Whether the person was told that Claude Code's own status files are read. Until then the
+    /// live view goes by folder and time alone.
+    pub reads_claude_status: bool,
     path_cache: RefCell<CanonicalPathCache>,
+    /// By agent and file, and only for files the last look found.
+    learned: HashMap<(usize, PathBuf), Learned>,
 }
 
 impl LiveDetector {
@@ -905,7 +1264,9 @@ impl LiveDetector {
             known_agents: Vec::new(),
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
+            reads_claude_status: false,
             path_cache: RefCell::new(CanonicalPathCache::default()),
+            learned: HashMap::new(),
         };
         detector.load_builtins();
         detector
@@ -933,13 +1294,11 @@ impl LiveDetector {
     }
 
     pub fn scan(&mut self, now_ms: i64) -> Vec<Live> {
-        let never = std::sync::atomic::AtomicBool::new(false);
-        self.scan_until(now_ms, &never).unwrap_or_default()
+        self.scan_until(now_ms, &|| false).unwrap_or_default()
     }
 
-    pub fn scan_until(&mut self, now_ms: i64, stop: &std::sync::atomic::AtomicBool) -> Option<Vec<Live>> {
-        use std::sync::atomic::Ordering;
-        if stop.load(Ordering::SeqCst) {
+    pub fn scan_until(&mut self, now_ms: i64, stop: &dyn Fn() -> bool) -> Option<Vec<Live>> {
+        if stop() {
             return None;
         }
         let process_rules: Vec<ProcessMatchRule> = self
@@ -955,15 +1314,24 @@ impl LiveDetector {
             .collect();
 
         // With the scan switched off nobody reads the process table at all.
-        let running_processes = if self.process_scan {
+        let mut running_processes = if self.process_scan {
             self.scanner.scan(&process_rules)
         } else {
             Vec::new()
         };
-        if stop.load(Ordering::SeqCst) {
+        // A folder from a command line can be a link or go through `..`; the system's own names do not.
+        for cwd in running_processes.iter_mut().filter(|p| p.binary == "codex").filter_map(|p| p.cwd.as_mut()) {
+            if let Some(real) = self.path_cache.borrow_mut().resolve(&cwd.to_string_lossy(), now_ms) {
+                *cwd = PathBuf::from(real);
+            }
+        }
+        if stop() {
             return None;
         }
 
+        // Taken out, so a look that is stopped forgets what it knew: then nothing may be read any more.
+        let mut learned = std::mem::take(&mut self.learned);
+        let mut next_learned = HashMap::new();
         let mut results = Vec::new();
         let mut next_tracker = HashMap::new();
         let mut next_claims = HashMap::new();
@@ -972,29 +1340,66 @@ impl LiveDetector {
         // A process is evidence for at most one session across all agents.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
 
-        for agent in &self.known_agents {
-            if stop.load(Ordering::SeqCst) {
+        for (agent_index, agent) in self.known_agents.iter().enumerate() {
+            if stop() {
                 return None;
             }
             let mut files = self.collect_agent_session_files(agent);
             // Newest first, ties broken by path, so the assignment below is deterministic.
-            files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            files.sort_by(|a, b| b.1.mtime_ms.cmp(&a.1.mtime_ms).then_with(|| a.0.cmp(&b.0)));
 
+            let mut says: HashMap<u32, ClaudeSays> = HashMap::new();
+            // Each folder under the name it was found by, with its place in `homes`.
+            let mut home_of: HashMap<PathBuf, Option<usize>> = HashMap::new();
+            if agent.agent_id == "claude-code" && self.reads_claude_status {
+                let mut homes: Vec<ClaudeHome> = Vec::new();
+                let roots = self.history_folders(agent);
+                let found = roots.iter().chain(files.iter().map(|(path, _)| path));
+                let names: BTreeSet<&Path> = found.filter_map(|path| claude_home(path)).collect();
+                for name in names {
+                    let place = ClaudeHome::open(name).map(|home| {
+                        homes.iter().position(|known| known.real == home.real).unwrap_or_else(|| {
+                            homes.push(home);
+                            homes.len() - 1
+                        })
+                    });
+                    home_of.insert(name.to_path_buf(), place);
+                }
+                for process in running_processes.iter().filter(|p| agent.binaries.contains(&p.binary)) {
+                    let mut own = Vec::new();
+                    for (place, home) in homes.iter().enumerate() {
+                        if stop() {
+                            return None;
+                        }
+                        own.extend(ClaudeSays::read(home, process).map(|says| ClaudeSays { home: place, ..says }));
+                    }
+                    // One process writes in one folder. Two files are a copy, and which is not known.
+                    if let (Some(only), None) = (own.pop(), own.pop()) {
+                        says.insert(process.pid, only);
+                    }
+                }
+            }
+
+            let mut files_seen: Vec<(PathBuf, Learned)> = Vec::with_capacity(files.len());
             let mut sessions = Vec::new();
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
             let mut exact_owner_pids = HashSet::new();
-            for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
-                if stop.load(Ordering::SeqCst) {
+            for (file_path, stamp) in files {
+                if stop() {
                     return None;
                 }
                 if orrery_adapters::credentials::is_credential_file(&file_path) {
                     continue;
                 }
 
-                let header_info = parse_session_header(&agent.agent_id, &file_path);
-                let native_id = header_info
-                    .session_id
+                let mtime_ms = stamp.mtime_ms;
+                let index = files_seen.len();
+                let before = learned.remove(&(agent_index, file_path.clone()));
+                let seen = Learned::look(&agent.agent_id, &file_path, &stamp, now_ms, before);
+                let header = seen.header.as_ref();
+                let native_id = header
+                    .and_then(|header| header.session_id.clone())
                     .unwrap_or_else(|| file_path.to_string_lossy().to_string());
                 let session_id = contract_session_id(
                     agent,
@@ -1003,20 +1408,41 @@ impl LiveDetector {
                     Some(&self.config.history_roots),
                     &mut stores,
                 );
-                let project_root = header_info.cwd;
+                let project_root = header.and_then(|header| header.cwd.clone());
+                files_seen.push((file_path.clone(), seen));
 
                 if seen_sessions.contains_key(&session_id) {
                     continue;
                 }
                 seen_sessions.insert(session_id.clone(), ());
 
-                let candidates = matching_processes_cached(
-                    agent,
-                    project_root.as_deref(),
-                    &running_processes,
-                    now_ms,
-                    &self.path_cache,
-                );
+                // An archived Codex chat is at rest: no process has it, and it is no sign of one at work.
+                let archived = agent.agent_id == "codex-cli"
+                    && file_path.parent().is_some_and(|dir| dir.ends_with("archived_sessions"));
+                let mut candidates = if archived {
+                    Vec::new()
+                } else {
+                    matching_processes_cached(
+                        agent,
+                        project_root.as_deref(),
+                        &running_processes,
+                        now_ms,
+                        &self.path_cache,
+                    )
+                };
+                let own_processes: HashSet<u32> = if says.is_empty() {
+                    HashSet::new()
+                } else {
+                    let home = claude_home(&file_path).and_then(|name| home_of.get(name).copied().flatten());
+                    let id = files_seen[index].1.header.as_ref().and_then(|header| header.session_id.as_deref());
+                    says.iter().filter(|(_, own)| own.is_about(home, id, &file_path)).map(|(pid, _)| *pid).collect()
+                };
+                if let Some(own) = running_processes.iter()
+                    .filter(|p| own_processes.contains(&p.pid))
+                    .min_by_key(|p| (says[&p.pid].rank(), p.pid))
+                {
+                    candidates = vec![own];
+                }
                 let elapsed_secs = (now_ms - mtime_ms).max(0) / 1000;
                 let session = SessionFile {
                     index,
@@ -1026,9 +1452,14 @@ impl LiveDetector {
                     session_id,
                     elapsed_secs,
                     project_root: project_root.clone(),
+                    own_processes,
                 };
+                // The first lines of a chat can come without its folder. While a process is open whose chat
+                // is not known, this can be that chat, so nobody can say that it is done.
+                let has_no_folder_yet = project_root.is_none() && !archived
+                    && running_processes.iter().any(|p| agent.binaries.contains(&p.binary) && !says.contains_key(&p.pid));
                 if candidates.is_empty() {
-                    if elapsed_secs <= self.config.active_window_secs as i64 {
+                    if !has_no_folder_yet && elapsed_secs <= self.config.active_window_secs as i64 {
                         sessions.push((session, None));
                     }
                 } else {
@@ -1053,16 +1484,19 @@ impl LiveDetector {
             // that write is accepted in the second pass only when its command line really
             // resumes the chat.
             let mut safety_blocked = Vec::new();
+            // Chats whose folder has a process, but one that is taken for a newer chat.
+            let mut behind_another = Vec::new();
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
                 for (depth, session, candidates) in claims {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
+                        .filter(|p| !says.contains_key(&p.pid) || session.own_processes.contains(&p.pid))
                         .filter(|p| {
-                            !exact_owner_pids.contains(&p.pid)
+                            says.contains_key(&p.pid) || !exact_owner_pids.contains(&p.pid)
                                 || process_exactly_in_root(
                                     p,
                                     session.project_root.as_deref(),
@@ -1074,14 +1508,16 @@ impl LiveDetector {
                         // can round a write down to the second before that start.
                         .filter(|p| {
                             let has_write_evidence = p.started_at.is_none_or(|start| {
-                                start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
+                                started_before(p, session.mtime_ms)
+                                    // The clock was set back, and a fresh write is all that can be known.
+                                    || (starts_later(p, now_ms) && session.elapsed_secs <= self.config.active_window_secs as i64)
                                     // If the parent process exits, its unchanged transcript
                                     // must not take the process we saw resume in the child.
                                     || self.previous_claims.get(&p.pid).is_some_and(|old|
                                         old.started_at == start && old.session_id == session.session_id
                                             && old.newest_write == newest_write[&p.pid])
                             });
-                            has_write_evidence || (allow_resume && resume_target_matches_session(
+                            has_write_evidence || says.contains_key(&p.pid) || (allow_resume && resume_target_matches_session(
                                 p.resume.as_ref(),
                                 &session.native_id,
                                 &session.file_path,
@@ -1109,6 +1545,8 @@ impl LiveDetector {
                         } else {
                             deferred.push((depth, session, candidates));
                         }
+                    } else if session.elapsed_secs <= self.config.active_window_secs as i64 {
+                        behind_another.push(session);
                     }
                 }
                 claims = deferred;
@@ -1119,28 +1557,66 @@ impl LiveDetector {
                 }
             }
 
+            if agent.agent_id == "codex-cli" {
+                for (session, process) in sessions.iter_mut().filter(|(_, process)| process.is_none()) {
+                    if stop() {
+                        return None;
+                    }
+                    *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms)
+                        .filter(|_| files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended);
+                }
+                for session in behind_another {
+                    if stop() {
+                        return None;
+                    }
+                    let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms);
+                    if server.is_some() && files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended {
+                        sessions.push((session, server));
+                    }
+                }
+            }
+
             sessions.sort_unstable_by_key(|(session, _)| session.index);
             for (session, matching_process) in sessions {
                 let SessionFile {
+                    index,
                     file_path,
                     mtime_ms,
                     session_id,
                     elapsed_secs,
+                    own_processes,
                     ..
                 } = session;
-                if stop.load(Ordering::SeqCst) {
+                if stop() {
                     return None;
                 }
                 let is_alive = matching_process.is_some();
                 let pid = matching_process.map(|p| p.pid);
+                let own = pid.and_then(|pid| says.get(&pid));
+                let own_status = own.and_then(|own| own.status.as_deref())
+                    .filter(|status| matches!(*status, "busy" | "idle" | "waiting"));
                 let process = matching_process.map(|p| ProcessIdentity {
                     pid: p.pid,
                     started_at: p.started_at,
                 });
 
+                // A time in the future says nothing, so what counts is how long the file stays as it is.
+                let quiet_since = if mtime_ms > now_ms { files_seen[index].1.first_seen_ms } else { mtime_ms };
+                let quiet_ms = now_ms - quiet_since;
+                let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
                 let expires_at = Some(mtime_ms + active_window_ms);
+
+                // After two minutes without a write, what the chat says of its last turn. A turn that was
+                // left open before this window and this server began is not running any more.
+                let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
+                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
+                        || codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()))
+                    .then(|| files_seen[index].1.codex_turn(&file_path));
+                let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
+                    || (matching_process.is_some_and(|p| starts_later(p, now_ms))
+                        && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
 
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
@@ -1165,25 +1641,81 @@ impl LiveDetector {
                         }],
                     )
                 } else if {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
-                    is_waiting_record(&agent.agent_id, &file_path)
+                    match own_status {
+                        // What the process says now counts more than an old record in the chat.
+                        Some(status) => status == "waiting",
+                        // Several processes have the chat and do not all wait, so an old prompt says nothing.
+                        None if own_processes.len() > 1 => false,
+                        None => files_seen[index].1.is_waiting(&agent.agent_id, &file_path),
+                    }
                 } {
                     (
                         LiveState::Waiting,
                         Confidence::High,
                         vec![Evidence {
                             kind: "native_waiting_signal".to_string(),
+                            detail: format!("Native waiting event observed in session log for {}", agent.agent_id),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if own_status.is_none() && clock_was_set_back {
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "clock_set_back".to_string(),
+                            detail: "The process or the last write has a time in the future, so what the chat does now is unknown".to_string(),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if quiet_turn == Some(Turn::InCall) {
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "call_without_output".to_string(),
+                            detail: format!("Codex may be waiting for you or running a tool; no writes for {elapsed_secs}s"),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if quiet_turn == Some(Turn::Open) && !in_server && quiet_ms < active_window_ms {
+                    (
+                        LiveState::Working,
+                        Confidence::Medium,
+                        vec![Evidence {
+                            kind: "turn_without_end".to_string(),
                             detail: format!(
-                                "Native waiting event observed in session log for {}",
-                                agent.agent_id
+                                "Process {} is open and the last turn has no end yet; no writes for {elapsed_secs}s",
+                                pid.unwrap_or_default()
                             ),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
                     )
-                } else if (now_ms - mtime_ms).max(0) >= idle_threshold_ms {
+                } else if quiet_turn.is_some_and(|turn| turn != Turn::Ended)
+                    || (in_server && files_seen[index].1.codex_turn(&file_path) == Turn::NotKnown) {
+                    // A long thought and a crash look the same here.
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "turn_without_end".to_string(),
+                            detail: format!("No end of the last turn was found and the last write was {elapsed_secs}s ago, so whether it still runs is unknown"),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if match own_status {
+                    Some("busy") => false,
+                    Some("idle") => true,
+                    _ => quiet_ms >= idle_threshold_ms,
+                } {
                     (
                         LiveState::Idle,
                         Confidence::Medium,
@@ -1214,6 +1746,16 @@ impl LiveDetector {
                     )
                 };
 
+                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan) {
+                    Some((own, status)) => (Confidence::High, vec![Evidence {
+                        kind: evidence[0].kind.clone(),
+                        detail: format!("Process {} says in its own status that it is {status}", own.pid),
+                        native_event_id: None,
+                        at: Some(own.written_at),
+                    }]),
+                    None => (confidence, evidence),
+                };
+
                 let since = match self.state_tracker.get(&session_id) {
                     Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since.min(now_ms)),
                     _ => Some(now_ms),
@@ -1231,19 +1773,33 @@ impl LiveDetector {
                     expires_at,
                 });
             }
+            // Newest first, so beyond the limit it is the oldest that are read again.
+            let room = MAX_LEARNED.saturating_sub(next_learned.len());
+            next_learned.extend(files_seen.into_iter()
+                .filter(|(_, seen)| seen.is_short())
+                .take(room)
+                .map(|(path, seen)| ((agent_index, path), seen)));
         }
 
-        if stop.load(Ordering::SeqCst) {
+        if !remember_live_scan(&results, stop) {
             return None;
         }
+        self.learned = next_learned;
         // Only consecutive observations count toward the same wait.
         self.state_tracker = next_tracker;
         self.previous_claims = next_claims;
-        remember_live_scan(&results);
         Some(results)
     }
 
-    fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, i64)> {
+    /// The folders this agent's chats are looked for in, also while they hold none.
+    fn history_folders(&self, agent: &KnownAgentConfig) -> Vec<PathBuf> {
+        if !self.config.history_roots.is_empty() {
+            return self.config.history_roots.get(&agent.agent_id).cloned().into_iter().collect();
+        }
+        history_globs(agent).iter().map(|pattern| glob_base(pattern)).collect()
+    }
+
+    fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, Stamp)> {
         let mut out = Vec::new();
 
         if !self.config.history_roots.is_empty() {
@@ -1255,39 +1811,25 @@ impl LiveDetector {
             return out;
         }
 
-        let (scoped_env, _scoped_fs) = crate::archive_api::scope::detection_env();
-        let os = scoped_env.os();
-
-        for pattern in &agent.history_patterns {
-            let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()) {
-                Ok(p) if orrery_adapters::path_expansion::env_rooted(pattern)
-                    && !orrery_adapters::path_expansion::absolute_any_os(&p) => continue,
-                Ok(p) => match orrery_adapters::engine::glob_text_for(pattern, &p, os) {
-                    Some(text) => text,
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
-
+        for expanded_pattern in history_globs(agent) {
             // Every match must really sit under the pattern's fixed folder, must not be a link,
             // and no part of its resolved path may name a credential file (R2-RC-2).
             let base = glob_base(&expanded_pattern).canonicalize().ok();
+            let mut real_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
             if let Ok(entries) = glob::glob(&expanded_pattern) {
                 for entry in entries.flatten() {
-                    let plain_file = fs::symlink_metadata(&entry).map(|m| m.is_file()).unwrap_or(false);
-                    let contained = match (&base, entry.canonicalize()) {
-                        (Some(base), Ok(real)) => real.starts_with(base) && !credential_path(&real),
-                        _ => false,
-                    };
-                    if plain_file && contained && !credential_path(&entry) {
-                        let mtime = fs::metadata(&entry)
-                            .and_then(|m| m.modified())
-                            .unwrap_or(UNIX_EPOCH);
-                        let mtime_ms = mtime
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64;
-                        out.push((entry, mtime_ms));
+                    let Ok(meta) = fs::symlink_metadata(&entry) else { continue };
+                    let (Some(base), Some(dir), Some(name)) = (&base, entry.parent(), entry.file_name()) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    // The entry itself is no link, so its real place is its folder's real place.
+                    if !real_dirs.contains_key(dir) {
+                        real_dirs.insert(dir.to_path_buf(), dir.canonicalize().ok());
+                    }
+                    let Some(real) = real_dirs[dir].as_ref().map(|dir| dir.join(name)) else { continue };
+                    if real.starts_with(base) && !credential_path(&real) && !credential_path(&entry) {
+                        out.push((entry, Stamp::of(&meta)));
                     }
                 }
             }
@@ -1296,9 +1838,8 @@ impl LiveDetector {
         out
     }
 
-    pub fn get_live_list(&mut self) -> Vec<Live> {
-        let now_ms = now_unix_ms();
-        self.scan(now_ms)
+    pub fn get_live_list(&mut self, stop: &dyn Fn() -> bool) -> Vec<Live> {
+        self.scan_until(now_unix_ms(), stop).unwrap_or_default()
     }
 
     pub fn maybe_emit_update<R: tauri::Runtime>(
@@ -1347,7 +1888,7 @@ impl LiveDetector {
             return Ok(false);
         }
 
-        let Some(mut list) = self.scan_until(now_ms, stop) else {
+        let Some(mut list) = self.scan_until(now_ms, &|| stop.load(std::sync::atomic::Ordering::SeqCst)) else {
             return Ok(false);
         };
         mark_removed_sessions(&mut list, removed);
@@ -1373,6 +1914,20 @@ fn credential_path(path: &Path) -> bool {
             .any(|c| orrery_adapters::credentials::is_credential_place(&c.as_os_str().to_string_lossy()))
 }
 
+/// The patterns an agent's chats are found by, for this computer and its environment.
+fn history_globs(agent: &KnownAgentConfig) -> Vec<String> {
+    let (scoped_env, _scoped_fs) = crate::archive_api::scope::detection_env();
+    let os = scoped_env.os();
+    let expand = |pattern: &String| {
+        let path = orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()).ok()?;
+        if orrery_adapters::path_expansion::env_rooted(pattern) && !orrery_adapters::path_expansion::absolute_any_os(&path) {
+            return None;
+        }
+        orrery_adapters::engine::glob_text_for(pattern, &path, os).map(|text| text.to_string())
+    };
+    agent.history_patterns.iter().filter_map(expand).collect()
+}
+
 /// The fixed folder part of a glob pattern: everything before the first component with a glob
 /// character.
 fn glob_base(pattern: &str) -> PathBuf {
@@ -1391,6 +1946,8 @@ fn glob_base(pattern: &str) -> PathBuf {
 /// last component is opened with O_NOFOLLOW, the result must be a regular file, and no part of
 /// the declared or resolved path may name a credential file.
 fn open_history_file(path: &Path) -> Option<fs::File> {
+    #[cfg(test)]
+    tests::count_open();
     if credential_path(path) {
         return None;
     }
@@ -1416,7 +1973,7 @@ fn open_history_file(path: &Path) -> Option<fs::File> {
 }
 
 /// Collect session files under a history root. Links (to files or folders) are never followed.
-fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
+fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, Stamp)>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1439,14 +1996,9 @@ fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
                 }
                 if let Some(ext) = path.extension() {
                     if ext == "jsonl" || ext == "json" {
-                        let mtime = fs::symlink_metadata(&path)
-                            .and_then(|m| m.modified())
-                            .unwrap_or(UNIX_EPOCH);
-                        let mtime_ms = mtime
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64;
-                        out.push((path, mtime_ms));
+                        if let Ok(meta) = fs::symlink_metadata(&path) {
+                            out.push((path, Stamp::of(&meta)));
+                        }
                     }
                 }
             }
@@ -1702,20 +2254,22 @@ fn history_reader(file: fs::File) -> BufReader<fs::File> {
     reader
 }
 
-fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
+/// `None` when the file could not be read.
+fn parse_session_header(agent_id: &str, file_path: &Path) -> Option<SessionHeader> {
     if orrery_adapters::credentials::is_credential_file(file_path) {
-        return SessionHeader::default();
+        return Some(SessionHeader::default());
     }
 
-    let file = match open_history_file(file_path) {
-        Some(f) => f,
-        None => return SessionHeader::default(),
-    };
-
-    let reader = history_reader(file);
+    let reader = history_reader(open_history_file(file_path)?);
     let mut header = SessionHeader::default();
 
-    for line in reader.lines().map_while(Result::ok).take(20) {
+    for line in reader.lines().take(20) {
+        let line = match line {
+            Ok(line) => line,
+            // Not text, so there is no header to find.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(_) => return None,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1756,7 +2310,7 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         }
     }
 
-    header
+    Some(header)
 }
 
 #[derive(Deserialize)]
@@ -1770,6 +2324,7 @@ struct RecordTypeProbe {
 struct PayloadTypeProbe {
     #[serde(rename = "type")]
     payload_type: Option<String>,
+    call_id: Option<String>,
     item: Option<ItemTypeProbe>,
 }
 
@@ -1779,19 +2334,11 @@ struct ItemTypeProbe {
     item_type: Option<String>,
 }
 
-pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
-    if orrery_adapters::credentials::is_credential_file(file_path) {
-        return false;
-    }
-
-    let line = match read_last_non_empty_line(file_path) {
-        Some(l) => l,
-        None => return false,
-    };
-
-    let probe: RecordTypeProbe = match serde_json::from_str(&line) {
-        Ok(p) => p,
-        Err(_) => return false,
+/// `None` when the file has no line that could be read.
+pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> Option<bool> {
+    let line = read_last_non_empty_line(file_path)?;
+    let Ok(probe) = serde_json::from_str::<RecordTypeProbe>(&line) else {
+        return Some(false);
     };
 
     let r_type = probe.record_type.as_deref().unwrap_or_default();
@@ -1807,7 +2354,7 @@ pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
         .and_then(|i| i.item_type.as_deref())
         .unwrap_or_default();
 
-    if agent_id == "claude-code" {
+    Some(if agent_id == "claude-code" {
         matches!(
             r_type,
             "permission_prompt"
@@ -1855,7 +2402,7 @@ pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
         )
     } else {
         false
-    }
+    })
 }
 
 pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
@@ -1952,9 +2499,16 @@ fn last_scan_cell() -> &'static Mutex<Vec<Live>> {
     LAST_SCAN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn remember_live_scan(list: &[Live]) {
-    *last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()) = list.to_vec();
+/// False after a stop, and then nothing is kept. Whoever stops the detector empties this after the
+/// stop, so the stop is looked at while the list is held.
+fn remember_live_scan(list: &[Live], stop: &dyn Fn() -> bool) -> bool {
+    let mut last = last_scan_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if stop() {
+        return false;
+    }
+    *last = list.to_vec();
     FIRST_SCAN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 static FIRST_SCAN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2065,13 +2619,14 @@ fn mark_removed_sessions(list: &mut [Live], removed_ids: &[String]) {
 fn live_list_from_reading(
     detector: &Mutex<LiveDetector>,
     removed: &[String],
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let mut list = {
         let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
             code: "live_failed".to_string(),
             message: format!("Detector lock error: {}", e),
         })?;
-        d.get_live_list()
+        d.get_live_list(stop)
     };
     mark_removed_sessions(&mut list, removed);
     Ok(list)
@@ -2082,9 +2637,10 @@ fn live_list_from_reading(
 pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
     archive: &orrery_archive::Archive,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let removed = archive.removed_sessions_nonblocking();
-    live_list_from_reading(detector, &removed)
+    live_list_from_reading(detector, &removed, stop)
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -2103,7 +2659,10 @@ pub fn start_background_detector<R: tauri::Runtime>(
             }
             let now_ms = now_unix_ms();
             let removed = archive.removed_sessions_nonblocking();
+            let told = crate::archive_api::app_data_dir_of(&app_handle)
+                .is_ok_and(|dir| crate::archive_api::consent::told_claude_status(&dir));
             if let Ok(mut detector) = get_global_detector().lock() {
+                detector.reads_claude_status = told;
                 let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
             }
         }
@@ -2111,14 +2670,18 @@ pub fn start_background_detector<R: tauri::Runtime>(
 }
 
 /// Consent-gated form of the command: without recorded consent neither the process table nor any
-/// history file is read.
+/// history file is read. A stop ends the look, and nothing of it is kept.
 pub fn live_list_in(
     data_dir: &Path,
     detector: &Mutex<LiveDetector>,
     archive: &orrery_archive::Archive,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    live_list_from(detector, archive)
+    if let Ok(mut detector) = detector.lock() {
+        detector.reads_claude_status = crate::archive_api::consent::told_claude_status(data_dir);
+    }
+    live_list_from(detector, archive, stop)
 }
 
 #[tauri::command]
@@ -2461,8 +3024,8 @@ mod tests {
         let file = dir.path().join("session.jsonl");
         let record = r#"{"type":"permission_prompt","sessionId":"s","cwd":"/app"}"#;
         fs::write(&file, format!("\u{feff}{record}\r\n")).unwrap();
-        assert_eq!(parse_session_header("claude-code", &file).session_id.as_deref(), Some("s"));
-        assert!(is_waiting_record("claude-code", &file));
+        assert_eq!(parse_session_header("claude-code", &file).unwrap().session_id.as_deref(), Some("s"));
+        assert_eq!(is_waiting_record("claude-code", &file), Some(true));
     }
 
     #[test]
@@ -2474,7 +3037,7 @@ mod tests {
             "{\"type\":\"user\",\"sessionId\":\"s4\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}\n{\"type\":\"permission_prompt\",\"sessionId\":\"s4\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:05Z\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -2486,7 +3049,7 @@ mod tests {
             "{\"type\":\"user\",\"sessionId\":\"s5\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}\n{\"type\":\"idle_prompt\",\"sessionId\":\"s5\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:05Z\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -2498,7 +3061,7 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c1\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"request_approval\"}}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("codex-cli", &session_file));
+        assert_eq!(is_waiting_record("codex-cli", &session_file), Some(true));
     }
 
     #[test]
@@ -2510,7 +3073,7 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c2\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"waiting_for_input\"}}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("codex-cli", &session_file));
+        assert_eq!(is_waiting_record("codex-cli", &session_file), Some(true));
     }
 
     #[test]
@@ -2522,7 +3085,7 @@ mod tests {
             "{\"type\":\"permission_prompt\",\"sensitive_secret_content\":\"SUPER_SECRET_USER_INPUT_DO_NOT_READ\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -2534,7 +3097,7 @@ mod tests {
         assert!(orrery_adapters::credentials::is_credential_file(&auth_file));
         assert_eq!(read_first_non_empty_line(&auth_file), None);
         assert_eq!(read_last_non_empty_line(&auth_file), None);
-        assert!(!is_waiting_record("claude-code", &auth_file));
+        assert_eq!(is_waiting_record("claude-code", &auth_file), None);
     }
 
     struct CountingScanner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -2567,13 +3130,13 @@ mod tests {
                 write_declined(data.path());
             }
             let archive = orrery_archive::Archive::in_memory().unwrap();
-            let err = live_list_in(data.path(), &detector, &archive).unwrap_err();
+            let err = live_list_in(data.path(), &detector, &archive, &|| false).unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0, "no process scan");
         }
         write_consented(data.path());
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+        let list = live_list_in(data.path(), &detector, &archive, &|| false).unwrap();
         assert_eq!(list.len(), 1, "control: consent reads the fake history");
         assert!(scans.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
@@ -2594,7 +3157,7 @@ mod tests {
         std::os::unix::fs::symlink(outer.path(), root.join("linkdir")).unwrap();
 
         let link = root.join("session.jsonl");
-        assert_eq!(parse_session_header("claude-code", &link).session_id, None);
+        assert_eq!(parse_session_header("claude-code", &link).and_then(|header| header.session_id), None);
         assert_eq!(read_first_non_empty_line(&link), None);
         assert_eq!(read_last_non_empty_line(&link), None);
 
@@ -2624,7 +3187,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, "{\"type\":\"user\",\"sessionId\":\"CANARY_REFUSED\",\"cwd\":\"/canary\"}\n").unwrap();
         }
-        assert_eq!(parse_session_header("claude-code", &session).session_id.as_deref(), Some("KEYCHAIN_APP_SID"));
+        assert_eq!(parse_session_header("claude-code", &session).unwrap().session_id.as_deref(), Some("KEYCHAIN_APP_SID"));
         let mut found = Vec::new();
         find_session_files_recursively(&root, &mut found);
         let names: Vec<_> = found.iter().map(|(p, _)| p.clone()).collect();
@@ -2887,7 +3450,7 @@ mod tests {
     #[test]
     fn test_live_list_command() {
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let list = live_list_from(get_global_detector(), &archive);
+        let list = live_list_from(get_global_detector(), &archive, &|| false);
         assert!(list.is_ok());
     }
 
@@ -3001,7 +3564,7 @@ mod tests {
         let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
         let detector = Mutex::new(detector);
 
-        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+        let list = live_list_in(data.path(), &detector, &archive, &|| false).unwrap();
 
         let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
         assert_eq!(removed.state, LiveState::Working);
@@ -3023,7 +3586,7 @@ mod tests {
         let detector = scan_disabled_detector(dir.path(), 600);
         let id = expected_session_id(&detector, &path, "one");
         let detector = Mutex::new(detector);
-        let list = live_list_from_reading(&detector, &[id]).unwrap();
+        let list = live_list_from_reading(&detector, &[id], &|| false).unwrap();
         assert_eq!(list.len(), 1);
         assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
     }
@@ -3068,7 +3631,7 @@ mod tests {
     fn live_list_keeps_last_marks_when_marker_read_fails() {
         let fixture = one_removed_live_fixture();
         assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
-        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false).unwrap();
         assert!(first[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
 
         rusqlite::Connection::open(&fixture.archive_path)
@@ -3076,7 +3639,7 @@ mod tests {
             .execute_batch("DROP TABLE removed_sessions")
             .unwrap();
 
-        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false)
             .expect("a marker read failure must not hide running agents");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, LiveState::Working);
@@ -3094,7 +3657,7 @@ mod tests {
             let removal = scope.spawn(|| fixture.archive.remove_session(&fixture.removed_id));
             std::thread::sleep(Duration::from_millis(250));
             let started = Instant::now();
-            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false)
                 .expect("a busy archive must not hide running agents");
             assert!(
                 started.elapsed() < Duration::from_secs(1),
@@ -3107,7 +3670,7 @@ mod tests {
 
             outside.execute_batch("ROLLBACK").unwrap();
             assert!(removal.join().unwrap().unwrap(), "the synthetic chat is removed once the archive is free");
-            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false).unwrap();
             assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "a later scan reads the mark");
         });
     }
@@ -3145,7 +3708,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             for _ in 0..5 {
                 let started = Instant::now();
-                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive);
+                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false);
                 let took = started.elapsed();
                 let still_held = !write.is_finished();
                 if took > Duration::from_secs(1) || !still_held {
@@ -3438,7 +4001,7 @@ mod tests {
                 .join();
         });
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let err = live_list_from(&detector, &archive).unwrap_err();
+        let err = live_list_from(&detector, &archive, &|| false).unwrap_err();
         assert_eq!(err.code, "live_failed");
         assert!(!err.message.is_empty());
     }
@@ -3523,7 +4086,7 @@ mod tests {
         let last_line = read_last_non_empty_line(&session_file);
         assert!(last_line.is_some());
         assert!(last_line.unwrap().contains("idle_prompt"));
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -3691,7 +4254,9 @@ mod tests {
             idle_threshold_secs: 120,
             min_emit_interval: Duration::from_millis(250),
         };
-        LiveDetector::new(config, Box::new(FakeProcessScanner::new(procs)))
+        let mut detector = LiveDetector::new(config, Box::new(FakeProcessScanner::new(procs)));
+        detector.reads_claude_status = true;
+        detector
     }
 
     fn claude_proc(pid: u32, cwd: &str) -> ProcessInfo {
@@ -3856,7 +4421,7 @@ mod tests {
             }),
         );
         assert!(
-            detector.scan_until(ms(now), &stop).is_none(),
+            detector.scan_until(ms(now), &|| stop.load(std::sync::atomic::Ordering::SeqCst)).is_none(),
             "a live scan pass must stop immediately when stop is set during the pass"
         );
     }
@@ -5100,6 +5665,1019 @@ mod tests {
             .expect("the real codex resume process must be found");
         assert_eq!(found.resume, Some(ResumeTarget::Session("codex-target".to_string())));
         child.end();
+    }
+
+    /// A Claude Code folder with chats in one project, each written so many seconds ago.
+    fn claude_folder(dir: &Path, chats: &[(&str, u64)], now: SystemTime) -> Vec<PathBuf> {
+        let project = dir.join("projects/-proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        chats.iter().map(|(id, ago)| {
+            write_claude_session(&project, &format!("{id}.jsonl"), id, "/proj", false, now - Duration::from_secs(*ago))
+        }).collect()
+    }
+
+    /// The file of Claude Code 2.1.358 for one of its processes, with the fields that are read.
+    fn claude_status(dir: &Path, pid: u32, session: &str, started: SystemTime, status: &str) {
+        fs::write(
+            dir.join(format!("sessions/{pid}.json")),
+            format!("{{\"pid\":{pid},\"sessionId\":\"{session}\",\"cwd\":\"/proj\",\"startedAt\":{},\"kind\":\"interactive\",\"status\":\"{status}\"}}", ms(started)),
+        ).unwrap();
+    }
+
+    fn seen(detector: &mut LiveDetector, path: &Path, id: &str, now: SystemTime) -> Option<(LiveState, Option<u32>)> {
+        let wanted = expected_session_id(detector, path, id);
+        detector.scan(ms(now)).iter().find(|live| live.session_id == wanted)
+            .map(|live| (live.state, live.process.as_ref().map(|p| p.pid)))
+    }
+
+    #[test]
+    fn claude_waits_when_its_own_status_says_so() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 200)], now);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        for (status, state) in [
+            ("waiting", LiveState::Waiting),
+            ("busy", LiveState::Working),
+            ("idle", LiveState::Idle),
+            ("something new", LiveState::Idle),
+        ] {
+            claude_status(dir.path(), 41, "chat", start, status);
+            assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((state, Some(41))), "{status}");
+        }
+        // An answer that is finished is not work, however fresh the last write is.
+        claude_folder(dir.path(), &[("chat", 1)], now);
+        claude_status(dir.path(), 41, "chat", start, "idle");
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Idle, Some(41))));
+    }
+
+    #[test]
+    fn of_two_claudes_in_one_folder_the_one_that_ended_is_not_shown_as_running() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        // The chat of 41 was written last, and then 41 was killed. Its file stays.
+        let paths = claude_folder(dir.path(), &[("ended", 5), ("open", 20)], now);
+        claude_status(dir.path(), 41, "ended", start, "idle");
+        claude_status(dir.path(), 42, "open", start, "busy");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(42, "/proj", start)]);
+        assert_eq!(seen(&mut detector, &paths[1], "open", now), Some((LiveState::Working, Some(42))));
+        assert!(!matches!(seen(&mut detector, &paths[0], "ended", now), Some((_, Some(_)))), "nothing runs it");
+    }
+
+    #[test]
+    fn the_status_an_earlier_process_left_behind_says_nothing() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let paths = claude_folder(dir.path(), &[("chat", 5)], now);
+        claude_status(dir.path(), 41, "another", now - Duration::from_secs(9000), "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", now - Duration::from_secs(300))]);
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        fs::write(dir.path().join("sessions/41.json"), "{\"pid\":41").unwrap();
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+    }
+
+    #[test]
+    fn the_status_file_is_not_read_before_the_person_was_told() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        detector.reads_claude_status = false;
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        detector.reads_claude_status = true;
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    #[test]
+    fn an_older_consent_does_not_open_the_status_file() {
+        let (dir, data) = (tempdir().unwrap(), tempdir().unwrap());
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("chat", 20)], now);
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let archive = orrery_archive::Archive::open(&data.path().join("archive.sqlite3")).unwrap();
+        let detector = Mutex::new(claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]));
+        for (told, state) in [("", LiveState::Working), (",\"toldClaudeStatus\":true", LiveState::Waiting), ("", LiveState::Working)] {
+            fs::write(data.path().join("firstrun.json"), format!("{{\"version\":1,\"consentedAt\":1,\"completedAt\":2{told}}}")).unwrap();
+            assert_eq!(live_list_in(data.path(), &detector, &archive, &|| false).unwrap()[0].state, state);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_folder_that_is_a_link_to_another_place_is_not_read() {
+        let (dir, outside) = (tempdir().unwrap(), tempdir().unwrap());
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        fs::create_dir(outside.path().join("sessions")).unwrap();
+        claude_status(outside.path(), 41, "chat", start, "waiting");
+        fs::remove_dir(dir.path().join("sessions")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("sessions"), dir.path().join("sessions")).unwrap();
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        // The whole folder can be a link: then the person keeps it in that other place.
+        fs::remove_file(dir.path().join("sessions")).unwrap();
+        fs::create_dir(dir.path().join("sessions")).unwrap();
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let link = outside.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let mut detector = claim_detector(&link.join("projects"), vec![started_process(41, "/proj", start)]);
+        let path = link.join("projects/-proj/chat.jsonl");
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    #[test]
+    fn a_status_from_after_the_start_of_the_process_says_nothing() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let paths = claude_folder(dir.path(), &[("open", 20), ("ended", 7200)], now);
+        let start = now - Duration::from_secs(300);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        // The clock was set back after an earlier process with this number had written its file.
+        claude_status(dir.path(), 41, "ended", now + Duration::from_secs(1800), "waiting");
+        assert_eq!(seen(&mut detector, &paths[0], "open", now), Some((LiveState::Working, Some(41))));
+        assert_eq!(seen(&mut detector, &paths[1], "ended", now), None);
+        // A slow start is no other process.
+        claude_status(dir.path(), 41, "open", start + Duration::from_secs(20), "waiting");
+        assert_eq!(seen(&mut detector, &paths[0], "open", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    /// Runs itself again with an invented home folder, because the folders are found through it.
+    #[test]
+    fn a_copied_claude_folder_does_not_take_the_process_of_the_other() {
+        const AGAIN: &str = "ARMILLARY_TEST_TWO_CLAUDE_FOLDERS";
+        let Some(home) = std::env::var_os(AGAIN).map(PathBuf::from) else {
+            let dir = tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "live::tests::a_copied_claude_folder_does_not_take_the_process_of_the_other"])
+                .env(AGAIN, &home)
+                .env("HOME", &home)
+                .env("CLAUDE_CONFIG_DIR", home.join("moved"))
+                .env("ARMILLARY_DETECT_SCOPE", "home")
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+            return;
+        };
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let detector = |pids: &[u32]| {
+            let processes = pids.iter().map(|pid| started_process(*pid, "/proj", start)).collect();
+            let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(processes)));
+            detector.reads_claude_status = true;
+            detector
+        };
+        let (usual, moved) = (home.join(".claude"), home.join("moved"));
+        // The moved folder has a process and no chat yet, so a finished chat elsewhere is not its chat.
+        let copied = claude_folder(&usual, &[("same", 5)], now).remove(0);
+        claude_folder(&moved, &[], now);
+        claude_status(&moved, 41, "same", start, "busy");
+        assert_eq!(seen(&mut detector(&[41]), &copied, "same", now), Some((LiveState::Done, None)));
+        let open = claude_folder(&moved, &[("same", 20)], now).remove(0);
+        assert_eq!(seen(&mut detector(&[41]), &open, "same", now), Some((LiveState::Working, Some(41))));
+        assert!(!matches!(seen(&mut detector(&[41]), &copied, "same", now), Some((_, Some(_)))));
+        // Each folder can have a process of its own.
+        claude_status(&usual, 42, "same", start, "idle");
+        for pids in [[41, 42], [42, 41]] {
+            assert_eq!(seen(&mut detector(&pids), &open, "same", now), Some((LiveState::Working, Some(41))));
+            assert_eq!(seen(&mut detector(&pids), &copied, "same", now), Some((LiveState::Idle, Some(42))));
+        }
+        // Two files for one process are a copy, and then folder and time decide as before.
+        claude_status(&usual, 41, "same", start, "waiting");
+        assert_eq!(seen(&mut detector(&[41]), &copied, "same", now), Some((LiveState::Working, Some(41))));
+    }
+
+    #[test]
+    fn of_two_processes_with_one_chat_the_one_at_work_counts() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        for (one, two, wanted) in [
+            ("idle", "busy", (LiveState::Working, Some(42))),
+            ("busy", "waiting", (LiveState::Working, Some(41))),
+            ("waiting", "idle", (LiveState::Idle, Some(42))),
+            ("waiting", "waiting", (LiveState::Waiting, Some(41))),
+            ("busy", "busy", (LiveState::Working, Some(41))),
+        ] {
+            claude_status(dir.path(), 41, "chat", start, one);
+            claude_status(dir.path(), 42, "chat", start, two);
+            for pids in [[41, 42], [42, 41]] {
+                let processes = pids.map(|pid| started_process(pid, "/proj", start)).to_vec();
+                let mut detector = claim_detector(&dir.path().join("projects"), processes);
+                assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some(wanted), "{one} {two} {pids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_present_status_counts_more_than_an_old_record_and_the_evidence_names_it() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(9000);
+        claude_folder(dir.path(), &[], now);
+        let project = dir.path().join("projects/-proj");
+        let path = write_claude_session(&project, "chat.jsonl", "chat", "/proj", true, now - Duration::from_secs(7200));
+        let mut detector = claim_detector(&project, vec![started_process(41, "/worktree", start)]);
+        for (status, state) in [("busy", LiveState::Working), ("idle", LiveState::Idle), ("waiting", LiveState::Waiting)] {
+            claude_status(dir.path(), 41, "chat", start, status);
+            assert_eq!(seen(&mut detector, &path, "chat", now), Some((state, Some(41))));
+            let evidence = detector.scan(ms(now)).remove(0).evidence.remove(0);
+            assert_eq!(evidence.detail, format!("Process 41 says in its own status that it is {status}"));
+            assert!(evidence.at.unwrap() > ms(now) - 60_000, "the time of the status, not of the chat");
+        }
+    }
+
+    #[test]
+    fn a_claude_chat_without_an_id_in_its_first_lines_is_known_by_its_file_name() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let path = claude_folder(dir.path(), &[("chat", 20)], now).remove(0);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "{\"type\":\"progress\",\"cwd\":\"/proj\"}\n".repeat(24) + &text).unwrap();
+        claude_status(dir.path(), 41, "chat", start, "busy");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, LiveState::Working, "{list:?}");
+    }
+
+    /// A real process called codex in `cwd`, with these arguments.
+    #[cfg(unix)]
+    fn spawn_codex(program: &Path, cwd: &Path, args: &[&str]) -> ChildGuard {
+        ChildGuard(std::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap())
+    }
+
+    /// The command lines are those of Codex 0.180.0, seen after its window had ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_codex_chat_is_not_held_open_by_the_background_server() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let history = dir.path().join("history");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&history).unwrap();
+        let project = project.canonicalize().unwrap();
+        let program = compile_sleep_program(dir.path(), "codex");
+        let server = spawn_codex(&program, &project, &["app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon"]);
+        let updater = spawn_codex(&program, &project, &["app-server", "daemon", "pid-update-loop"]);
+        let own_server = spawn_codex(&program, &project, &["app-server"]);
+        let scanner = SysinfoProcessScanner::new();
+        assert!(scan_for_pid(&scanner, "codex", own_server.id()).is_some(), "the server of another program still counts");
+        own_server.end();
+        for (name, id) in [("one.jsonl", "one"), ("two.jsonl", "two")] {
+            write_codex_session(&history, name, id, project.to_str().unwrap(), SystemTime::now());
+        }
+        let mut detector = codex_claim_detector(&history, Vec::new());
+        detector.scanner = Box::new(SysinfoProcessScanner::new());
+        // A process can be looked at between fork and exec, so look for a while.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            let list = detector.scan(now_unix_ms());
+            assert_eq!(list.len(), 2, "{list:?}");
+            assert!(list.iter().all(|live| live.state == LiveState::Done), "no window is open: {list:?}");
+        }
+        let window = spawn_codex(&program, &project, &[]);
+        assert!(scan_for_pid(&scanner, "codex", window.id()).is_some(), "an open window still counts");
+        for child in [server, updater, window] {
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_chat_in_the_folder_its_command_line_names_is_not_done() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (start, other, history) = (root.join("start"), root.join("other"), root.join("history"));
+        for folder in [&start, &other, &history] {
+            fs::create_dir(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, root.join("link")).unwrap();
+        let program = compile_sleep_program(&root, "codex");
+        let (other_text, link_text) = (other.to_str().unwrap(), root.join("link").to_str().unwrap().to_string());
+        let equals = format!("--cd={other_text}");
+        // The arguments, the folder in the chat, and whether the window has this chat open.
+        // Codex can write the folder down as it was given, so one chat names the link.
+        let cases: [(&[&str], &str, bool); 9] = [
+            (&["-C", other_text], other_text, true),
+            (&["--cd", other_text, "a prompt"], other_text, true),
+            (&["-m", "some-model", &equals], other_text, true),
+            (&["-C", "../other"], other_text, true),
+            (&["-C", &link_text], other_text, true),
+            (&["-C", &link_text], &link_text, true),
+            (&["exec", "--cd", "../link", "a prompt"], other_text, true),
+            (&["-m", "-C", other_text], other_text, false),
+            (&["--", "-C", other_text], other_text, false),
+        ];
+        let now = SystemTime::now();
+        let started = write_codex_session(&history, "started.jsonl", "started", start.to_str().unwrap(), now);
+        for (args, folder, open) in cases {
+            let named = write_codex_session(&history, "named.jsonl", "named", folder, now);
+            let window = spawn_codex(&program, &start, args);
+            let process = scan_for_pid(&SysinfoProcessScanner::new(), "codex", window.id()).expect("the window is found");
+            window.end();
+            let mut detector = codex_claim_detector(&history, vec![process]);
+            let wanted = [(&named, "named", open), (&started, "started", !open)].map(|(path, id, open)| {
+                (expected_codex_session_id(&detector, path, id), if open { LiveState::Working } else { LiveState::Done })
+            });
+            // On a busy computer the real place of a link can take more than one look.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let states = loop {
+                let list = detector.scan(now_unix_ms());
+                let states = wanted.clone().map(|(id, _)| {
+                    let state = list.iter().find(|live| live.session_id == id).unwrap().state;
+                    (id, state)
+                });
+                if states == wanted || Instant::now() > deadline {
+                    break states;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(states, wanted, "{args:?}");
+        }
+    }
+
+    /// Adds records of a turn to a chat, and sets the time of its last write.
+    fn add_codex_events(path: &Path, events: &[&str], mtime: SystemTime) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for event in events {
+            writeln!(file, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{event}\"}}}}").unwrap();
+        }
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn codex_server(home: &Path, start: SystemTime) -> ProcessInfo {
+        let mut server = started_process(77, home.canonicalize().unwrap().to_str().unwrap(), start);
+        server.binary = CODEX_SERVER.to_string();
+        server
+    }
+
+    #[test]
+    fn a_codex_turn_that_goes_on_without_its_window_is_not_done() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("sessions");
+        fs::create_dir(&history).unwrap();
+        let now = SystemTime::now();
+        let write = now - Duration::from_secs(20);
+        let chats: [(&str, &[&str]); 5] = [
+            ("open", &["task_started", "item_completed"]),
+            ("second-turn", &["task_started", "task_complete", "task_started"]),
+            ("finished", &["task_started", "task_complete", "token_count"]),
+            ("stopped", &["task_started", "turn_aborted"]),
+            ("no-turn", &[]),
+        ];
+        let mut paths = Vec::new();
+        for (id, events) in chats {
+            let path = write_codex_session(&history, &format!("{id}.jsonl"), id, "/proj", write);
+            add_codex_events(&path, events, write);
+            paths.push((id, path));
+        }
+        let state_of = |detector: &mut LiveDetector, id: &str| {
+            let path = &paths.iter().find(|(name, _)| *name == id).unwrap().1;
+            let wanted = expected_codex_session_id(detector, path, id);
+            let list = detector.scan(ms(now));
+            let live = list.iter().find(|live| live.session_id == wanted).unwrap();
+            (live.state, live.process.as_ref().map(|p| p.pid))
+        };
+        let mut detector = codex_claim_detector(&history, vec![codex_server(dir.path(), now - Duration::from_secs(600))]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Working, Some(77)));
+        assert_eq!(state_of(&mut detector, "second-turn"), (LiveState::Working, Some(77)));
+        for id in ["finished", "stopped", "no-turn"] {
+            assert_eq!(state_of(&mut detector, id), (LiveState::Done, None), "{id}");
+        }
+        // A server that started after the last write cannot be the one that had this turn.
+        let mut detector = codex_claim_detector(&history, vec![codex_server(dir.path(), now)]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Done, None));
+        // The server of another Codex home runs other chats.
+        let other = tempdir().unwrap();
+        let mut detector = codex_claim_detector(&history, vec![codex_server(other.path(), now - Duration::from_secs(600))]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Done, None));
+        // The window comes first where there is one.
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(300));
+        window.binary = "codex".to_string();
+        let server = codex_server(dir.path(), now - Duration::from_secs(600));
+        let mut detector = codex_claim_detector(&history, vec![server, window]);
+        let list = detector.scan(ms(now));
+        assert!(list.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 78)), "{list:?}");
+    }
+
+    /// A Codex home with its server, and how to add a chat of so many seconds ago.
+    fn codex_home(dir: &Path, folder: &str, id: &str, cwd: &str, ago: u64, events: &[&str]) -> PathBuf {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+        let wrote = SystemTime::now() - Duration::from_secs(ago);
+        let path = write_codex_session(&dir.join(folder), &format!("rollout-{id}.jsonl"), id, cwd, wrote);
+        add_codex_events(&path, events, wrote);
+        path
+    }
+
+    #[test]
+    fn a_newer_window_does_not_hide_a_codex_turn_in_the_server() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let turn = codex_home(dir.path(), "sessions", "turn", "/proj", 40, &["task_started"]);
+        let ended = codex_home(dir.path(), "sessions", "ended", "/proj", 30, &["task_started", "task_complete"]);
+        let open = codex_home(dir.path(), "sessions", "open", "/proj", 10, &["task_started", "task_complete"]);
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(300));
+        window.binary = "codex".to_string();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), now - Duration::from_secs(600)), window]);
+        let id = |path: &Path, id: &str| expected_codex_session_id(&codex_claim_detector(dir.path(), vec![]), path, id);
+        let list = detector.scan(ms(now));
+        let state = |wanted: String| list.iter().find(|live| live.session_id == wanted).map(|live| (live.state, live.process.as_ref().unwrap().pid));
+        assert_eq!(state(id(&open, "open")), Some((LiveState::Working, 78)));
+        assert_eq!(state(id(&turn, "turn")), Some((LiveState::Working, 77)));
+        assert_eq!(state(id(&ended, "ended")), None, "nothing says that it runs or which window it had");
+    }
+
+    #[test]
+    fn a_codex_turn_without_an_end_is_not_working_for_ever_and_not_done() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        codex_home(dir.path(), "sessions", "turn", "/elsewhere", 0, &["task_started"]);
+        let server = codex_server(dir.path(), now - Duration::from_secs(86_400));
+        let mut detector = codex_claim_detector(dir.path(), vec![server.clone()]);
+        detector.config.active_window_secs = 900;
+        let states = [0, 119_000, 121_000, 899_000, 902_000, 86_400_000]
+            .map(|later| detector.scan(ms(now) + later).first().map(|live| live.state));
+        let (working, unknown) = (Some(LiveState::Working), Some(LiveState::Unknown));
+        assert_eq!(states, [working, working, unknown, unknown, None, None]);
+        // An archived chat does not run.
+        let other = tempdir().unwrap();
+        codex_home(other.path(), "sessions", "ended", "/elsewhere", 30, &["task_started", "task_complete"]);
+        codex_home(other.path(), "archived_sessions", "archived", "/elsewhere", 30, &["task_started"]);
+        let mut detector = codex_claim_detector(other.path(), vec![codex_server(other.path(), now - Duration::from_secs(600))]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|live| live.state == LiveState::Done), "{list:?}");
+    }
+
+    #[test]
+    fn a_quiet_codex_turn_in_an_open_window_is_working_and_then_unknown() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let window = |ago: u64| {
+            let mut window = started_process(78, "/proj", now - Duration::from_secs(ago));
+            window.binary = "codex".to_string();
+            window.resume = Some(ResumeTarget::Any);
+            window
+        };
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 150, &["task_started"]);
+        let states = |processes: Vec<ProcessInfo>| {
+            let mut detector = codex_claim_detector(dir.path(), processes);
+            detector.config.active_window_secs = 900;
+            // 150 s, 899 s, 901 s and a day after the last write.
+            [0, 749_000, 751_000, 86_400_000].map(|later| detector.scan(ms(now) + later).first().unwrap().state)
+        };
+        use LiveState::{Idle, Unknown, Working};
+        assert_eq!(states(vec![window(600)]), [Working, Working, Unknown, Unknown]);
+        // The turn crashed, and the chat was opened again after that.
+        assert_eq!(states(vec![window(100)]), [Idle; 4]);
+        // The window was closed and opened again while the server went on with the turn.
+        let server = |ago: u64| codex_server(dir.path(), now - Duration::from_secs(ago));
+        assert_eq!(states(vec![window(100), server(600)]), [Working, Working, Unknown, Unknown]);
+        assert_eq!(states(vec![window(100), server(100)]), [Idle; 4]);
+        add_codex_events(&path, &["task_complete"], now - Duration::from_secs(150));
+        assert_eq!(states(vec![window(600), server(600)]), [Idle; 4]);
+    }
+
+    #[test]
+    fn a_chat_without_a_folder_yet_is_not_called_done_while_an_agent_is_open() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = dir.path().join("chat.jsonl");
+        fs::write(&path, "{\"type\":\"mode\",\"sessionId\":\"chat\"}\n").unwrap();
+        let process = started_process(41, "/proj", now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![process.clone()]);
+        assert!(detector.scan(ms(now)).is_empty());
+        write_claude_session(dir.path(), "chat.jsonl", "chat", "/proj", false, now);
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Working, Some(41))));
+        // With no agent open there is nothing that could have it.
+        fs::write(&path, "{\"type\":\"mode\",\"sessionId\":\"chat\"}\n").unwrap();
+        let mut detector = claim_detector(dir.path(), Vec::new());
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Done, None)));
+    }
+
+    #[test]
+    fn an_open_chat_is_not_done_after_the_clock_was_set_back() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(600));
+        window.binary = "codex".to_string();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 3605, &["task_started", "task_complete"]);
+        codex_home(dir.path(), "sessions", "ended", "/other", 9000, &["task_started", "task_complete"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![window]);
+        let wanted = expected_codex_session_id(&detector, &path, "chat");
+        // The chat stays when the clock has caught up with the start of the window.
+        for (at, state) in [(now - hour, LiveState::Working), (now, LiveState::Idle)] {
+            let list = detector.scan(ms(at));
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!((&list[0].session_id, list[0].state), (&wanted, state));
+        }
+        // An old chat of the folder is not woken by it.
+        let old = now - Duration::from_secs(9000);
+        fs::OpenOptions::new().append(true).open(&path).unwrap().set_modified(old).unwrap();
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(600));
+        window.binary = "codex".to_string();
+        assert!(codex_claim_detector(dir.path(), vec![window]).scan(ms(now - hour)).is_empty());
+    }
+
+    #[test]
+    fn a_codex_turn_that_began_before_the_part_that_is_read_is_unknown() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "long", "/elsewhere", 5, &["task_started"]);
+        let long = "x".repeat(1 << 20);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), now - Duration::from_secs(600))]);
+        // The start was seen, so more output changes nothing.
+        for _ in 0..3 {
+            assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+            add_codex_events(&path, &[long.as_str(); 9], now);
+        }
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        // A detector that begins now does not see it.
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), now - Duration::from_secs(600))]);
+        let live = detector.scan(ms(now)).remove(0);
+        assert_eq!(live.state, LiveState::Unknown);
+        assert!(live.evidence[0].detail.contains("unknown"), "{live:?}");
+        add_codex_events(&path, &["task_complete"], now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Done);
+    }
+
+    #[test]
+    fn a_stop_is_looked_at_before_each_codex_turn_is_read() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dir = tempdir().unwrap();
+        for i in 0..50 {
+            codex_home(dir.path(), "sessions", &format!("{i}"), "/elsewhere", 30, &["task_started"]);
+        }
+        let server = codex_server(dir.path(), SystemTime::now() - Duration::from_secs(600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server]);
+        // The flag is set when the first tail is opened, after the 50 headers.
+        let before = OPENED.with(|opened| opened.get());
+        STOP_AT.with(|at| at.set(Some((before + 51, &STOP))));
+        assert!(detector.scan_until(now_unix_ms(), &|| STOP.load(std::sync::atomic::Ordering::SeqCst)).is_none());
+        STOP_AT.with(|at| at.set(None));
+        assert_eq!(OPENED.with(|opened| opened.get()) - before, 51, "no file is opened after the stop");
+    }
+
+    #[test]
+    fn a_long_output_does_not_hide_that_a_codex_turn_is_open() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_codex_session(dir.path(), "long.jsonl", "long", "/proj", now);
+        add_codex_events(&path, &["task_complete", "task_started"], now);
+        let long = "x".repeat(3 << 20);
+        add_codex_events(&path, &["item_completed", &long], now);
+        let first = CodexTurn::read(&path, None).unwrap();
+        assert_eq!(first.turn, Turn::Open);
+        add_codex_events(&path, &["task_complete", &long], now);
+        assert_eq!(CodexTurn::read(&path, None).unwrap().turn, Turn::Ended);
+        assert_eq!(CodexTurn::read(&path, Some(first)).unwrap().turn, Turn::Ended);
+    }
+
+    fn codex_call(kind: &str, id: &str) -> String {
+        format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"{kind}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    fn add_text(path: &Path, text: &str, mtime: SystemTime) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn codex_window(cwd: &str, start: SystemTime) -> ProcessInfo {
+        let mut window = started_process(78, cwd, start);
+        window.binary = "codex".to_string();
+        window
+    }
+
+    fn before(now: SystemTime, secs: u64) -> SystemTime {
+        now - Duration::from_secs(secs)
+    }
+
+    /// The last turn is changed, and the lines after it are the same. What a detector that knew the
+    /// chat says is what one says that never saw it.
+    #[test]
+    fn a_codex_chat_that_did_more_than_grow_is_read_from_its_end_again() {
+        let now = SystemTime::now();
+        let event = |kind: &str| format!("{:80}\n", format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}"));
+        for (old, new) in [("task_started", "task_complete"), ("task_complete", "task_started")] {
+            for another_file in [false, true] {
+                let dir = tempdir().unwrap();
+                let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &[]);
+                let first_line = fs::read_to_string(&path).unwrap();
+                let detector = || codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+                let mut knew = detector();
+                fs::write(&path, format!("{first_line}{}{}", event(old), event("token_count"))).unwrap();
+                add_text(&path, "", before(now, 30));
+                let first = knew.scan(ms(now))[0].state;
+                let place = if another_file { dir.path().join("restored") } else { path.clone() };
+                fs::write(&place, format!("{first_line}{}{}", event(new), event("token_count"))).unwrap();
+                if another_file {
+                    add_text(&place, &event("token_count"), before(now, 30));
+                    fs::rename(&place, &path).unwrap();
+                }
+                add_text(&path, "", before(now, 30));
+                let (after, fresh) = (knew.scan(ms(now))[0].state, detector().scan(ms(now))[0].state);
+                assert_ne!(first, fresh);
+                assert_eq!(after, fresh, "{old} became {new}, another file: {another_file}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_written_line_is_no_place_to_go_on_from() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &["task_started"]);
+        let whole = fs::read_to_string(&path).unwrap();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+        add_text(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}", before(now, 30));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working, "the line has no end yet");
+        fs::write(&path, format!("{whole}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"more\":1}}}}\n")).unwrap();
+        add_text(&path, "", before(now, 30));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        // One line that is longer than what is read: nothing to go on from, and then its end comes.
+        fs::write(&path, "x".repeat(17 << 20)).unwrap();
+        let read = CodexTurn::read(&path, None).unwrap();
+        assert!(read.turn == Turn::NotKnown && read.mark.is_empty());
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let mut known = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert_eq!(known.codex_turn(&path), Turn::NotKnown);
+        add_text(&path, "\n", before(now, 30));
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        assert!(Learned::look("codex-cli", &path, &stamp, ms(now), Some(known)).turn.is_none());
+    }
+
+    #[test]
+    fn a_read_that_failed_is_tried_again_at_the_next_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &["task_started", "request_approval"]);
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let away = dir.path().join("away");
+        let mut known = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert_eq!(known.codex_turn(&away), Turn::NotKnown);
+        assert!(!known.is_waiting("codex-cli", &away));
+        let mut next = Learned::look("codex-cli", &path, &stamp, ms(now) + 2_000, Some(known));
+        assert_eq!(next.codex_turn(&path), Turn::Open);
+        assert!(next.is_waiting("codex-cli", &path));
+        let known = Learned::look("codex-cli", &away, &stamp, ms(now), None);
+        let next = Learned::look("codex-cli", &path, &stamp, ms(now) + 2_000, Some(known));
+        assert!(format!("{:?}", next.header).contains("/elsewhere"), "{:?}", next.header);
+        // A part that is shorter than it was said to be is no answer.
+        let mut file = fs::File::open(&path).unwrap();
+        assert_eq!(read_part(&mut file, 0, stamp.len + 1), None);
+    }
+
+    #[test]
+    fn a_codex_call_without_an_output_may_wait_for_the_person() {
+        let now = SystemTime::now();
+        let state = |calls: &str, later: i64| {
+            let dir = tempdir().unwrap();
+            let path = codex_home(dir.path(), "sessions", "chat", "/proj", 150, &["task_started"]);
+            add_text(&path, calls, before(now, 150));
+            add_codex_events(&path, &["token_count"], before(now, 150));
+            let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+            let live = detector.scan(ms(now) + later).remove(0);
+            (live.state, live.evidence[0].detail.contains("waiting for you or running a tool"))
+        };
+        let (open, done) = (|id| codex_call("function_call", id), |id| codex_call("function_call_output", id));
+        let turn = |kind: &str| format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}\n");
+        let (maybe, works) = ((LiveState::Unknown, true), (LiveState::Working, false));
+        assert_eq!(state(&open("a"), 0), maybe);
+        assert_eq!(state(&open("a"), -40_000), works, "110 s are not quiet yet");
+        assert_eq!(state(&(open("a") + &done("a")), 0), works, "it thinks");
+        assert_eq!(state(&(open("a") + &done("a") + &open("b")), 0), maybe);
+        assert_eq!(state(&(open("a") + &open("b") + &done("b")), 0), maybe, "b is answered, a is not");
+        assert_eq!(state(&(codex_call("custom_tool_call", "c")), 0), maybe);
+        assert_eq!(state(&(codex_call("custom_tool_call", "c") + &codex_call("custom_tool_call_output", "c")), 0), works);
+        assert_eq!(state(&(open("a") + &turn("turn_aborted") + &turn("task_started")), 0), works, "a was in another turn");
+        assert_eq!(state(&(open("a") + &turn("task_complete")), 0), (LiveState::Idle, false));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_ends_no_codex_turn() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let hour = 3_600;
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 30, &["task_started"]);
+        let server = codex_server(dir.path(), before(now, 600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        add_codex_events(&path, &["token_count"], before(now, hour + 5));
+        let live = detector.scan(ms(now) - 3_600_000).remove(0);
+        assert_eq!((live.state, live.process.map(|p| p.pid)), (LiveState::Unknown, Some(77)));
+        // The same turn in a window, quiet for more than two minutes.
+        add_codex_events(&path, &["token_count"], before(now, hour + 150));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let live = detector.scan(ms(now) - 3_600_000).remove(0);
+        assert_eq!((live.state, live.process.map(|p| p.pid)), (LiveState::Unknown, Some(78)));
+    }
+
+    #[test]
+    fn a_file_time_in_the_future_is_fresh_for_two_minutes_only() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 10, &["task_started"]);
+        let claude = claude_folder(&dir.path().join("claude"), &[("chat", 10)], now);
+        let mut codex = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 7_200))]);
+        let mut claude = claim_detector(claude[0].parent().unwrap(), vec![started_process(41, "/proj", before(now, 7_200))]);
+        let back = ms(now) - 3_600_000;
+        for detector in [&mut codex, &mut claude] {
+            let states = [0, 60_000, 119_000, 121_000, 1_200_000].map(|later| detector.scan(back + later)[0].state);
+            use LiveState::{Unknown, Working};
+            assert_eq!(states, [Working, Working, Working, Unknown, Unknown]);
+        }
+        // A new write is fresh again, also with a time in the future.
+        add_codex_events(&path, &["token_count"], before(now, 5));
+        assert_eq!(codex.scan(back + 1_202_000)[0].state, LiveState::Working);
+    }
+
+    #[test]
+    fn an_archived_codex_chat_has_no_window_and_hides_none() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let ended: &[&str] = &["task_started", "task_complete"];
+        let open = codex_home(dir.path(), "sessions", "open", "/proj", 50, ended);
+        let archived = codex_home(dir.path(), "archived_sessions", "archived", "/proj", 10, &["task_started"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), codex_window("/proj", before(now, 300))]);
+        let (open, archived) = (expected_codex_session_id(&detector, &open, "open"), expected_codex_session_id(&detector, &archived, "archived"));
+        let list = detector.scan(ms(now));
+        let of = |id: &str| list.iter().find(|live| live.session_id == id).map(|live| (live.state, live.process.as_ref().map(|p| p.pid)));
+        assert_eq!(of(&open), Some((LiveState::Working, Some(78))));
+        assert_eq!(of(&archived), Some((LiveState::Done, None)));
+    }
+
+    #[test]
+    fn an_old_prompt_says_nothing_when_two_claude_processes_have_the_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = before(now, 300);
+        claude_folder(dir.path(), &[], now);
+        let project = dir.path().join("projects/-proj");
+        let path = write_claude_session(&project, "chat.jsonl", "chat", "/proj", true, before(now, 20));
+        for (second, state) in [("unknown", LiveState::Working), ("busy", LiveState::Working), ("idle", LiveState::Idle), ("waiting", LiveState::Waiting)] {
+            claude_status(dir.path(), 41, "chat", start, "waiting");
+            claude_status(dir.path(), 42, "chat", start, second);
+            let mut detector = claim_detector(&project, vec![started_process(41, "/proj", start), started_process(42, "/proj", start)]);
+            assert_eq!(seen(&mut detector, &path, "chat", now).unwrap().0, state, "{second}");
+        }
+    }
+
+    #[test]
+    fn a_codex_chat_behind_a_window_is_unknown_when_its_turn_is_not_found() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "long", "/proj", 55, &["task_started"]);
+        let long = "x".repeat(1 << 20);
+        add_codex_events(&path, &[long.as_str(); 17], before(now, 50));
+        codex_home(dir.path(), "sessions", "window", "/proj", 5, &["task_started", "task_complete"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), codex_window("/proj", before(now, 300))]);
+        let wanted = expected_codex_session_id(&detector, &path, "long");
+        let list = detector.scan(ms(now));
+        assert_eq!(list.iter().find(|live| live.session_id == wanted).map(|live| live.state), Some(LiveState::Unknown), "{list:?}");
+    }
+
+    #[test]
+    fn a_stop_during_the_first_look_reads_and_keeps_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        struct Declined(PathBuf);
+        impl ProcessScanner for Declined {
+            fn scan(&self, _: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
+                crate::archive_api::testkit::write_declined(&self.0);
+                STOP.store(true, SeqCst);
+                vec![started_process(81, "/proj", SystemTime::now() - Duration::from_secs(300))]
+            }
+        }
+        let (data, home) = (tempdir().unwrap(), tempdir().unwrap());
+        crate::archive_api::testkit::write_consented(data.path());
+        claude_folder(home.path(), &[("a", 12), ("b", 20)], SystemTime::now());
+        let mut detector = claim_detector(&home.path().join("projects"), vec![]);
+        detector.scanner = Box::new(Declined(data.path().to_path_buf()));
+        let detector = Mutex::new(detector);
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let opened = opened_by(|| {
+            assert!(live_list_in(data.path(), &detector, &archive, &|| STOP.load(SeqCst)).unwrap().is_empty());
+        });
+        assert_eq!(opened, 0);
+        assert!(!remember_live_scan(&[], &|| true));
+    }
+
+    #[test]
+    fn a_stop_at_the_second_agent_forgets_the_first_one_too() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        claude_folder(dir.path(), &[("first", 30)], now);
+        codex_home(dir.path(), "sessions", "other", "/elsewhere", 25, &["task_started"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+        detector.config.history_roots.insert("claude-code".into(), dir.path().join("projects"));
+        detector.config.history_roots.insert("codex-cli".into(), dir.path().join("sessions"));
+        let opened = OPENED.with(|opened| opened.get());
+        STOP_AT.with(|at| at.set(Some((opened + 2, &STOP))));
+        assert!(detector.scan_until(ms(now), &|| STOP.load(std::sync::atomic::Ordering::SeqCst)).is_none());
+        STOP_AT.with(|at| at.set(None));
+        assert!(detector.learned.is_empty());
+    }
+
+    /// The asker is the main thread, or the one that serves other commands. The archive is held.
+    #[test]
+    fn a_title_lookup_gives_its_thread_back_while_the_archive_is_busy() {
+        use std::future::Future;
+        let RemovedLiveFixture { archive, archive_path, removed_id, _dir, .. } = one_removed_live_fixture();
+        let archive = std::sync::Arc::new(archive);
+        let outside = rusqlite::Connection::open(&archive_path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = archive.clone();
+        let removal = std::thread::spawn(move || writer.remove_session(&"b".repeat(64)));
+        std::thread::sleep(Duration::from_millis(250));
+        let asked = Instant::now();
+        let mut answer = Box::pin(crate::archive_api::session_get_away(archive, removed_id.clone()));
+        let first = answer.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(first.is_pending(), "the archive was not busy");
+        assert!(asked.elapsed() < Duration::from_millis(100), "{:?}", asked.elapsed());
+        outside.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(tauri::async_runtime::block_on(answer).unwrap().session.id, removed_id);
+        removal.join().unwrap().unwrap();
+    }
+
+    thread_local! {
+        /// How many history files this test opened.
+        static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        /// Sets a stop flag when this many files were opened.
+        static STOP_AT: std::cell::Cell<Option<(usize, &'static std::sync::atomic::AtomicBool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn count_open() {
+        let opened = OPENED.with(|opened| { opened.set(opened.get() + 1); opened.get() });
+        if let Some((at, stop)) = STOP_AT.with(|stop| stop.get()) {
+            if opened >= at {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn opened_by(look: impl FnOnce()) -> usize {
+        let before = OPENED.with(|opened| opened.get());
+        look();
+        OPENED.with(|opened| opened.get()) - before
+    }
+
+    #[test]
+    fn a_look_reads_only_new_and_changed_files() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(9000);
+        for i in 0..30 {
+            write_claude_session(dir.path(), &format!("{i}.jsonl"), &format!("chat-{i}"), "/old", false, old);
+        }
+        let open = write_claude_session(dir.path(), "open.jsonl", "open", "/proj", false, now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(41, "/proj")]);
+        let states = |list: Vec<Live>| list.into_iter().map(|live| (live.session_id, live.state)).collect::<Vec<_>>();
+        let first = states(detector.scan(ms(now)));
+        assert_eq!(first.len(), 1);
+        assert_eq!(opened_by(|| assert_eq!(states(detector.scan(ms(now))), first)), 0, "nothing changed");
+        write_claude_session(dir.path(), "new.jsonl", "new", "/old", false, old);
+        assert_eq!(opened_by(|| assert_eq!(states(detector.scan(ms(now))), first)), 1, "one file is new");
+        // What was read while the last write is only a moment old is read once more.
+        let file = fs::OpenOptions::new().append(true).open(&open).unwrap();
+        file.set_modified(SystemTime::now()).unwrap();
+        assert!(opened_by(|| { detector.scan(now_unix_ms()); }) > 0);
+        assert!(opened_by(|| { detector.scan(now_unix_ms()); }) > 0);
+        // A file that is gone is forgotten.
+        fs::remove_file(dir.path().join("0.jsonl")).unwrap();
+        detector.scan(ms(now));
+        assert_eq!(detector.learned.len(), 31);
+    }
+
+    /// Each change leaves the time of the last write, and most of them the size, as they were.
+    #[test]
+    fn a_changed_file_never_gets_the_old_answer() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let wrote = now - Duration::from_secs(60);
+        let path = write_claude_session(dir.path(), "chat.jsonl", "chat-a", "/proj-a", false, wrote);
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(41, "/proj-a"), claude_proc(42, "/proj-b")]);
+        let pid = |detector: &mut LiveDetector, id: &str| seen(detector, &path, id, now).and_then(|(_, pid)| pid);
+        assert_eq!(pid(&mut detector, "chat-a"), Some(41));
+        // Written over in place.
+        write_claude_session(dir.path(), "chat.jsonl", "chat-b", "/proj-b", false, wrote);
+        assert_eq!(pid(&mut detector, "chat-b"), Some(42));
+        // Another file under the same name.
+        let other = write_claude_session(dir.path(), "other.txt", "chat-c", "/proj-a", false, wrote);
+        fs::rename(other, &path).unwrap();
+        assert_eq!(pid(&mut detector, "chat-c"), Some(41));
+        // A waiting signal at the end, and then an answer.
+        let add = |line: &str| {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{line}").unwrap();
+            file.set_modified(wrote).unwrap();
+        };
+        add("{\"type\":\"permission_prompt\"}");
+        assert_eq!(seen(&mut detector, &path, "chat-c", now).unwrap().0, LiveState::Waiting);
+        add("{\"type\":\"user\"}");
+        assert_eq!(seen(&mut detector, &path, "chat-c", now).unwrap().0, LiveState::Working);
+    }
+
+    #[test]
+    fn a_codex_turn_read_in_parts_is_the_same_as_read_at_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        fs::write(&path, "").unwrap();
+        let event = |kind: &str| format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}\n");
+        let mut text = String::new();
+        let mut known = None;
+        let mut seed = 7u32;
+        for step in 0..400 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            match (seed >> 16) % 10 {
+                8 => text += &codex_call("function_call", &format!("call-{}", step % 7)),
+                9 => text += &codex_call("function_call_output", &format!("call-{}", step % 5)),
+                0 => text += &event("task_started"),
+                1 => text += &event("task_complete"),
+                // Half of a line now, the other half at the next step.
+                2 => {
+                    let line = event("task_started");
+                    fs::write(&path, format!("{text}{}", &line[..line.len() / 2])).unwrap();
+                    known = CodexTurn::read(&path, known);
+                    text += &line;
+                }
+                3 => text += &event(&"x".repeat(70_000)),
+                // The chat is taken back, so the file is shorter, and then other text follows.
+                4 => text.truncate(text[..text.len() / 2].rfind('\n').map_or(0, |at| at + 1)),
+                _ => text += &event(&format!("token_count {step}")),
+            }
+            fs::write(&path, &text).unwrap();
+            known = CodexTurn::read(&path, known);
+            let at_once = CodexTurn::read(&path, None).unwrap();
+            let in_parts = known.as_ref().unwrap();
+            assert_eq!(in_parts.turn, at_once.turn, "step {step}");
+            let sorted = |read: &CodexTurn| { let mut calls = read.calls.clone(); calls.sort(); calls };
+            assert_eq!(sorted(in_parts), sorted(&at_once), "step {step}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scanner_names_the_home_of_the_codex_server() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("codex-home/packages/app-server-daemon/releases/0.180.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = compile_sleep_program(&bin, "codex");
+        let server = spawn_codex(&program, &root, &["app-server", "--listen", "unix://", "--managed-daemon"]);
+        let updater = spawn_codex(&program, &root, &["app-server", "daemon", "pid-update-loop"]);
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "codex", server.id()).expect("the server is listed");
+        assert_eq!((found.binary.as_str(), found.cwd), (CODEX_SERVER, Some(root.join("codex-home"))));
+        assert!(scanner.scan(&process_rules(&["codex"])).iter().all(|p| p.pid != updater.id()));
+        server.end();
+        updater.end();
+    }
+
+    /// Codex starts its server by a fork and an exec, and a look can fall in between.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_server_first_seen_before_its_program_is_found_later() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("codex-home/packages/app-server-daemon/releases/0.180.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = compile_sleep_program(&bin, "codex");
+        let go = root.join("go");
+        let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done; exec '{}' app-server --managed-daemon", go.display(), program.display());
+        let server = spawn_codex(Path::new("/bin/sh"), &root, &["-c", &script]);
+        let scanner = SysinfoProcessScanner::new();
+        let rules = process_rules(&["codex"]);
+        assert!(scanner.scan(&rules).iter().all(|p| p.pid != server.id()));
+        fs::write(&go, "").unwrap();
+        let found = scan_for_pid(&scanner, "codex", server.id()).map(|p| (p.binary, p.cwd));
+        server.end();
+        assert_eq!(found, Some((CODEX_SERVER.to_string(), Some(root.join("codex-home")))));
     }
 
     #[cfg(unix)]

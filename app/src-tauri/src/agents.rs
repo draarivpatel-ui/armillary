@@ -167,17 +167,22 @@ pub fn agents_list_in(
     agents_list_with_env(env, fs).map_err(|message| crate::archive_api::ApiError { code: "agents_failed".into(), message })
 }
 
+// Not on the main thread: it looks for the files of every known agent.
 #[tauri::command]
-pub fn agents_list(app: tauri::AppHandle) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
+pub async fn agents_list(app: tauri::AppHandle) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
     use tauri::Manager;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| crate::archive_api::ApiError::archive_failed(format!("no app data dir: {e}")))?;
     crate::archive_api::consent::require(&data_dir)?;
-    // ARMILLARY_DETECT_SCOPE=home confines detection to HOME (see scope.rs).
-    let (env, fs) = crate::archive_api::scope::detection_env();
-    agents_list_in(&data_dir, env.as_ref(), fs.as_ref())
+    tauri::async_runtime::spawn_blocking(move || {
+        // ARMILLARY_DETECT_SCOPE=home confines detection to HOME (see scope.rs).
+        let (env, fs) = crate::archive_api::scope::detection_env();
+        agents_list_in(&data_dir, env.as_ref(), fs.as_ref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::archive_api::ApiError { code: "agents_failed".into(), message: e.to_string() }))
 }
 
 #[cfg(test)]

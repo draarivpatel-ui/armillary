@@ -47,11 +47,15 @@ pub mod consent {
         /// Missing means an older consent, and the shell is not asked.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub told_login_shell: Option<bool>,
+        /// Whether the accepted text named Claude Code's session status files. Missing means an older
+        /// consent, and the live view does not read them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_claude_status: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None, told_claude_status: None }
         }
     }
 
@@ -71,6 +75,11 @@ pub mod consent {
     /// True only when the accepted first screen included the login-shell sentence.
     pub fn told_login_shell(data_dir: &Path) -> bool {
         read(data_dir).told_login_shell == Some(true)
+    }
+
+    /// True only when the accepted first screen named Claude Code's session status files.
+    pub fn told_claude_status(data_dir: &Path) -> bool {
+        read(data_dir).told_claude_status == Some(true)
     }
 
     /// Background services may start at launch only when the user consented AND finished the first
@@ -1453,9 +1462,17 @@ pub fn usage_report(state: tauri::State<'_, CoreState>, query: SessionQuery) -> 
     result
 }
 
+/// The Orrery asks for each live chat while a removal can hold the archive for seconds, so this waits
+/// neither on the main thread nor on one that serves other commands.
+pub(crate) async fn session_get_away(archive: Arc<Archive>, id: String) -> Result<SessionRow, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || session_get_core(&archive, &id))
+        .await
+        .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())))
+}
+
 #[tauri::command]
-pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
-    let result = session_get_core(&state.archive, &id);
+pub async fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
+    let result = session_get_away(state.archive.clone(), id).await;
     trace_result("session_get", &result, |_| "items=1".to_string());
     result
 }
