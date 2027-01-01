@@ -451,9 +451,47 @@ struct CodexTurn {
     calls: Vec<String>,
     /// The turn is one of `codex exec`. It runs in that process and never in the server.
     exec: bool,
+    /// Codex waits for the person right now: a question it wrote down has no answer yet.
+    asking: bool,
+    /// The call of an unanswered question in an open turn, so a later look knows when its answer comes.
+    question: Option<String>,
+    /// The last response items in the part that is read, oldest first, at most four. When a later
+    /// look reads only the end of a turn, they tell what stood right before it.
+    tail: Vec<TailItem>,
     /// The end of the last whole line, and what stands right before it. Empty without a whole line.
     read_to: u64,
     mark: Vec<u8>,
+}
+
+/// One response item at the end of the part of a rollout that is read: only what the end of a turn
+/// is judged by, never any text of the chat.
+#[derive(Clone)]
+enum TailItem {
+    /// A tool call: its id, and whether it is Codex's own question with choices that does not wait.
+    Call(String, bool),
+    /// The output of a call.
+    Output(String),
+    /// Any other item, for example a message or a line of thought.
+    Other,
+}
+
+/// What the backward look at the lines of a rollout found.
+struct TailScan {
+    turn: Turn,
+    calls: Vec<String>,
+    exec: bool,
+    asking: bool,
+    question: Option<String>,
+    tail: Vec<TailItem>,
+}
+
+/// Whether the last items are Codex's question that does not wait and then its acceptance, with
+/// nothing after them: the turn closed on the question, so the next move is the person's.
+fn tail_asks_for_input(tail: &[TailItem]) -> bool {
+    match tail {
+        [.., TailItem::Call(call, true), TailItem::Output(output)] => call == output,
+        _ => false,
+    }
 }
 
 impl CodexTurn {
@@ -466,21 +504,39 @@ impl CodexTurn {
             read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
                 .is_some_and(|bytes| bytes == before.mark)
         });
-        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), exec: false, read_to: 0, mark: Vec::new() });
+        let start = before.unwrap_or(Self {
+            turn: Turn::Ended,
+            calls: Vec::new(),
+            exec: false,
+            asking: false,
+            question: None,
+            tail: Vec::new(),
+            read_to: 0,
+            mark: Vec::new(),
+        });
         for window in [64 << 10, 1 << 20, 16 << 20] {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
-            let (turn, calls, exec) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
-                (Turn::NotKnown, ..) if from > start.read_to && window < 16 << 20 => continue,
-                found => found,
+            let found = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                scan if scan.turn == Turn::NotKnown && from > start.read_to && window < 16 << 20 => continue,
+                scan => scan,
             };
             let mark = if lines.is_empty() && from == start.read_to {
                 start.mark
             } else {
                 lines[lines.len().saturating_sub(64)..].to_vec()
             };
-            return Some(Self { turn, calls, exec, read_to: from + lines.len() as u64, mark });
+            return Some(Self {
+                turn: found.turn,
+                calls: found.calls,
+                exec: found.exec,
+                asking: found.asking,
+                question: found.question,
+                tail: found.tail,
+                read_to: from + lines.len() as u64,
+                mark,
+            });
         }
         None
     }
@@ -496,36 +552,144 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 == size).then_some(bytes)
 }
 
-/// The state of the last turn in these lines, its calls without an output, and whether it is one of
-/// `codex exec`. `before` is what is
-/// known of the lines in front of them, if anything is.
-fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>, bool) {
-    let mut answered = HashSet::new();
-    let mut open = Vec::new();
+/// The state of the last turn in these lines, its calls without an output, whether it is one of
+/// `codex exec`, and whether Codex waits for the person with a question it wrote down. `before` is
+/// what is known of the lines in front of them, if anything is.
+///
+/// The questions are read from the rollout writer of openai/codex (tag rust-v0.180.0): the tool that
+/// asks and waits is a function call `request_user_input` in the namespace `message_user`
+/// (core/src/tools/handlers/request_user_input.rs), written before the question is shown and answered
+/// only when the person answers, so an open call of it is a question that waits. The one that does
+/// not wait, `request_user_input_async`, is accepted at once and ends its turn (handlers/
+/// request_user_input_async.rs), so a turn whose last items are its call and acceptance asks the
+/// person while nothing runs. Approval requests are events that are never written down
+/// (rollout/src/policy.rs), so they stay unknown, never a guess.
+fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
+    let question_call = |name: Option<&str>| {
+        name.is_some_and(|name| name == "request_user_input" || name.ends_with(".request_user_input"))
+    };
+    let async_question_call = |name: Option<&str>| {
+        name.is_some_and(|name| name == "request_user_input_async" || name.ends_with(".request_user_input_async"))
+    };
+    let mut answered: HashSet<String> = HashSet::new();
+    // The calls without an output, as met backwards, and whether each is a question that waits.
+    let mut open: Vec<(String, bool)> = Vec::new();
+    // The response items closest to the end, as met backwards, at most four.
+    let mut tail: Vec<TailItem> = Vec::new();
+    let mut push_tail = |tail: &mut Vec<TailItem>, item: TailItem| {
+        if tail.len() < 4 {
+            tail.push(item);
+        }
+    };
+    let mut end_seen = false;
+    let mut aborted = false;
+    let mut hit_start = false;
+    let mut exec = false;
     for line in lines.rsplit(|byte| *byte == b'\n') {
         let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
             continue;
         };
-        match (record.as_str(), payload.payload_type.as_deref().unwrap_or_default(), payload.call_id) {
-            ("event_msg", "task_started" | "turn_started", _) => {
+        let kind = payload.payload_type.as_deref().unwrap_or_default();
+        match record.as_str() {
+            "event_msg" if kind == "task_started" || kind == "turn_started" => {
                 let trigger = payload.turn_attribution.as_ref().and_then(|turn| turn.get("turn_trigger"));
-                return (Turn::Open, open, trigger.is_some_and(|trigger| trigger == "exec"));
+                exec = trigger.is_some_and(|trigger| trigger == "exec");
+                hit_start = true;
+                break;
             }
-            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new(), false),
-            ("response_item", kind, Some(id)) if kind.ends_with("_output") => {
-                answered.insert(id);
+            "event_msg" if kind == "task_complete" || kind == "turn_complete" => {
+                if end_seen {
+                    break;
+                }
+                end_seen = true;
             }
-            ("response_item", kind, Some(id)) if kind.ends_with("_call") && !answered.contains(&id) => open.push(id),
+            "event_msg" if kind == "turn_aborted" => {
+                if end_seen {
+                    break;
+                }
+                end_seen = true;
+                aborted = true;
+            }
+            "response_item" => {
+                match payload.call_id.as_ref() {
+                    Some(id) if kind.ends_with("_output") => {
+                        answered.insert(id.clone());
+                        push_tail(&mut tail, TailItem::Output(id.clone()));
+                    }
+                    Some(id) if kind.ends_with("_call") => {
+                        let async_question = async_question_call(payload.name.as_deref());
+                        let waiting_question = question_call(payload.name.as_deref());
+                        push_tail(&mut tail, TailItem::Call(id.clone(), async_question));
+                        if !answered.contains(id) {
+                            open.push((id.clone(), waiting_question));
+                        }
+                    }
+                    _ => push_tail(&mut tail, TailItem::Other),
+                }
+            }
             _ => {}
         }
     }
+    // The tail is kept oldest first. What this look found is newer than what was known before.
+    let forward_tail = |scan_tail: Vec<TailItem>| -> Vec<TailItem> {
+        if scan_tail.is_empty() {
+            before.map(|before| before.tail.clone()).unwrap_or_default()
+        } else {
+            scan_tail.into_iter().rev().collect()
+        }
+    };
+    if hit_start && !end_seen {
+        let question = open.iter().find(|(_, question)| *question).map(|(id, _)| id.clone());
+        return TailScan {
+            turn: Turn::Open,
+            calls: open.into_iter().map(|(id, _)| id).collect(),
+            exec,
+            asking: question.is_some(),
+            question,
+            tail: forward_tail(tail),
+        };
+    }
+    if end_seen {
+        let tail = forward_tail(tail);
+        let asking = !aborted && tail_asks_for_input(&tail);
+        return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, asking, question: None, tail };
+    }
     match before {
         Some(before) if before.turn == Turn::Open => {
-            open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
-            (Turn::Open, open, before.exec)
+            for id in before.calls.iter().filter(|id| !answered.contains(*id)) {
+                open.push((id.clone(), before.question.as_ref() == Some(id)));
+            }
+            let question = open.iter().find(|(_, question)| *question).map(|(id, _)| id.clone());
+            TailScan {
+                turn: Turn::Open,
+                calls: open.into_iter().map(|(id, _)| id).collect(),
+                exec: before.exec,
+                asking: question.is_some(),
+                question,
+                tail: forward_tail(tail),
+            }
         }
-        Some(before) => (before.turn, Vec::new(), before.exec),
-        None => (Turn::NotKnown, Vec::new(), false),
+        Some(before) if before.turn == Turn::Ended => {
+            let tail = forward_tail(tail);
+            let asking = tail_asks_for_input(&tail);
+            TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, asking, question: None, tail }
+        }
+        Some(before) => TailScan {
+            turn: before.turn,
+            calls: Vec::new(),
+            exec: before.exec,
+            asking: before.asking,
+            question: None,
+            tail: forward_tail(tail),
+        },
+        None => TailScan {
+            turn: Turn::NotKnown,
+            calls: Vec::new(),
+            exec: false,
+            asking: false,
+            question: None,
+            tail: forward_tail(tail),
+        },
     }
 }
 
@@ -1153,7 +1317,14 @@ impl Learned {
     fn is_short(&self) -> bool {
         let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
         let calls = self.turn.iter().flat_map(|turn| &turn.calls);
-        header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
+        let tail = self.turn.iter().flat_map(|turn| turn.tail.iter()).map(|item| match item {
+            TailItem::Call(id, _) | TailItem::Output(id) => id.len(),
+            TailItem::Other => 0,
+        });
+        let question = self.turn.iter().flat_map(|turn| &turn.question).map(|id| id.len());
+        let text: usize = header.chain(calls).map(|text| text.len()).sum::<usize>()
+            + tail.sum::<usize>() + question.sum::<usize>();
+        text <= MAX_LEARNED_TEXT
     }
 
     fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
@@ -1180,16 +1351,27 @@ impl Learned {
         matches!(self.codex_turn(path), Turn::Open | Turn::InCall) && self.turn.as_ref().is_some_and(|read| read.exec)
     }
 
-    fn codex_turn(&mut self, path: &Path) -> Turn {
+    fn read_codex_turn(&mut self, path: &Path) {
         if !self.turn_is_read {
             self.turn = CodexTurn::read(path, self.turn.take());
             self.turn_is_read = self.turn.is_some();
         }
+    }
+
+    fn codex_turn(&mut self, path: &Path) -> Turn {
+        self.read_codex_turn(path);
         match &self.turn {
             Some(read) if read.turn == Turn::Open && !read.calls.is_empty() => Turn::InCall,
             Some(read) => read.turn,
             None => Turn::NotKnown,
         }
+    }
+
+    /// Whether Codex waits for the person with a question it wrote down: the same look at the file
+    /// as the turn, never a read of its own.
+    fn codex_asking(&mut self, path: &Path) -> bool {
+        self.read_codex_turn(path);
+        self.turn.as_ref().is_some_and(|read| read.asking)
     }
 }
 
@@ -1725,10 +1907,19 @@ impl LiveDetector {
                 let own_status = own_status.filter(|_| !shares_parent_process);
                 let expires_at = Some(mtime_ms + active_window_ms);
 
-                // After two minutes without a write, what the chat says of its last turn. A turn that was
-                // left open before this window and this server began is not running any more, and one of
-                // `codex exec` runs only while such a process is there. A window beside it never had it.
-                let is_quiet = agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms;
+                // What the chat says of its last turn is read at every look, not only after two quiet
+                // minutes: when the turn is ended for sure the chat is idle within one look, and a question
+                // it asks needs the person at once. The look stays cheap, because a file that did not grow
+                // is not read again and one that did is read only where it grew. A turn that was left open
+                // before this window and this server began is not running any more, and one of `codex exec`
+                // runs only while such a process is there. A window beside it never had it.
+                let codex = agent.agent_id == "codex-cli";
+                let turn_read = (codex && is_alive).then(|| {
+                    files_seen[index].1.read_codex_turn(&file_path);
+                    let asking = files_seen[index].1.turn.as_ref().is_some_and(|read| read.asking);
+                    (files_seen[index].1.codex_turn(&file_path), asking)
+                });
+                let is_quiet = codex && is_alive && quiet_ms >= idle_threshold_ms;
                 let exec_is_gone = is_quiet
                     && files_seen[index].1.has_open_exec_turn(&file_path)
                     && !matching_processes_cached(agent, project_root.as_deref(), &running_processes, now_ms, &self.path_cache)
@@ -1738,11 +1929,16 @@ impl LiveDetector {
                     && !running_processes.iter().any(|p| {
                         matches!(&p.resume, Some(ResumeTarget::Session(id)) if id == &native_id)
                     });
-                let quiet_turn = (is_quiet && !exec_is_gone
-                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
-                        || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
-                            && files_seen[index].1.may_run_in_server(&file_path))))
-                    .then(|| files_seen[index].1.codex_turn(&file_path));
+                let owns_the_turn = matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
+                    || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
+                        && files_seen[index].1.may_run_in_server(&file_path));
+                let quiet_turn = (is_quiet && !exec_is_gone && owns_the_turn).then(|| files_seen[index].1.codex_turn(&file_path));
+                // A question that waits in a turn of this very process or server, or one that closed its
+                // turn without an answer: both are written down for sure. One a window before this one
+                // left behind died with it, so it is never read as waiting.
+                let asking = turn_read.is_some_and(|(turn, asking)| {
+                    asking && (turn == Turn::Ended || owns_the_turn)
+                });
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
                         && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
@@ -1764,6 +1960,17 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "process_exit".to_string(),
                             detail: "Process terminated or not found in process table".to_string(),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if asking {
+                    (
+                        LiveState::Waiting,
+                        Confidence::High,
+                        vec![Evidence {
+                            kind: "codex_question".to_string(),
+                            detail: "Codex asked a question with choices and no answer is written yet".to_string(),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -1798,6 +2005,21 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "clock_set_back".to_string(),
                             detail: "The process or the last write has a time in the future, so what the chat does now is unknown".to_string(),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if turn_read.is_some_and(|(turn, _)| turn == Turn::Ended) {
+                    // The file says the last turn is ended for sure, so nothing of it runs: not while
+                    // the writes of its end are still fresh, and not in the server or in `codex exec`.
+                    // A turn that goes on, a helper chat still at work, a new turn that began and a
+                    // compaction all have no end in the file, and never read idle.
+                    (
+                        LiveState::Idle,
+                        Confidence::High,
+                        vec![Evidence {
+                            kind: "turn_ended".to_string(),
+                            detail: "The last turn has an end in the session log".to_string(),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -2467,6 +2689,7 @@ struct PayloadTypeProbe {
     #[serde(rename = "type")]
     payload_type: Option<String>,
     call_id: Option<String>,
+    name: Option<String>,
     item: Option<ItemTypeProbe>,
     turn_attribution: Option<serde_json::Value>,
 }
@@ -7243,6 +7466,32 @@ mod tests {
         assert_eq!(by_name("again"), Some(LiveState::Working), "a new turn after one ended, as a compaction is");
     }
 
+
+    /// The turn is read where the file grew, so a question and its answer are seen right even when the
+    /// end of the turn is all that is new: the items before it come from the look before.
+    #[test]
+    fn a_codex_turn_read_in_parts_sees_a_closed_question() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &(codex_async_question("q1") + &codex_output("q1")), now);
+        let first = CodexTurn::read(&path, None).unwrap();
+        assert!(!first.asking, "the turn still goes on");
+        add_codex_events(&path, &["task_complete"], now);
+        let read = CodexTurn::read(&path, Some(first)).unwrap();
+        assert_eq!(read.turn, Turn::Ended);
+        assert!(read.asking, "the end was all that was new, and the question still stands");
+        // The same for a question that waits: written, then answered in a later look.
+        let dir = tempdir().unwrap();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question("q2"), now);
+        let first = CodexTurn::read(&path, None).unwrap();
+        assert!(first.asking);
+        add_text(&path, &codex_output("q2"), now);
+        let read = CodexTurn::read(&path, Some(first)).unwrap();
+        assert_eq!(read.turn, Turn::Open);
+        assert!(!read.asking, "the answer is written");
+    }
 
     /// The two-second look with 300 invented chats: how long the first look and the next ones take.
     /// The numbers are printed for the report of the repair; the bound is a wide one so a slow machine
