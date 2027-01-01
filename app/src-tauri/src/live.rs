@@ -626,6 +626,26 @@ fn codex_positionals(args: &[OsString]) -> Vec<usize> {
     positional
 }
 
+/// The folder a Codex command line names for its chat with `-C` or `--cd`. The process itself stays
+/// in the folder it was started in.
+fn codex_folder(args: &[OsString]) -> Option<PathBuf> {
+    let mut folder = None;
+    let mut index = 0;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if text == "-C" || text == "--cd" {
+            folder = args.get(index + 1).map(PathBuf::from);
+        } else if let Some(value) = text.strip_prefix("--cd=") {
+            folder = Some(PathBuf::from(value));
+        }
+        index += if text.starts_with('-') && codex_option_takes_value(&text) { 2 } else { 1 };
+    }
+    folder
+}
+
 fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
     let positional = codex_positionals(args);
     let resume_at = if positional.first().is_some_and(|index| args[*index].to_string_lossy() == "resume") {
@@ -772,7 +792,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                     }));
 
                 if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
-                    let cwd = process.cwd().map(|p| p.to_path_buf());
+                    let mut cwd = process.cwd().map(|p| p.to_path_buf());
                     let script_index = interpreter.then(|| interpreter_script_index(process.cmd(), interpreter_runtime)).flatten();
                     let agent_args_start = if interpreter {
                         script_index.map(|index| index + 1).unwrap_or(1)
@@ -800,6 +820,9 @@ impl ProcessScanner for SysinfoProcessScanner {
                             candidates.push((server, None));
                         }
                         break;
+                    }
+                    if let Some(folder) = (known_lower == "codex").then(|| codex_folder(agent_args)).flatten() {
+                        cwd = cwd.map(|cwd| cwd.join(folder));
                     }
                     let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     if matches_npm_exec {
@@ -1177,11 +1200,17 @@ impl LiveDetector {
             .collect();
 
         // With the scan switched off nobody reads the process table at all.
-        let running_processes = if self.process_scan {
+        let mut running_processes = if self.process_scan {
             self.scanner.scan(&process_rules)
         } else {
             Vec::new()
         };
+        // A folder from a command line can be a link or go through `..`; the system's own names do not.
+        for cwd in running_processes.iter_mut().filter(|p| p.binary == "codex").filter_map(|p| p.cwd.as_mut()) {
+            if let Some(real) = self.path_cache.borrow_mut().resolve(&cwd.to_string_lossy(), now_ms) {
+                *cwd = PathBuf::from(real);
+            }
+        }
         if stop.load(Ordering::SeqCst) {
             return None;
         }
@@ -5484,6 +5513,49 @@ mod tests {
         assert!(scan_for_pid(&scanner, "codex", window.id()).is_some(), "an open window still counts");
         for child in [server, updater, window] {
             child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_chat_in_the_folder_its_command_line_names_is_not_done() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (start, other, history) = (root.join("start"), root.join("other"), root.join("history"));
+        for folder in [&start, &other, &history] {
+            fs::create_dir(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, root.join("link")).unwrap();
+        let program = compile_sleep_program(&root, "codex");
+        let (other_text, link_text) = (other.to_str().unwrap(), root.join("link").to_str().unwrap().to_string());
+        let equals = format!("--cd={other_text}");
+        // The arguments, the folder in the chat, and whether the window has this chat open.
+        // Codex can write the folder down as it was given, so one chat names the link.
+        let cases: [(&[&str], &str, bool); 9] = [
+            (&["-C", other_text], other_text, true),
+            (&["--cd", other_text, "a prompt"], other_text, true),
+            (&["-m", "some-model", &equals], other_text, true),
+            (&["-C", "../other"], other_text, true),
+            (&["-C", &link_text], other_text, true),
+            (&["-C", &link_text], &link_text, true),
+            (&["exec", "--cd", "../link", "a prompt"], other_text, true),
+            (&["-m", "-C", other_text], other_text, false),
+            (&["--", "-C", other_text], other_text, false),
+        ];
+        let now = SystemTime::now();
+        let started = write_codex_session(&history, "started.jsonl", "started", start.to_str().unwrap(), now);
+        for (args, folder, open) in cases {
+            let named = write_codex_session(&history, "named.jsonl", "named", folder, now);
+            let window = spawn_codex(&program, &start, args);
+            let process = scan_for_pid(&SysinfoProcessScanner::new(), "codex", window.id()).expect("the window is found");
+            window.end();
+            let mut detector = codex_claim_detector(&history, vec![process]);
+            let list = detector.scan(now_unix_ms());
+            for (path, id, open) in [(&named, "named", open), (&started, "started", !open)] {
+                let session = expected_codex_session_id(&detector, path, id);
+                let state = list.iter().find(|live| live.session_id == session).unwrap().state;
+                assert_eq!(state, if open { LiveState::Working } else { LiveState::Done }, "{args:?}: {id}");
+            }
         }
     }
 
