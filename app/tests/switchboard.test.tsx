@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -149,6 +150,12 @@ describe("Switchboard Acceptance Tests", () => {
       const total = first + agentCols.reduce((a, b) => a + b, 0) + summary;
       expect(total).toBeLessThanOrEqual(1280 - 232 - 80);
       expect(total).toBeLessThanOrEqual(1440 - 232 - 80);
+    });
+
+    it("keeps extra agents reachable when the matrix is wider than the content", () => {
+      const css = readFileSync(new URL("../src/views/Switchboard/Switchboard.css", import.meta.url), "utf8");
+      expect(css).toMatch(/\.sb-mx \{[^}]*overflow-x: auto/);
+      expect(css).not.toMatch(/@media \(max-width: 1279px\)[\s\S]*?\.sb-mx[\s\S]*?overflow-x: auto/);
     });
 
     it("filters by name and by differences only", async () => {

@@ -1,5 +1,6 @@
 // P3-3 / V-REG-6 (r2 fix round 1, asked first by R2-REV-4): the plaque says what Not now does to
 // sessions that were already imported (they stay until Delete archive and reset).
+import { readFileSync } from "node:fs";
 import React, { act } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -63,6 +64,12 @@ describe("consent plaque", () => {
         /Not now stops reading: the live detector and any import about to start stop immediately; a file already being read finishes and nothing new is read\. Sessions already imported stay in the archive until you delete it\./,
       ),
     ).toBeTruthy();
+  });
+
+  it("wraps folder paths inside the open all-folders disclosure so each one can be read in full", () => {
+    const css = readFileSync(new URL("../src/host/firstrun.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.fr-plaque__all-list \.fr-plaque__agent code \{[^}]*white-space: normal/);
+    expect(css).toMatch(/\.fr-plaque__all-list \.fr-plaque__agent code \{[^}]*overflow-wrap: anywhere/);
   });
 
   it("positions the plaque rig on the very first frame it becomes visible (no one-frame flash)", async () => {
