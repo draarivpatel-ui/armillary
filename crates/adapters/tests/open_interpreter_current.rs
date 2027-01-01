@@ -75,9 +75,12 @@ fn plain_and_compressed_rollouts_in_both_folders() {
             assert!(matches!(blocks[5], ContentBlock::Text { text } if text == answer));
         };
         check("Sky");
-        // While a thread is opened again both files are there, and the plain one counts.
+        // While a thread is opened again both copies are delivered and the archive compares them.
         fs::write(dir.join(name(ID)), chat("Ocean")).unwrap();
-        check("Ocean");
+        let batches = read(temp.path());
+        assert_eq!(batches.len(), 2, "{folder}");
+        assert!(batches.iter().any(|batch| batch.sessions[0].messages.iter().flat_map(|m| &m.blocks).any(|block| matches!(block, ContentBlock::Text { text } if text == "Ocean"))));
+        assert!(batches.iter().any(|batch| batch.sessions[0].messages.iter().flat_map(|m| &m.blocks).any(|block| matches!(block, ContentBlock::Text { text } if text == "Sky"))));
     }
 }
 

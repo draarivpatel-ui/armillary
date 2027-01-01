@@ -7,11 +7,12 @@
 use super::{session_filter_where, statuses_json, Archive, SessionFilter};
 use crate::{
     error::{ArchiveError, Result},
-    model::{UsageSemantics, MAX_SAFE_INTEGER},
+    model::{Usage, UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
 };
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{functions::FunctionFlags, Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 /// The report takes the same filter as sessions_query. Limit and offset are paging controls and
@@ -40,14 +41,34 @@ pub struct UsageReport {
 }
 
 struct SessionUsage {
+    session_id: String,
     agent_id: String,
     model: Option<String>,
     parent_id: Option<String>,
     adapter_id: String,
     adapter_version: String,
+    started_at: Option<i64>,
     semantics: UsageSemantics,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    observations: Vec<UsageObservation>,
+    messages: Vec<StoredMessage>,
+    uncountable: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StoredMessage {
+    role: String,
+    native_id: Option<String>,
+    at: Option<i64>,
+    words_hash: String,
+    text_len: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AnswerKey {
+    Id(String),
+    WordsAt(i64, String),
 }
 
 type UsageRules = HashMap<String, HashMap<String, bool>>;
@@ -56,6 +77,12 @@ type UsageRules = HashMap<String, HashMap<String, bool>>;
 struct Totals {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct CopyDecision {
+    deductions: BTreeSet<usize>,
+    unknown_model: bool,
 }
 
 impl Archive {
@@ -151,8 +178,35 @@ fn lock_error(error: &ArchiveError) -> bool {
 fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageReport> {
     let rules = usage_rules(conn)?;
     let where_sql = session_filter_where(conn, filter)?;
-    let sessions = read_usage_summaries(conn, filter, &where_sql)?;
+    let mut sessions = read_usage_summaries(conn, filter, &where_sql)?;
+    for session in &mut sessions {
+        recheck_stored_usage(session);
+    }
+    let copy_decisions = if claude_selected(conn, filter, &where_sql)? {
+        claude_copy_decisions(conn)?
+    } else {
+        HashMap::new()
+    };
+    apply_claude_copy_decisions(&mut sessions, &copy_decisions);
     Ok(build_usage_report(sessions, &rules))
+}
+
+/// Ownership is decided over the whole archive, but the expensive message scan happens only when
+/// the exact report filter can contain a Claude chat.
+fn claude_selected(conn: &Connection, filter: &UsageFilter, where_sql: &str) -> Result<bool> {
+    if filter.agent.as_deref().is_some_and(|agent| agent != "claude-code") {
+        return Ok(false);
+    }
+    let sql = format!("SELECT 1 FROM sessions {where_sql} AND sessions.agent_id='claude-code' LIMIT 1");
+    Ok(conn.prepare(&sql)?.exists(rusqlite::params![
+        filter.agent,
+        filter.project,
+        filter.from,
+        filter.to,
+        filter.status,
+        filter.model,
+        statuses_json(filter)
+    ])?)
 }
 
 fn usage_rules(conn: &Connection) -> Result<UsageRules> {
@@ -188,12 +242,72 @@ fn usage_rules(conn: &Connection) -> Result<UsageRules> {
 /// First take the matching row ids without their payloads. The payload reads then end every few
 /// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
 /// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
+fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool, messages: bool) -> Result<Vec<SessionUsage>> {
+    const CHUNK: usize = 500;
+    let mut out = Vec::with_capacity(rowids.len());
+    for (index, ids) in rowids.chunks(CHUNK).enumerate() {
+        let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT sessions.id, sessions.agent_id, sessions.model,
+                    json_extract(sessions.payload,'$.parent_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_id'),
+                    json_extract(sessions.payload,'$.provenance.adapter_version'),
+                    sessions.started_at,
+                    json_extract(sessions.payload,'$.usage.semantics'),
+                    json_extract(sessions.payload,'$.usage.input_tokens'),
+                    json_extract(sessions.payload,'$.usage.output_tokens'),
+                    json_extract(sessions.payload,'$.usage.observations')
+             FROM sessions WHERE sessions.rowid IN ({marks})"
+        );
+        let mut chunk = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                let observations_json = r.get::<_, Option<String>>(10)?;
+                let (observations, malformed) = match observations_json {
+                    Some(json) => match serde_json::from_str::<Vec<UsageObservation>>(&json) {
+                        Ok(observations) => (observations, false),
+                        Err(_) => (vec![], true),
+                    },
+                    None => (vec![], false),
+                };
+                Ok(SessionUsage {
+                    session_id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    model: r.get(2)?,
+                    parent_id: r.get(3)?,
+                    adapter_id: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    adapter_version: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    started_at: r.get::<_, Option<i64>>(6)?,
+                    semantics: parse_semantics(r.get::<_, Option<String>>(7)?.as_deref()),
+                    input_tokens: r.get::<_, Option<i64>>(8)?.and_then(nonnegative_u64),
+                    output_tokens: r.get::<_, Option<i64>>(9)?.and_then(nonnegative_u64),
+                    observations,
+                    messages: vec![],
+                    uncountable: malformed,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if messages {
+            read_stored_messages(conn, &mut chunk)?;
+        }
+        out.extend(chunk);
+        if pause && (index + 1) * CHUNK < rowids.len() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(out)
+}
+
+/// The few fields the report needs, read only for rows selected by the session filter itself.
+/// First take the matching row ids without their payloads. The payload reads then end every few
+/// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
+/// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
 fn read_usage_summaries(
     conn: &Connection,
     filter: &UsageFilter,
     where_sql: &str,
 ) -> Result<Vec<SessionUsage>> {
-    const CHUNK: usize = 500;
     let id_sql = format!("SELECT sessions.rowid FROM sessions {where_sql} ORDER BY sessions.rowid");
     let mut id_stmt = conn.prepare(&id_sql)?;
     let rowids = id_stmt.query_map(
@@ -210,42 +324,308 @@ fn read_usage_summaries(
     )?;
     let rowids = rowids.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(id_stmt);
+    read_usage_chunks(conn, &rowids, true, false)
+}
 
-    let mut out = Vec::with_capacity(rowids.len());
-    for (index, ids) in rowids.chunks(CHUNK).enumerate() {
-        let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT sessions.agent_id, sessions.model,
-                    json_extract(sessions.payload,'$.parent_id'),
-                    json_extract(sessions.payload,'$.provenance.adapter_id'),
-                    json_extract(sessions.payload,'$.provenance.adapter_version'),
-                    json_extract(sessions.payload,'$.usage.semantics'),
-                    json_extract(sessions.payload,'$.usage.input_tokens'),
-                    json_extract(sessions.payload,'$.usage.output_tokens')
-             FROM sessions WHERE sessions.rowid IN ({marks})"
-        );
-        let chunk = {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-                Ok(SessionUsage {
-                    agent_id: r.get(0)?,
-                    model: r.get(1)?,
-                    parent_id: r.get(2)?,
-                    adapter_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    adapter_version: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    semantics: parse_semantics(r.get::<_, Option<String>>(5)?.as_deref()),
-                    input_tokens: r.get::<_, Option<i64>>(6)?.and_then(nonnegative_u64),
-                    output_tokens: r.get::<_, Option<i64>>(7)?.and_then(nonnegative_u64),
-                })
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        out.extend(chunk);
-        if (index + 1) * CHUNK < rowids.len() {
-            std::thread::sleep(Duration::from_millis(1));
+fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
+    let mut id_stmt = conn.prepare_cached(
+        "SELECT sessions.rowid FROM sessions WHERE sessions.agent_id='claude-code' ORDER BY sessions.rowid",
+    )?;
+    let rowids = id_stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(id_stmt);
+    read_usage_chunks(conn, &rowids, false, true)
+}
+
+fn register_words_hash(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "arm_words_hash",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut hash);
+            Ok(format!("{:016x}", hash.finish()))
+        },
+    )?;
+    Ok(())
+}
+
+fn read_stored_messages(
+    conn: &Connection,
+    chunk: &mut [SessionUsage],
+) -> Result<()> {
+    let session_ids: Vec<String> = chunk
+        .iter()
+        .filter(|session| session.adapter_id == "claude-code")
+        .map(|session| session.session_id.clone())
+        .collect();
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    register_words_hash(conn)?;
+    let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT m.session_id, m.seq,
+                json_extract(m.payload,'$.native_id'),
+                json_extract(m.payload,'$.role'),
+                m.at,
+                COALESCE((SELECT arm_words_hash(group_concat(arm_words_hash(json_extract(blocks.value,'$.text')), char(10)))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),''),
+                COALESCE((SELECT sum(length(json_extract(blocks.value,'$.text')))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),0)
+         FROM messages m WHERE m.session_id IN ({marks})
+         ORDER BY m.session_id, m.seq"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(session_ids.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            StoredMessage {
+                native_id: r.get::<_, Option<String>>(2)?.filter(|id| !id.is_empty()),
+                role: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                at: r.get::<_, Option<i64>>(4)?,
+                words_hash: r.get::<_, String>(5)?,
+                text_len: r.get::<_, i64>(6)?.max(0) as usize,
+            },
+        ))
+    })?;
+    let mut by_session: HashMap<String, Vec<StoredMessage>> = HashMap::new();
+    for row in rows {
+        let (session_id, message) = row?;
+        by_session.entry(session_id).or_default().push(message);
+    }
+    for session in chunk.iter_mut().filter(|session| session.adapter_id == "claude-code") {
+        session.messages = by_session.remove(&session.session_id).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// Stored summaries were written by older rules. Recompute them from the retained observations
+/// before counting, so a falling cumulative series or a missing side is unknown exactly as it is
+/// in a fresh reading. A summary without observations keeps its old evidence rather than becoming
+/// unknown only because its file is gone.
+fn recheck_stored_usage(session: &mut SessionUsage) {
+    if session.observations.is_empty() {
+        return;
+    }
+    match Usage::from_observations(session.observations.clone()) {
+        Ok(usage) => {
+            session.semantics = usage.semantics;
+            session.input_tokens = usage.input_tokens;
+            session.output_tokens = usage.output_tokens;
+        }
+        Err(_) => {
+            session.semantics = UsageSemantics::Unknown;
+            session.input_tokens = None;
+            session.output_tokens = None;
         }
     }
-    Ok(out)
+}
+
+fn answer_key(message: &StoredMessage) -> Option<AnswerKey> {
+    if message.role != "assistant" {
+        return None;
+    }
+    if let Some(id) = &message.native_id {
+        return Some(AnswerKey::Id(id.clone()));
+    }
+    let at = message.at?;
+    (message.text_len > 0).then(|| AnswerKey::WordsAt(at, message.words_hash.clone()))
+}
+
+fn same_print(a: &StoredMessage, b: &StoredMessage) -> bool {
+    a.role == b.role && a.native_id == b.native_id && a.at == b.at && a.words_hash == b.words_hash && a.text_len == b.text_len
+}
+
+fn strict_prefix(shorter: &SessionUsage, longer: &SessionUsage) -> bool {
+    !shorter.messages.is_empty()
+        && shorter.messages.len() < longer.messages.len()
+        && shorter.messages.iter().zip(&longer.messages).all(|(a, b)| same_print(a, b))
+}
+
+fn strict_prefix_cached(
+    sessions: &[SessionUsage],
+    shorter: usize,
+    longer: usize,
+    cache: &mut HashMap<(usize, usize), bool>,
+) -> bool {
+    shorter != longer
+        && *cache
+            .entry((shorter, longer))
+            .or_insert_with(|| strict_prefix(&sessions[shorter], &sessions[longer]))
+}
+
+fn observations_at(index: &HashMap<i64, Vec<usize>>, at: Option<i64>) -> Vec<usize> {
+    at.and_then(|at| index.get(&at)).into_iter().flatten().copied().collect()
+}
+
+fn choose_owner(
+    sessions: &[SessionUsage],
+    candidates: &[usize],
+    prefix_cache: &mut HashMap<(usize, usize), bool>,
+) -> usize {
+    // A helper file repeats rows of its parent. The parent is the conversation they belong to.
+    let parent = candidates
+        .iter()
+        .copied()
+        .filter_map(|child| {
+            candidates.iter().copied().find(|parent| {
+                *parent != child
+                    && sessions[child].parent_id.as_deref() == Some(sessions[*parent].session_id.as_str())
+            })
+        })
+        .min_by(|a, b| sessions[*a].session_id.cmp(&sessions[*b].session_id));
+    if let Some(parent) = parent {
+        return parent;
+    }
+
+    // Equal histories are not a strict beginning of one another and fall through to the time rule.
+    let mut strict = candidates.iter().copied().filter(|possible| {
+        candidates.iter().copied().all(|other| {
+            other == *possible || strict_prefix_cached(sessions, *possible, other, prefix_cache)
+        })
+    });
+    if let Some(first) = strict.next() {
+        if strict.next().is_none() {
+            return first;
+        }
+    }
+    candidates
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            sessions[*a].started_at.unwrap_or(i64::MAX)
+                .cmp(&sessions[*b].started_at.unwrap_or(i64::MAX))
+                .then_with(|| sessions[*a].session_id.cmp(&sessions[*b].session_id))
+        })
+        .unwrap_or(candidates[0])
+}
+
+fn choose_deduction(
+    observations: &[UsageObservation],
+    candidates: &[usize],
+    owner_amounts: &[(Option<u64>, Option<u64>)],
+    used: Option<&BTreeSet<usize>>,
+) -> Option<usize> {
+    candidates.iter().copied().find(|index| {
+        used.is_none_or(|used| !used.contains(index))
+            && owner_amounts.contains(&(observations[*index].input_tokens, observations[*index].output_tokens))
+    })
+}
+
+/// Copied Claude answers are decided over the whole archive, never only over the rows a report
+/// filter selected. One answer counts once: direct parent before strict prefix, then the chat that
+/// started first. Database order and import order play no part. Copies never make a chat uncountable;
+/// at most one observation in another chat is deducted for the shared answer.
+fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecision>> {
+    let mut decisions = HashMap::new();
+    let mut sessions = read_claude_usage_summaries(conn)?;
+    for session in &mut sessions {
+        recheck_stored_usage(session);
+    }
+
+    let mut by_answer: HashMap<AnswerKey, Vec<(usize, usize)>> = HashMap::new();
+    for (session_index, session) in sessions.iter().enumerate() {
+        for (message_index, message) in session.messages.iter().enumerate() {
+            if let Some(key) = answer_key(message) {
+                by_answer.entry(key).or_default().push((session_index, message_index));
+            }
+        }
+    }
+    let observation_index: Vec<HashMap<i64, Vec<usize>>> = sessions
+        .iter()
+        .map(|session| {
+            let mut index = HashMap::<i64, Vec<usize>>::new();
+            for (at, observation) in session.observations.iter().enumerate() {
+                if let Some(time) = observation.at {
+                    index.entry(time).or_default().push(at);
+                }
+            }
+            index
+        })
+        .collect();
+
+    let mut prefix_cache = HashMap::new();
+    for places in by_answer.values() {
+        let mut first_in_session = BTreeMap::<usize, usize>::new();
+        for (session_index, message_index) in places.iter().copied() {
+            first_in_session.entry(session_index).or_insert(message_index);
+        }
+        if first_in_session.len() < 2 {
+            continue;
+        }
+        let holders: Vec<usize> = first_in_session.keys().copied().collect();
+
+        // Since 1.9.2 a marked copy contributes neither a count nor a model. A resume
+        // without that marker still carries both, so its first model can be the parent's.
+        let model_owner = choose_owner(&sessions, &holders, &mut prefix_cache);
+        let mut count_holders = Vec::new();
+        for &copy in &holders {
+            let session = &sessions[copy];
+            let at = session.messages[first_in_session[&copy]].at;
+            let counted = at.is_some_and(|time| observation_index[copy].contains_key(&time));
+            if counted {
+                count_holders.push(copy);
+            }
+            if copy != model_owner
+                && session.model.is_some()
+                && session.model == sessions[model_owner].model
+                && (counted || !version_at_least(&session.adapter_version, [1, 9, 2]))
+            {
+                decisions
+                    .entry(session.session_id.clone())
+                    .or_insert_with(CopyDecision::default)
+                    .unknown_model = true;
+            }
+        }
+
+        if count_holders.len() < 2 {
+            continue;
+        }
+        let owner = choose_owner(&sessions, &count_holders, &mut prefix_cache);
+        let owner_at = sessions[owner].messages[first_in_session[&owner]].at;
+        let owner_amounts: Vec<_> = observations_at(&observation_index[owner], owner_at)
+            .into_iter()
+            .map(|index| {
+                let observation = &sessions[owner].observations[index];
+                (observation.input_tokens, observation.output_tokens)
+            })
+            .collect();
+        for copy in count_holders.iter().copied().filter(|copy| *copy != owner) {
+            let at = sessions[copy].messages[first_in_session[&copy]].at;
+            let candidates = observations_at(&observation_index[copy], at);
+            let used = decisions.get(&sessions[copy].session_id).map(|decision| &decision.deductions);
+            if let Some(index) = choose_deduction(&sessions[copy].observations, &candidates, &owner_amounts, used) {
+                decisions
+                    .entry(sessions[copy].session_id.clone())
+                    .or_insert_with(CopyDecision::default)
+                    .deductions
+                    .insert(index);
+            }
+        }
+    }
+    Ok(decisions)
+}
+
+fn apply_claude_copy_decisions(sessions: &mut [SessionUsage], decisions: &HashMap<String, CopyDecision>) {
+    for session in sessions.iter_mut().filter(|session| session.adapter_id == "claude-code") {
+        let Some(decision) = decisions.get(&session.session_id) else { continue };
+        if decision.unknown_model {
+            session.model = None;
+        }
+        for index in &decision.deductions {
+            let Some(observation) = session.observations.get(*index) else { continue };
+            if let Some(input) = observation.input_tokens {
+                session.input_tokens = session.input_tokens.map(|total| total.saturating_sub(input));
+            }
+            if let Some(output) = observation.output_tokens {
+                session.output_tokens = session.output_tokens.map(|total| total.saturating_sub(output));
+            }
+        }
+    }
 }
 
 fn nonnegative_u64(v: i64) -> Option<u64> {
@@ -299,10 +679,11 @@ fn own_usage_child(row: &SessionUsage, rules: &UsageRules) -> bool {
 
 fn countable_totals(row: &SessionUsage, rules: &UsageRules) -> Totals {
     let totals = clear_totals(row);
-    if totals.input_tokens.is_none() || totals.output_tokens.is_none() {
-        return Totals::default();
-    }
-    if row.parent_id.is_some() && !own_usage_child(row, rules) {
+    if row.uncountable
+        || totals.input_tokens.is_none()
+        || totals.output_tokens.is_none()
+        || (row.parent_id.is_some() && !own_usage_child(row, rules))
+    {
         return Totals::default();
     }
     totals
@@ -319,16 +700,6 @@ struct RowSum {
     sessions: u64,
 }
 
-impl RowSum {
-    fn new() -> Self {
-        Self {
-            input_tokens: Some(0),
-            output_tokens: Some(0),
-            sessions: 0,
-        }
-    }
-}
-
 fn build_usage_report(sessions: Vec<SessionUsage>, rules: &UsageRules) -> UsageReport {
     let sessions_total = sessions.len() as u64;
     let mut rows = BTreeMap::<(String, Option<String>), RowSum>::new();
@@ -340,7 +711,11 @@ fn build_usage_report(sessions: Vec<SessionUsage>, rules: &UsageRules) -> UsageR
         };
         with_usage += 1;
         let key = (session.agent_id.clone(), session.model.clone());
-        let row = rows.entry(key).or_insert_with(RowSum::new);
+        let row = rows.entry(key).or_insert(RowSum {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            sessions: 0,
+        });
         row.input_tokens = add_safe(row.input_tokens, input);
         row.output_tokens = add_safe(row.output_tokens, output);
         row.sessions += 1;

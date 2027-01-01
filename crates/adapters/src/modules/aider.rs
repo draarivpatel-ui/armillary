@@ -79,19 +79,18 @@ pub fn parse_batches(
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (relative, path) in files {
+        let one = super::shared::guarded(|| {
         let bytes = match boundary.read(&path) {
             Ok(b) => b,
             Err(e) => {
-                batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         let content = match std::str::from_utf8(crate::readers::without_utf8_bom(&bytes.bytes)) {
             Ok(c) => c,
             Err(e) => {
                 let e = ReaderError::Parse(format!("history is not valid UTF-8: {e}"));
-                batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         let mut provenance = make_provenance(
@@ -119,14 +118,18 @@ pub fn parse_batches(
                 s
             })
             .collect();
-        batches.push(ImportBatch {
+        Some(ImportBatch {
             source: provenance,
             mode: ImportMode::Snapshot,
             read_status: ReadStatus::Complete,
             sessions,
             diagnostics: vec![],
             live_updates: vec![],
-        });
+        })
+        }).unwrap_or_else(|e| Some(failed_file_batch(adapter, source, context, &relative, &e)));
+        if let Some(batch) = one {
+            batches.push(batch);
+        }
     }
     Ok(batches)
 }

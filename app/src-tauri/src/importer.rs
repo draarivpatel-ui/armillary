@@ -599,7 +599,7 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
 }
 
 /// Plain file notices retained for the Field Guide until the source is repaired or removed.
-pub(crate) const NOTICES: [&str; 6] = ["limit", "damaged_line", "left_out", "conflict", "discovery", "damaged_sidecar"];
+pub(crate) const NOTICES: [&str; 7] = ["limit", "damaged_line", "left_out", "conflict", "discovery", "damaged_sidecar", "reader_panic"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -4093,7 +4093,8 @@ mod skip_notices {
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
         let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
-        let archive = Arc::new(Archive::in_memory().unwrap());
+        let database = home.path().join("archive.db");
+        let archive = Arc::new(Archive::open(&database).unwrap());
         let owner = project.join("a.jsonl");
         let record = |word| appended_user_record_with_uuid(word, word);
         let prefix = record("shared");
@@ -4104,11 +4105,14 @@ mod skip_notices {
         std::fs::write(&owner, &first).unwrap();
         std::fs::write(project.join("b.jsonl"), &first).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
+        let sql = rusqlite::Connection::open(&database).unwrap();
+        sql.execute_batch("CREATE TEMP TABLE kept_copy AS SELECT ss.* FROM source_sessions ss JOIN sources s ON s.source_key=ss.source_key WHERE json_extract(s.provenance,'$.source_path')='projects/app/b.jsonl';
+            DELETE FROM source_sessions WHERE source_key IN (SELECT source_key FROM kept_copy);").unwrap();
         std::fs::write(&owner, &second).unwrap();
         let copy = project.join("c.jsonl");
         std::fs::write(&copy, &second).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
-
+        sql.execute_batch("INSERT OR IGNORE INTO source_sessions SELECT * FROM kept_copy; DROP TABLE kept_copy;").unwrap();
         // Replace two messages with metadata without shrinking the file or record count.
         let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(second.len()));
         std::fs::write(&owner, format!("{prefix}\n{metadata}\n{metadata}\n")).unwrap();

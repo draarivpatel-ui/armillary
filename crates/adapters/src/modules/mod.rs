@@ -340,15 +340,17 @@ pub fn dispatch_sqlite_module_batches(
             },
         };
 
-        match read_source_module(
-            module_name,
-            adapter,
-            source,
-            &mut provenance,
-            context,
-            boundary,
-            &file,
-        ) {
+        match shared::guarded(|| {
+            read_source_module(
+                module_name,
+                adapter,
+                source,
+                &mut provenance,
+                context,
+                boundary,
+                &file,
+            )
+        }).and_then(|read| read) {
             Ok((sessions, copies)) => {
                 // Not a problem, but what the archive cannot see in the messages. It is not stored.
                 let copies = (!copies.is_empty()).then(|| ImportDiagnostic {

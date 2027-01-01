@@ -62,6 +62,24 @@ describe("buildBlocks", () => {
     expect(edit.edits[0].lines.length).toBeGreaterThan(3);
   });
 
+  it("checks 200,000 line breaks for error words without quadratic backtracking", () => {
+    const messages = [
+      { session_id: "s-1", role: "assistant" as const, seq: 1, at: 1000, text: "\n".repeat(200_000) },
+    ];
+    const started = performance.now();
+    const { blocks } = buildBlocks(messages, []);
+    const elapsed = performance.now() - started;
+    expect(blocks[0].isError).toBe(false);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("still sees an error after spaces at the start of a line", () => {
+    const messages = [
+      { session_id: "s-1", role: "assistant" as const, seq: 1, at: 1000, text: "before\n   error: no space" },
+    ];
+    expect(buildBlocks(messages, []).blocks[0].isError).toBe(true);
+  });
+
   it("finds checklists inside assistant text", () => {
     const { blocks } = buildBlocks(mockSessions.refactor.messages, mockSessions.refactor.toolCalls);
     const planBlock = blocks[1];
@@ -87,6 +105,16 @@ describe("buildBlocks", () => {
       longUrlPrompt.slice(0, 80),
       singleWordPrompt.slice(0, 80),
     ]);
+  });
+
+  it("scans 200,000 line breaks without quadratic regex backtracking", () => {
+    const messages = [
+      { session_id: "s-1", role: "assistant" as const, seq: 1, at: 1000, text: `${"\n".repeat(200_000)}ok` },
+    ];
+    const started = performance.now();
+    const { blocks } = buildBlocks(messages, []);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(blocks[0].isError).toBe(false);
   });
 
   it("cuts at the right place after tabs, double spaces and emoji", () => {

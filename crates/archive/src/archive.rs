@@ -1685,7 +1685,7 @@ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
     Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
 }
-/// A non-growing rewrite cannot discard a different sequence while another live file still has the session.
+/// A rewrite cannot discard a different sequence while another live file still has the session.
 /// Unlike a prefix shortening, it cannot recover the missing messages by reading that file again.
 fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<Option<u32>> {
     let kept: u32 = tx.one(
@@ -1695,7 +1695,7 @@ fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normali
         params![normalized.session.id, key, generation as i64],
         |r| r.get(0),
     )?;
-    if kept == 0 || normalized.messages.len() > kept as usize {
+    if kept == 0 {
         return Ok(None);
     }
     let mut stmt = tx.prepare_cached(
