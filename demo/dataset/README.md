@@ -143,7 +143,9 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
   `> ` is tool output, `Tokens:` lines are rounded per-message usage). `/run` output never reaches the real file, so the dataset writes only the
   command and the `Added N lines of output` note. A session's native id is `<file>#<start time>`. The format has no ids or escaping:
   assistant text that exactly looks like a session header or user marker can still be split or classified wrongly. Aider prefixes
-  only the first line of a multi-line tool output with `> `, so the following lines are still read as assistant text. A custom
+  only the first line of a multi-line tool output with `> `, so the following lines are still read as assistant text. When an answer
+  never closes a code fence, Aider's exact token report ends it; without that report later lines stay assistant text because the format cannot
+  prove where the answer ended. The same line written as code is indistinguishable and ends the answer too. A custom
   `--chat-history-file` is not discovered. Project folders in macOS-protected locations are not read.
 - **Pi.** Versions 1 to 3 are read. Pi does not persist its current leaf, so the first written path keeps the unqualified session id
   for stable identity and every other leaf path becomes a branch session. Shared prefix messages and their token counts are repeated

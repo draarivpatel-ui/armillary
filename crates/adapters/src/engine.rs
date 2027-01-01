@@ -36,6 +36,36 @@ fn history_boundary(adapter: &AdapterDef, approved_roots: &[PathBuf]) -> Result<
     }
 }
 
+fn canonical_or_same(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        path
+    } else {
+        path.canonicalize().unwrap_or(path)
+    }
+}
+
+fn aider_legacy_home(env: &dyn crate::env::Environment, root: &Path) -> bool {
+    env.home_dir().is_some_and(|home| {
+        let home = canonical_or_same(home);
+        let aider_home = canonical_or_same(home.join(".aider"));
+        root == aider_home.as_path()
+    })
+}
+
+fn aider_boundary(
+    adapter: &AdapterDef,
+    approved_roots: &[PathBuf],
+    env: &dyn crate::env::Environment,
+    root: &Path,
+) -> Result<ReadBoundary, ReaderError> {
+    let boundary = history_boundary(adapter, approved_roots)?;
+    Ok(if adapter.id == "aider" && aider_legacy_home(env, root) {
+        boundary.with_aider_legacy_home(true)
+    } else {
+        boundary
+    })
+}
+
 impl AdapterEngine {
     pub fn process_fixture_dir(
         adapter: &AdapterDef,
@@ -119,8 +149,8 @@ impl AdapterEngine {
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if let Some(module_name) = &source.module {
-            let boundary = history_boundary(adapter, &context.approved_roots)?;
             let root = Path::new(&context.store.canonical_root).canonicalize()?;
+            let boundary = aider_boundary(adapter, &context.approved_roots, env, &root)?;
             return crate::modules::dispatch_module_batches(
                 module_name,
                 adapter,
@@ -196,6 +226,11 @@ impl AdapterEngine {
         });
         let root = if archive.is_some() { store_root.to_path_buf() } else { store_root.canonicalize()? };
         if let Some(module_name) = &source.module {
+            let boundary = if adapter.id == "aider" {
+                aider_boundary(adapter, &context.approved_roots, env, &root)?
+            } else {
+                boundary
+            };
             return crate::modules::dispatch_module_batches(
                 module_name,
                 adapter,

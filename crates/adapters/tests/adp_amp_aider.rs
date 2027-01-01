@@ -285,6 +285,41 @@ Cost: $0.03 message, $0.13 session.  \n",
     assert_eq!(replies, vec!["hi there".to_string(), "sure".to_string()], "a Cost line is not a reply");
 }
 
+#[test]
+fn aider_marked_legacy_home_still_reads_every_legacy_name() {
+    let d = tempdir().unwrap();
+    let root = d.path().join(".aider");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let history = "\n# aider chat started at 2026-10-12 09:00:00\n\n#### legacy prompt  \n\nlegacy answer\n";
+    fs::write(root.join(".aider.chat.history.md"), history).unwrap();
+    fs::write(root.join("nested/backup.aider.chat.history.md"), history).unwrap();
+
+    let adapter = get_builtin_adapter("aider").unwrap();
+    let source = adapter.history_sources[0].clone();
+    let root = root.canonicalize().unwrap();
+    let context = orrery_adapters::engine::SourceContext {
+        store: orrery_adapters::model::StoreIdentity::new(
+            adapter.store_namespace.as_deref().unwrap_or("aider"),
+            &root.to_string_lossy(),
+            "default",
+        ),
+        approved_roots: vec![root.clone()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = orrery_adapters::boundary::ReadBoundary::new(&context.approved_roots)
+        .unwrap()
+        .with_aider_legacy_home(true);
+    let batches = orrery_adapters::modules::dispatch_module_batches(
+        "aider", &adapter, &source, &context, &boundary, &root,
+    )
+    .unwrap();
+    assert_eq!(batches.len(), 2, "the legacy home store keeps the recursive 0.1.11 shapes");
+    assert!(batches
+        .iter()
+        .any(|b| b.source.source_path == "nested/backup.aider.chat.history.md"));
+}
 
 #[test]
 fn aider_project_named_dot_aider_reads_only_its_exact_history() {
@@ -320,9 +355,10 @@ fn aider_project_named_dot_aider_reads_only_its_exact_history() {
     assert_eq!(batches.len(), 1, "a project named .aider is still only a project");
     assert_eq!(batches[0].source.source_path, ".aider.chat.history.md");
     assert_eq!(batches[0].sessions.len(), 1);
+    let root_text = root.to_string_lossy().to_string();
     assert_eq!(
         batches[0].sessions[0].session.project_root.as_deref(),
-        Some(root.to_string_lossy().as_ref())
+        Some(root_text.as_str())
     );
     let stored = serde_json::to_string(&batches[0].sessions).unwrap();
     assert!(stored.contains("project prompt"));

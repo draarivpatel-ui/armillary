@@ -286,7 +286,6 @@ fn test_pi_malformed_files_fail_loudly() {
     }
 }
 
-
 #[test]
 fn test_pi_fork_parent_comes_from_a_renamed_parent_files_own_header() {
     let dir = tempdir().unwrap();
@@ -324,4 +323,42 @@ fn test_pi_fork_parent_comes_from_a_renamed_parent_files_own_header() {
         .expect("child session");
     assert_eq!(child.session.native_parent_id.as_deref(), Some("real-parent-id"));
     assert_eq!(child.session.parent_id.as_deref(), Some(parent.session.id.as_str()));
+}
+
+#[test]
+fn test_pi_fork_parent_name_fallback_requires_the_real_file_name_shape() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        (
+            "valid-fallback-child",
+            "2026-12-29T10-00-00-000Z_fallback-parent.jsonl",
+            Some("fallback-parent"),
+        ),
+        ("unshaped-child", "notes-missing.jsonl", None),
+    ];
+    for (id, parent_name, _) in cases {
+        let parent_path = dir.path().join(parent_name);
+        let rows = [
+            serde_json::json!({"type":"session","version":3,"id":id,"parentSession":parent_path.to_string_lossy(),"timestamp":"2026-12-30T01:00:00.000Z","cwd":"/tmp"}),
+            serde_json::json!({"type":"message","id":"m1000001","parentId":null,"timestamp":"2026-12-30T01:00:01.000Z","message":{"role":"user","content":"child","timestamp":1798646401000i64}}),
+        ];
+        let text = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.path().join(format!("2026-12-30T01-00-00-000Z_{id}.jsonl")), text).unwrap();
+    }
+
+    let batches = dispatch_pi_dir(dir.path());
+    let sessions: Vec<_> = batches.iter().flat_map(|b| b.sessions.iter()).collect();
+    for (id, _, expected) in cases {
+        let child = sessions
+            .iter()
+            .find(|s| s.session.native_id.as_deref() == Some(id))
+            .expect("child session");
+        assert_eq!(child.session.native_parent_id.as_deref(), expected, "{id}");
+        assert_eq!(child.session.parent_id.is_some(), expected.is_some(), "{id}");
+    }
 }

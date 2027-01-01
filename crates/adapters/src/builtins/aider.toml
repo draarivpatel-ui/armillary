@@ -20,12 +20,13 @@
 # reply can still be split or classified wrongly; that limitation is inherent in the format.
 # 1.1.0 (RV-ADP): roles corrected (they were reversed), one batch per history file.
 # 1.4.0: exact session headers only, first-line assistant headings kept, legacy recursive files restored.
+# 1.5.0: project origin decides recursion, token reports end open replies, user spaces are kept.
 id = "aider"
 name = "Aider"
 vendor = "Paul Gauthier (Aider-AI)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.4.0"
+adapter_version = "1.5.0"
 store_namespace = "aider-history"
 coverage = "history"
 homepage = "https://aider.chat"

@@ -63,7 +63,7 @@ fn batches() -> Vec<orrery_archive::ImportBatch> {
         generation: 1,
         revision: 1,
     };
-    let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+    let boundary = ReadBoundary::new(&context.approved_roots).unwrap().with_aider_legacy_home(true);
     dispatch_module_batches("aider", &adapter, &source, &context, &boundary, &root).unwrap()
 }
 

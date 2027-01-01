@@ -54,7 +54,8 @@ pub fn parse_batches(
     let fixture = context.store.canonical_root.starts_with("fixture://");
     // The legacy home store is a folder of Aider's own, not the project a chat happened in.
     // Released 0.1.11 walked it recursively and accepted every name ending in the history name.
-    let legacy_home_store = !fixture && root.file_name().and_then(|name| name.to_str()) == Some(".aider");
+    // The engine marks that origin explicitly: a project named `.aider` is still only a project.
+    let legacy_home_store = !fixture && boundary.aider_legacy_home();
     if fixture || legacy_home_store {
         // Fixtures can hold several invented projects under one root. The legacy home folder keeps
         // the recursive shape 0.1.11 read, including nested and prefixed names that end the same way.
@@ -259,6 +260,25 @@ fn parse_tokens_line(line: &str) -> Option<(Option<u64>, Option<u64>)> {
     (sent.is_some() || received.is_some()).then_some((sent, received))
 }
 
+/// A token report in the exact tool-output shape Aider writes after an answer.
+fn aider_token_report(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("> ")?.trim_end();
+    if !rest.starts_with("Tokens:") {
+        return None;
+    }
+    parse_tokens_line(rest).map(|_| rest)
+}
+
+/// A user-input line without Aider's own markup. Aider prefixes every input line with "#### "
+/// and writes two Markdown spaces after it; spaces the person typed before those two stay.
+fn aider_user_line(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("#### ") {
+        let rest = rest.strip_suffix("  ").unwrap_or(rest);
+        return Some(rest.to_string());
+    }
+    (line.trim_end() == "####").then(String::new)
+}
+
 /// "Main model: gpt-5.1 with diff edit format, ..." or "Model: ..." -> "gpt-5.1".
 fn parse_model_announcement(line: &str) -> Option<String> {
     let rest = line
@@ -301,9 +321,19 @@ fn split_events(lines: &[&str]) -> Vec<Event> {
     for raw in lines {
         let line = *raw;
         if mode == Mode::Assistant && in_fence {
-            buf.push(line.trim_end().to_string());
-            if line.trim_start().starts_with("```") {
+            // Aider writes its token report after every answer. That exact report ends the
+            // answer even when its code fence was never closed; a "#### " line inside the
+            // fence is still code, not a prompt.
+            if let Some(report) = aider_token_report(line) {
+                flush(mode, &mut buf, &mut events);
+                mode = Mode::Tool;
                 in_fence = false;
+                buf.push(report.to_string());
+            } else {
+                buf.push(line.trim_end().to_string());
+                if line.trim_start().starts_with("```") {
+                    in_fence = false;
+                }
             }
             continue;
         }
@@ -315,12 +345,12 @@ fn split_events(lines: &[&str]) -> Vec<Event> {
             buf.push(rest.trim_end().to_string());
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#### ").or_else(|| (line.trim_end() == "####").then_some("")) {
+        if let Some(rest) = aider_user_line(line) {
             if mode != Mode::User {
                 flush(mode, &mut buf, &mut events);
                 mode = Mode::User;
             }
-            buf.push(rest.trim_end().to_string());
+            buf.push(rest);
             continue;
         }
         if line.trim().is_empty() {
@@ -382,7 +412,8 @@ fn build_session(
         let seq = (messages.len() + 1) as u32;
         let msg_id = normalized_message_id(&session_id, None, &provenance.key(), provenance.generation, seq);
         let at = if seq == 1 { started_at } else { None };
-        let text = event.lines.join("\n").trim().to_string();
+        let raw_text = event.lines.join("\n");
+        let text = if event.mode == Mode::User { raw_text } else { raw_text.trim().to_string() };
         let (role, blocks) = match event.mode {
             Mode::User => {
                 let mut blocks = vec![ContentBlock::Text { text: text.clone() }];

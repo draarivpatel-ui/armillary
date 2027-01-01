@@ -23,7 +23,7 @@ use crate::model::{
 use crate::readers::jsonl::{ReaderError, parse_jsonl};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -99,7 +99,7 @@ pub fn parse_batches(
             rows.len() as u64,
             &digest(&bytes.bytes),
         );
-        match parse_pi_file(adapter, &provenance, &rows, root) {
+        match parse_pi_file(adapter, &provenance, &rows, root, boundary) {
             Ok(parsed) => {
                 let diagnostics = parsed.omissions.diagnostics(&provenance);
                 batches.push(ImportBatch {
@@ -193,6 +193,7 @@ fn parse_pi_file(
     provenance: &SourceProvenance,
     rows: &[Value],
     root: &Path,
+    boundary: &ReadBoundary,
 ) -> Result<ParsedPiFile, ReaderError> {
     let Some(header) = rows.first() else {
         return Err(ReaderError::Parse("pi session file is empty".into()));
@@ -296,7 +297,7 @@ fn parse_pi_file(
         .get("parentSession")
         .or_else(|| header.get("branchedFrom"))
         .and_then(Value::as_str)
-        .and_then(|path| parent_native_id(path, root));
+        .and_then(|path| parent_native_id(path, root, boundary));
 
     let mut omissions = Omissions::default();
     let mut sessions = Vec::new();
@@ -1095,18 +1096,75 @@ fn session_title(rows: &[Value]) -> Option<String> {
     None
 }
 
-fn parent_native_id(parent_session: &str, root: &Path) -> Option<String> {
+fn parent_native_id(parent_session: &str, root: &Path, boundary: &ReadBoundary) -> Option<String> {
     let raw = Path::new(parent_session);
     let full = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         root.join(raw)
     };
-    if !full.starts_with(root) {
+    let root = lexical_normal(root)?;
+    let full = lexical_normal(&full)?;
+    if !full.starts_with(&root) {
         return None;
     }
+    if let Some(id) = parent_id_from_header(&full, boundary) {
+        return Some(id);
+    }
     let stem = full.file_stem()?.to_str()?;
-    // The timestamp itself contains no underscore; the first one separates it from the session
-    // id. The id may contain underscores of its own.
-    Some(stem.split_once('_').map(|(_, id)| id).unwrap_or(stem).to_string())
+    pi_filename_parent_id(stem)
+}
+
+fn lexical_normal(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+fn parent_id_from_header(path: &Path, boundary: &ReadBoundary) -> Option<String> {
+    let bytes = match boundary.read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The parent path is optional evidence: when it cannot be read, the file name fallback
+            // decides and this extra lookup is not a refusal of the session source itself.
+            boundary.forget_refusal(path);
+            return None;
+        }
+    };
+    let first = bytes.bytes.split(|byte| *byte == b'\n').next()?;
+    let first = if first.last() == Some(&b'\r') { &first[..first.len() - 1] } else { first };
+    let row: Value = serde_json::from_slice(first).ok()?;
+    if row.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    row.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn pi_filename_parent_id(stem: &str) -> Option<String> {
+    let (stamp, id) = stem.split_once('_')?;
+    let bytes = stamp.as_bytes();
+    let digit = |index: usize| bytes[index].is_ascii_digit();
+    let valid_stamp = bytes.len() == 24
+        && (0..24).all(|index| match index {
+            4 | 7 | 13 | 16 | 19 => bytes[index] == b'-',
+            10 => bytes[index] == b'T',
+            23 => bytes[index] == b'Z',
+            _ => digit(index),
+        });
+    (valid_stamp && !id.is_empty()).then(|| id.to_string())
 }
