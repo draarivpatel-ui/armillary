@@ -276,6 +276,11 @@ describe("redaction in the exported files", () => {
       [`Authorization: Bearer ${long}\n${long}\nnext`, "Authorization: [masked token]\nnext"],
       [`PASSWORD=\nsecret_key: Bearer ${long}\n${long}`, "PASSWORD=\n[masked key]: [masked key]"],
       [`Authorization: Bearer ${long}\nnext line`, "Authorization: [masked token]\nnext line"],
+      // a second Bearer right below the first one
+      [`AUTH_HEADER=Bearer ${word}\nAPI_KEY=Bearer ${long}\nNODE_ENV=production\nPORT=3000`, "AUTH_HEADER=[masked token]\nNODE_ENV=production\nPORT=3000"],
+      // nothing behind Bearer, and a line of eight letters below it
+      ["Authorization: Bearer\nPORT=443\nLANG=en", "Authorization: Bearer\nPORT=443\nLANG=en"],
+      ["Authorization: Bearer abcd1234\nPORT=443", "Authorization: [masked token]\nPORT=443"],
     ];
     for (const [input, output] of cases) {
       expect.soft(shown(input), input).toEqual([output, output]);

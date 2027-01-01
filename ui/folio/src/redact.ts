@@ -259,7 +259,9 @@ function namedSecrets(text: string): { named: Span[]; first: NamedSpan[] } {
 }
 
 const BEARER = /\bBearer\s+/gi;
-const BEARER_KEY = /[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{8,}/y;
+/** What 0.1.12 took as the key, which can go on in the next line, and one word of eight letters, which it missed. */
+const BEARER_KEY = /[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}/y;
+const SHORT_BEARER_KEY = /[A-Za-z0-9._~+/=-]{8,}/y;
 
 /** Tells for places given from left to right whether one of the spans covers them. */
 function coveredBy(spans: Span[]): (at: number) => boolean {
@@ -275,7 +277,8 @@ function coveredBy(spans: Span[]): (at: number) => boolean {
 /**
  * Bearer and its key. Inside a named value (API_KEY=Bearer abc) that is the next word of the line.
  * Elsewhere it is what 0.1.12 took, which can go on in the next line. A name inside another secret
- * was no name for 0.1.12, so a Bearer behind it stands on its own.
+ * was no name for 0.1.12, so a Bearer behind it stands on its own. A Bearer inside the key of the one
+ * before it was none for 0.1.12 either: it hides its own word and no other line.
  */
 function bearerTokens(text: string, named: Span[], first: NamedSpan[], others: Span[]): Span[] {
   const spans: Span[] = [];
@@ -284,20 +287,25 @@ function bearerTokens(text: string, named: Span[], first: NamedSpan[], others: S
   let next = 0;
   let claimed = 0; // the end of the last value 0.1.12 took
   let taken = 0; // the end of anything that can hide a name
+  let key = 0; // the end of the last Bearer key 0.1.12 took
   for (const match of text.matchAll(BEARER)) {
     const start = match.index;
     const from = start + match[0].length;
     for (; next < first.length && first[next].name < start; next += 1) {
       if (!isOther(first[next].name) && first[next].name >= taken) claimed = taken = first[next].end;
     }
-    if (isNamed(start) && !/[\r\n]/.test(match[0])) {
+    const sameLine = !/[\r\n]/.test(match[0]);
+    if (sameLine && (start < key || isNamed(start))) {
       const word = past(FIRST_VALUE, text, from);
       if (word > from) spans.push({ start, end: word, label: "token" });
     }
-    if (start < claimed) continue;
-    const end = past(BEARER_KEY, text, from);
+    if (start < claimed || start < key) continue;
+    let end = past(BEARER_KEY, text, from);
+    if (end > from) {
+      // a Bearer in a path (D:\Bearer) was no Bearer for 0.1.12
+      if (!isOther(start)) key = taken = end;
+    } else if (sameLine) end = past(SHORT_BEARER_KEY, text, from);
     if (end > from) spans.push({ start, end, label: "token" });
-    taken = Math.max(taken, end);
   }
   return spans;
 }
