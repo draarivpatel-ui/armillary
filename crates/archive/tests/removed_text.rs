@@ -278,6 +278,12 @@ fn child_that_removes_and_is_killed() {
     let a = Archive::open(Path::new(&path)).unwrap();
     println!("ready");
     a.remove_session(&chat("gone", 1, 1).sessions[0].session.id).unwrap();
+    if std::env::var_os("ARMILLARY_WAIT_BEFORE_SWEEP").is_some() {
+        println!("removed");
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
     a.sweep_removed(|| false).unwrap();
 }
 
@@ -289,20 +295,26 @@ fn a_kill_at_any_moment_of_the_removal_leaves_a_whole_archive() {
     let gone = grown(&made, 8, 12);
     rusqlite::Connection::open(&made).unwrap().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
     let words = words("gone", 96);
-    let run = |n: usize, after: Option<Duration>| {
+    let run = |n: usize, after: Option<Duration>, between: bool| {
         let dir = d.path().join(format!("run{n}"));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("archive.db");
         std::fs::copy(&made, &path).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", "child_that_removes_and_is_killed", "--nocapture"])
             .env("ARMILLARY_KILLED_ARCHIVE", &path)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(std::process::Stdio::piped());
+        if between {
+            command.env("ARMILLARY_WAIT_BEFORE_SWEEP", "1");
+        }
+        let mut child = command.spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
         assert!(out.any(|l| l.unwrap().contains("ready")));
         let started = Instant::now();
+        if between {
+            assert!(out.any(|l| l.unwrap().contains("removed")));
+        }
         match after {
             Some(after) => {
                 std::thread::sleep(after);
@@ -313,10 +325,12 @@ fn a_kill_at_any_moment_of_the_removal_leaves_a_whole_archive() {
         }
         (dir, path, started.elapsed())
     };
-    let (_, _, whole) = run(0, None);
+    let (_, _, whole) = run(0, None, false);
     let (mut kept, mut removed_only, mut swept) = (0, 0, 0);
-    for n in 1..=24 {
-        let (dir, path, _) = run(n, Some(whole * n as u32 / 22));
+    for n in 1..=25 {
+        // A fast or slow machine can put every timed kill before or after the work.
+        // The last one always falls between the removal and the sweep.
+        let (dir, path, _) = if n == 25 { run(n, Some(Duration::ZERO), true) } else { run(n, Some(whole * n as u32 / 22), false) };
         let at_once = found(&dir, &words).is_empty();
         let a = Archive::open(&path).unwrap();
         others_are_whole(&a, 96);

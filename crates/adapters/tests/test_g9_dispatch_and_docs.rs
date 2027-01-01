@@ -61,6 +61,7 @@ fn test_g9_unified_module_dispatch_recognizes_all_modules() {
             docs_url: None,
             detection: Default::default(),
             adapter_version: "1.0.0".to_string(),
+            children_count_own_usage: false,
             store_namespace: Some(module_name.to_string()),
             history_sources: vec![],
         };
@@ -97,6 +98,7 @@ fn test_g9_unified_module_dispatch_recognizes_all_modules() {
         docs_url: None,
         detection: Default::default(),
         adapter_version: "1.0.0".to_string(),
+            children_count_own_usage: false,
         store_namespace: None,
         history_sources: vec![],
     };
@@ -184,6 +186,7 @@ fn test_g9_unified_dispatch_r1_synthetic_opencode() {
         coverage: Some("history".to_string()),
         detection: Default::default(),
         adapter_version: "1.0.0".to_string(),
+            children_count_own_usage: false,
         store_namespace: Some("opencode".to_string()),
         history_sources: vec![],
     };

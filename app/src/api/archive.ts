@@ -34,6 +34,9 @@ import type {
   SessionFilter,
   SessionRow,
   TitleSource,
+  UsageFilter,
+  UsageReport,
+  UsageReportRow,
 } from "./types";
 import { call, isCoreAvailable, subscribe, type Unsubscribe } from "./client";
 import type { Agent } from "./agents";
@@ -64,6 +67,9 @@ export type {
   SessionFilter,
   SessionRow,
   TitleSource,
+  UsageFilter,
+  UsageReport,
+  UsageReportRow,
 };
 
 /** Kept for older imports: a search hit is a SearchHit (plain text plus highlight ranges). */
@@ -80,6 +86,7 @@ export interface ProjectCount {
 
 export interface ArchiveClient {
   sessions_query(filter?: SessionFilter): Promise<Page<SessionRow>>;
+  usage_report(filter?: UsageFilter): Promise<UsageReport>;
   projects_list(): Promise<ProjectCount[]>;
   search(query: string, filter?: SearchFilter): Promise<SearchPage>;
   session_get(id: string): Promise<SessionRow | null>;
@@ -617,6 +624,7 @@ export function syntheticMessagesFor(sessionId: string, records = INITIAL_SYNTHE
     });
 }
 
+
 export class MockArchiveClient implements ArchiveClient {
   private sessions: Session[];
   private messages: SyntheticMessageRecord[];
@@ -689,6 +697,10 @@ export class MockArchiveClient implements ArchiveClient {
     if (filter?.status) {
       filtered = filtered.filter((s) => s.status.toLowerCase() === filter.status?.toLowerCase());
     }
+    if (filter?.statuses) {
+      const statuses = new Set(filter.statuses.map((status) => status.toLowerCase()));
+      filtered = filtered.filter((s) => statuses.has(s.status.toLowerCase()));
+    }
     if (filter?.model) {
       filtered = filtered.filter((s) => (s.model || "").toLowerCase().includes(filter.model!.toLowerCase()));
     }
@@ -711,6 +723,11 @@ export class MockArchiveClient implements ArchiveClient {
     });
 
     return { items: filtered.slice(offset, offset + limit).map((s) => this.row(s)), total: filtered.length, limit, offset };
+  }
+
+  async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
+    const page = await this.sessions_query({ ...filter, limit: this.sessions.length, offset: 0 });
+    return { rows: [], sessions_with_usage: 0, sessions_total: page.total };
   }
 
   async projects_list(): Promise<ProjectCount[]> {
@@ -766,6 +783,10 @@ export class CoreArchiveClient implements ArchiveClient {
     return call<Page<SessionRow>>("sessions_query", { query: filter });
   }
 
+  async usage_report(filter: UsageFilter = {}): Promise<UsageReport> {
+    return call<UsageReport>("usage_report", { query: filter });
+  }
+
   async projects_list(): Promise<ProjectCount[]> {
     return call<ProjectCount[]>("projects_list");
   }
@@ -817,6 +838,10 @@ export function createMockArchiveClient(sessions?: Session[]): ArchiveClient {
 // -----------------------------------------------------------------------------
 // Module API used by the views
 // -----------------------------------------------------------------------------
+
+export async function usageReport(filter: UsageFilter = {}): Promise<UsageReport> {
+  return getArchiveClient().usage_report(filter);
+}
 
 export async function sessionsQuery(filter?: SessionFilter): Promise<Page<SessionRow>> {
   return getArchiveClient().sessions_query(filter);
@@ -945,6 +970,16 @@ export async function searchHits(query: string, filter?: SearchFilter): Promise<
 /** Run an import now (all agents, or one). Progress arrives on onImportProgress. Needs a core. */
 export async function importNow(agentId?: string | null): Promise<ImportSummary> {
   return call<ImportSummary>("import_now", { agentId: agentId ?? null });
+}
+
+/** Whether the person allowed Aider history files in project folders. Needs a core. */
+export async function aiderProjectFilesStatus(): Promise<boolean> {
+  return call<boolean>("aider_project_files_status");
+}
+
+/** Set the Aider project-file choice. The core restarts its ordinary import services. */
+export async function setAiderProjectFiles(allowed: boolean): Promise<boolean> {
+  return call<boolean>("aider_project_files_set", { allowed });
 }
 
 /** Diagnostics for one source key, or the newest ones across sources. Needs a core. */

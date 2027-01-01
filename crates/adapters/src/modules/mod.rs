@@ -10,6 +10,7 @@ pub mod goose;
 #[path = "hermes-agent-cli.rs"]
 pub mod hermes_agent_cli;
 pub mod opencode;
+pub mod pi;
 #[path = "t3-code.rs"]
 pub mod t3_code;
 
@@ -62,8 +63,20 @@ pub fn read_source_module(
     provenance.checkpoint.records = 1;
     provenance.checkpoint.offset = snapshot.main_len;
 
+    // Crush puts a project's database in `<project>/.crush/crush.db`. The relative source path is
+    // only `crush.db` because that folder is the approved root, so the project can be named only
+    // from the file's absolute place. A database in Crush's central data folder has no such parent.
+    let crush_project = (module_name == "crush")
+        .then(|| file.parent().filter(|dir| dir.file_name().is_some_and(|name| name == ".crush")))
+        .flatten()
+        .and_then(Path::parent)
+        .map(|project| project.to_string_lossy().into_owned());
+
     // Ensure all sessions have the updated provenance and correct session id
     for s in &mut sessions {
+        if s.session.project_root.as_deref().is_none_or(str::is_empty) {
+            s.session.project_root = crush_project.clone();
+        }
         s.session.provenance = provenance.clone();
         s.session.id = normalized_session_id(
             &provenance.store.id,
@@ -208,6 +221,7 @@ pub fn is_root_module(name: &str) -> bool {
             | "kilo-code"
             | "continue"
             | "cursor-cli"
+            | "pi"
             | "t3-code"
     )
 }
@@ -328,15 +342,17 @@ pub fn dispatch_sqlite_module_batches(
             },
         };
 
-        match read_source_module(
-            module_name,
-            adapter,
-            source,
-            &mut provenance,
-            context,
-            boundary,
-            &file,
-        ) {
+        match shared::guarded(|| {
+            read_source_module(
+                module_name,
+                adapter,
+                source,
+                &mut provenance,
+                context,
+                boundary,
+                &file,
+            )
+        }).and_then(|read| read) {
             Ok((sessions, copies)) => {
                 // Not a problem, but what the archive cannot see in the messages. It is not stored.
                 let copies = (!copies.is_empty()).then(|| ImportDiagnostic {
@@ -468,6 +484,7 @@ fn dispatch_module_batches_unchecked(
         // deleted file never changes another file's checkpoint and a failed read is reported.
         "aider" => aider::parse_batches(adapter, source, context, boundary, root),
         "amp" => amp::parse_batches(adapter, source, context, boundary, root),
+        "pi" => pi::parse_batches(adapter, source, context, boundary, root),
 
         // R2 modules
         "kimi-code-cli" | "kimi_code_cli" => kimi_code_cli::process(adapter, source, context, boundary, root),

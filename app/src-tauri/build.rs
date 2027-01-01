@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "agents_list",
     "config_list",
     "live_list",
+    "live_scan_ready",
     // embedded terminal
     "pty_open",
     "pty_write",
@@ -22,6 +23,7 @@ const COMMANDS: &[&str] = &[
     "session_get",
     "session_pin_set",
     "session_remove",
+    "usage_report",
     "messages_page",
     "import_diagnostics",
     "search",
@@ -37,6 +39,8 @@ const COMMANDS: &[&str] = &[
     "display_context",
     // first run
     "firstrun_status",
+    "aider_project_files_status",
+    "aider_project_files_set",
     "firstrun_plan",
     "firstrun_consent",
     "firstrun_scan",

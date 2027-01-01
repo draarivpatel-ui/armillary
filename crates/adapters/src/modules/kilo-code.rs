@@ -39,7 +39,8 @@ pub fn parse_batches(
         let api_path = path.join("api_conversation_history.json");
 
         if meta_path.exists() || ui_path.exists() || api_path.exists() {
-            if let Some(batch) = parse_kilo_task_dir(
+            let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            match super::shared::guarded(|| parse_kilo_task_dir(
                 adapter,
                 source,
                 context,
@@ -49,8 +50,10 @@ pub fn parse_batches(
                 &meta_path,
                 &ui_path,
                 &api_path,
-            ) {
-                batches.push(batch);
+            )) {
+                Ok(Some(batch)) => batches.push(batch),
+                Ok(None) => {}
+                Err(_) => batches.push(super::shared::panic_file_batch(adapter, source, context, &relative)),
             }
         }
     }

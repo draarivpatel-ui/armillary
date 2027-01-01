@@ -556,7 +556,11 @@ fn a_replaced_file_with_the_same_messages_and_fewer_counts_keeps_the_tokens() {
         without_message_ids(&mut b);
         counts_at(&mut b, semantics, &[(60, 1), (200, 3)]);
         assert!(archive.import_batch(&b).unwrap().applied);
-        assert_eq!(input_tokens(&archive), if semantics == Delta { 360 } else { 200 });
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        assert_eq!(
+            page.items[0].usage.input_tokens,
+            if semantics == Delta { Some(360) } else { None }
+        );
     }
 }
 

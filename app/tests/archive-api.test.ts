@@ -8,6 +8,7 @@ import {
   search,
   resetArchiveClient,
   generateSyntheticSessions,
+  usageReport,
   formatDuration,
   formatDateHeading,
 } from "../src/api/archive";
@@ -65,6 +66,13 @@ describe("Archive API Client and Mock Data", () => {
     page.items.forEach((s) => {
       expect(s.model).toContain("claude-3-5-sonnet");
     });
+  });
+
+  it("never gives the mock token report exact totals", async () => {
+    const report = await usageReport();
+    expect(report.rows).toEqual([]);
+    expect(report.sessions_with_usage).toBe(0);
+    expect(report.sessions_total).toBeGreaterThan(0);
   });
 
   it("filters sessions by date range (from and to)", async () => {

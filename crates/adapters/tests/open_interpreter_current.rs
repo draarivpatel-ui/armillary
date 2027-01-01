@@ -75,9 +75,12 @@ fn plain_and_compressed_rollouts_in_both_folders() {
             assert!(matches!(blocks[5], ContentBlock::Text { text } if text == answer));
         };
         check("Sky");
-        // While a thread is opened again both files are there, and the plain one counts.
+        // While a thread is opened again both copies are delivered and the archive compares them.
         fs::write(dir.join(name(ID)), chat("Ocean")).unwrap();
-        check("Ocean");
+        let batches = read(temp.path());
+        assert_eq!(batches.len(), 2, "{folder}");
+        assert!(batches.iter().any(|batch| batch.sessions[0].messages.iter().flat_map(|m| &m.blocks).any(|block| matches!(block, ContentBlock::Text { text } if text == "Ocean"))));
+        assert!(batches.iter().any(|batch| batch.sessions[0].messages.iter().flat_map(|m| &m.blocks).any(|block| matches!(block, ContentBlock::Text { text } if text == "Sky"))));
     }
 }
 
@@ -100,5 +103,29 @@ fn a_fork_and_a_worker_are_threads_of_their_own() {
     let found: Vec<_> = batches.iter().flat_map(|b| &b.sessions)
         .map(|n| (n.session.native_id.as_deref().unwrap(), n.session.native_parent_id.as_deref(), n.messages.len()))
         .collect();
-    assert_eq!(found, [(OTHER, Some(ID), 2), (worker, None, 1)]);
+    assert_eq!(found, [(OTHER, Some(ID), 2), (worker, Some(ID), 1)]);
+}
+
+/// Open Interpreter writes the machine's interruption notice as user input to the model. It is not
+/// a prompt, but it explains why the turn stopped and stays visible as a system row.
+#[test]
+fn an_interrupted_turn_keeps_its_warning_as_a_system_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".openinterpreter/sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let warning = "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>";
+    let rows = [
+        header(ID, ID),
+        said("user_message", "Work"),
+        line("response_item", json!({"type":"message","id":"msg_abort","role":"user",
+            "content":[{"type":"input_text","text":warning}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["generic.turn_aborted"]}})),
+        line("event_msg", json!({"type":"turn_aborted","reason":"interrupted"})),
+    ];
+    fs::write(dir.join(name(ID)), log(&rows)).unwrap();
+    let batches = read(temp.path());
+    let session = &batches[0].sessions[0];
+    let warning = session.messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("turn_aborted")))).unwrap();
+    assert_eq!(warning.role, "system");
+    assert_eq!(session.session.turns, 1);
 }

@@ -26,7 +26,7 @@ impl Lab {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     }
-    fn env(&self) -> MockEnvironment {
+    pub fn env(&self) -> MockEnvironment {
         MockEnvironment::new(TargetOs::current(), self.home.to_str().unwrap())
     }
     /// Imports twice, and the second time must change nothing.

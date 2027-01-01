@@ -113,7 +113,7 @@ fn a_compressed_chat_keeps_its_turns_once() {
 
 fn compressed(copies: &[Value], removed: &[&str]) -> Vec<Value> {
     let mut lines = vec![
-        from_history("c1", "user", json!([{"text": "<state_snapshot>"}])),
+        from_history("c1", "user", json!([{"text": "<state_snapshot>summary</state_snapshot>"}])),
         from_history("c2", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}])),
     ];
     lines.extend_from_slice(copies);
@@ -129,7 +129,7 @@ fn a_reply_with_a_comment_or_an_emoji_is_there_once() {
     let start = [user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", saved)];
     let copies = [from_history("c3", "user", json!([{"text": "Two"}])), from_history("c4", "gemini", json!([{"text": raw}]))];
     let lines = [&start[..], &compressed(&copies, &["u1", "a1", "u2", "a2"])].concat();
-    let whole = ["One", "First", "Two", saved, "<state_snapshot>", "Got it. Thanks for the additional context!"];
+    let whole = ["One", "First", "Two", saved, "<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"];
     assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
     // The next sync writes the reply over the saved one. That is no summary, so a cancel in it still counts.
     let sync = json!({"$patch": {"updates": [{"id": "a2", "content": [{"text": raw}]}], "removeIds": ["u3"]}});
@@ -156,7 +156,7 @@ fn turns_of_one_side_in_a_row_are_there_once() {
     ].concat();
     let start = ["One", "First"].map(str::to_owned);
     let turn = ["The editor shows a.rs", "Two"].map(str::to_owned);
-    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"].map(str::to_owned);
+    let summary = ["<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"].map(str::to_owned);
     assert_eq!(read(&lines), ([&start[..], &turn, &summary].concat(), vec![]));
     let back = read(&[&lines[..], &[json!({"$rewindTo": "c3"})]].concat());
     assert_eq!(back, ([&start[..], &summary].concat(), turn.to_vec()));
@@ -181,7 +181,7 @@ fn a_prompt_after_an_interrupted_reply_is_there_once() {
         from_history("c7", "user", json!([{"text": "Three"}])), from_history("c8", "gemini", json!([{"text": "Third"}])),
     ];
     let before = ["One", "First", "Two", note];
-    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"];
+    let summary = ["<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!"];
     for kept in [&copies[4..], &copies[..]] {
         let lines = [&start[..], &compressed(kept, &["u1", "a1", "u2", "a2", "r2", "n2", "u3", "a3"])].concat();
         let whole = [&before[..], &["Three", "Third"], &summary].concat();
@@ -202,7 +202,7 @@ fn only_what_came_with_the_summary_is_a_copy() {
         &compressed(&same("c3", "c4"), &["u1", "a1", "u2", "a2"]),
         &[user("u5", "Two"), reply("a5", "Second"), json!({"$patch": {"removeIds": ["c3", "c4"]}})],
     ].concat();
-    let whole = ["One", "First", "Two", "Second", "<state_snapshot>", "Got it. Thanks for the additional context!", "Two", "Second"];
+    let whole = ["One", "First", "Two", "Second", "<state_snapshot>summary</state_snapshot>", "Got it. Thanks for the additional context!", "Two", "Second"];
     assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
     // Another tool was called, so the turns are not the same.
     let call = |id: &str| json!([{"functionCall": {"id": id, "name": "ls", "args": {}}}]);
@@ -218,7 +218,7 @@ fn only_what_came_with_the_summary_is_a_copy() {
 fn a_compressed_subagent_chat_keeps_its_words() {
     let lines = [
         user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", "Second"),
-        json!({"$patch": {"updates": [{"id": "u1", "content": [{"text": "<state_snapshot>"}]},
+        json!({"$patch": {"updates": [{"id": "u1", "content": [{"text": "<state_snapshot>summary</state_snapshot>"}]},
             {"id": "a1", "content": [{"text": "Got it. Thanks for the additional context!"}]}], "removeIds": ["u2", "a2"]}}),
         user("u3", "Three"),
     ];
@@ -260,4 +260,128 @@ fn a_subagent_chat_names_the_session_that_started_it() {
     assert_eq!(one.session.native_id.as_deref(), Some(child));
     assert_eq!(one.session.native_parent_id.as_deref(), Some(parent));
     assert_eq!(texts(one), ["Find blue", "Found."]);
+}
+
+/// Real chats start with Gemini's environment block. Other machine-looking rows without a machine
+/// field are not relabelled unless the captured files prove their exact shape.
+#[test]
+fn gemini_context_is_system_and_unproven_machine_shapes_stay_the_persons_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = "realroles";
+    std::fs::create_dir_all(dir.path().join(format!("tmp/{hash}/chats"))).unwrap();
+    let lines = [
+        &[header("real", "main")][..],
+        &[
+            user("u_ctx", "<session_context>\nproject files\n</session_context>"),
+            user("u_stop", "You have stopped calling tools without finishing."),
+            user("u_stop_long", "You have stopped calling tools without finishing. You have one final chance to complete the task with a short grace period. You MUST call `complete_task` immediately with your best answer and explain that your investigation was interrupted. Do not call any other tools."),
+            user("u_real", "U-short1"),
+            reply("a1", "R-101 answer"),
+        ][..],
+        &compressed(&[], &["u_ctx", "u_stop", "u_real", "a1"])[..],
+        &[user("u_after", "U-short2")][..],
+    ]
+    .concat();
+    std::fs::write(
+        dir.path().join(format!("tmp/{hash}/chats/session-real.jsonl")),
+        lines.iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("gemini-cli").unwrap(), dir.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let role_for = |needle: &str| {
+        sessions[0]
+            .messages
+            .iter()
+            .find(|message| message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(needle))))
+            .map(|message| message.role.as_str())
+    };
+    assert_eq!(role_for("session_context"), Some("system"));
+    assert_eq!(role_for("stopped calling tools"), Some("user"));
+    assert_eq!(role_for("one final chance"), Some("system"));
+    assert_eq!(role_for("state_snapshot"), Some("user"));
+    assert_eq!(role_for("U-short1"), Some("user"));
+    assert_eq!(role_for("U-short2"), Some("user"));
+    assert_eq!(sessions[0].session.turns, 4);
+}
+
+
+/// A person's words that merely begin with a machine prefix, quote one in a longer prompt, or sit
+/// before the fixed acknowledgement are still the person's words.
+#[test]
+fn gemini_machine_prefixes_do_not_relabel_typed_words() {
+    let typed_prefix = user("u1", "<session_context>project files</session_context> is the XML I mean");
+    let pasted_open = user("u2", "<hook_context>
+this paste has no closing block");
+    let typed_stop = user("u3", "You have stopped calling tools without finishing. Why does that happen?");
+    let before_ack = user("u4", "a real prompt before the acknowledgement");
+    let ack = from_history("a_ack", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}]));
+    let lines = [typed_prefix.clone(), pasted_open.clone(), typed_stop.clone(), before_ack.clone(), ack.clone()];
+    let got = read(&lines).0;
+    for expected in [
+        "<session_context>project files</session_context> is the XML I mean",
+        "<hook_context>
+this paste has no closing block",
+        "You have stopped calling tools without finishing. Why does that happen?",
+        "a real prompt before the acknowledgement",
+    ] {
+        assert!(got.iter().any(|text| text == expected), "missing or changed: {expected}: {got:?}");
+    }
+    let sessions = read_at("tmp/abc/chats/session-roles.jsonl", &[header("s", "main"), typed_prefix, pasted_open, typed_stop, before_ack, ack]);
+    assert!(sessions[0].messages.iter().all(|m| m.role != "system"), "{:?}", sessions[0].messages);
+}
+
+/// One machine-shaped part does not decide about a typed sibling part.
+#[test]
+fn gemini_mixed_machine_and_typed_parts_stay_the_persons_row() {
+    let row = json!({"id":"u_mix","type":"user","content":[
+        {"text":"<session_context>
+project files
+</session_context>"},
+        {"text":"and these typed words stay mine"}
+    ]});
+    let sessions = read_at("tmp/abc/chats/session-mixed.jsonl", &[header("s", "main"), row, reply("a1", "answer")]);
+    let mixed = sessions[0].messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "and these typed words stay mine"))).unwrap();
+    assert_eq!(mixed.role, "user");
+}
+
+
+/// A picture or any other sibling part protects the row: machine-shaped text alone never decides
+/// for the whole row.
+#[test]
+fn gemini_machine_text_beside_a_picture_stays_the_persons_row() {
+    let row = json!({"id":"u_pic","type":"user","content":[
+        {"text":"<session_context>
+project files
+</session_context>"},
+        {"inlineData":{"mimeType":"image/png","data":"aa"}}
+    ]});
+    let sessions = read_at("tmp/abc/chats/session-picture.jsonl", &[header("s", "main"), row, reply("a1", "answer")]);
+    let mixed = sessions[0].messages.iter().find(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { .. }))).unwrap();
+    assert_eq!(mixed.role, "user");
+}
+
+/// Gemini writes the project folder in `.project_root` beside the chat folder. A new sidecar must
+/// make the chat a new reading, and its folder must reach the session.
+#[test]
+fn gemini_project_root_sidecar_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = "rootedproj";
+    let root = dir.path().join(format!("tmp/{hash}"));
+    std::fs::create_dir_all(root.join("chats")).unwrap();
+    std::fs::write(root.join(".project_root"), "/work/real-project\n").unwrap();
+    let lines = [header("root", "main"), user("u1", "hello")];
+    std::fs::write(
+        root.join("chats/session-root.jsonl"),
+        lines.iter().map(|line| format!("{line}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let adapter = get_builtin_adapter("gemini-cli").unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
+    assert_eq!(sessions[0].session.project_root.as_deref(), Some("/work/real-project"));
+    let first = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    std::fs::write(root.join(".project_root"), "/work/moved-project\n").unwrap();
+    let second = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    assert_ne!(first.sessions[0].session.provenance.checkpoint.digest, second.sessions[0].session.provenance.checkpoint.digest);
+    assert_eq!(second.sessions[0].session.project_root.as_deref(), Some("/work/moved-project"));
 }

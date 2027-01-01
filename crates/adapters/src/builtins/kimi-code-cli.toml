@@ -18,7 +18,7 @@ name = "Kimi Code CLI"
 vendor = "Moonshot AI"
 family = "Chinese labs"
 kind = "cli"
-adapter_version = "1.2.0"
+adapter_version = "1.4.1"
 store_namespace = "kimi-history"
 coverage = "history"
 homepage = "https://kimi.moonshot.cn/code"
@@ -35,6 +35,7 @@ data_folders = [
     "$KIMI_CODE_HOME/sessions"
 ]
 config_files = [
+    "$KIMI_CODE_HOME/config.toml",
     "~/.kimi-code/config.toml"
 ]
 
@@ -44,6 +45,7 @@ data_folders = [
     "$KIMI_CODE_HOME/sessions"
 ]
 config_files = [
+    "$KIMI_CODE_HOME/config.toml",
     "~/.kimi-code/config.toml"
 ]
 
@@ -53,6 +55,7 @@ data_folders = [
     "%KIMI_CODE_HOME%\\sessions"
 ]
 config_files = [
+    "%KIMI_CODE_HOME%\\config.toml",
     "%USERPROFILE%\\.kimi-code\\config.toml"
 ]
 

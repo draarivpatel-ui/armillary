@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use armillary_model::{stable_session_id as model_stable_session_id, taken_back_id, ContentBlock, ImportDiagnostic, Message, Session};
-use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
+use orrery_archive::{
+    Archive, HitKind, Page, Project, SearchFilter, SessionFilter, UsageReport,
+    HIT_END, HIT_START,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::importer::{ImportPayload, ImportSummary, ImportTarget, Importer};
@@ -36,11 +39,19 @@ pub mod consent {
         pub consented_at: Option<i64>,
         pub completed_at: Option<i64>,
         pub declined_at: Option<i64>,
+        /// True after the person was told that Aider project files can be read and agreed to it.
+        /// Older consent files do not have this field, and older app versions ignore it when it is there.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_project_files: Option<bool>,
+        /// Whether the consent text the person accepted told them about the login-shell lookup.
+        /// Missing means an older consent, and the shell is not asked.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_login_shell: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None }
         }
     }
 
@@ -57,11 +68,21 @@ pub mod consent {
         read(data_dir).consented_at.is_some()
     }
 
+    /// True only when the accepted first screen included the login-shell sentence.
+    pub fn told_login_shell(data_dir: &Path) -> bool {
+        read(data_dir).told_login_shell == Some(true)
+    }
+
     /// Background services may start at launch only when the user consented AND finished the first
     /// run. Consent without completion (the app quit during the first run) means "ask again".
     pub fn services_allowed_at_launch(data_dir: &Path) -> bool {
         let state = read(data_dir);
         state.consented_at.is_some() && state.completed_at.is_some()
+    }
+
+    /// Whether the consent text the person accepted covered Aider's project-local history file.
+    pub fn project_files_told(data_dir: &Path) -> bool {
+        read(data_dir).told_project_files == Some(true)
     }
 
     pub fn required_error() -> ApiError {
@@ -143,6 +164,13 @@ pub mod testkit {
         fn read_dir(&self, p: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             if self.hit(p) {
                 SystemFileSystem.read_dir(p)
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        }
+        fn read_file(&self, p: &Path) -> Result<Vec<u8>, std::io::Error> {
+            if self.hit(p) {
+                SystemFileSystem.read_file(p)
             } else {
                 Err(std::io::ErrorKind::NotFound.into())
             }
@@ -525,6 +553,7 @@ pub struct SessionQuery {
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub status: Option<String>,
+    pub statuses: Option<Vec<String>>,
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -724,6 +753,7 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         from: query.from,
         to: query.to,
         status: query.status.clone(),
+        statuses: query.statuses.clone(),
         model: query.model.clone(),
         limit: query.limit,
         offset: query.offset,
@@ -735,6 +765,29 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         session.usage.observations = Vec::new();
     }
     Ok(Page { items: enrich(archive, page.items)?, total: page.total, limit: page.limit, offset: page.offset })
+}
+
+/// Cross-session token use for the history view. It uses the session filter itself; paging is a
+/// display control and deliberately does not narrow coverage.
+pub fn usage_report_core(archive: &Archive, query: &SessionQuery) -> Result<UsageReport, ApiError> {
+    if let (Some(from), Some(to)) = (query.from, query.to) {
+        if from > to {
+            return Err(ApiError::invalid("from timestamp cannot be greater than to timestamp"));
+        }
+    }
+    let filter = SessionFilter {
+        agent: query.agent.clone(),
+        project: query.project.clone(),
+        from: query.from,
+        to: query.to,
+        status: query.status.clone(),
+        statuses: query.statuses.clone(),
+        model: query.model.clone(),
+        limit: None,
+        offset: None,
+        pinned: query.pinned,
+    };
+    archive.usage_report(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))
 }
 
 pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiError> {
@@ -1329,6 +1382,7 @@ pub fn import_now_in(
         let _start = START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
         consent::require(data_dir)?;
         Importer::new(state.archive.clone())
+            .with_aider_project_files(consent::project_files_told(data_dir))
     };
     // Discover on every Import now: an agent installed, or a history folder created, since launch
     // is imported without a restart (and after consent discovery may never have run at all).
@@ -1350,7 +1404,12 @@ pub fn import_now(
             &state,
             || {
                 let (env, fs) = scope::detection_env();
-                crate::importer::discover_targets(env.as_ref(), fs.as_ref())
+                crate::importer::discover_targets_with_archive(
+                    env.as_ref(),
+                    fs.as_ref(),
+                    &state.archive,
+                    consent::project_files_told(&data_dir),
+                )
             },
             agent_id.as_deref(),
             &|p| {
@@ -1381,6 +1440,16 @@ pub fn sessions_query(
 pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>, ApiError> {
     let result = state.archive.projects().map_err(|e| ApiError::archive_failed(e.to_string()));
     trace_result("projects_list", &result, |p| format!("items={}", p.len()));
+    result
+}
+
+// Away from the main thread: adding the use of a very large archive must never freeze the page.
+#[tauri::command(async)]
+pub fn usage_report(state: tauri::State<'_, CoreState>, query: SessionQuery) -> Result<UsageReport, ApiError> {
+    let result = usage_report_core(&state.archive, &query);
+    trace_result("usage_report", &result, |r| {
+        format!("rows={} sessions_with_usage={} sessions_total={}", r.rows.len(), r.sessions_with_usage, r.sessions_total)
+    });
     result
 }
 
@@ -2016,6 +2085,65 @@ mod tests {
         assert_eq!(all.total, 2);
     }
 
+
+    #[test]
+    fn import_summary_after_removed_chat_counts_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_with_fixtures(home.path());
+        let query = SessionQuery { agent: Some("claude-code".into()), ..Default::default() };
+        let id = sessions_query_core(&state.archive, &query).unwrap().items[0].id.clone();
+        session_remove_core(&state.archive, &id).unwrap();
+        let run = || {
+            let count = std::cell::Cell::new(None);
+            let s = import_now_core(&state,Some("claude-code"), &|p| {
+                if p.phase=="finished" && p.agent_id.is_empty() {count.set(Some(p.sessions_imported));}
+            }).unwrap();
+            assert_eq!(sessions_query_core(&state.archive, &query).unwrap().total,0);
+            assert!(state.archive.session_messages(&id).unwrap().is_empty());
+            (s.sessions,s.messages,count.get().unwrap())
+        };
+        let before = run();
+        append_record(&claude_file(&state), &appended_user_record("stillremoved"));
+        let changed = run();
+        let replay = run();
+        assert_eq!(before,(0,0,0));
+        assert_eq!(changed,(0,0,0));
+        assert_eq!(replay,(0,0,0));
+    }
+
+    #[test]
+    fn two_divergent_cline_documents_count_and_the_removed_copy_stays_out() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".cline/data");
+        let target = ImportTarget {adapter:orrery_adapters::get_builtin_adapter("cline").unwrap(),data_dirs:vec![root.clone()], notes: vec![] };
+        let state = CoreState::new(Arc::new(Archive::in_memory().unwrap()),vec![target]);
+        let save = |folder:&str, text:&str| {
+            let d = root.join(folder).join("s");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("s.json"),r#"{"session_id":"s"}"#).unwrap();
+            let record = serde_json::json!({"messages":[{"id":"reply","role":"assistant","content":text}]});
+            std::fs::write(d.join("s.messages.json"),record.to_string()).unwrap();
+        };
+        save("sessions","current");
+        save("sessions-old","discarded");
+        let summary = import_now_core(&state,None,&|_|{}).unwrap();
+        let recorded = state.archive.stats().unwrap();
+        let search = |word:&str| state.archive.search(word,&Default::default()).unwrap();
+        let id = search("discarded")[0].session_id.clone();
+        assert_ne!(search("current")[0].session_id,id);
+        let counts = (summary.sessions,summary.messages,recorded.sessions,recorded.messages);
+        let replay = import_now_core(&state,None,&|_|{}).unwrap();
+        assert_eq!((replay.sessions,replay.messages),(2,2));
+        session_remove_core(&state.archive,&id).unwrap();
+        state.archive.sweep_removed(|| false).unwrap();
+        assert!(search("discarded").is_empty());
+        save("sessions-old","discarded expanded");
+        import_now_core(&state,None,&|_|{}).unwrap();
+        let observed = (search("current").len(),search("discarded").len(),search("expanded").len(),session_get_core(&state.archive,&id).is_ok());
+        assert_eq!(counts, (2,2,2,2));
+        assert_eq!(observed, (1,0,0,false));
+    }
+
     #[test]
     fn changed_fixture_reimports_incrementally() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2132,7 +2260,7 @@ mod tests {
             }
             let data_dirs = stage_history_adapter_to_home(&home, &adapter.id);
             if !data_dirs.is_empty() {
-                targets.push(ImportTarget { adapter, data_dirs });
+                targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
             }
         }
         let state = CoreState::new(archive, targets);

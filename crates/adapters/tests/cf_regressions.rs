@@ -279,6 +279,9 @@ fn passive_detection_does_not_call_hanging_version_shim() {
         fn read_dir(&self, _: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
             Ok(vec![])
         }
+        fn read_file(&self, _: &Path) -> std::io::Result<Vec<u8>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
         fn which(&self, _: &str) -> Option<std::path::PathBuf> {
             Some("/synthetic/hanging-shim".into())
         }
