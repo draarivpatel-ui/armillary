@@ -246,6 +246,7 @@ const RULES = `
 .folio-toc__link {
   position: relative;
   display: block;
+  overflow-wrap: anywhere;
   padding: 6px 10px 6px 14px;
   color: var(--dust);
   font-size: 14px;
@@ -398,7 +399,7 @@ const RULES = `
   transform: rotate(45deg);
 }
 
-.folio-body { grid-column: 1; min-width: 0; }
+.folio-body { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
 .folio-margin { grid-column: 2; display: flex; flex-direction: column; gap: 14px; padding: 4px 28px 4px 0; min-width: 0; }
 
 /* Live reader: the notes column leaves the row's flow, so the reading text runs on without gaps.
