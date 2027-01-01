@@ -198,3 +198,35 @@ fn same_lines_are_not_same_messages() {
     }
     assert!(failed.is_empty(),"{failed:?}");
 }
+
+#[test]
+fn upgrade_while_the_file_is_changing() {
+    let root = std::path::PathBuf::from(std::env::var("P").unwrap());
+    for (i,(name,text)) in cases().into_iter().enumerate() {
+        for kind in ["replace", "cut then another chat", "rewrite"] {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("x.db");
+            fs::copy(root.join(i.to_string()).join("old.db"),&path).unwrap();
+            let db = open(&path);
+            let id = &ids(&db)[0];
+            let old = rows(&db,id);
+            let mut cut = text.split_once("one").unwrap().0.to_string();
+            cut.push_str("one\n\n");
+            let next = H1.replace("10:00:01","10:01:30");
+            let long = t("other", &"words ".repeat(text.len()));
+            let now = match kind {
+                "replace" => text.clone(),
+                "cut then another chat" => format!("{cut}{next}{long}"),
+                _ => format!("{}{}",text.replacen("\none","\n> one",1),long),
+            };
+            for _ in 0..2 {
+                checked(&db,d.path(),&now,if kind=="replace" {2} else {1});
+                if kind!="replace" || db.get_session(id).unwrap().unwrap().provenance.generation != 1 || ids(&db).len()>1 {
+                    assert_eq!(rows(&db,id),old,"old rows changed {name} {kind}");
+                }
+                if kind!="replace" { assert_eq!(ids(&db).len(),2,"{name} {kind}"); }
+            }
+            println!("EXTRA {root:?} {name} {kind} kept {}",ids(&db).len());
+        }
+    }
+}

@@ -23,12 +23,19 @@ exercise() {
   local failed=0
   for tag in 8013213 d0983f2; do
     P="$RUNNER_TEMP/$tag-db" EXTRA=read run both_writers || failed=1
+    P="$RUNNER_TEMP/$tag-db" EXTRA=read run upgrade_while_the_file_is_changing || failed=1
   done
   run same_lines_are_not_same_messages || failed=1
   (cd "$stage"; timeout -k 3 300 cargo test --locked -j 2 --no-fail-fast -p orrery-archive -p orrery-adapters --test aider_restore --test pi_links --test test_pi) || failed=1
   return "$failed"
 }
-if [[ ${PROPOSAL:-no} == yes ]]; then
+if [[ ${TRIAL:-no} == yes ]]; then
+  cp "$proof/"{archive,moved_home}.rs "$stage/crates/archive/src/"
+  cp "$proof/"{pi_links,aider_restore}.rs "$stage/crates/archive/tests/"
+  cp "$proof/pi.rs" "$stage/crates/adapters/src/modules/"
+  cp "$proof/pi.toml" "$stage/crates/adapters/src/builtins/"
+  cp "$proof/test_pi.rs" "$stage/crates/adapters/tests/"
+elif [[ ${PROPOSAL:-no} == yes ]]; then
   cp "$proof/test_pi.rs" "$stage/crates/adapters/tests/"
   cp "$proof/pi_links.rs" "$stage/crates/archive/tests/"
   echo BASELINE

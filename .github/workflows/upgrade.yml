@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   CANDIDATE: d5da6198f788b2335fdf8cd52ee6f1f51d86dcf8
-  PROPOSAL: 'yes'
+  TRIAL: 'yes'
 jobs:
   lifecycle:
     name: Reopen both old archives
