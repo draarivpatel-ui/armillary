@@ -24,6 +24,12 @@ for sha in 80132131d14282d4fc64c61b022ad16ef3fd54f4 d0983f25664ca7373ae8cc3e0162
 done
 stage="$RUNNER_TEMP/history"
 prepare "$CANDIDATE"
+if [[ ${TRIAL:-no} != yes ]]; then
+  cat "$proof/tokens.rs" >> "$stage/crates/archive/tests/upgrade.rs"
+  for tag in 8013213 d0983f2; do
+    P="$RUNNER_TEMP/$tag-db" EXTRA=read run counts_both_readings
+  done
+fi
 exercise() {
   local failed=0
   for tag in 8013213 d0983f2; do
