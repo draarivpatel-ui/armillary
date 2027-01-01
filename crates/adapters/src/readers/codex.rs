@@ -189,10 +189,15 @@ pub(crate) fn with_history(
     // The child's metadata must still be the first header, as for copied forks.
     let mut joined = Vec::with_capacity(size);
     joined.extend_from_slice(header);
+    let boundary = b"{\"type\":\"armillary_join_boundary\"}\n";
     for prefix in prefixes.iter().rev() {
         joined.extend_from_slice(prefix);
+        joined.extend_from_slice(boundary);
     }
     joined.extend_from_slice(&bytes[header.len()..]);
+    if joined.len() > MAX_SOURCE_BYTES as usize {
+        return Err(ReaderError::Limit("Codex fork history exceeds the source size limit".into()));
+    }
     Ok((joined, shortened))
 }
 
@@ -283,7 +288,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         } else {
             row.pointer("/payload/thread_id").and_then(Value::as_str)
         };
-        if index > 0 && row["type"] == "session_meta" {
+        if index > 0 && matches!(row["type"].as_str(), Some("session_meta" | "armillary_join_boundary")) {
             part += 1;
         } else if let (Some(before), Some(now)) = (current_thread.as_deref(), row_thread) {
             if before != now {

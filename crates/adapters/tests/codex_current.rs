@@ -434,6 +434,30 @@ fn a_rollout_that_does_not_fit_the_first_one_is_read_by_itself() {
 /// In a paginated history the provider's response items can be the only complete copy of a visible
 /// message. Use them only when no turn item already carries the same words, and never use harness
 /// context as a prompt.
+
+#[test]
+fn an_inherited_prompt_does_not_consume_a_provider_prompt_after_the_join() {
+    use serde_json::json;
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let one = rollout(THREAD, None, 0, &["yes"]);
+    let two = rollout(second, Some((THREAD, &one.1, 4)), 1, &["yes"]);
+    let mut rows: Vec<serde_json::Value> = two.1.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    rows[1] = json!({"timestamp":"2026-12-01T12:00:05.000Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"user","id":"new-yes","content":[{"type":"input_text","text":"yes"}],
+      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}});
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&two.0), rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+
+    let batches = read(temp.path());
+    let continuation = batches.iter().find(|batch| batch.source.source_path.ends_with(&two.0)).unwrap();
+    let yes = continuation.sessions[0].messages.iter().filter(|message| {
+        message.role == "user" && message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "yes"))
+    }).count();
+    assert_eq!(yes, 2, "{:?}", continuation.sessions[0].messages);
+}
+
 #[test]
 fn response_item_text_fills_only_missing_visible_messages() {
     use serde_json::json;
