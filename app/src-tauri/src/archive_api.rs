@@ -47,11 +47,15 @@ pub mod consent {
         /// Missing means an older consent, and the shell is not asked.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub told_login_shell: Option<bool>,
+        /// Whether the accepted text named Claude Code's session status files. Missing means an older
+        /// consent, and the live view does not read them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_claude_status: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None, told_claude_status: None }
         }
     }
 
@@ -71,6 +75,11 @@ pub mod consent {
     /// True only when the accepted first screen included the login-shell sentence.
     pub fn told_login_shell(data_dir: &Path) -> bool {
         read(data_dir).told_login_shell == Some(true)
+    }
+
+    /// True only when the accepted first screen named Claude Code's session status files.
+    pub fn told_claude_status(data_dir: &Path) -> bool {
+        read(data_dir).told_claude_status == Some(true)
     }
 
     /// Background services may start at launch only when the user consented AND finished the first

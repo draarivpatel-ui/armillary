@@ -2501,7 +2501,10 @@ pub fn start_background_detector<R: tauri::Runtime>(
             }
             let now_ms = now_unix_ms();
             let removed = archive.removed_sessions_nonblocking();
+            let told = crate::archive_api::app_data_dir_of(&app_handle)
+                .is_ok_and(|dir| crate::archive_api::consent::told_claude_status(&dir));
             if let Ok(mut detector) = get_global_detector().lock() {
+                detector.reads_claude_status = told;
                 let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
             }
         }
@@ -2516,6 +2519,9 @@ pub fn live_list_in(
     archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
+    if let Ok(mut detector) = detector.lock() {
+        detector.reads_claude_status = crate::archive_api::consent::told_claude_status(data_dir);
+    }
     live_list_from(detector, archive)
 }
 
@@ -5586,6 +5592,21 @@ mod tests {
         assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
         detector.reads_claude_status = true;
         assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    #[test]
+    fn an_older_consent_does_not_open_the_status_file() {
+        let (dir, data) = (tempdir().unwrap(), tempdir().unwrap());
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("chat", 20)], now);
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let archive = orrery_archive::Archive::open(&data.path().join("archive.sqlite3")).unwrap();
+        let detector = Mutex::new(claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]));
+        for (told, state) in [("", LiveState::Working), (",\"toldClaudeStatus\":true", LiveState::Waiting), ("", LiveState::Working)] {
+            fs::write(data.path().join("firstrun.json"), format!("{{\"version\":1,\"consentedAt\":1,\"completedAt\":2{told}}}")).unwrap();
+            assert_eq!(live_list_in(data.path(), &detector, &archive).unwrap()[0].state, state);
+        }
     }
 
     #[cfg(unix)]
