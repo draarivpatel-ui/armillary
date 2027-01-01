@@ -108,6 +108,35 @@ fn plain_file(file: &Path, boundary: &ReadBoundary) -> Result<Vec<u8>, ReaderErr
     if file.extension().is_some_and(|e| e == "zst") { decompress(&raw) } else { Ok(raw) }
 }
 
+/// Choose between readable copies of one rollout. A copy that is only the beginning of another
+/// is never the reading when the fuller one is there. Copies that go different ways keep the
+/// search order Codex itself uses: the first readable one wins. The answer is every copy that is
+/// not shadowed by a fuller byte extension, still in search order; callers that can try another
+/// divergent copy take them in that order.
+fn fullest_prefix_copies(copies: Vec<(PathBuf, Vec<u8>, Value)>) -> Vec<(PathBuf, Vec<u8>, Value)> {
+    let mut keep = vec![true; copies.len()];
+    for i in 0..copies.len() {
+        for j in 0..copies.len() {
+            if i == j {
+                continue;
+            }
+            let shorter = &copies[i].1;
+            let longer = &copies[j].1;
+            let byte_extension = longer.len() > shorter.len() && longer.starts_with(shorter);
+            let same_bytes_later = longer.len() == shorter.len() && longer == shorter && j < i;
+            if byte_extension || same_bytes_later {
+                keep[i] = false;
+                break;
+            }
+        }
+    }
+    copies
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(copy, keep)| keep.then_some(copy))
+        .collect()
+}
+
 /// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
 /// record of an earlier one the conversation still counts. Puts these rollouts behind the first one of the thread,
 /// in the order they were started, so that no record changes its place. The flags say which records were taken back.
@@ -153,16 +182,15 @@ fn with_reverts_indexed(
     let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
     let mut continuation_reads = Vec::new();
     for (id, copies) in rollouts.iter().filter(|(id, _)| id.as_str() != thread) {
-        let mut chosen = None;
+        let mut readable = Vec::new();
         for file in copies {
             let Ok(plain) = plain_file(file, boundary) else { continue };
             let Some(first) = header(&plain) else { continue };
-            chosen = Some((id.as_str(), plain, first, file.clone()));
-            break;
+            readable.push((file.clone(), plain, first));
         }
-        let (id, plain, first, file) = chosen?;
+        let (file, plain, first) = fullest_prefix_copies(readable).into_iter().next()?;
         continuation_reads.push((file.clone(), plain.len(), crate::boundary::digest(&plain)));
-        parts.push((id, plain, first));
+        parts.push((id.as_str(), plain, first));
     }
     // The last one is the conversation. Follow it back to see how much of the others is still in it.
     let last = parts.len() - 1;
@@ -239,11 +267,16 @@ fn plan_for(thread: &str, files: &[PathBuf], boundary: &ReadBoundary) -> Option<
     }
     let index = index_for(files);
     let mut plan: Option<RolloutPlan> = None;
+    let mut readable = Vec::new();
     for first in first_copies(thread, &index) {
-        let Ok(bytes) = plain_file(first, boundary) else { continue };
+        if let Ok(bytes) = plain_file(first, boundary) {
+            readable.push((first.clone(), bytes, Value::Null));
+        }
+    }
+    for (first, bytes, _) in fullest_prefix_copies(readable) {
         let first_len = bytes.len();
         let first_digest = crate::boundary::digest(&bytes);
-        let joined = with_reverts_indexed(first, &bytes, &index, boundary);
+        let joined = with_reverts_indexed(&first, &bytes, &index, boundary);
         // A copy that cannot make the join may be damaged; try the next copy before deciding.
         if joined.is_some() || plan.is_none() {
             plan = Some(RolloutPlan {
