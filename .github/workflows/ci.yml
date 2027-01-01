@@ -47,3 +47,63 @@ jobs:
         with:
           persist-credentials: false
       - run: timeout -k 5 1500 cargo test --locked -p orrery-archive --test perf_round2 -- --nocapture --test-threads=1
+
+  red_round1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 74f755d9c289384fb81bb4fb9a0dabcbe0a89947
+          path: base
+          persist-credentials: false
+      - name: Run the round-two tests against the round-one code
+        run: |
+          cp crates/adapters/tests/codex_current.rs base/crates/adapters/tests/
+          cp crates/archive/tests/arm_eight.rs base/crates/archive/tests/
+          cp crates/archive/tests/usage_report.rs base/crates/archive/tests/
+          cd base
+          set +e
+          timeout -k 4 500 cargo test --locked -p orrery-adapters --test codex_current response_item_dedupe_counts_equal_visible_text_without_turn_ids -- --nocapture; codex=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight provider_progress_survives_a_later_visible_answer_in_the_same_turn -- --nocapture; provider=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight equal_words_in_known_different_turns_are_not_paired -- --nocapture; turns=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight divergent_copies_reach_the_archive_and_archived_growth_survives -- --nocapture; copies=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test usage_report copied_answer_ownership_is_the_same_before_report_filters -- --nocapture; owner=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test usage_report a_continuing_parent_keeps_disjoint_usage_in_either_import_order -- --nocapture; parent=$?
+          echo "RED-EXIT codex=$codex provider=$provider turns=$turns copies=$copies owner=$owner parent=$parent"
+          test "$codex$provider$turns$copies$owner$parent" != "000000"
+  hunter_isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          cat probes/fixtures.rs probes/isolation.rs > crates/archive/tests/probe.rs
+          timeout -k 4 420 cargo test --locked -j 2 -p orrery-archive --test probe -- --nocapture --test-threads=1
+  compare_perf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 74f755d9c289384fb81bb4fb9a0dabcbe0a89947
+          path: before
+          persist-credentials: false
+      - name: Measure round-one and round-two report and import costs
+        run: |
+          cp crates/archive/tests/perf_round2.rs before/crates/archive/tests/
+          set +e
+          echo BEFORE-ROUND1
+          (cd before && timeout -k 4 700 cargo test --locked -p orrery-archive --test usage_report must1_file_scan_leaves_import_and_live_list_free_and_scales -- --nocapture --test-threads=1)
+          (cd before && timeout -k 4 700 cargo test --locked -p orrery-archive --test perf_round2 import_five_thousand_chat_files_measurement -- --nocapture --test-threads=1)
+          echo AFTER-ROUND2
+          timeout -k 4 700 cargo test --locked -p orrery-archive --test usage_report must1_file_scan_leaves_import_and_live_list_free_and_scales -- --nocapture --test-threads=1
+          timeout -k 4 700 cargo test --locked -p orrery-archive --test perf_round2 import_five_thousand_chat_files_measurement -- --nocapture --test-threads=1
