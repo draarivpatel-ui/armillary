@@ -71,10 +71,11 @@ jobs:
           timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight provider_progress_survives_a_later_visible_answer_in_the_same_turn -- --nocapture; provider=$?
           timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight equal_words_in_known_different_turns_are_not_paired -- --nocapture; turns=$?
           timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight divergent_copies_reach_the_archive_and_archived_growth_survives -- --nocapture; copies=$?
+          timeout -k 4 500 cargo test --locked -p orrery-archive --test arm_eight a_compressed_true_extension_is_delivered -- --nocapture; compressed=$?
           timeout -k 4 500 cargo test --locked -p orrery-archive --test usage_report copied_answer_ownership_is_the_same_before_report_filters -- --nocapture; owner=$?
           timeout -k 4 500 cargo test --locked -p orrery-archive --test usage_report a_continuing_parent_keeps_independent_usage_in_either_import_order -- --nocapture; parent=$?
-          echo "RED-EXIT codex=$codex provider=$provider turns=$turns copies=$copies owner=$owner parent=$parent"
-          test "$codex$provider$turns$copies$owner$parent" != "000000"
+          echo "RED-EXIT codex=$codex provider=$provider turns=$turns copies=$copies compressed=$compressed owner=$owner parent=$parent"
+          test "$codex$provider$turns$copies$compressed$owner$parent" != "0000000"
   hunter_isolation:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
