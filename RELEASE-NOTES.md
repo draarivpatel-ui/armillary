@@ -1,3 +1,20 @@
+# Armillary 0.1.14
+
+4 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.1.14.dmg` or `Armillary-0.1.14.app.zip` from the [v0.1.14 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.14). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
+
+## What changed since 0.1.13
+
+- **A Claude permission prompt now shows as needs you.** Armillary reads Claude Code's small status files, which say which chat a process has and whether it is busy, idle or waiting. If you said yes in an earlier version, replay the first run and choose Continue to get this and the next point.
+- **Claude subagents show beside their open chat.** A subagent leaves when it has answered. One that was stopped or hit an error can show as working for up to two minutes. One that writes nothing for two minutes leaves until it writes again.
+- **A Codex turn that goes on after you close its window stays in the live view.** With Codex 0.180.0, a killed `codex exec` shows as done when no Codex window is open in its folder.
+- **A quiet Codex chat can now show as unknown.** A step waiting for its result shows as unknown after two minutes. A turn with no step waiting counts as working for up to 15 minutes, even if it was cut off, and then as unknown.
+- **Some cases are still uncertain.** With several Codex chats in one folder the live view can miss a quiet one or show the wrong one after a window closes. After the computer's clock was set back a chat can show as unknown, and a quiet Codex chat without a window can still be called done or leave the view.
+- **Unchanged chats are not read again at every look.** This holds for up to 20,000 chat files.
+- **The first run and a busy archive behave better.** Not now also stops the first look at your agents. Title lookups no longer hold up the window. On a small screen both buttons stay in sight, and a sentence in the Almanac is no longer cut off.
+- **Less text is cut off or pushed out of the window.** A very long title in the Folio now wraps, folder paths in the full first run list can be read to the end, and a very long project name in Search no longer hides the title and the hit count.
+
 # Armillary 0.1.13
 
 3 January 2027
