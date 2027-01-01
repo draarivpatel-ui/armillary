@@ -65,6 +65,8 @@ fn main() {
             archive_api::search,
             export::export_save,
             firstrun::firstrun_status,
+            firstrun::aider_project_files_status,
+            firstrun::aider_project_files_set,
             firstrun::firstrun_plan,
             firstrun::firstrun_consent,
             firstrun::firstrun_scan,

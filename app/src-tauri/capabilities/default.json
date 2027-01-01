@@ -34,6 +34,8 @@
     "allow-ui-trace",
     "allow-display-context",
     "allow-firstrun-status",
+    "allow-aider-project-files-status",
+    "allow-aider-project-files-set",
     "allow-firstrun-plan",
     "allow-firstrun-consent",
     "allow-firstrun-scan",

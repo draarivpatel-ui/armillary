@@ -38,6 +38,8 @@ const COMMANDS: &[&str] = &[
     "display_context",
     // first run
     "firstrun_status",
+    "aider_project_files_status",
+    "aider_project_files_set",
     "firstrun_plan",
     "firstrun_consent",
     "firstrun_scan",

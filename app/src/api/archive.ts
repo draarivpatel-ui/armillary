@@ -972,6 +972,16 @@ export async function importNow(agentId?: string | null): Promise<ImportSummary>
   return call<ImportSummary>("import_now", { agentId: agentId ?? null });
 }
 
+/** Whether the person allowed Aider history files in project folders. Needs a core. */
+export async function aiderProjectFilesStatus(): Promise<boolean> {
+  return call<boolean>("aider_project_files_status");
+}
+
+/** Set the Aider project-file choice. The core restarts its ordinary import services. */
+export async function setAiderProjectFiles(allowed: boolean): Promise<boolean> {
+  return call<boolean>("aider_project_files_set", { allowed });
+}
+
 /** Diagnostics for one source key, or the newest ones across sources. Needs a core. */
 export async function importDiagnostics(sourceKey?: string | null): Promise<ImportDiagnostic[]> {
   return call<ImportDiagnostic[]>("import_diagnostics", { sourceKey: sourceKey ?? null });

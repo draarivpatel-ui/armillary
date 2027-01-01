@@ -1,0 +1,694 @@
+[
+  {
+    "session": {
+      "id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+      "agent_id": "pi",
+      "installation_id": null,
+      "native_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "provenance": {
+        "store": {
+          "id": "0b9e56648e26eb598e7743264c0f3b417c2460a4bff4775dd3862f8cba30ac17",
+          "namespace": "pi-history",
+          "canonical_root": "fixture://pi-history",
+          "profile_id": "synthetic"
+        },
+        "source_id": "pi-sessions",
+        "adapter_id": "pi",
+        "adapter_version": "1.2.0",
+        "source_path": "sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
+        "file_identity": "synthetic:sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 4179,
+          "records": 17,
+          "digest": "d7cb07109fa0975ba39063792aab39c75297588453ccb03613c11acf16c3861d"
+        }
+      },
+      "project_root": "/tmp/pi-proof",
+      "title": "Parser repair",
+      "started_at": 1798642800000,
+      "ended_at": null,
+      "model": "gpt-5.2",
+      "status": "unknown",
+      "completion": null,
+      "turns": 3,
+      "usage": {
+        "semantics": "delta",
+        "input_tokens": 320,
+        "output_tokens": 70,
+        "observations": [
+          {
+            "event_id": "c08ae817130d33114ac9b1cc0643be4600d4fcd89924a49ba8b9a240c3abb561",
+            "semantics": "delta",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "at": 1798642802000
+          },
+          {
+            "event_id": "6584362b2886c65389cb36f4b58bcc308328581a50babc2ae91226243ece14e4",
+            "semantics": "delta",
+            "input_tokens": 200,
+            "output_tokens": 40,
+            "at": 1798642808000
+          }
+        ]
+      },
+      "parent_id": "ff3260cc6de0babbb7248f4c05d2ed72d3b699697aa0db579cc9e660275ef3b6",
+      "native_parent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "messages": [
+      {
+        "id": "85d322829bfe14d8e7877cae8f31c997b82a9c8fab8e4fc76c8d32d42847f5ee",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "u1000001",
+        "seq": 2,
+        "role": "user",
+        "at": 1798642801000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Fix the parser"
+          }
+        ]
+      },
+      {
+        "id": "5da218435ea869c415d2b8ef8d7f6444701b27b326bed3032e10ccc0a3a2a2a3",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "a1000001",
+        "seq": 3,
+        "role": "assistant",
+        "at": 1798642802000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will inspect the parser."
+          },
+          {
+            "type": "tool_call",
+            "call_id": "call-read-1",
+            "native_id": "call-read-1",
+            "name": "read",
+            "input": {
+              "path": "src/parser.rs"
+            },
+            "files": [
+              "src/parser.rs"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "4ae0a80a709746be1dc5af92f0951bece284b3193f0ad6f7292002d7d3fc3e47",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "t1000001",
+        "seq": 4,
+        "role": "tool",
+        "at": 1798642803000,
+        "blocks": [
+          {
+            "type": "tool_result",
+            "call_id": "call-read-1",
+            "output": {
+              "content": [
+                {
+                  "text": "parser.rs contents",
+                  "type": "text"
+                },
+                {
+                  "mimeType": "image/png",
+                  "type": "image"
+                }
+              ],
+              "details": {
+                "size": 42
+              }
+            },
+            "is_error": false
+          }
+        ]
+      },
+      {
+        "id": "13aa20919fd39bb530151f9e00df44f09c42aa2cbfb68c2b820cbafc20141b07",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "c1000001",
+        "seq": 7,
+        "role": "system",
+        "at": 1798642806000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe parser discussion so far.\n</summary>"
+          }
+        ]
+      },
+      {
+        "id": "1f88a8f1dc55e33bd5f5672f5289aa2a997340e09e205539ec7e1e4a6bb4ebe9",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "u2000001",
+        "seq": 8,
+        "role": "user",
+        "at": 1798642807000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Now add tests"
+          }
+        ]
+      },
+      {
+        "id": "9a1dc28546432636cde6f253998963abcebdb45854475eb061404157b63c06c8",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "a2000001",
+        "seq": 9,
+        "role": "assistant",
+        "at": 1798642808000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will add tests."
+          }
+        ]
+      },
+      {
+        "id": "0ddc72645566c21ae3f75217470d6ba927545723bdafdcac740dc40dcbd3956b",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "cm000001",
+        "seq": 10,
+        "role": "system",
+        "at": 1798642809000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Remember that this fixture is invented."
+          }
+        ]
+      },
+      {
+        "id": "b12aff1bbe34e7364fcba91f039552a6d244acc58be7e38c3010c95fab05edcf",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "u3000001",
+        "seq": 11,
+        "role": "user",
+        "at": 1798642810000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Run them"
+          }
+        ]
+      },
+      {
+        "id": "2a73081c73ca8a21879d3a5ce46664c22ae07a5c2c0b9d2310a715c752b24477",
+        "session_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+        "native_id": "b3000001",
+        "seq": 12,
+        "role": "tool",
+        "at": 1798642811000,
+        "blocks": [
+          {
+            "type": "tool_call",
+            "call_id": "4d964aaf5aa18e72c2c3a5f989e04375e3fb1ab79b76482e3218722418f82c58",
+            "native_id": null,
+            "name": "bash",
+            "input": {
+              "command": "cargo test"
+            },
+            "files": []
+          },
+          {
+            "type": "tool_result",
+            "call_id": "4d964aaf5aa18e72c2c3a5f989e04375e3fb1ab79b76482e3218722418f82c58",
+            "output": {
+              "cancelled": false,
+              "exitCode": 0,
+              "output": "3 passed",
+              "truncated": false
+            },
+            "is_error": false
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "session": {
+      "id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+      "agent_id": "pi",
+      "installation_id": null,
+      "native_id": "cccccccccccccccccccccccccccccccc",
+      "provenance": {
+        "store": {
+          "id": "0b9e56648e26eb598e7743264c0f3b417c2460a4bff4775dd3862f8cba30ac17",
+          "namespace": "pi-history",
+          "canonical_root": "fixture://pi-history",
+          "profile_id": "synthetic"
+        },
+        "source_id": "pi-sessions",
+        "adapter_id": "pi",
+        "adapter_version": "1.2.0",
+        "source_path": "sessions/--tmp-legacy--/2026-12-28T09-00-00-000Z_cccccccccccccccccccccccccccccccc.jsonl",
+        "file_identity": "synthetic:sessions/--tmp-legacy--/2026-12-28T09-00-00-000Z_cccccccccccccccccccccccccccccccc.jsonl",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 1318,
+          "records": 6,
+          "digest": "5a11d27acbdd6f431658815fb36190b00688d569b10646a0b7f46b813e3c85c9"
+        }
+      },
+      "project_root": "/tmp/pi-legacy",
+      "title": null,
+      "started_at": 1798448400000,
+      "ended_at": null,
+      "model": "claude-sonnet-4-5",
+      "status": "unknown",
+      "completion": null,
+      "turns": 2,
+      "usage": {
+        "semantics": "delta",
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "observations": [
+          {
+            "event_id": "bbb36623efdda9dff7ba92f628baf97b0ca80c0638b252be7eae9741de7cb934",
+            "semantics": "delta",
+            "input_tokens": 7,
+            "output_tokens": 3,
+            "at": 1798448402000
+          }
+        ]
+      },
+      "parent_id": "ff3260cc6de0babbb7248f4c05d2ed72d3b699697aa0db579cc9e660275ef3b6",
+      "native_parent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "messages": [
+      {
+        "id": "61d03f8de5d3d05e89c479c0f46eb602c7a9cc41821ef77a10fcfea5e20559f8",
+        "session_id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+        "native_id": null,
+        "seq": 2,
+        "role": "user",
+        "at": 1798448401000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Legacy prompt"
+          }
+        ]
+      },
+      {
+        "id": "62227adb27f3f6418311bb87bf96c6436c8977dbe90f9963349932ab670fa025",
+        "session_id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+        "native_id": null,
+        "seq": 3,
+        "role": "assistant",
+        "at": 1798448402000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Legacy answer"
+          }
+        ]
+      },
+      {
+        "id": "c11c62e4b5837ad13786f682cbdc878e1c2850264ef3bb50a0db524b18e5c60c",
+        "session_id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+        "native_id": null,
+        "seq": 4,
+        "role": "system",
+        "at": 1798448403000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe legacy beginning.\n</summary>"
+          }
+        ]
+      },
+      {
+        "id": "5f324543d2dcd0e682f37621822d86ed2ce7a5d25f306f736566fb4910b24499",
+        "session_id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+        "native_id": null,
+        "seq": 5,
+        "role": "user",
+        "at": 1798448404000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Continue after compaction"
+          }
+        ]
+      },
+      {
+        "id": "23b2a0e8da3f016e452019b543d383cd4d8bd54584830dd8a8030850a808e303",
+        "session_id": "43e8d43055fc82f0c7ccca329e68646cfd111df6a0279b16c6ef7e18069fa211",
+        "native_id": null,
+        "seq": 6,
+        "role": "tool",
+        "at": 1798448405000,
+        "blocks": [
+          {
+            "type": "tool_call",
+            "call_id": "8b09206960b32bed688dc1f974c195bbf249e96fd0890638e9394d4bdee5f112",
+            "native_id": null,
+            "name": "bash",
+            "input": {
+              "command": "pytest -q"
+            },
+            "files": []
+          },
+          {
+            "type": "tool_result",
+            "call_id": "8b09206960b32bed688dc1f974c195bbf249e96fd0890638e9394d4bdee5f112",
+            "output": {
+              "cancelled": false,
+              "exitCode": 1,
+              "fullOutputPath": "/tmp/pi-legacy/full-output.log",
+              "output": "1 failed",
+              "truncated": true
+            },
+            "is_error": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "session": {
+      "id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+      "agent_id": "pi",
+      "installation_id": null,
+      "native_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb#branch-s2000001",
+      "provenance": {
+        "store": {
+          "id": "0b9e56648e26eb598e7743264c0f3b417c2460a4bff4775dd3862f8cba30ac17",
+          "namespace": "pi-history",
+          "canonical_root": "fixture://pi-history",
+          "profile_id": "synthetic"
+        },
+        "source_id": "pi-sessions",
+        "adapter_id": "pi",
+        "adapter_version": "1.2.0",
+        "source_path": "sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
+        "file_identity": "synthetic:sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 4179,
+          "records": 17,
+          "digest": "d7cb07109fa0975ba39063792aab39c75297588453ccb03613c11acf16c3861d"
+        }
+      },
+      "project_root": "/tmp/pi-proof",
+      "title": "Parser repair",
+      "started_at": 1798642800000,
+      "ended_at": null,
+      "model": "gpt-5.2",
+      "status": "unknown",
+      "completion": null,
+      "turns": 3,
+      "usage": {
+        "semantics": "delta",
+        "input_tokens": 500,
+        "output_tokens": 105,
+        "observations": [
+          {
+            "event_id": "b58f921f91ff9b825375d393dead701f3c7bc8d928c37a1e3832f88caf154bd5",
+            "semantics": "delta",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "at": 1798642802000
+          },
+          {
+            "event_id": "2bbea53be825994e53229e5929abeb6f40fa4b752df908e63405cc59d022040b",
+            "semantics": "delta",
+            "input_tokens": 200,
+            "output_tokens": 40,
+            "at": 1798642808000
+          },
+          {
+            "event_id": "ad1af744c8e3b25903a9be0c4b7d18ea2d61f676f2c9793d6889c0dfb80fc541",
+            "semantics": "delta",
+            "input_tokens": 180,
+            "output_tokens": 35,
+            "at": 1798642814000
+          }
+        ]
+      },
+      "parent_id": "05bbc7d4658b14f407cd594aff5e7508918fb56f54bb0874e1bb57d8b5e89871",
+      "native_parent_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "messages": [
+      {
+        "id": "f7bc2c5ea9924a1229a23a6b83f5e55b465b26e86b278ad42f12272a5068376f",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "u1000001",
+        "seq": 2,
+        "role": "user",
+        "at": 1798642801000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Fix the parser"
+          }
+        ]
+      },
+      {
+        "id": "6b1e427382afb4bfea17f0b6a3359de4b1fd78a131dec7c8c35728739760e58f",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "a1000001",
+        "seq": 3,
+        "role": "assistant",
+        "at": 1798642802000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will inspect the parser."
+          },
+          {
+            "type": "tool_call",
+            "call_id": "call-read-1",
+            "native_id": "call-read-1",
+            "name": "read",
+            "input": {
+              "path": "src/parser.rs"
+            },
+            "files": [
+              "src/parser.rs"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "56dff2634595841c9832fb6bc18ffe5ec2d4ec9275b9f70b2cbbe1da93427b19",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "t1000001",
+        "seq": 4,
+        "role": "tool",
+        "at": 1798642803000,
+        "blocks": [
+          {
+            "type": "tool_result",
+            "call_id": "call-read-1",
+            "output": {
+              "content": [
+                {
+                  "text": "parser.rs contents",
+                  "type": "text"
+                },
+                {
+                  "mimeType": "image/png",
+                  "type": "image"
+                }
+              ],
+              "details": {
+                "size": 42
+              }
+            },
+            "is_error": false
+          }
+        ]
+      },
+      {
+        "id": "73f829f036c91005a93b12362e27138ca150af5cfffe709999063e9377714834",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "c1000001",
+        "seq": 7,
+        "role": "system",
+        "at": 1798642806000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe parser discussion so far.\n</summary>"
+          }
+        ]
+      },
+      {
+        "id": "ffc758c35715792b3af0fa0ebffb2ce034ce5ac7a2797d918e9c6d6c68d2f35c",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "u2000001",
+        "seq": 8,
+        "role": "user",
+        "at": 1798642807000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Now add tests"
+          }
+        ]
+      },
+      {
+        "id": "36dd33607a83002329cd77aa13cabc619b4f3d95d8577a6ed1e799494d294504",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "a2000001",
+        "seq": 9,
+        "role": "assistant",
+        "at": 1798642808000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will add tests."
+          }
+        ]
+      },
+      {
+        "id": "3333bcc586af651a36031992ccf5deddc80184997ed919d578bce5da2cc2e82b",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "cm000001",
+        "seq": 10,
+        "role": "system",
+        "at": 1798642809000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Remember that this fixture is invented."
+          }
+        ]
+      },
+      {
+        "id": "75f17aa9d71c582b29005a979d271f7bd1d63ad74b5678c899fd178960816719",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "s2000001",
+        "seq": 13,
+        "role": "system",
+        "at": 1798642812000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nThe first path ran the tests.\n</summary>"
+          }
+        ]
+      },
+      {
+        "id": "a6ec83eceb7817f48a0aef494ec5e90db515a79a021bdc1402fb0ca6cb342e99",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "u4000001",
+        "seq": 14,
+        "role": "user",
+        "at": 1798642813000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Try a simpler fix"
+          }
+        ]
+      },
+      {
+        "id": "3ac3a3c33aa971e9ddbd7b0d3e6da7f512da5d96d1f92830a7258702da732f45",
+        "session_id": "ff19a6714493cc758eb91782ba244394fba9bc135e9c5dbcec9406b75ce69ee9",
+        "native_id": "a4000001",
+        "seq": 15,
+        "role": "assistant",
+        "at": 1798642814000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will try the smaller patch."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "session": {
+      "id": "ff3260cc6de0babbb7248f4c05d2ed72d3b699697aa0db579cc9e660275ef3b6",
+      "agent_id": "pi",
+      "installation_id": null,
+      "native_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "provenance": {
+        "store": {
+          "id": "0b9e56648e26eb598e7743264c0f3b417c2460a4bff4775dd3862f8cba30ac17",
+          "namespace": "pi-history",
+          "canonical_root": "fixture://pi-history",
+          "profile_id": "synthetic"
+        },
+        "source_id": "pi-sessions",
+        "adapter_id": "pi",
+        "adapter_version": "1.2.0",
+        "source_path": "sessions/parent/2026-12-29T10-00-00-000Z_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl",
+        "file_identity": "synthetic:sessions/parent/2026-12-29T10-00-00-000Z_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 759,
+          "records": 3,
+          "digest": "ce1615024a312d86c24e2f11d7912cf7929c3ba8dce4a6ec1b1a59812c5061f6"
+        }
+      },
+      "project_root": "/tmp/pi-proof",
+      "title": null,
+      "started_at": 1798538400000,
+      "ended_at": null,
+      "model": "claude-sonnet-4-5",
+      "status": "unknown",
+      "completion": null,
+      "turns": 1,
+      "usage": {
+        "semantics": "delta",
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "observations": [
+          {
+            "event_id": "f1909d31682eed7b6b93dfacf4f5bc45f368468a8eaf77b96a40e7e918c86afc",
+            "semantics": "delta",
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "at": 1798538402000
+          }
+        ]
+      },
+      "parent_id": null,
+      "native_parent_id": null
+    },
+    "messages": [
+      {
+        "id": "41ca13dad49b89c94b833f6647c20940fd2d82ac3ea1795a87279518eeb36f32",
+        "session_id": "ff3260cc6de0babbb7248f4c05d2ed72d3b699697aa0db579cc9e660275ef3b6",
+        "native_id": "p1000001",
+        "seq": 2,
+        "role": "user",
+        "at": 1798538401000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Parent prompt"
+          }
+        ]
+      },
+      {
+        "id": "49e628e6d3f6ed72eb97f2d54898d5e5804d2c924f497a9929e9fa8acc394191",
+        "session_id": "ff3260cc6de0babbb7248f4c05d2ed72d3b699697aa0db579cc9e660275ef3b6",
+        "native_id": "p1000002",
+        "seq": 3,
+        "role": "assistant",
+        "at": 1798538402000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Parent answer"
+          }
+        ]
+      }
+    ]
+  }
+]

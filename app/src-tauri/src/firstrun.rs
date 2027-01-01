@@ -378,7 +378,11 @@ fn scan_core_with_importer(
     }));
 
     // Detection is passive. A target exists when the agent is installed or has a data folder.
-    let targets = if importer.is_cancelled() { Vec::new() } else { importer::discover_targets(env, fs) };
+    let targets = if importer.is_cancelled() {
+        Vec::new()
+    } else {
+        importer::discover_targets_with_archive(env, fs, &archive, importer.aider_project_files_allowed())
+    };
     let mut found: Vec<bool> = Vec::with_capacity(adapters.len());
     for (adapter, entry) in adapters.iter().zip(&entries) {
         if importer.is_cancelled() {
@@ -416,7 +420,12 @@ fn scan_core_with_importer(
 
     let mut sessions_imported = 0u32;
     let mut errors = 0u32;
-    for (adapter, is_found) in adapters.iter().zip(&found) {
+    let mut import_indices: Vec<usize> = (0..adapters.len()).collect();
+    // Aider's project files are found through the other agents' project roots, so those agents
+    // import first even though the catalogue events stay in catalogue order.
+    import_indices.sort_by_key(|&index| adapters[index].id == "aider");
+    for index in import_indices {
+        let (adapter, is_found) = (&adapters[index], &found[index]);
         if !is_found {
             continue;
         }
@@ -503,7 +512,9 @@ pub fn scan_if_consented(
     if !consent_recorded(data_dir) {
         return Err("consent not recorded".to_string());
     }
-    scan_core(env, fs, archive, live_sessions, emit)
+    let importer = Importer::new(archive.clone())
+        .with_aider_project_files(crate::archive_api::consent::project_files_told(data_dir));
+    scan_core_with_importer(env, fs, archive, importer, live_sessions, emit)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -566,6 +577,9 @@ pub fn record_consent_in(data_dir: &Path, accepted: bool, now_ms: i64) -> Result
     if accepted {
         state.consented_at = Some(now_ms);
         state.declined_at = None;
+        // The current plaque names Aider's project-local history file. An older consent file
+        // without this field is not upgraded silently; the Field Guide button is the other opt-in.
+        state.told_project_files = Some(true);
     } else {
         state.consented_at = None;
         state.declined_at = Some(now_ms);
@@ -588,6 +602,18 @@ pub fn reset_for_replay_in(data_dir: &Path) -> Result<FirstRunStatus, String> {
     state.completed_at = None;
     write_consent(data_dir, &state)?;
     Ok(status_of(&state))
+}
+
+/// Opt in or out of Aider's project-local history file from the Field Guide. The rest of the
+/// consent record stays exactly as it was.
+pub fn record_project_files_in(data_dir: &Path, allowed: bool) -> Result<bool, String> {
+    let mut state = read_consent(data_dir);
+    if state.consented_at.is_none() {
+        return Err("consent not recorded".to_string());
+    }
+    state.told_project_files = Some(allowed);
+    write_consent(data_dir, &state)?;
+    Ok(allowed)
 }
 
 /// Another stream gates its launch-time import on this exact name.
@@ -666,6 +692,25 @@ pub fn firstrun_status(app: tauri::AppHandle) -> Result<FirstRunStatus, String> 
 }
 
 #[tauri::command]
+pub fn aider_project_files_status(app: tauri::AppHandle) -> Result<bool, String> {
+    Ok(crate::archive_api::consent::project_files_told(&app_data_dir(&app)?))
+}
+
+/// Set the project-file choice, then restart the background services so the choice applies to the
+/// next discovery rather than to a watcher that still carries the old one. When the choice is on,
+/// the started services perform their ordinary import; no project folder is watched either way.
+#[tauri::command]
+pub fn aider_project_files_set(app: tauri::AppHandle, allowed: bool) -> Result<bool, String> {
+    let data_dir = app_data_dir(&app)?;
+    let allowed = record_project_files_in(&data_dir, allowed)?;
+    crate::launch::stop_background_services(&app);
+    if crate::archive_api::consent::services_allowed_at_launch(&data_dir) {
+        crate::launch::start_background_services(&app);
+    }
+    Ok(allowed)
+}
+
+#[tauri::command]
 pub fn firstrun_plan() -> FirstRunPlan {
     plan_core(&SystemEnvironment)
 }
@@ -700,6 +745,7 @@ pub async fn firstrun_scan(
         })
         .unwrap_or(0);
     let emitter = app.clone();
+    let aider_project_files = crate::archive_api::consent::project_files_told(&data_dir);
     let (done, targets) = tauri::async_runtime::spawn_blocking(move || {
         // Detection and discovery honour ARMILLARY_DETECT_SCOPE=home (captures and tests never see
         // this machine's installed apps or PATH outside the temporary HOME).
@@ -707,13 +753,15 @@ pub async fn firstrun_scan(
         if !consent_recorded(&data_dir) {
             return Err("consent not recorded".to_string());
         }
-        let done = scan_core_with_epoch(env.as_ref(), fs.as_ref(), archive, epoch, live_sessions, &|ev| {
+        let scan_importer = Importer::with_epoch(archive.clone(), epoch)
+            .with_aider_project_files(aider_project_files);
+        let done = scan_core_with_importer(env.as_ref(), fs.as_ref(), archive.clone(), scan_importer, live_sessions, &|ev| {
             let _ = emitter.emit(ev.name(), ev.payload_json());
         })?;
         let discovered = if importer::current_epoch() != epoch {
             Vec::new()
         } else {
-            importer::discover_targets(env.as_ref(), fs.as_ref())
+            importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &archive, aider_project_files)
         };
         Ok::<_, String>((done, discovered))
     })
@@ -1159,8 +1207,10 @@ mod tests {
 
         assert_eq!(status_in(d), s(false, false));
         assert!(!consent_recorded(d));
+        assert!(!crate::archive_api::consent::project_files_told(d), "a missing file is an older consent state");
         assert_eq!(record_consent_in(d, true, 100).unwrap(), s(true, false));
         assert!(consent_recorded(d));
+        assert!(crate::archive_api::consent::project_files_told(d), "the current plaque is the project-file opt-in");
         assert_eq!(status_in(d), s(true, false));
         assert_eq!(mark_completed_in(d, 200).unwrap(), s(true, true));
         assert_eq!(reset_for_replay_in(d).unwrap(), s(true, false));
@@ -1171,6 +1221,7 @@ mod tests {
         assert_eq!(raw["consentedAt"], 100);
         assert!(raw["completedAt"].is_null());
         assert!(raw["declinedAt"].is_null());
+        assert_eq!(raw["toldProjectFiles"], true);
         assert!(!d.join("firstrun.json.tmp").exists(), "no temp file left behind");
 
         #[cfg(unix)]
@@ -1203,6 +1254,38 @@ mod tests {
         assert!(!consent_recorded(bad.path()));
         // And a good write recovers it.
         assert_eq!(record_consent_in(bad.path(), true, 1).unwrap(), s(true, false));
+    }
+
+    #[test]
+    fn project_file_choice_roundtrips_and_old_versions_ignore_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("firstrun.json"),
+            r#"{"version":1,"consentedAt":1,"completedAt":2,"declinedAt":null}"#,
+        )
+        .unwrap();
+        assert!(!crate::archive_api::consent::project_files_told(d), "a 0.1.11 consent has no project-file choice");
+        assert!(record_project_files_in(d, true).unwrap());
+        assert!(crate::archive_api::consent::project_files_told(d));
+        assert!(!record_project_files_in(d, false).unwrap());
+        assert!(!crate::archive_api::consent::project_files_told(d));
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConsentAs0112 {
+            version: u32,
+            consented_at: Option<i64>,
+            completed_at: Option<i64>,
+            declined_at: Option<i64>,
+        }
+        assert!(record_project_files_in(d, true).unwrap());
+        let bytes = std::fs::read(d.join("firstrun.json")).unwrap();
+        let old: ConsentAs0112 = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.version, 1);
+        assert_eq!(old.consented_at, Some(1));
+        assert_eq!(old.completed_at, Some(2));
+        assert_eq!(old.declined_at, None, "0.1.12 still reads the file because unknown fields are ignored");
     }
 
     // 5 ------------------------------------------------------------------------------------

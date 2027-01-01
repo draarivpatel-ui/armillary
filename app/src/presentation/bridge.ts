@@ -196,6 +196,7 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
   const pendingOf = (name: string) =>
     events.filter((e) => e.event === name).length - (released.get(name)?.size ?? 0);
   let firstRun = { ...(snapshot.firstrun?.status ?? { consented: true, completed: true }) };
+  let aiderProjectFiles = false;
   let ptyCounter = 0;
   let pty: { id: string; sentMs: number; sent: number } | null = null;
 
@@ -281,6 +282,11 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         const home = snapshot.home ?? null;
         return { home, home_canonical: home };
       }
+      case "aider_project_files_status":
+        return aiderProjectFiles;
+      case "aider_project_files_set":
+        aiderProjectFiles = args.allowed === true;
+        return aiderProjectFiles;
       case "firstrun_status":
         return { ...firstRun };
       case "firstrun_plan":

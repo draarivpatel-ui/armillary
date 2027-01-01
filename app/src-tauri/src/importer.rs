@@ -153,6 +153,10 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
+        if adapter.id == "pi" {
+            data_dirs = pi_session_data_dirs(data_dirs, os, env, fs);
+        }
+
         let mut notes = Vec::new();
         if adapter.id == "crush" {
             let listed = crush_projects(&data_dirs, fs);
@@ -268,6 +272,184 @@ fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> CrushProjects {
         found.notes.push(format!("{} Crush projects outside the allowed folders were not read", outside.len()));
     }
     found
+}
+
+/// Pi's agent folder also holds settings, extensions and credentials. Imports may use only its
+/// `sessions` folder; a custom session folder from `PI_CODING_AGENT_SESSION_DIR` is already the
+/// exact folder and stays as it is.
+fn pi_session_data_dirs(
+    data_dirs: Vec<PathBuf>,
+    os: orrery_adapters::env::TargetOs,
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+) -> Vec<PathBuf> {
+    let mut agent_roots = Vec::new();
+    for pattern in ["~/.pi/agent", "$PI_CODING_AGENT_DIR"] {
+        if let Ok(path) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
+            agent_roots.push(canonical_or_same(path));
+        }
+    }
+    data_dirs
+        .into_iter()
+        .filter_map(|dir| {
+            if agent_roots.iter().any(|root| root == &canonical_or_same(dir.clone())) {
+                let sessions = dir.join("sessions");
+                fs.is_dir(&sessions).then_some(sessions)
+            } else {
+                Some(dir)
+            }
+        })
+        .collect()
+}
+
+/// Whether a known project folder sits in a place macOS protects with a folder permission.
+/// The check is deliberately lexical and happens before the path is touched. HOME comes from the
+/// same Environment as the rest of discovery; without a usable HOME no project folder is allowed.
+fn macos_protected_project_path(path: &Path, env: &dyn Environment) -> bool {
+    if env.os() != orrery_adapters::env::TargetOs::Macos {
+        return false;
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    let lower = text.to_lowercase();
+    if lower == "/volumes"
+        || lower == "/network"
+        || lower.starts_with("/volumes/")
+        || lower.starts_with("/network/")
+    {
+        return true;
+    }
+    let Some(home) = usable_home(env) else { return true };
+    let home = home.to_string_lossy().replace('\\', "/");
+    let home = home.trim_end_matches('/').to_lowercase();
+    [
+        "desktop",
+        "documents",
+        "downloads",
+        "library",
+        "movies",
+        "music",
+        "pictures",
+    ]
+    .iter()
+    .any(|name| lower.starts_with(&format!("{home}/{name}/")) || lower == format!("{home}/{name}"))
+}
+
+fn usable_home(env: &dyn Environment) -> Option<PathBuf> {
+    env.home_dir().filter(|home| !home.as_os_str().is_empty())
+}
+
+/// The first path itself or one of its parents that exists, without following the last component.
+fn first_existing_parent(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(path) = current {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Some(path.to_path_buf());
+        }
+        current = path.parent();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn same_device_as_home(path: &Path, home: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(path) = first_existing_parent(path) else { return false };
+    let Some(home) = first_existing_parent(home) else { return false };
+    let (Ok(path_meta), Ok(home_meta)) = (
+        std::fs::symlink_metadata(&path),
+        std::fs::symlink_metadata(&home),
+    ) else {
+        return false;
+    };
+    path_meta.dev() == home_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn same_device_as_home(_path: &Path, _home: &Path) -> bool {
+    true
+}
+
+/// Project folders the archive already knows whose own Aider history file may be read.
+/// This is deliberately not a search: every candidate comes from an archived chat of another
+/// agent, and the Aider reader opens only `.aider.chat.history.md` at that folder. Project
+/// folders are filtered before they are canonicalised; the device comparison uses lstat of the
+/// first existing parent so a project on another disk than HOME is never touched further.
+fn aider_project_dirs(
+    archive: &Archive,
+    existing: &[PathBuf],
+    env: &dyn Environment,
+) -> Result<Vec<PathBuf>, ArchiveError> {
+    let Some(home) = usable_home(env) else { return Ok(Vec::new()) };
+    let mut seen: std::collections::HashSet<PathBuf> = existing
+        .iter()
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for project in archive.projects()? {
+        let path = PathBuf::from(project.root);
+        if !path.is_absolute()
+            || macos_protected_project_path(&path, env)
+            || !same_device_as_home(&path, &home)
+        {
+            continue;
+        }
+        let Ok(real) = path.canonicalize() else { continue };
+        if macos_protected_project_path(&real, env)
+            || !same_device_as_home(&real, &home)
+            || !real.is_dir()
+            || real.parent().is_none()
+        {
+            continue;
+        }
+        if seen.insert(real.clone()) {
+            out.push(real);
+        }
+    }
+    Ok(out)
+}
+
+/// Discover targets, then make sure an Aider target exists when project-file consent and archived
+/// project roots make one useful. Project folders are not put in `data_dirs`: the watcher watches
+/// exactly those dirs, and project folders must not be watched. Importer runs that are allowed to
+/// read them derive the current list from the archive themselves.
+pub fn discover_targets_with_archive(
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+    archive: &Archive,
+    aider_project_files: bool,
+) -> Vec<ImportTarget> {
+    let mut targets = discover_targets(env, fs);
+    if !aider_project_files {
+        return targets;
+    }
+    let have_aider = targets.iter().any(|target| target.adapter.id == "aider");
+    if !have_aider && archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false) {
+        if let Some(adapter) = builtin_adapters().into_iter().find(|adapter| adapter.id == "aider") {
+            targets.push(ImportTarget { adapter, data_dirs: Vec::new() });
+        }
+    }
+    targets
+}
+
+/// Crush keeps the chats of a project in the project's own folder and lists these folders in a file of its
+/// own. Without the list only the project that Armillary was started in would be read.
+fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> Vec<PathBuf> {
+    let read = |dir: &PathBuf| {
+        let boundary = orrery_adapters::boundary::ReadBoundary::new(std::slice::from_ref(dir)).ok()?;
+        let file = boundary.read(&dir.join("projects.json")).ok()?;
+        let list: serde_json::Value = serde_json::from_slice(&file.bytes).ok()?;
+        let dirs = list["projects"].as_array()?.iter().filter_map(|p| p["data_dir"].as_str());
+        Some(dirs.map(PathBuf::from).collect::<Vec<_>>())
+    };
+    let known: Vec<PathBuf> = data_dirs.iter().cloned().map(canonical_or_same).collect();
+    data_dirs
+        .iter()
+        .filter_map(read)
+        .flatten()
+        .filter(|dir| dir.is_absolute() && fs.is_file(&dir.join("crush.db")))
+        .map(canonical_or_same)
+        .filter(|dir| !known.contains(dir))
+        .collect()
 }
 
 /// Helper environment wrapper that overrides home_dir and HOME for scoped runs (e.g. tests).
@@ -627,6 +809,8 @@ pub struct Importer {
     epoch: u64,
     /// `Archive::emptied` when this importer was made. Its batches do not come into an archive emptied later.
     emptied: usize,
+    /// Whether the consent record allows Aider history files in project folders.
+    aider_project_files: bool,
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
@@ -722,9 +906,21 @@ impl Importer {
             emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
+            aider_project_files: false,
             #[cfg(test)]
             _cancel_guard,
         }
+    }
+
+    /// Allow Aider project-local history files for this run. Production callers set this only
+    /// after reading the consent file; tests and library callers get the safe default.
+    pub fn with_aider_project_files(mut self, allowed: bool) -> Self {
+        self.aider_project_files = allowed;
+        self
+    }
+
+    pub(crate) fn aider_project_files_allowed(&self) -> bool {
+        self.aider_project_files
     }
 
     /// An importer that belongs to an earlier cancel epoch. The watcher takes the epoch when the
@@ -734,6 +930,7 @@ impl Importer {
             emptied: archive.emptied(),
             archive,
             epoch,
+            aider_project_files: false,
             #[cfg(test)]
             _cancel_guard: cancel_test_guard(),
         }
@@ -940,6 +1137,15 @@ impl Importer {
         };
     }
 
+    /// Run one already discovered agent with the same environment choice as the other watcher imports.
+    fn run_agent_inferred(&self, targets: &[ImportTarget], agent_id: &str, emit: &dyn Fn(ImportPayload)) {
+        let base_env = orrery_adapters::env::SystemEnvironment;
+        let _ = match infer_home_dir(targets, &base_env) {
+            Some(home) => self.run_reporting(targets, Some(agent_id), &ScopedEnvironment { base: &base_env, home }, emit),
+            None => self.run_reporting(targets, Some(agent_id), &base_env, emit),
+        };
+    }
+
     /// Like `run_with_env`, and also reports a `BatchProgress` for each listed source (sessions
     /// known grows), each imported batch (sessions imported grows) and each source read error.
     /// The `ImportProgress` stream and the returned summary are identical to `run_with_env`.
@@ -967,11 +1173,16 @@ impl Importer {
     ) -> Result<ImportSummary, String> {
         let canonical = CanonicalHomeEnvironment { base: env };
         let env: &dyn Environment = &canonical;
-        let targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
+        let mut targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
             targets.iter().filter(|t| t.adapter.id == agent_id).collect()
         } else {
             targets.iter().collect()
         };
+        if agent_filter.is_none() {
+            // Aider reads only project folders already known from other chats. Let those chats
+            // come in first on a first scan; later scans use the archive as it is then.
+            targets_to_run.sort_by_key(|target| target.adapter.id == "aider");
+        }
 
         let adapters_total = targets_to_run.len() as u32;
 
@@ -1053,8 +1264,17 @@ impl Importer {
                 error,
             };
 
+            let mut data_dirs = target.data_dirs.clone();
+            if target.adapter.id == "aider" && self.aider_project_files {
+                data_dirs.extend(
+                    aider_project_dirs(&self.archive, &data_dirs, env).map_err(|e| e.to_string())?,
+                );
+                data_dirs.sort();
+                data_dirs.dedup();
+            }
+
             let mut visited_codex = std::collections::HashSet::new();
-            for data_dir in &target.data_dirs {
+            for data_dir in &data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
                 }
@@ -1071,7 +1291,7 @@ impl Importer {
                     if !visited_codex.insert(store.id.clone()) {
                         continue;
                     }
-                    target.data_dirs.iter()
+                    data_dirs.iter()
                         .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
                         .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
                         .collect()
@@ -1619,7 +1839,7 @@ pub fn spawn_watcher_with_ignores(
     progress_tx: Sender<ImportPayload>,
     extra_ignores: Vec<PathBuf>,
 ) -> Result<ImportWatcher, String> {
-    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new)
+    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new, false)
 }
 
 pub(crate) fn watch_targets(
@@ -1629,6 +1849,7 @@ pub(crate) fn watch_targets(
     extra_ignores: Vec<PathBuf>,
     refresh: crossbeam_channel::Receiver<std::time::Instant>,
     discover: impl Fn() -> Vec<ImportTarget> + Send + 'static,
+    aider_project_files: bool,
 ) -> Result<ImportWatcher, String> {
     use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -1647,20 +1868,31 @@ pub(crate) fn watch_targets(
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
     let thread_ignore_list = ignore_list.clone();
-    let mut watched = std::collections::HashSet::<PathBuf>::new();
+    let mut watched = std::collections::HashMap::<PathBuf, bool>::new();
     let mut update = move |targets: &[ImportTarget]| {
-        let dirs: std::collections::HashSet<_> = targets.iter()
-            .flat_map(|t| &t.data_dirs)
-            .filter_map(|dir| dir.canonicalize().ok())
-            .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
-            .collect();
-        for dir in watched.difference(&dirs) {
-            let _ = watcher.unwatch(dir);
+        let mut watch_items = std::collections::HashMap::<PathBuf, bool>::new();
+        for dir in targets.iter().flat_map(|t| &t.data_dirs) {
+            let Ok(dir) = dir.canonicalize() else { continue };
+            if is_watcher_ignored(&dir, &ignore_list) {
+                continue;
+            }
+            watch_items.insert(dir, true);
         }
-        watched.retain(|dir| dirs.contains(dir));
-        for dir in dirs {
-            if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
-                watched.insert(dir);
+        for dir in watched.keys().filter(|dir| !watch_items.contains_key(*dir)).cloned().collect::<Vec<_>>() {
+            let _ = watcher.unwatch(&dir);
+        }
+        watched.retain(|dir, recursive| watch_items.get(dir).copied() == Some(*recursive));
+        for (dir, recursive) in watch_items {
+            if watched.get(&dir) == Some(&recursive) {
+                continue;
+            }
+            if watched.contains_key(&dir) {
+                let _ = watcher.unwatch(&dir);
+                watched.remove(&dir);
+            }
+            let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            if watcher.watch(&dir, mode).is_ok() {
+                watched.insert(dir, recursive);
             }
         }
         targets.iter().filter(|t| t.adapter.id == T3_CODE)
@@ -1705,9 +1937,23 @@ pub(crate) fn watch_targets(
                             change.agents |= target.adapter.id != T3_CODE;
                         }
                     }
+                    // The regular refresh already wakes here. Aider's unwatched project files are
+                    // read by that import when the archive knows projects; no project folder is watched.
+                    let refresh_aider = aider_project_files
+                        && next.iter().any(|target| target.adapter.id == "aider")
+                        && watcher_archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false);
                     // Subscribe before importing, so edits during the first read are not lost.
                     t3_dirs = update(&next);
                     watcher_targets = next;
+                    if refresh_aider {
+                        let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
+                            .with_aider_project_files(true);
+                        if !importer.cancelled() {
+                            importer.run_agent_inferred(&watcher_targets, "aider", &|p| {
+                                let _ = watcher_progress_tx.send(p);
+                            });
+                        }
+                    }
                     (change, epoch)
                 },
                 recv(notify_rx) -> event => {
@@ -1741,7 +1987,8 @@ pub(crate) fn watch_targets(
                 continue;
             };
             // Re-import
-            let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
+            let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
+                .with_aider_project_files(aider_project_files);
             if importer.cancelled() {
                 continue;
             }
@@ -2179,7 +2426,7 @@ mod tests {
             .filter(|a| !a.history_sources.is_empty())
             .map(|a| a.id.clone())
             .collect();
-        assert_eq!(history_adapters.len(), 23);
+        assert_eq!(history_adapters.len(), 24);
         assert!(history_adapters.contains(&"claude-code".to_string()));
         assert!(history_adapters.contains(&"codex-cli".to_string()));
         assert!(history_adapters.contains(&"t3-code".to_string()));
@@ -2200,6 +2447,37 @@ mod tests {
             .data_dirs
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
     }
+
+    #[test]
+    fn macos_protected_project_paths_are_refused_before_they_are_touched() {
+        let home = "/Users/test";
+        let env = MockEnvironment::new(TargetOs::Macos, home);
+        assert!(macos_protected_project_path(&PathBuf::from(home).join("Documents/project"), &env));
+        assert!(macos_protected_project_path(&PathBuf::from(home).join("Library/Mobile Documents/project"), &env));
+        assert!(macos_protected_project_path(&PathBuf::from("/Volumes/external/project"), &env));
+        assert!(!macos_protected_project_path(&PathBuf::from(home).join("Projects/project"), &env));
+
+        let linux = MockEnvironment::new(TargetOs::Linux, "/home/user");
+        assert!(!macos_protected_project_path(&PathBuf::from("/home/user/Documents/project"), &linux));
+    }
+
+    #[test]
+    fn discover_targets_limits_pi_to_session_folders() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("PI_CODING_AGENT_SESSION_DIR", "/fakehome/pi-custom-sessions");
+        let mut fs = MockFileSystem::new();
+        fs.add_dir("/fakehome/.pi/agent");
+        fs.add_dir("/fakehome/.pi/agent/sessions");
+        fs.add_dir("/fakehome/pi-custom-sessions");
+        fs.add_binary("pi", PathBuf::from("/usr/local/bin/pi"));
+
+        let targets = discover_targets(&env, &fs);
+        let pi = targets.iter().find(|target| target.adapter.id == "pi").unwrap();
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent/sessions")));
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/pi-custom-sessions")));
+        assert!(!pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent")));
+    }
+
 
     #[test]
     fn importer_run_upserts_and_emits_progress() {
@@ -3493,7 +3771,7 @@ mod skip_notices {
         (errors.into_inner().unwrap(), phases.into_inner().unwrap())
     }
 
-    fn adapter(id: &str) -> AdapterDef {
+    pub(super) fn adapter(id: &str) -> AdapterDef {
         builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
     }
 
@@ -4260,6 +4538,366 @@ mod skip_notices {
     }
 }
 
+
+/// End-to-end checks for the project-local Aider file and pi's append-only session tree.
+#[cfg(test)]
+mod aider_pi_project_import {
+    use super::testutil::*;
+    use super::*;
+    use orrery_archive::SessionFilter;
+
+    pub(super) fn adapter(id: &str) -> AdapterDef {
+        builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
+    }
+
+    /// Put one otherwise unrelated chat into the archive, so the archive knows `root` as a project.
+    pub(super) fn seed_project_root(archive: &Archive, root: &Path) {
+        archive.register_agent(&catalogue_agent(&adapter("claude-code"))).unwrap();
+        let root = root.canonicalize().unwrap();
+        let store = orrery_adapters::StoreIdentity::new("seed-history", "seed://store", "synthetic");
+        let source_path = "seed.jsonl";
+        let native_id = "seed-session";
+        let session_id = armillary_model::normalized_session_id(&store.id, Some(native_id), source_path);
+        let provenance = armillary_model::SourceProvenance {
+            store,
+            source_id: "seed-source".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: source_path.into(),
+            file_identity: "seed-file".into(),
+            generation: 1,
+            checkpoint: armillary_model::Checkpoint {
+                revision: 1,
+                offset: 1,
+                records: 1,
+                digest: "0".repeat(64),
+            },
+        };
+        let message_id = armillary_model::normalized_message_id(&session_id, None, &provenance.key(), 1, 1);
+        let session = armillary_model::Session {
+            id: session_id.clone(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some(native_id.into()),
+            provenance: provenance.clone(),
+            project_root: Some(root.to_string_lossy().to_string()),
+            title: None,
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: armillary_model::Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let message = Message {
+            id: message_id,
+            session_id,
+            native_id: None,
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "seed".into() }],
+        };
+        let outcome = archive
+            .import_batch(&ImportBatch {
+                source: provenance,
+                mode: armillary_model::ImportMode::Snapshot,
+                read_status: ReadStatus::Complete,
+                sessions: vec![NormalizedSession { session, messages: vec![message] }],
+                diagnostics: vec![],
+                live_updates: vec![],
+            })
+            .unwrap();
+        assert!(outcome.applied);
+    }
+
+    #[test]
+    fn archive_projects_create_an_aider_target_when_aider_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("gone-aider-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let archive = Archive::in_memory().unwrap();
+        seed_project_root(&archive, &project);
+        let env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            "/fakehome",
+        );
+        let fs = orrery_adapters::env::MockFileSystem::new();
+
+        let targets = discover_targets_with_archive(&env, &fs, &archive, true);
+        let aider = targets
+            .iter()
+            .find(|target| target.adapter.id == "aider")
+            .expect("known project history should make an Aider target");
+        assert!(
+            aider.data_dirs.is_empty(),
+            "project folders are derived during an import, never added as watched data dirs"
+        );
+
+        let without_consent = discover_targets_with_archive(&env, &fs, &archive, false);
+        assert!(
+            without_consent.iter().all(|target| target.adapter.id != "aider"),
+            "an older consent file has no project-file choice, so no Aider project target is made"
+        );
+    }
+
+    pub(super) fn write_aider_start(path: &Path) {
+        std::fs::write(
+            path,
+            "\n# aider chat started at 2026-12-30 10:00:00\n\n#### first prompt  \n\nfirst answer\n\n",
+        )
+        .unwrap();
+    }
+
+    fn append_aider_turn(path: &Path) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"\n#### second prompt  \n\nsecond answer\n\n").unwrap();
+    }
+
+    fn aider_page(archive: &Archive) -> orrery_archive::Page<armillary_model::Session> {
+        archive
+            .sessions_query(&SessionFilter { agent: Some("aider".into()), ..SessionFilter::default() })
+            .unwrap()
+    }
+
+    #[test]
+    fn aider_reads_only_the_known_projects_own_history_and_growth_once() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("aider-project");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let history = project.join(".aider.chat.history.md");
+        write_aider_start(&history);
+        std::fs::write(
+            nested.join(".aider.chat.history.md"),
+            "\n# aider chat started at 2026-12-30 11:00:00\n\n#### nested-only-prompt  \n\nnested answer\n\n",
+        )
+        .unwrap();
+
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![] }];
+        let importer = Importer::new(archive.clone()).with_aider_project_files(true);
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let first = aider_page(&archive);
+        assert_eq!(first.items.len(), 1, "only the project root's own history file may be read");
+        let session = &first.items[0];
+        let project = project.canonicalize().unwrap().to_string_lossy().to_string();
+        assert_eq!(session.project_root.as_deref(), Some(project.as_str()));
+        let session_id = session.id.clone();
+        let first_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(first_count, 2);
+        assert!(archive.search("nested-only-prompt", &orrery_archive::SearchFilter::default()).unwrap().is_empty());
+
+        append_aider_turn(&history);
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let grown = aider_page(&archive);
+        assert_eq!(grown.items.len(), 1, "growth must not add a copy of the session");
+        assert_eq!(grown.items[0].id, session_id);
+        let grown_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(grown_count, first_count + 2);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = aider_page(&archive);
+        assert_eq!(again.items.len(), 1, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&session_id).unwrap(), grown_count);
+    }
+
+    #[test]
+    fn aider_project_files_need_the_new_consent_choice() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("private-project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![] }];
+
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        assert!(aider_page(&archive).items.is_empty(), "the safe default reads no project folder");
+
+        Importer::new(archive.clone())
+            .with_aider_project_files(true)
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        assert_eq!(aider_page(&archive).items.len(), 1, "the explicit choice lets the same import read it");
+    }
+
+    #[test]
+    fn aider_project_files_need_a_known_nonempty_home() {
+        let tmp = crate::archive_api::testkit::tmp();
+        let project = tmp.path().join("private-project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![] }];
+        let mut env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            tmp.path().to_str().unwrap(),
+        );
+        env.home = None;
+        env.env_vars.remove("HOME");
+
+        Importer::new(archive.clone())
+            .with_aider_project_files(true)
+            .run_with_env(&targets, None, &env, &|_| {})
+            .unwrap();
+        assert!(aider_page(&archive).items.is_empty(), "unknown HOME fails closed");
+    }
+
+    #[test]
+    fn aider_protected_project_names_include_the_exact_roots() {
+        let env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            "/Users/test",
+        );
+        for path in [
+            "/Volumes",
+            "/Volumes/backup/project",
+            "/Network",
+            "/Network/server/project",
+            "/Users/test/Library",
+            "/Users/test/Library/Mobile Documents/project",
+            "/Users/test/Documents/project",
+        ] {
+            assert!(macos_protected_project_path(Path::new(path), &env), "{path}");
+        }
+        assert!(!macos_protected_project_path(Path::new("/Users/test/code/project"), &env));
+    }
+
+    #[test]
+    fn aider_0111_archive_upgrade_reads_every_shape_keeps_ids_and_growth() {
+        let home = crate::archive_api::testkit::tmp();
+        let aider_home = home.path().join(".aider");
+        let nested = aider_home.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_aider_start(&aider_home.join(".aider.chat.history.md"));
+        write_aider_start(&aider_home.join("backup.aider.chat.history.md"));
+        write_aider_start(&nested.join("x.aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+
+        // Released 0.1.11 shipped adapter version 1.2.0. These three legacy shapes and this plain
+        // content parse to the same records in that reader; the versioned first pass writes the
+        // upgrade archive this test then opens with the current adapter.
+        let mut released_adapter = adapter("aider");
+        released_adapter.adapter_version = "1.2.0".into();
+        let released_targets = [ImportTarget { adapter: released_adapter, data_dirs: vec![aider_home.clone()] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&released_targets, None, &|_| {})
+            .unwrap();
+        let first = aider_page(&archive);
+        assert_eq!(first.items.len(), 3, "the exact, prefixed and nested legacy files are all read");
+        assert!(first.items.iter().all(|session| session.project_root.is_none()));
+        assert!(first.items.iter().all(|session| session.provenance.adapter_version == "1.2.0"));
+        let mut first_ids: Vec<String> = first.items.iter().map(|session| session.id.clone()).collect();
+        first_ids.sort();
+        let first_counts: std::collections::HashMap<String, u32> = first
+            .items
+            .iter()
+            .map(|session| (session.id.clone(), archive.session_message_count(&session.id).unwrap()))
+            .collect();
+        let nested_session = first
+            .items
+            .iter()
+            .find(|session| session.native_id.as_deref().is_some_and(|id| id.starts_with("nested/x.aider.chat.history.md#")))
+            .expect("nested legacy session");
+        let nested_id = nested_session.id.clone();
+        let before = archive.session_message_count(&nested_id).unwrap();
+
+        append_aider_turn(&home.path().join(".aider/nested/x.aider.chat.history.md"));
+        let current_targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![aider_home] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&current_targets, None, &|_| {})
+            .unwrap();
+        let after = aider_page(&archive);
+        let mut after_ids: Vec<String> = after.items.iter().map(|session| session.id.clone()).collect();
+        after_ids.sort();
+        assert_eq!(after_ids, first_ids, "the upgrade must not double or lose the 0.1.11 sessions");
+        assert_eq!(archive.session_message_count(&nested_id).unwrap(), before + 2, "nested growth comes in once");
+        for (id, count) in first_counts {
+            let expected = if id == nested_id { count + 2 } else { count };
+            assert_eq!(archive.session_message_count(&id).unwrap(), expected, "nothing was lost from {id}");
+        }
+
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&current_targets, None, &|_| {})
+            .unwrap();
+        let again = aider_page(&archive);
+        assert_eq!(again.items.len(), 3, "a repeated upgraded import must not double the sessions");
+        assert_eq!(archive.session_message_count(&nested_id).unwrap(), before + 2);
+    }
+
+    #[test]
+    fn aider_legacy_home_history_has_no_invented_project_root() {
+        let home = crate::archive_api::testkit::tmp();
+        let aider_home = home.path().join(".aider");
+        std::fs::create_dir_all(&aider_home).unwrap();
+        write_aider_start(&aider_home.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![aider_home] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        let page = aider_page(&archive);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].project_root, None);
+    }
+
+    #[test]
+    fn pi_sessions_import_once_then_grow_without_doubling() {
+        let home = crate::archive_api::testkit::tmp();
+        let pi_home = home.path().join(".pi/agent");
+        copy_dir_recursive(&repo_fixtures().join("pi/sessions"), &pi_home.join("sessions"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("pi"), data_dirs: vec![pi_home.join("sessions")] }];
+        let importer = Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let page = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(page.items.len(), 4);
+        let main = page
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session");
+        let first_count = archive.session_message_count(&main.id).unwrap();
+        let ids: Vec<String> = page.items.iter().map(|s| s.id.clone()).collect();
+
+        let file = pi_home.join("sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl");
+        let row = serde_json::json!({"type":"message","id":"u5000001","parentId":"b3000001","timestamp":"2026-12-30T15:00:17.000Z","message":{"role":"user","content":"one more step","timestamp":1798642817000i64}});
+        append_record(&file, &serde_json::to_string(&row).unwrap());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let grown = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(grown.items.len(), 4, "growth inside a leaf must not add a copy of the tree");
+        let mut grown_ids: Vec<String> = grown.items.iter().map(|s| s.id.clone()).collect();
+        let mut first_ids = ids;
+        grown_ids.sort();
+        first_ids.sort();
+        assert_eq!(grown_ids, first_ids);
+        let main = grown
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session after growth");
+        let grown_count = archive.session_message_count(&main.id).unwrap();
+        assert_eq!(grown_count, first_count + 1);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(again.items.len(), 4, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&main.id).unwrap(), grown_count);
+    }
+}
+
 /// R-5 (r2 fix round 2): Claude Code names a project's history folder after the project path, so a
 /// project called keychain-app was lost as "Credential file access blocked". It now imports.
 #[cfg(test)]
@@ -4306,7 +4944,7 @@ mod t3_watching {
         let discovered = targets.clone();
         let _watcher = watch_targets(archive.clone(), vec![], tx, vec![], refresh, move || {
             discovered.lock().unwrap().clone()
-        }).unwrap();
+        }, false).unwrap();
         let target = staged_targets(home.path()).remove(0);
         let file = target.data_dirs[0].join("projects/my-web-app/session-001.jsonl");
         targets.lock().unwrap().push(target);
@@ -4322,6 +4960,38 @@ mod t3_watching {
         append_record(&file, &appended_user_record("late change"));
         wait();
         assert_eq!(archive.stats().unwrap().messages, before + 1);
+    }
+
+    #[test]
+    fn regular_refresh_reads_project_aider_without_a_project_watch() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("refresh-project");
+        std::fs::create_dir_all(&project).unwrap();
+        super::aider_pi_project_import::write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        super::aider_pi_project_import::seed_project_root(&archive, &project);
+        let target = ImportTarget {
+            adapter: super::aider_pi_project_import::adapter("aider"),
+            data_dirs: vec![],
+        };
+        let discovered = target.clone();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let refresh = crossbeam_channel::tick(Duration::from_millis(60));
+        let _watcher = watch_targets(archive.clone(), vec![target], tx, vec![], refresh, move || {
+            vec![discovered.clone()]
+        }, true).unwrap();
+
+        let start = Instant::now();
+        loop {
+            let page = archive
+                .sessions_query(&orrery_archive::SessionFilter { agent: Some("aider".into()), ..Default::default() })
+                .unwrap();
+            if page.items.len() == 1 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "the regular refresh did not import Aider");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

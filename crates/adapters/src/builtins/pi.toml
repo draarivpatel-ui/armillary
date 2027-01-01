@@ -1,0 +1,89 @@
+# Pi adapter. Coverage: history (Rust module).
+# Paths and storage verified against:
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/session-format.md
+#     (~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl, versions 1 to 3)
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/configuration.md
+#     (PI_CODING_AGENT_DIR overrides ~/.pi/agent)
+#   https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/providers.md
+#     (credentials live in auth.json and are never opened)
+# Pi stores JSONL session trees, ordinarily append-only but rewritten in place by its own version
+# migrations. The dedicated Rust module reads versions 1 to 3, keeps the first written path and every
+# other content-bearing leaf as a branch session, keeps tool calls and token counts, and never treats
+# a reply as completion. Thinking blocks and inline image data are not stored. Entry types and content
+# blocks the adapter does not know are left out with a diagnostic instead of keeping the chat out.
+# Live activity is not covered: there is no pi live watcher in this adapter.
+id = "pi"
+name = "Pi"
+vendor = "Earendil Works"
+family = "open-source CLIs"
+kind = "cli"
+adapter_version = "1.2.0"
+store_namespace = "pi-history"
+coverage = "history"
+homepage = "https://github.com/earendil-works/pi"
+docs_url = "https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent/docs"
+
+[detection]
+binaries = ["pi"]
+generic_binaries = ["pi"]
+process_npm_packages = ["@earendil-works/pi-coding-agent"]
+app_bundles = []
+version_args = ["--version"]
+
+[detection.paths.macos]
+data_folders = [
+    "~/.pi/agent",
+    "$PI_CODING_AGENT_DIR",
+    "$PI_CODING_AGENT_SESSION_DIR"
+]
+config_files = [
+    "~/.pi/agent/settings.json",
+    "~/.pi/agent/models.json",
+    "~/.pi/agent/keybindings.json",
+    "$PI_CODING_AGENT_DIR/settings.json",
+    "$PI_CODING_AGENT_DIR/models.json",
+    "$PI_CODING_AGENT_DIR/keybindings.json",
+    "$PI_CODING_AGENT_DIR/mcp.json"
+]
+
+[detection.paths.linux]
+data_folders = [
+    "~/.pi/agent",
+    "$PI_CODING_AGENT_DIR",
+    "$PI_CODING_AGENT_SESSION_DIR"
+]
+config_files = [
+    "~/.pi/agent/settings.json",
+    "~/.pi/agent/models.json",
+    "~/.pi/agent/keybindings.json",
+    "$PI_CODING_AGENT_DIR/settings.json",
+    "$PI_CODING_AGENT_DIR/models.json",
+    "$PI_CODING_AGENT_DIR/keybindings.json",
+    "$PI_CODING_AGENT_DIR/mcp.json"
+]
+
+[detection.paths.windows]
+data_folders = [
+    "%USERPROFILE%\\.pi\\agent",
+    "%PI_CODING_AGENT_DIR%",
+    "%PI_CODING_AGENT_SESSION_DIR%"
+]
+config_files = [
+    "%USERPROFILE%\\.pi\\agent\\settings.json",
+    "%USERPROFILE%\\.pi\\agent\\models.json",
+    "%USERPROFILE%\\.pi\\agent\\keybindings.json",
+    "%PI_CODING_AGENT_DIR%\\settings.json",
+    "%PI_CODING_AGENT_DIR%\\models.json",
+    "%PI_CODING_AGENT_DIR%\\keybindings.json",
+    "%PI_CODING_AGENT_DIR%\\mcp.json"
+]
+
+[[history_sources]]
+id = "pi-sessions"
+module = "pi"
+fixture_paths = ["sessions/**/*.jsonl"]
+
+[history_sources.paths]
+macos = ["~/.pi/agent/sessions/**/*.jsonl", "$PI_CODING_AGENT_DIR/sessions/**/*.jsonl", "$PI_CODING_AGENT_SESSION_DIR/**/*.jsonl"]
+linux = ["~/.pi/agent/sessions/**/*.jsonl", "$PI_CODING_AGENT_DIR/sessions/**/*.jsonl", "$PI_CODING_AGENT_SESSION_DIR/**/*.jsonl"]
+windows = ["%USERPROFILE%\\.pi\\agent\\sessions\\**\\*.jsonl", "%PI_CODING_AGENT_DIR%\\sessions\\**\\*.jsonl", "%PI_CODING_AGENT_SESSION_DIR%\\**\\*.jsonl"]

@@ -303,3 +303,136 @@ Cost: $0.03 message, $0.13 session.  \n",
     let replies: Vec<String> = s.messages.iter().filter(|m| m.role == "assistant").map(|m| text_of(&m.blocks)).collect();
     assert_eq!(replies, vec!["hi there".to_string(), "sure".to_string()], "a Cost line is not a reply");
 }
+
+#[test]
+fn aider_marked_legacy_home_still_reads_every_legacy_name() {
+    let d = tempdir().unwrap();
+    let root = d.path().join(".aider");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let history = "\n# aider chat started at 2026-10-12 09:00:00\n\n#### legacy prompt  \n\nlegacy answer\n";
+    fs::write(root.join(".aider.chat.history.md"), history).unwrap();
+    fs::write(root.join("nested/backup.aider.chat.history.md"), history).unwrap();
+
+    let adapter = get_builtin_adapter("aider").unwrap();
+    let source = adapter.history_sources[0].clone();
+    let root = root.canonicalize().unwrap();
+    let context = orrery_adapters::engine::SourceContext {
+        store: orrery_adapters::model::StoreIdentity::new(
+            adapter.store_namespace.as_deref().unwrap_or("aider"),
+            &root.to_string_lossy(),
+            "default",
+        ),
+        approved_roots: vec![root.clone()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = orrery_adapters::boundary::ReadBoundary::new(&context.approved_roots)
+        .unwrap()
+        .with_aider_legacy_home(true);
+    let batches = orrery_adapters::modules::dispatch_module_batches(
+        "aider", &adapter, &source, &context, &boundary, &root,
+    )
+    .unwrap();
+    assert_eq!(batches.len(), 2, "the legacy home store keeps the recursive 0.1.11 shapes");
+    assert!(batches
+        .iter()
+        .any(|b| b.source.source_path == "nested/backup.aider.chat.history.md"));
+}
+
+#[test]
+fn aider_project_named_dot_aider_reads_only_its_exact_history() {
+    let d = tempdir().unwrap();
+    let project = d.path().join("project").join(".aider");
+    let nested = project.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let root_history = "\n# aider chat started at 2026-10-12 09:00:00\n\n#### project prompt  \n\nproject answer\n";
+    let nested_history = "\n# aider chat started at 2026-10-12 10:00:00\n\n#### edit-now  \n\nnested answer\n";
+    fs::write(project.join(".aider.chat.history.md"), root_history).unwrap();
+    fs::write(nested.join("backup.aider.chat.history.md"), nested_history).unwrap();
+
+    let adapter = get_builtin_adapter("aider").unwrap();
+    let source = adapter.history_sources[0].clone();
+    let root = project.canonicalize().unwrap();
+    let context = orrery_adapters::engine::SourceContext {
+        store: orrery_adapters::model::StoreIdentity::new(
+            adapter.store_namespace.as_deref().unwrap_or("aider"),
+            &root.to_string_lossy(),
+            "default",
+        ),
+        approved_roots: vec![root.clone()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = orrery_adapters::boundary::ReadBoundary::new(&context.approved_roots).unwrap();
+    let batches = orrery_adapters::modules::dispatch_module_batches(
+        "aider", &adapter, &source, &context, &boundary, &root,
+    )
+    .unwrap();
+
+    assert_eq!(batches.len(), 1, "a project named .aider is still only a project");
+    assert_eq!(batches[0].source.source_path, ".aider.chat.history.md");
+    assert_eq!(batches[0].sessions.len(), 1);
+    let root_text = root.to_string_lossy().to_string();
+    assert_eq!(
+        batches[0].sessions[0].session.project_root.as_deref(),
+        Some(root_text.as_str())
+    );
+    let stored = serde_json::to_string(&batches[0].sessions).unwrap();
+    assert!(stored.contains("project prompt"));
+    assert!(!stored.contains("edit-now"), "a nested backup must not be read: {stored}");
+}
+
+#[test]
+fn aider_token_report_ends_an_answer_left_inside_a_code_fence() {
+    let d = tempdir().unwrap();
+    write_history(
+        d.path(),
+        ".aider.chat.history.md",
+        "\n# aider chat started at 2026-10-12 09:00:00\n\n\
+#### unfinished code please  \n\n\
+Here is the example.\n\
+```python\n\
+print(\"hi\")\n\
+#### not a prompt inside the code\n\n\
+> Tokens: 123 sent, 17 received.  \n\n\
+#### SECOND-PROMPT  \n\n\
+second answer\n\n\
+> Tokens: 123 sent, 17 received.  \n",
+    );
+    let session = &batches("aider", d.path())[0].sessions[0];
+    let users: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| text_of(&m.blocks))
+        .collect();
+    assert_eq!(users, vec!["unfinished code please".to_string(), "SECOND-PROMPT".to_string()]);
+    let assistant = session
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && text_of(&m.blocks).contains("print"))
+        .expect("first assistant answer");
+    assert!(text_of(&assistant.blocks).contains("#### not a prompt inside the code"));
+    assert!(!text_of(&assistant.blocks).contains("SECOND-PROMPT"));
+    assert_eq!(session.session.usage.input_tokens, Some(246));
+    assert_eq!(session.session.usage.output_tokens, Some(34));
+}
+
+#[test]
+fn aider_user_lines_keep_their_own_spaces() {
+    let d = tempdir().unwrap();
+    write_history(
+        d.path(),
+        ".aider.chat.history.md",
+        "\n# aider chat started at 2026-10-12 09:00:00\n\n\
+#### \x20\x20\x20\x20indented code\x20\x20\n\
+#### \x20\x20\x20\x20中\x20\x20\x20\x20\n\
+#### last row\x20\x20\n\n\
+answer\n",
+    );
+    let session = &batches("aider", d.path())[0].sessions[0];
+    let user = session.messages.iter().find(|m| m.role == "user").expect("user prompt");
+    assert_eq!(text_of(&user.blocks), "    indented code\n    中  \nlast row");
+}

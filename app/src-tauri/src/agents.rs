@@ -75,7 +75,9 @@ pub fn compute_coverage(spec: &AdapterDef) -> Vec<String> {
         coverage.push("history".to_string());
     }
 
-    if spec.kind == "cli" || spec.id == "claude-code" || spec.id == "codex-cli" {
+    if (spec.kind == "cli" || spec.id == "claude-code" || spec.id == "codex-cli")
+        && spec.id != "pi"
+    {
         coverage.push("live".to_string());
     }
 
@@ -269,6 +271,14 @@ mod tests {
         assert!(codex.data_paths.is_empty());
         assert!(codex.coverage.contains(&"detect".to_string()));
         assert!(codex.coverage.contains(&"history".to_string()));
+
+        let pi = result
+            .iter()
+            .find(|a| a.id == "pi")
+            .expect("pi must be present");
+        assert!(pi.coverage.contains(&"detect".to_string()));
+        assert!(pi.coverage.contains(&"history".to_string()));
+        assert!(!pi.coverage.contains(&"live".to_string()), "pi has no live watcher");
     }
 
     /// Formerly ran detection on the real machine; tests never read the real home folder, so this

@@ -10,6 +10,7 @@ pub mod goose;
 #[path = "hermes-agent-cli.rs"]
 pub mod hermes_agent_cli;
 pub mod opencode;
+pub mod pi;
 #[path = "t3-code.rs"]
 pub mod t3_code;
 
@@ -220,6 +221,7 @@ pub fn is_root_module(name: &str) -> bool {
             | "kilo-code"
             | "continue"
             | "cursor-cli"
+            | "pi"
             | "t3-code"
     )
 }
@@ -482,6 +484,7 @@ fn dispatch_module_batches_unchecked(
         // deleted file never changes another file's checkpoint and a failed read is reported.
         "aider" => aider::parse_batches(adapter, source, context, boundary, root),
         "amp" => amp::parse_batches(adapter, source, context, boundary, root),
+        "pi" => pi::parse_batches(adapter, source, context, boundary, root),
 
         // R2 modules
         "kimi-code-cli" | "kimi_code_cli" => kimi_code_cli::process(adapter, source, context, boundary, root),
