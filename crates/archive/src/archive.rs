@@ -1154,7 +1154,7 @@ impl Archive {
     /// The distinct stored documents a source is linked to. Importers use these ids, rather than
     /// per-source row counts, so one document shared by sources is counted once.
     pub fn source_session_ids(&self, key: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
         let ids = s.query_map(params![key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
