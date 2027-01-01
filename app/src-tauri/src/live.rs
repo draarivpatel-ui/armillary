@@ -1052,6 +1052,8 @@ struct Learned {
     /// `None` when the file could not be read. Then the next look tries again.
     header: Option<SessionHeader>,
     waiting: Option<bool>,
+    /// Whether the answer of a Claude Code subagent is there.
+    answered: Option<bool>,
     /// The last turn of a Codex chat, and whether it was read for this stamp.
     turn: Option<CodexTurn>,
     turn_is_read: bool,
@@ -1075,6 +1077,7 @@ impl Learned {
                 first_seen_ms,
                 header: parse_session_header(agent_id, path),
                 waiting: None,
+                answered: None,
                 turn: before.filter(|known| stamp.grew_from(&known.stamp))
                     .and_then(|known| known.turn)
                     .filter(|turn| !turn.mark.is_empty()),
@@ -1094,6 +1097,13 @@ impl Learned {
             self.waiting = is_waiting_record(agent_id, path);
         }
         self.waiting == Some(true)
+    }
+
+    fn subagent_has_answered(&mut self, path: &Path) -> bool {
+        if self.answered.is_none() {
+            self.answered = claude_has_answered(path);
+        }
+        self.answered == Some(true)
     }
 
     fn codex_turn(&mut self, path: &Path) -> Turn {
@@ -1626,8 +1636,11 @@ impl LiveDetector {
                 let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
-                // A subagent has no state of its own. It is listed only while its file is being written.
-                if shares_parent_process && quiet_ms >= idle_threshold_ms {
+                // A subagent has no state of its own. It is listed only while its file is being written,
+                // and not after its answer: the window it ran in can stay open for hours.
+                if shares_parent_process
+                    && (quiet_ms >= idle_threshold_ms || files_seen[index].1.subagent_has_answered(&file_path))
+                {
                     continue;
                 }
                 let own_status = own_status.filter(|_| !shares_parent_process);
@@ -2356,6 +2369,33 @@ struct PayloadTypeProbe {
 struct ItemTypeProbe {
     #[serde(rename = "type")]
     item_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeTurnProbe {
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    message: Option<ClaudeStopProbe>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStopProbe {
+    stop_reason: Option<String>,
+}
+
+/// Whether the last message of a Claude Code transcript is an answer that ends the turn. Notes that
+/// Claude Code makes for itself can stand behind it. `None` when the file could not be read.
+fn claude_has_answered(path: &Path) -> Option<bool> {
+    let mut file = open_history_file(path)?;
+    let len = file.metadata().ok()?.len();
+    let lines = read_part(&mut file, len.saturating_sub(256 << 10), len)?;
+    let last = lines.rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<ClaudeTurnProbe>(line).ok())
+        .find(|probe| matches!(probe.record_type.as_deref(), Some("user" | "assistant")));
+    Some(last.is_some_and(|probe| {
+        probe.record_type.as_deref() == Some("assistant")
+            && probe.message.and_then(|message| message.stop_reason).as_deref() == Some("end_turn")
+    }))
 }
 
 /// `None` when the file has no line that could be read.
@@ -4703,6 +4743,34 @@ mod tests {
             for id in &subagent_ids[1..] {
                 assert!(!list.iter().any(|live| live.session_id == id.as_str()), "{status}: quiet subagent listed: {list:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_subagent_with_its_answer_is_not_working() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("parent", 30)], now);
+        claude_status(dir.path(), 41, "parent", start, "idle");
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", now);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        // What Claude Code 2.1.358 wrote, one after the other. The note came behind the answer in one of seven.
+        let call = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"tool_use"}}"#;
+        let result = r#"{"type":"user","message":{"role":"user","content":[]}}"#;
+        let note = r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#;
+        let answer = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"end_turn"}}"#;
+        let working = Some((LiveState::Working, Some(41)));
+        for (line, expected) in [
+            (call, working), (result, working), (note, working), (answer, None), (note, None),
+            // The parent can send it another message.
+            (result, working), (answer, None),
+        ] {
+            let mut text = fs::read_to_string(&subagent).unwrap();
+            text.push_str(line);
+            text.push('\n');
+            fs::write(&subagent, text).unwrap();
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), expected, "after {line}");
         }
     }
 
