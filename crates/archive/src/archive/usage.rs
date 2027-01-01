@@ -504,7 +504,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         .collect();
     let mut prefix_cache = HashMap::new();
 
-    for (_, places) in by_answer {
+    for (key, places) in by_answer {
         let mut first_in_session = BTreeMap::<usize, usize>::new();
         let mut repeated = HashSet::new();
         for (session_index, message_index) in places.iter().copied() {
@@ -535,6 +535,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
             .collect();
         let owner = (owners.len() == 1).then(|| owners[0]);
 
+        let proven_by_id = matches!(key, AnswerKey::Id(_));
         if let Some(owner) = owner {
             let owner_session = &sessions[owner];
             for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
@@ -545,7 +546,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
                 if sessions[copy].model.is_some() && sessions[copy].model == owner_session.model {
                     decision.unknown_model = true;
                 }
-                if owner_message.at != copy_message.at {
+                if !proven_by_id && owner_message.at != copy_message.at {
                     decision.uncountable = true;
                     continue;
                 }
