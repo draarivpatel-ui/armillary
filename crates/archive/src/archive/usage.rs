@@ -507,7 +507,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
     for (_, places) in by_answer {
         let mut first_in_session = BTreeMap::<usize, usize>::new();
         let mut repeated = HashSet::new();
-        for (session_index, message_index) in places {
+        for (session_index, message_index) in places.iter().copied() {
             if first_in_session.insert(session_index, message_index).is_some() {
                 repeated.insert(session_index);
             }
@@ -538,9 +538,6 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         if let Some(owner) = owner {
             let owner_session = &sessions[owner];
             for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
-                if copy_message_index >= sessions[copy].messages.len() {
-                    eprintln!("copy index missing copy={copy} at={copy_message_index} len={} session={} messages={:?}", sessions[copy].messages.len(), sessions[copy].session_id, sessions[copy].messages);
-                }
                 let copy_message = &sessions[copy].messages[copy_message_index];
                 let owner_message_index = places.iter().find(|(session_index, _)| *session_index == owner).map(|(_, message_index)| *message_index).unwrap();
                 let owner_message = &owner_session.messages[owner_message_index];
@@ -583,19 +580,10 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
                 }
             }
         } else {
-            // Without an owner, count nothing that more than one side appears to have counted. A
-            // count present on only one side is independent evidence and stays where it is.
-            let mut counted = Vec::new();
-            for (session_index, message_index) in places {
-                let at = sessions[session_index].messages[message_index].at;
-                if !observations_at(&observation_index[session_index], &sessions[session_index].observations, at).is_empty() {
-                    counted.push(session_index);
-                }
-            }
-            if counted.len() > 1 {
-                for session_index in counted {
-                    decisions.entry(sessions[session_index].session_id.clone()).or_insert_with(CopyDecision::default).uncountable = true;
-                }
+            // Without an owner the archive cannot tell which chat the shared answer belongs to.
+            // Both sides are left out with the unclear-use notice rather than guessed by order.
+            for (session_index, _) in places.iter().copied() {
+                decisions.entry(sessions[session_index].session_id.clone()).or_insert_with(CopyDecision::default).uncountable = true;
             }
         }
     }
