@@ -70,7 +70,7 @@ describe("buildBlocks", () => {
     const { blocks } = buildBlocks(messages, []);
     const elapsed = performance.now() - started;
     expect(blocks[0].isError).toBe(false);
-    expect(elapsed).toBeLessThan(1000);
+    expect(elapsed).toBeLessThan(200);
   });
 
   it("still sees an error after spaces at the start of a line", () => {
@@ -113,7 +113,7 @@ describe("buildBlocks", () => {
     ];
     const started = performance.now();
     const { blocks } = buildBlocks(messages, []);
-    expect(performance.now() - started).toBeLessThan(500);
+    expect(performance.now() - started).toBeLessThan(200);
     expect(blocks[0].isError).toBe(false);
   });
 
