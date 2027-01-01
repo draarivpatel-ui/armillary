@@ -26,58 +26,39 @@ fn length(lines: &[Value]) -> usize {
     lines.iter().map(|l| format!("{l}\n").len()).sum()
 }
 
-fn shapes(entries: Vec<(Option<String>, Vec<String>, Option<u64>)>) -> Vec<(Vec<String>, Option<u64>)> {
-    let mut all: Vec<_> = entries.into_iter().map(|(_, words, tokens)| (words, tokens)).collect();
-    all.sort();
-    all
-}
-
-fn shape(words: &[&str], tokens: u64) -> (Vec<String>, Option<u64>) {
-    (words.iter().map(|word| word.to_string()).collect(), Some(tokens))
-}
-
 #[test]
-fn a_rewind_after_an_import_keeps_the_original_and_continuation_as_entries() {
+fn a_rewind_after_an_import_moves_the_turns_out_of_the_conversation() {
     let lab = Lab::new("codex-cli");
     let folder = ".codex/sessions/2026/12/01";
+    let words = |now: &[&str], tokens: u64, back: &[&str]| {
+        let told = |id: String, of: Option<&str>, title: Option<String>, words: &[&str], tokens| {
+            (id, of.map(String::from), title, words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), tokens)
+        };
+        let mut all = vec![told(THREAD.into(), None, None, now, Some(tokens))];
+        if let Some(first) = back.first() {
+            all.push(told(format!("{THREAD}#taken-back"), Some(THREAD), Some(format!("Taken back: {first}")), back, None));
+        }
+        all
+    };
     let mut one = vec![header(0, None)];
     for (i, word) in ["Amber", "Bronze", "Cobalt"].iter().enumerate() {
         one.extend(turn(1 + 2 * i as u64, word, 100 * (i as u64 + 1)));
     }
     lab.write(&format!("{folder}/rollout-2026-12-01T12-00-00-{THREAD}.jsonl"), &one);
-    assert_eq!(shapes(lab.import_entries()), vec![shape(&["Amber", "Bronze", "Cobalt"], 300)]);
+    assert_eq!(lab.import(), words(&["Amber", "Bronze", "Cobalt"], 300, &[]));
 
     let after = |lines: usize| Some(json!({"thread_id": THREAD, "end_ordinal_exclusive": lines, "end_byte_offset": length(&one[..lines])}));
     let second = format!("{folder}/rollout-2026-12-01T13-00-00-{THREAD}_01a2ccd2-0000-7000-8000-000000000002.jsonl");
     let mut two = vec![header(5, after(5))];
     two.extend(turn(6, "Denim", 210));
     lab.write(&second, &two);
-    assert_eq!(
-        shapes(lab.import_entries()),
-        vec![
-            shape(&["Amber", "Bronze", "Cobalt"], 300),
-            shape(&["Amber", "Bronze", "Denim"], 210),
-        ],
-    );
+    assert_eq!(lab.import(), words(&["Amber", "Bronze", "Denim"], 210, &["Cobalt"]));
     two.extend(turn(8, "Emerald", 320));
     lab.write(&second, &two);
-    assert_eq!(
-        shapes(lab.import_entries()),
-        vec![
-            shape(&["Amber", "Bronze", "Cobalt"], 300),
-            shape(&["Amber", "Bronze", "Denim", "Emerald"], 320),
-        ],
-    );
+    assert_eq!(lab.import(), words(&["Amber", "Bronze", "Denim", "Emerald"], 320, &["Cobalt"]));
 
     let mut three = vec![header(3, after(3))];
     three.extend(turn(4, "Fuchsia", 110));
     lab.write(&format!("{folder}/rollout-2026-12-01T14-00-00-{THREAD}_01a2ccd3-0000-7000-8000-000000000003.jsonl"), &three);
-    assert_eq!(
-        shapes(lab.import_entries()),
-        vec![
-            shape(&["Amber", "Bronze", "Cobalt"], 300),
-            shape(&["Amber", "Bronze", "Denim", "Emerald"], 320),
-            shape(&["Amber", "Fuchsia"], 110),
-        ],
-    );
+    assert_eq!(lab.import(), words(&["Amber", "Fuchsia"], 110, &["Bronze", "Cobalt", "Denim", "Emerald"]));
 }

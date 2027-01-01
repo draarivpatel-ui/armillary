@@ -3258,7 +3258,7 @@ fn against_other_file(
 /// The agents with one file per conversation, whose whole folder is read, so also a backup next to it. A copy
 /// that went another way is kept as a document of its own there. For the others it is refused and named.
 fn keeps_branches(source: &SourceProvenance) -> bool {
-    matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue" | "codex-cli")
+    matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
 fn statuses_json(f: &SessionFilter) -> Option<String> {
     f.statuses

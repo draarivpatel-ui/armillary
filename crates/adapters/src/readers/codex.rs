@@ -3,7 +3,7 @@
 use crate::boundary::{ReadBoundary, MAX_SOURCE_BYTES};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,109 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
     let tail = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?.get(19..)?.strip_prefix('-')?;
     let (thread, id) = tail.split_once('_').unwrap_or((tail, tail));
     (thread.len() == 36 && id.len() == 36).then_some((thread, id))
+}
+
+/// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
+/// record of an earlier one the conversation still counts. Put these rollouts behind the first one of the thread,
+/// in the order they were started, so that no record changes its place. The flags say which records were taken back.
+/// `None`: this is not the first rollout, there is no other one, or they do not fit together.
+pub(crate) fn with_reverts(
+    file: &Path,
+    bytes: &[u8],
+    files: &[PathBuf],
+    boundary: &ReadBoundary,
+    shadowed: &HashSet<PathBuf>,
+) -> Option<(Vec<u8>, Vec<bool>, bool)> {
+    let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
+    // The ids are UUIDs that start with the time. Of several copies the best one counts, as for a fork.
+    let mut later: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    for (path, id) in files.iter().filter_map(|f| {
+        rollout(f)
+            .filter(|(t, id)| *t == thread && t != id && !shadowed.contains(f))
+            .map(|r| (f, r.1))
+    }) {
+        later.entry(id).or_default().push(path);
+    }
+    if later.is_empty() {
+        return None;
+    }
+    let header = |bytes: &[u8]| -> Option<Value> {
+        let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
+        let first: Value = serde_json::from_slice(line).ok()?;
+        (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
+    };
+    let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
+    for (id, mut copies) in later {
+        copies.sort_by_key(|file| {
+            (file.to_string_lossy().contains("archived_sessions"), file.extension().is_some_and(|e| e == "zst"))
+        });
+        parts.push(copies.iter().find_map(|file| {
+            let raw = boundary.read(file).ok()?.bytes;
+            let plain = if file.extension().is_some_and(|e| e == "zst") { decompress(&raw).ok()? } else { raw };
+            let first = header(&plain)?;
+            Some((id, plain, first))
+        })?);
+    }
+    // The last one is the conversation. Follow it back to see how much of the others is still in it.
+    let last = parts.len() - 1;
+    let mut counts = vec![0; parts.len()];
+    counts[last] = parts[last].1.len();
+    let mut at = last;
+    while let Some(base) = parts[at].2.pointer("/payload/history_base").filter(|b| !b.is_null()) {
+        let Some(before) = parts[..at].iter().position(|(id, ..)| base["thread_id"] == *id) else {
+            // The first rollout can be a fork of another thread. That is read below.
+            if at == 0 { break } else { return None }
+        };
+        let end = usize::try_from(base["end_byte_offset"].as_u64()?).ok()?;
+        if end == 0 || parts[before].1.get(end - 1) != Some(&b'\n') {
+            return None;
+        }
+        counts[before] = end;
+        at = before;
+    }
+    let (mut joined, mut taken_back, mut shortened) = (Vec::new(), Vec::new(), false);
+    for (i, (_, mut part, _)) in parts.into_iter().enumerate() {
+        let mut counts = counts[i];
+        if i < last {
+            // Nothing is written there any more, so half a line stays one.
+            part.truncate(part.iter().rposition(|b| *b == b'\n')? + 1);
+        }
+        if i == 0 {
+            let own = part.len();
+            (part, shortened) = with_history(part, files, boundary).ok()?;
+            if counts > 0 {
+                counts += part.len() - own;
+            }
+        }
+        if i < last {
+            let (kept, all) = (parse_jsonl(&part[..counts]).ok()?.len(), parse_jsonl(&part[..]).ok()?.len());
+            taken_back.extend((0..all).map(|record| record >= kept));
+        }
+        joined.append(&mut part);
+        if joined.len() > MAX_SOURCE_BYTES as usize {
+            return None;
+        }
+    }
+    Some((joined, taken_back, shortened))
+}
+
+/// Whether this rollout is read with the first one of its thread.
+pub(crate) fn read_with_the_first(
+    agent: &str,
+    file: &Path,
+    files: &[PathBuf],
+    boundary: &ReadBoundary,
+    shadowed: &HashSet<PathBuf>,
+) -> bool {
+    if !keeps_rollouts(agent) {
+        return false;
+    }
+    let Some((thread, _)) = rollout(file).filter(|(thread, id)| thread != id) else { return false };
+    files.iter().filter(|f| rollout(f) == Some((thread, thread))).any(|first| {
+        let Ok(raw) = boundary.read(first) else { return false };
+        let plain = if first.extension().is_some_and(|e| e == "zst") { decompress(&raw.bytes) } else { Ok(raw.bytes) };
+        plain.is_ok_and(|bytes| with_reverts(first, &bytes, files, boundary, shadowed).is_some())
+    })
 }
 
 

@@ -11,7 +11,7 @@ use crate::readers::{
 };
 use serde_json::Value;
 use std::{
-    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -87,7 +87,9 @@ impl AdapterEngine {
             let files = select_files(&root, &patterns)?;
             let prefix_shadowed = codex::prefix_shadowed(&adapter.id, &files, &boundary);
             for file in &files {
-                if prefix_shadowed.contains(file) {
+                if prefix_shadowed.contains(file)
+                    || codex::read_with_the_first(&adapter.id, file, &files, &boundary, &prefix_shadowed)
+                {
                     continue;
                 }
                 let relative = file
@@ -95,7 +97,7 @@ impl AdapterEngine {
                     .to_string_lossy()
                     .replace('\\', "/");
                 batches.push(Self::read_source_guarded(
-                    adapter, source, &context, &boundary, file, &relative, &files,
+                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed,
                 ));
             }
         }
@@ -209,14 +211,16 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !prefix_shadowed.contains(file) {
+            if !prefix_shadowed.contains(file)
+                && !codex::read_with_the_first(&adapter.id, file, files, &boundary, &prefix_shadowed)
+            {
                 manifest.push((file, relative));
             }
         }
         let mut batches = vec![];
         for (file, relative) in manifest {
             batches.push(Self::read_source_guarded(
-                adapter, source, context, &boundary, file, &relative, files,
+                adapter, source, context, &boundary, file, &relative, files, &prefix_shadowed,
             ));
         }
         Ok(batches)
@@ -231,9 +235,10 @@ impl AdapterEngine {
         file: &Path,
         relative: &str,
         files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
     ) -> ImportBatch {
         let read = crate::modules::shared::guarded(|| {
-            Self::read_source(adapter, source, context, boundary, file, relative, files)
+            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed)
         });
         match read {
             Ok(batch) => batch,
@@ -273,6 +278,7 @@ impl AdapterEngine {
         file: &Path,
         relative: &str,
         files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -323,7 +329,11 @@ impl AdapterEngine {
                 }
                 if codex::keeps_rollouts(&adapter.id) {
                     let shortened;
-                    (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary, prefix_shadowed) {
+                        (bytes.bytes, taken_back, shortened) = whole;
+                    } else {
+                        (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    }
                     if shortened {
                         // No parent copy has the part this fork starts from. The child's own rows
                         // still come in, and a later scan drops the notice when the parent is back.

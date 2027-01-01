@@ -215,7 +215,7 @@ fn equal_words_in_known_different_turns_are_not_paired() {
 
 
 #[test]
-fn a_rewound_copy_is_a_second_entry_not_a_hidden_answer() {
+fn a_rewound_rollout_moves_undone_turns_out_of_the_conversation() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
     let h = first(p);
@@ -224,9 +224,10 @@ fn a_rewound_copy_is_a_second_entry_not_a_hidden_answer() {
     continuation(p, "sessions/2026/12/01", &[h, new_prompt, reply(6, "new", "newanswer"), meter(7, 2)]);
     let a = Archive::in_memory().unwrap();
     read(&a, "codex-cli", p, 1);
+    assert_eq!(display(&a), ["start", "ready", "retry", "newanswer"]);
+    assert_eq!(a.stats().unwrap().messages, 6);
     let all = all_display(&a);
-    assert!(all.iter().any(|s| s == "oldanswer"), "{all:?}");
-    assert!(all.iter().any(|s| s == "newanswer"), "{all:?}");
+    assert!(all.iter().any(|s| s == "oldanswer"), "the undone answer stays in taken back: {all:?}");
 }
 
 #[test]
