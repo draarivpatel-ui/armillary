@@ -495,20 +495,68 @@ struct ClaudeSays {
     session_id: String,
     started_at: i64,
     status: Option<String>,
+    /// Which of the Claude Code folders the file is in. A copied folder has the same chat ids.
+    #[serde(skip)]
+    home: usize,
+    #[serde(skip)]
+    written_at: i64,
 }
 
-/// Claude Code's folder for a transcript: what holds `projects`.
-fn claude_home(transcript: &Path) -> Option<&Path> {
-    transcript.ancestors().find(|dir| dir.ends_with("projects"))?.parent()
+/// Claude Code's folder for a transcript or a history folder: what holds `projects`.
+fn claude_home(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|dir| dir.ends_with("projects"))?.parent()
 }
 
-fn claude_says(home: &Path, process: &ProcessInfo) -> Option<ClaudeSays> {
-    use std::io::Read;
-    let file = open_history_file(&home.join("sessions").join(format!("{}.json", process.pid)))?;
-    let says: ClaudeSays = serde_json::from_reader(file.take(64 << 10)).ok()?;
-    // A killed process leaves its file behind, and its number can be given to a new one.
-    let of_this_run = process.started_at.is_some_and(|start| says.started_at >= start);
-    (says.pid == process.pid && of_this_run).then_some(says)
+/// The status files are read through the boundary of the whole folder, so a link at `sessions` to
+/// another place is refused and a link at the folder itself is not.
+struct ClaudeHome {
+    real: PathBuf,
+    boundary: orrery_adapters::boundary::ReadBoundary,
+}
+
+impl ClaudeHome {
+    fn open(home: &Path) -> Option<Self> {
+        let real = home.canonicalize().ok()?;
+        let boundary = orrery_adapters::boundary::ReadBoundary::new(std::slice::from_ref(&real)).ok()?;
+        Some(Self { real, boundary })
+    }
+}
+
+/// Claude Code writes its file once it is ready, 1 to 6 seconds after the process began.
+const CLAUDE_LAUNCH_MS: i64 = 120_000;
+
+impl ClaudeSays {
+    fn read(home: &ClaudeHome, process: &ProcessInfo) -> Option<Self> {
+        use std::io::Read;
+        let started = process.started_at?;
+        let path = home.real.join("sessions").join(format!("{}.json", process.pid));
+        let source = home.boundary.open(&path).ok()?;
+        let mut says: Self = serde_json::from_reader(source.file.take(64 << 10)).ok()?;
+        says.written_at = Stamp::of(&source.metadata).mtime_ms;
+        // A killed process leaves its file behind, and its number can be given to a new one.
+        let of_this_run = (started..=started + CLAUDE_LAUNCH_MS).contains(&says.started_at);
+        (says.pid == process.pid && of_this_run).then_some(says)
+    }
+
+    /// Of two processes with one chat the one at work counts, and only when no other says something
+    /// else does the chat wait for the person.
+    fn rank(&self) -> u8 {
+        match self.status.as_deref() {
+            Some("busy") => 0,
+            Some("idle") => 1,
+            Some("waiting") => 3,
+            _ => 2,
+        }
+    }
+
+    fn is_about(&self, home: Option<usize>, header: &SessionHeader, path: &Path) -> bool {
+        Some(self.home) == home
+            && match &header.session_id {
+                Some(id) => *id == self.session_id,
+                // The first lines can come without an id, but the file always has its name.
+                None => path.file_stem().is_some_and(|name| name == self.session_id.as_str()),
+            }
+    }
 }
 
 /// The script argument index of a supported interpreter. Later positional arguments belong to
@@ -998,6 +1046,8 @@ struct SessionFile {
     session_id: String,
     elapsed_secs: i64,
     project_root: Option<String>,
+    /// The processes that say of themselves that they have this chat.
+    own_processes: HashSet<u32>,
 }
 
 type CanonicalResolver = fn(&str) -> Option<String>;
@@ -1133,6 +1183,9 @@ pub struct LiveDetector {
     pub rate_limiter: RateLimiter,
     /// False when process scanning is switched off: nobody looked at processes.
     pub process_scan: bool,
+    /// Whether the person was told that Claude Code's own status files are read. Until then the
+    /// live view goes by folder and time alone.
+    pub reads_claude_status: bool,
     path_cache: RefCell<CanonicalPathCache>,
     /// By agent and file, and only for files the last look found.
     learned: HashMap<(usize, PathBuf), Learned>,
@@ -1149,6 +1202,7 @@ impl LiveDetector {
             known_agents: Vec::new(),
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
+            reads_claude_status: false,
             path_cache: RefCell::new(CanonicalPathCache::default()),
             learned: HashMap::new(),
         };
@@ -1235,11 +1289,33 @@ impl LiveDetector {
             files.sort_by(|a, b| b.1.mtime_ms.cmp(&a.1.mtime_ms).then_with(|| a.0.cmp(&b.0)));
 
             let mut says: HashMap<u32, ClaudeSays> = HashMap::new();
-            if agent.agent_id == "claude-code" {
-                let homes: BTreeSet<&Path> = files.iter().filter_map(|(path, _)| claude_home(path)).collect();
+            // Each folder under the name it was found by, with its place in `homes`.
+            let mut home_of: HashMap<PathBuf, Option<usize>> = HashMap::new();
+            if agent.agent_id == "claude-code" && self.reads_claude_status {
+                let mut homes: Vec<ClaudeHome> = Vec::new();
+                let roots = self.history_folders(agent);
+                let found = roots.iter().chain(files.iter().map(|(path, _)| path));
+                let names: BTreeSet<&Path> = found.filter_map(|path| claude_home(path)).collect();
+                for name in names {
+                    let place = ClaudeHome::open(name).map(|home| {
+                        homes.iter().position(|known| known.real == home.real).unwrap_or_else(|| {
+                            homes.push(home);
+                            homes.len() - 1
+                        })
+                    });
+                    home_of.insert(name.to_path_buf(), place);
+                }
                 for process in running_processes.iter().filter(|p| agent.binaries.contains(&p.binary)) {
-                    if let Some(own) = homes.iter().find_map(|home| claude_says(home, process)) {
-                        says.insert(process.pid, own);
+                    let mut own = Vec::new();
+                    for (place, home) in homes.iter().enumerate() {
+                        if stop.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        own.extend(ClaudeSays::read(home, process).map(|says| ClaudeSays { home: place, ..says }));
+                    }
+                    // One process writes in one folder. Two files are a copy, and which is not known.
+                    if let (Some(only), None) = (own.pop(), own.pop()) {
+                        says.insert(process.pid, only);
                     }
                 }
             }
@@ -1288,8 +1364,15 @@ impl LiveDetector {
                     now_ms,
                     &self.path_cache,
                 );
+                let own_processes: HashSet<u32> = if says.is_empty() {
+                    HashSet::new()
+                } else {
+                    let home = claude_home(&file_path).and_then(|name| home_of.get(name).copied().flatten());
+                    says.iter().filter(|(_, own)| own.is_about(home, &files_seen[index].1.header, &file_path)).map(|(pid, _)| *pid).collect()
+                };
                 if let Some(own) = running_processes.iter()
-                    .find(|p| says.get(&p.pid).is_some_and(|own| own.session_id == native_id))
+                    .filter(|p| own_processes.contains(&p.pid))
+                    .min_by_key(|p| (says[&p.pid].rank(), p.pid))
                 {
                     candidates = vec![own];
                 }
@@ -1302,6 +1385,7 @@ impl LiveDetector {
                     session_id,
                     elapsed_secs,
                     project_root: project_root.clone(),
+                    own_processes,
                 };
                 if candidates.is_empty() {
                     if elapsed_secs <= self.config.active_window_secs as i64 {
@@ -1337,7 +1421,7 @@ impl LiveDetector {
                     }
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
-                        .filter(|p| says.get(&p.pid).is_none_or(|own| own.session_id == session.native_id))
+                        .filter(|p| !says.contains_key(&p.pid) || session.own_processes.contains(&p.pid))
                         .filter(|p| {
                             says.contains_key(&p.pid) || !exact_owner_pids.contains(&p.pid)
                                 || process_exactly_in_root(
@@ -1418,7 +1502,9 @@ impl LiveDetector {
                 }
                 let is_alive = matching_process.is_some();
                 let pid = matching_process.map(|p| p.pid);
-                let own_status = pid.and_then(|pid| says.get(&pid)).and_then(|own| own.status.as_deref());
+                let own = pid.and_then(|pid| says.get(&pid));
+                let own_status = own.and_then(|own| own.status.as_deref())
+                    .filter(|status| matches!(*status, "busy" | "idle" | "waiting"));
                 let process = matching_process.map(|p| ProcessIdentity {
                     pid: p.pid,
                     started_at: p.started_at,
@@ -1454,18 +1540,18 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    own_status == Some("waiting") || files_seen[index].1.is_waiting(&agent.agent_id, &file_path)
+                    match own_status {
+                        // What the process says now counts more than an old record in the chat.
+                        Some(status) => status == "waiting",
+                        None => files_seen[index].1.is_waiting(&agent.agent_id, &file_path),
+                    }
                 } {
                     (
                         LiveState::Waiting,
                         Confidence::High,
                         vec![Evidence {
                             kind: "native_waiting_signal".to_string(),
-                            detail: format!(
-                                "Native waiting event observed in {} for {}",
-                                if own_status == Some("waiting") { "the agent's own status" } else { "session log" },
-                                agent.agent_id
-                            ),
+                            detail: format!("Native waiting event observed in session log for {}", agent.agent_id),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -1505,6 +1591,16 @@ impl LiveDetector {
                     )
                 };
 
+                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan) {
+                    Some((own, status)) => (Confidence::High, vec![Evidence {
+                        kind: evidence[0].kind.clone(),
+                        detail: format!("Process {} says in its own status that it is {status}", own.pid),
+                        native_event_id: None,
+                        at: Some(own.written_at),
+                    }]),
+                    None => (confidence, evidence),
+                };
+
                 let since = match self.state_tracker.get(&session_id) {
                     Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since.min(now_ms)),
                     _ => Some(now_ms),
@@ -1540,6 +1636,14 @@ impl LiveDetector {
         Some(results)
     }
 
+    /// The folders this agent's chats are looked for in, also while they hold none.
+    fn history_folders(&self, agent: &KnownAgentConfig) -> Vec<PathBuf> {
+        if !self.config.history_roots.is_empty() {
+            return self.config.history_roots.get(&agent.agent_id).cloned().into_iter().collect();
+        }
+        history_globs(agent).iter().map(|pattern| glob_base(pattern)).collect()
+    }
+
     fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, Stamp)> {
         let mut out = Vec::new();
 
@@ -1552,20 +1656,7 @@ impl LiveDetector {
             return out;
         }
 
-        let (scoped_env, _scoped_fs) = crate::archive_api::scope::detection_env();
-        let os = scoped_env.os();
-
-        for pattern in &agent.history_patterns {
-            let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()) {
-                Ok(p) if orrery_adapters::path_expansion::env_rooted(pattern)
-                    && !orrery_adapters::path_expansion::absolute_any_os(&p) => continue,
-                Ok(p) => match orrery_adapters::engine::glob_text_for(pattern, &p, os) {
-                    Some(text) => text,
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
-
+        for expanded_pattern in history_globs(agent) {
             // Every match must really sit under the pattern's fixed folder, must not be a link,
             // and no part of its resolved path may name a credential file (R2-RC-2).
             let base = glob_base(&expanded_pattern).canonicalize().ok();
@@ -1667,6 +1758,20 @@ fn credential_path(path: &Path) -> bool {
         || path
             .components()
             .any(|c| orrery_adapters::credentials::is_credential_place(&c.as_os_str().to_string_lossy()))
+}
+
+/// The patterns an agent's chats are found by, for this computer and its environment.
+fn history_globs(agent: &KnownAgentConfig) -> Vec<String> {
+    let (scoped_env, _scoped_fs) = crate::archive_api::scope::detection_env();
+    let os = scoped_env.os();
+    let expand = |pattern: &String| {
+        let path = orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()).ok()?;
+        if orrery_adapters::path_expansion::env_rooted(pattern) && !orrery_adapters::path_expansion::absolute_any_os(&path) {
+            return None;
+        }
+        orrery_adapters::engine::glob_text_for(pattern, &path, os).map(|text| text.to_string())
+    };
+    agent.history_patterns.iter().filter_map(expand).collect()
 }
 
 /// The fixed folder part of a glob pattern: everything before the first component with a glob
@@ -3984,7 +4089,9 @@ mod tests {
             idle_threshold_secs: 120,
             min_emit_interval: Duration::from_millis(250),
         };
-        LiveDetector::new(config, Box::new(FakeProcessScanner::new(procs)))
+        let mut detector = LiveDetector::new(config, Box::new(FakeProcessScanner::new(procs)));
+        detector.reads_claude_status = true;
+        detector
     }
 
     fn claude_proc(pid: u32, cwd: &str) -> ProcessInfo {
@@ -5465,6 +5572,162 @@ mod tests {
         assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
         fs::write(dir.path().join("sessions/41.json"), "{\"pid\":41").unwrap();
         assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+    }
+
+    #[test]
+    fn the_status_file_is_not_read_before_the_person_was_told() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        detector.reads_claude_status = false;
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        detector.reads_claude_status = true;
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_folder_that_is_a_link_to_another_place_is_not_read() {
+        let (dir, outside) = (tempdir().unwrap(), tempdir().unwrap());
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        fs::create_dir(outside.path().join("sessions")).unwrap();
+        claude_status(outside.path(), 41, "chat", start, "waiting");
+        fs::remove_dir(dir.path().join("sessions")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("sessions"), dir.path().join("sessions")).unwrap();
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        // The whole folder can be a link: then the person keeps it in that other place.
+        fs::remove_file(dir.path().join("sessions")).unwrap();
+        fs::create_dir(dir.path().join("sessions")).unwrap();
+        claude_status(dir.path(), 41, "chat", start, "waiting");
+        let link = outside.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let mut detector = claim_detector(&link.join("projects"), vec![started_process(41, "/proj", start)]);
+        let path = link.join("projects/-proj/chat.jsonl");
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    #[test]
+    fn a_status_from_after_the_start_of_the_process_says_nothing() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let paths = claude_folder(dir.path(), &[("open", 20), ("ended", 7200)], now);
+        let start = now - Duration::from_secs(300);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        // The clock was set back after an earlier process with this number had written its file.
+        claude_status(dir.path(), 41, "ended", now + Duration::from_secs(1800), "waiting");
+        assert_eq!(seen(&mut detector, &paths[0], "open", now), Some((LiveState::Working, Some(41))));
+        assert_eq!(seen(&mut detector, &paths[1], "ended", now), None);
+        // A slow start is no other process.
+        claude_status(dir.path(), 41, "open", start + Duration::from_secs(20), "waiting");
+        assert_eq!(seen(&mut detector, &paths[0], "open", now), Some((LiveState::Waiting, Some(41))));
+    }
+
+    /// Runs itself again with an invented home folder, because the folders are found through it.
+    #[test]
+    fn a_copied_claude_folder_does_not_take_the_process_of_the_other() {
+        const AGAIN: &str = "ARMILLARY_TEST_TWO_CLAUDE_FOLDERS";
+        let Some(home) = std::env::var_os(AGAIN).map(PathBuf::from) else {
+            let dir = tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "live::tests::a_copied_claude_folder_does_not_take_the_process_of_the_other"])
+                .env(AGAIN, &home)
+                .env("HOME", &home)
+                .env("CLAUDE_CONFIG_DIR", home.join("moved"))
+                .env("ARMILLARY_DETECT_SCOPE", "home")
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+            return;
+        };
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let detector = |pids: &[u32]| {
+            let processes = pids.iter().map(|pid| started_process(*pid, "/proj", start)).collect();
+            let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(processes)));
+            detector.reads_claude_status = true;
+            detector
+        };
+        let (usual, moved) = (home.join(".claude"), home.join("moved"));
+        // The moved folder has a process and no chat yet, so a finished chat elsewhere is not its chat.
+        let copied = claude_folder(&usual, &[("same", 5)], now).remove(0);
+        claude_folder(&moved, &[], now);
+        claude_status(&moved, 41, "same", start, "busy");
+        assert_eq!(seen(&mut detector(&[41]), &copied, "same", now), Some((LiveState::Done, None)));
+        let open = claude_folder(&moved, &[("same", 20)], now).remove(0);
+        assert_eq!(seen(&mut detector(&[41]), &open, "same", now), Some((LiveState::Working, Some(41))));
+        assert!(!matches!(seen(&mut detector(&[41]), &copied, "same", now), Some((_, Some(_)))));
+        // Each folder can have a process of its own.
+        claude_status(&usual, 42, "same", start, "idle");
+        for pids in [[41, 42], [42, 41]] {
+            assert_eq!(seen(&mut detector(&pids), &open, "same", now), Some((LiveState::Working, Some(41))));
+            assert_eq!(seen(&mut detector(&pids), &copied, "same", now), Some((LiveState::Idle, Some(42))));
+        }
+        // Two files for one process are a copy, and then folder and time decide as before.
+        claude_status(&usual, 41, "same", start, "waiting");
+        assert_eq!(seen(&mut detector(&[41]), &copied, "same", now), Some((LiveState::Working, Some(41))));
+    }
+
+    #[test]
+    fn of_two_processes_with_one_chat_the_one_at_work_counts() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 20)], now);
+        for (one, two, wanted) in [
+            ("idle", "busy", (LiveState::Working, Some(42))),
+            ("busy", "waiting", (LiveState::Working, Some(41))),
+            ("waiting", "idle", (LiveState::Idle, Some(42))),
+            ("waiting", "waiting", (LiveState::Waiting, Some(41))),
+            ("busy", "busy", (LiveState::Working, Some(41))),
+        ] {
+            claude_status(dir.path(), 41, "chat", start, one);
+            claude_status(dir.path(), 42, "chat", start, two);
+            for pids in [[41, 42], [42, 41]] {
+                let processes = pids.map(|pid| started_process(pid, "/proj", start)).to_vec();
+                let mut detector = claim_detector(&dir.path().join("projects"), processes);
+                assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some(wanted), "{one} {two} {pids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_present_status_counts_more_than_an_old_record_and_the_evidence_names_it() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(9000);
+        claude_folder(dir.path(), &[], now);
+        let project = dir.path().join("projects/-proj");
+        let path = write_claude_session(&project, "chat.jsonl", "chat", "/proj", true, now - Duration::from_secs(7200));
+        let mut detector = claim_detector(&project, vec![started_process(41, "/worktree", start)]);
+        for (status, state) in [("busy", LiveState::Working), ("idle", LiveState::Idle), ("waiting", LiveState::Waiting)] {
+            claude_status(dir.path(), 41, "chat", start, status);
+            assert_eq!(seen(&mut detector, &path, "chat", now), Some((state, Some(41))));
+            let evidence = detector.scan(ms(now)).remove(0).evidence.remove(0);
+            assert_eq!(evidence.detail, format!("Process 41 says in its own status that it is {status}"));
+            assert!(evidence.at.unwrap() > ms(now) - 60_000, "the time of the status, not of the chat");
+        }
+    }
+
+    #[test]
+    fn a_claude_chat_without_an_id_in_its_first_lines_is_known_by_its_file_name() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let path = claude_folder(dir.path(), &[("chat", 20)], now).remove(0);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "{\"type\":\"progress\",\"cwd\":\"/proj\"}\n".repeat(24) + &text).unwrap();
+        claude_status(dir.path(), 41, "chat", start, "busy");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, LiveState::Working, "{list:?}");
     }
 
     /// A real process called codex in `cwd`, with these arguments.
