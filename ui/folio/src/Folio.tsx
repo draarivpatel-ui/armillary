@@ -424,7 +424,7 @@ export function Folio(props: FolioProps) {
                   <ExportGlyph />
                   HTML
                 </button>
-                <label className="folio-check" title="Masks paths, emails, tokens and keys in the exported file">
+                <label className="folio-check" title="Masks the paths, emails, tokens and keys it recognises. Read the file before you share it.">
                   <input
                     type="checkbox"
                     className="folio-check__box"
