@@ -371,14 +371,15 @@
   gap: var(--space-4); margin-bottom: var(--space-3);
 }
 .almanac-usage__title {
-  margin: 0; font-family: var(--font-display); font-size: var(--text-display-sm);
+  flex: none; margin: 0; font-family: var(--font-display); font-size: var(--text-display-sm);
   font-weight: 600; line-height: var(--line-height-tight); color: var(--color-star);
 }
 .almanac-usage__coverage, .almanac-usage__note {
   margin: 0; font-size: var(--text-sm); font-variant-numeric: lining-nums tabular-nums;
-  color: var(--color-dust); white-space: nowrap;
+  color: var(--color-dust);
 }
-.almanac-usage__note { font-size: var(--text-base); white-space: normal; }
+.almanac-usage__coverage { text-align: right; text-wrap: pretty; }
+.almanac-usage__note { font-size: var(--text-base); }
 .almanac-usage__note--error { color: var(--color-vermilion-text); }
 .almanac-usage__scroll { overflow-x: auto; scrollbar-gutter: stable; border-radius: var(--radius-xs); }
 .almanac-usage__scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); }
