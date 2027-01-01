@@ -216,7 +216,7 @@ fn a_fork_copy_has_no_parent_id_and_copied_usage_is_not_counted_again() {
 }
 
 #[test]
-fn a_resume_fork_without_pointers_keeps_copied_usage_out() {
+fn a_resume_fork_without_pointers_reaches_the_archive_question() {
     let copied_user = user("u1", "main", 1);
     let copied_answer = assistant("a1", "main", "msg-parent-1", (100, 10), 2, false, None);
     let fork_user = copied_user.replace("\"main\"", "\"fork\"");
@@ -247,17 +247,13 @@ fn a_resume_fork_without_pointers_keeps_copied_usage_out() {
         ),
         (Some(100), Some(10))
     );
-    assert!(
-        fork.session.usage.observations.is_empty(),
-        "a copy-looking resume file gives the importer no usage at all"
-    );
     assert_eq!(
         (
             fork.session.usage.input_tokens,
             fork.session.usage.output_tokens
         ),
-        (None, None),
-        "the copied answer has no forkedFrom pointer in a resume fork"
+        (Some(140), Some(16)),
+        "without a copying pointer the file itself does not prove which answer was copied"
     );
 }
 

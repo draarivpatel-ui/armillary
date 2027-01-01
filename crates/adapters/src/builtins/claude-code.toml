@@ -3,7 +3,7 @@ name = "Claude Code"
 vendor = "Anthropic"
 family = "Anthropic"
 kind = "cli"
-adapter_version = "1.9.0"
+adapter_version = "1.9.2"
 # Sidechain and subagent files hold only that child's own token records.
 children_count_own_usage = true
 store_namespace = "claude-history"

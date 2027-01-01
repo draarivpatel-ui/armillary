@@ -159,6 +159,51 @@ fn batch_for(
     }
 }
 
+fn stored_claude_session(native: &str, model: &str, version: &str, observations: Value, messages: Value) -> Value {
+    serde_json::json!({
+        "native_id": native,
+        "agent_id": "claude-code",
+        "adapter_id": "claude-code",
+        "adapter_version": version,
+        "status": "done",
+        "ended_at": 9,
+        "model": model,
+        "observations": observations,
+        "messages": messages
+    })
+}
+
+fn strict_fork_sessions(version: &str, fork_model: &str) -> (Value, Value) {
+    let parent_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2}
+    ]);
+    let fork_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2},
+        {"id":"q2","role":"user","text":"own question","at":3},
+        {"id":"a2","role":"assistant","text":"own answer","at":4}
+    ]);
+    let parent = stored_claude_session(
+        "parent",
+        "sonnet",
+        version,
+        serde_json::json!([{"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2}]),
+        parent_messages,
+    );
+    let fork = stored_claude_session(
+        "fork",
+        fork_model,
+        version,
+        serde_json::json!([
+            {"id":"f-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+            {"id":"f-a2","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}
+        ]),
+        fork_messages,
+    );
+    (parent, fork)
+}
+
 fn case_session_id(native: &str) -> String {
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "case");
     normalized_session_id(&store.id, Some(native), &format!("{native}.jsonl"))
@@ -229,11 +274,14 @@ fn filter_from(case: &Value) -> UsageFilter {
 }
 
 fn register_agents(archive: &Archive) {
-    for id in ["test-a", "test-b", "amp", "aider"] {
+    for id in ["test-a", "test-b", "amp", "aider", "claude-code"] {
         archive.register_agent(&agent(id)).unwrap();
     }
     archive
         .register_adapter_usage_rule("test", "1", true)
+        .unwrap();
+    archive
+        .register_adapter_usage_rule("claude-code", "1.9.2", true)
         .unwrap();
 }
 
@@ -402,6 +450,9 @@ fn must1_file_scan_leaves_import_and_live_list_free_and_scales() {
     archive
         .register_adapter_usage_rule("test", "1", true)
         .unwrap();
+    archive
+        .register_adapter_usage_rule("claude-code", "1.9.2", true)
+        .unwrap();
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "locking");
     for first in (0..50_000).step_by(5_000) {
         let source_path = format!("large-main-{first}.jsonl");
@@ -494,6 +545,9 @@ fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
     archive
         .register_adapter_usage_rule("test", "1", true)
         .unwrap();
+    archive
+        .register_adapter_usage_rule("claude-code", "1.9.2", true)
+        .unwrap();
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "sweep-scan");
     for first in (0..20_000).step_by(5_000) {
         let source_path = format!("large-sweep-{first}.jsonl");
@@ -542,4 +596,430 @@ fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
         wal_size < 1_000_000,
         "the scan pinned the archive rewrite log: {wal_size} bytes"
     );
+}
+
+#[test]
+fn missing_one_usage_side_is_unknown_but_zero_stays_zero() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "partial-usage");
+    let make = |native: &str, observations: Value| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "claude-code",
+            "adapter_id": "claude-code",
+            "adapter_version": "1.4.0",
+            "status": "done",
+            "ended_at": 4,
+            "model": "sonnet",
+            "observations": observations,
+            "messages": []
+        })
+    };
+    let partial = make("partial", serde_json::json!([
+        {"id":"p1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":1},
+        {"id":"p2","semantics":"delta","input_tokens":40,"at":2}
+    ]));
+    let zero = make("zero", serde_json::json!([
+        {"id":"z1","semantics":"delta","input_tokens":7,"output_tokens":0,"at":1}
+    ]));
+    for session in [partial, zero] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 1));
+    assert_eq!(
+        report.rows.iter().map(|r| (r.input_tokens, r.output_tokens)).collect::<Vec<_>>(),
+        vec![(Some(7), Some(0))]
+    );
+}
+
+#[test]
+fn stored_falling_cumulative_series_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("kimi-code-cli")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "falling-series");
+    let session = serde_json::json!({
+        "native_id": "kimi",
+        "agent_id": "kimi-code-cli",
+        "adapter_id": "kimi-code-cli",
+        "adapter_version": "1.2.0",
+        "status": "done",
+        "ended_at": 3,
+        "model": "kimi",
+        "observations": [
+            {"id":"k1","semantics":"cumulative","input_tokens":18234,"output_tokens":742,"at":1},
+            {"id":"k2","semantics":"cumulative","input_tokens":19105,"output_tokens":311,"at":2}
+        ],
+        "messages": []
+    });
+    let batch = batch_for(&session, &store, None, None, 1);
+    let session_id = batch.sessions[0].session.id.clone();
+    assert!(archive.import_batch(&batch).unwrap().applied);
+    drop(archive);
+    // Writers before the falling-series rule stored this falling last value as known. The import
+    // path now refuses such a contradiction, so put the old bytes into the file directly.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET payload=json_set(payload,'$.usage.input_tokens',19105,'$.usage.output_tokens',311) WHERE id=?1",
+            [session_id],
+        )
+        .unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (1, 0));
+}
+
+#[test]
+fn stored_claude_fork_counts_a_copied_answer_once() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "stored-fork");
+    let make = |native: &str, model: &str, observations: Value, messages: Value| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "claude-code",
+            "adapter_id": "claude-code",
+            "adapter_version": "1.4.0",
+            "status": "done",
+            "ended_at": 4,
+            "model": model,
+            "observations": observations,
+            "messages": messages
+        })
+    };
+    let parent_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2}
+    ]);
+    let fork_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2},
+        {"id":"q2","role":"user","text":"own question","at":3},
+        {"id":"a2","role":"assistant","text":"own answer","at":4}
+    ]);
+    let parent = make(
+        "parent",
+        "sonnet",
+        serde_json::json!([{"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2}]),
+        parent_messages,
+    );
+    let fork = make(
+        "fork",
+        "opus",
+        serde_json::json!([
+            {"id":"f-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+            {"id":"f-a2","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}
+        ]),
+        fork_messages,
+    );
+    // Import the copy first too: the rule must come from the stored conversation, not file order.
+    for session in [fork, parent] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2));
+    assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
+    assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 18);
+    assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
+}
+
+
+#[test]
+fn copied_answer_ownership_is_the_same_before_report_filters() {
+    for reverse in [false, true] {
+        let archive = Archive::in_memory().unwrap();
+        archive.register_agent(&agent("claude-code")).unwrap();
+        let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "filtered-copy");
+        let (parent, fork) = strict_fork_sessions("1.4.0", "opus");
+        let mut batches = [
+            batch_for(&fork, &store, None, None, 1),
+            batch_for(&parent, &store, None, None, 1),
+        ];
+        if reverse {
+            batches.reverse();
+        }
+        let fork_id = batches.iter().find(|b| b.sessions[0].session.native_id.as_deref() == Some("fork")).unwrap().sessions[0].session.id.clone();
+        for batch in batches {
+            assert!(archive.import_batch(&batch).unwrap().applied);
+        }
+        archive.pin_session(&fork_id).unwrap();
+
+        let both = archive.usage_report(&UsageFilter::default()).unwrap();
+        assert_eq!(both.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140, "reverse={reverse}");
+        let pinned = archive
+            .usage_report(&UsageFilter { pinned: Some(true), ..UsageFilter::default() })
+            .unwrap();
+        assert_eq!((pinned.sessions_total, pinned.sessions_with_usage), (1, 1), "reverse={reverse}");
+        assert_eq!((pinned.rows[0].input_tokens, pinned.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
+        let opus = archive
+            .usage_report(&UsageFilter { model: Some("opus".into()), ..UsageFilter::default() })
+            .unwrap();
+        assert_eq!((opus.rows[0].input_tokens, opus.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
+    }
+}
+
+#[test]
+fn current_versions_still_compare_an_unmarked_copied_answer() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "unmarked-copy");
+    let (parent, fork) = strict_fork_sessions("1.9.2", "opus");
+    for session in [parent, fork] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2));
+    assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
+    assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
+}
+
+#[test]
+fn a_continuing_parent_keeps_independent_usage_in_either_import_order() {
+    for reverse in [false, true] {
+        let archive = Archive::in_memory().unwrap();
+        archive.register_agent(&agent("claude-code")).unwrap();
+        let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "continuing-parent");
+        let parent_messages = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2},
+            {"id":"qp","role":"user","text":"parent continues","at":4},
+            {"id":"ap","role":"assistant","text":"parent answer","at":5}
+        ]);
+        let fork_messages = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2},
+            {"id":"qf","role":"user","text":"fork continues","at":3},
+            {"id":"af","role":"assistant","text":"fork answer","at":4}
+        ]);
+        let mut parent = stored_claude_session(
+            "parent",
+            "sonnet",
+            "1.9.2",
+            serde_json::json!([
+                {"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+                {"id":"p-ap","semantics":"delta","input_tokens":20,"output_tokens":2,"at":5}
+            ]),
+            parent_messages,
+        );
+        parent["started_at"] = serde_json::json!(1);
+        let mut fork = stored_claude_session(
+            "fork",
+            "opus",
+            "1.9.2",
+            serde_json::json!([{"id":"f-af","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}]),
+            fork_messages,
+        );
+        fork["started_at"] = serde_json::json!(2);
+        let fork_id = normalized_session_id(&store.id, Some("fork"), "fork.jsonl");
+        let mut sessions = [fork, parent];
+        if reverse {
+            sessions.reverse();
+        }
+        for session in sessions {
+            assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+        }
+        archive.pin_session(&fork_id).unwrap();
+        let report = archive.usage_report(&UsageFilter::default()).unwrap();
+        assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
+        assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 160, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 20, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(120), "reverse={reverse}");
+        assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40), "reverse={reverse}");
+        let pinned = archive.usage_report(&UsageFilter { pinned: Some(true), ..UsageFilter::default() }).unwrap();
+        assert_eq!((pinned.rows[0].input_tokens, pinned.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
+        let opus = archive.usage_report(&UsageFilter { model: Some("opus".into()), ..UsageFilter::default() }).unwrap();
+        assert_eq!((opus.rows[0].input_tokens, opus.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
+    }
+}
+
+#[test]
+fn an_old_fork_with_only_the_parents_model_is_unknown_model() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "inherited-model");
+    let (parent, fork) = strict_fork_sessions("1.4.0", "sonnet");
+    for session in [parent, fork] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(100));
+    assert_eq!(report.rows.iter().find(|r| r.model.is_none()).and_then(|r| r.input_tokens), Some(40));
+}
+
+#[test]
+fn equal_claude_histories_count_their_shared_answer_once() {
+    for reverse in [false, true] {
+        let archive = Archive::in_memory().unwrap();
+        archive.register_agent(&agent("claude-code")).unwrap();
+        let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "equal-histories");
+        let messages = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2}
+        ]);
+        let counts = serde_json::json!([{"id":"u-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2}]);
+        let mut one = stored_claude_session("one", "sonnet", "1.4.0", counts.clone(), messages.clone());
+        let mut two = stored_claude_session("two", "sonnet", "1.4.0", counts, messages);
+        one["started_at"] = serde_json::json!(1);
+        two["started_at"] = serde_json::json!(2);
+        let mut sessions = [one, two];
+        if reverse {
+            sessions.reverse();
+        }
+        for session in sessions {
+            assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+        }
+        let report = archive.usage_report(&UsageFilter::default()).unwrap();
+        assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
+        assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 100, "reverse={reverse}");
+        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 12, "reverse={reverse}");
+    }
+}
+
+#[test]
+fn a_helper_copy_counts_in_the_parent_in_either_import_order() {
+    for reverse in [false, true] {
+        let archive = Archive::in_memory().unwrap();
+        archive.register_agent(&agent("claude-code")).unwrap();
+        archive.register_adapter_usage_rule("claude-code", "1.9.2", true).unwrap();
+        let shared = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2}
+        ]);
+        let mut parent_messages = shared.as_array().unwrap().clone();
+        parent_messages.extend(serde_json::json!([
+            {"id":"qp","role":"user","text":"parent question","at":3},
+            {"id":"ap","role":"assistant","text":"parent answer","at":4}
+        ]).as_array().unwrap().clone());
+        let mut helper_messages = shared.as_array().unwrap().clone();
+        helper_messages.extend(serde_json::json!([
+            {"id":"qh","role":"user","text":"helper question","at":5},
+            {"id":"ah","role":"assistant","text":"helper answer","at":6}
+        ]).as_array().unwrap().clone());
+        let mut parent = stored_claude_session(
+            "parent",
+            "sonnet",
+            "1.9.2",
+            serde_json::json!([
+                {"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+                {"id":"p-ap","semantics":"delta","input_tokens":20,"output_tokens":2,"at":4}
+            ]),
+            serde_json::json!(parent_messages),
+        );
+        parent["started_at"] = serde_json::json!(1);
+        let mut helper = stored_claude_session(
+            "helper",
+            "sonnet",
+            "1.9.2",
+            serde_json::json!([
+                {"id":"h-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+                {"id":"h-ah","semantics":"delta","input_tokens":10,"output_tokens":1,"at":6}
+            ]),
+            serde_json::json!(helper_messages),
+        );
+        helper["started_at"] = serde_json::json!(2);
+        helper["parent_native"] = serde_json::json!("parent");
+        let mut sessions = [helper, parent];
+        if !reverse {
+            sessions.reverse();
+        }
+        let case = serde_json::json!({"sessions": sessions, "removed": [], "pins": [], "filter": {}});
+        import_case(&archive, &case);
+        let report = archive.usage_report(&UsageFilter::default()).unwrap();
+        assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
+        assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 130, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 15, "reverse={reverse}: {:?}", report.rows);
+    }
+}
+
+#[test]
+fn an_old_disjoint_fork_counts_once_and_forgets_the_inherited_model() {
+    for reverse in [false, true] {
+        let archive = Archive::in_memory().unwrap();
+        archive.register_agent(&agent("claude-code")).unwrap();
+        let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "old-disjoint-fork");
+        let parent_messages = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2},
+            {"id":"qp","role":"user","text":"parent continues","at":4},
+            {"id":"ap","role":"assistant","text":"parent answer","at":5}
+        ]);
+        let fork_messages = serde_json::json!([
+            {"id":"q1","role":"user","text":"question","at":1},
+            {"id":"a1","role":"assistant","text":"answer","at":2},
+            {"id":"qf","role":"user","text":"fork continues","at":3},
+            {"id":"af","role":"assistant","text":"fork answer","at":4}
+        ]);
+        let mut parent = stored_claude_session(
+            "parent",
+            "sonnet",
+            "1.4.0",
+            serde_json::json!([
+                {"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+                {"id":"p-ap","semantics":"delta","input_tokens":20,"output_tokens":2,"at":5}
+            ]),
+            parent_messages,
+        );
+        parent["started_at"] = serde_json::json!(1);
+        let mut fork = stored_claude_session(
+            "fork",
+            "sonnet",
+            "1.4.0",
+            serde_json::json!([
+                {"id":"f-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+                {"id":"f-af","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}
+            ]),
+            fork_messages,
+        );
+        fork["started_at"] = serde_json::json!(2);
+        let mut sessions = [fork, parent];
+        if reverse {
+            sessions.reverse();
+        }
+        for session in sessions {
+            assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+        }
+        let report = archive.usage_report(&UsageFilter::default()).unwrap();
+        assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 160, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(120), "reverse={reverse}");
+        assert_eq!(report.rows.iter().find(|r| r.model.is_none()).and_then(|r| r.input_tokens), Some(40), "reverse={reverse}");
+    }
+}
+
+#[test]
+fn duplicate_counts_in_one_millisecond_are_not_all_taken_for_one_answer() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "same-millisecond");
+    let (parent, mut fork) = strict_fork_sessions("1.9.2", "opus");
+    fork["observations"] = serde_json::json!([
+        {"id":"f-a1a","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+        {"id":"f-a1b","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+        {"id":"f-a2","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}
+    ]);
+    for session in [parent, fork] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 240);
+    assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(140));
+}
+
+#[test]
+fn a_fresh_fork_that_names_the_same_model_keeps_it() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "fresh-same-model");
+    let (parent, mut fork) = strict_fork_sessions("1.9.2", "sonnet");
+    // The reader keeps a forkedFrom answer's text but not its count.
+    fork["observations"].as_array_mut().unwrap().remove(0);
+    for session in [parent, fork] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert!(report.rows.iter().all(|r| r.model.is_some()), "{:?}", report.rows);
+    assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
 }

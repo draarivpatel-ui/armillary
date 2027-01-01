@@ -1845,6 +1845,50 @@ fn codex_keeps_writing_after_a_backup_restores_the_end_of_a_rollout() {
 }
 
 #[test]
+fn a_divergent_codex_backup_is_refused_and_the_first_reading_stays() {
+    let header = r#"{"type":"session_meta","payload":{"id":"shared","cwd":"/work/app"}}"#;
+    let said = |text: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
+    let lines = ["one", "two", "three", "four", "five"].map(said);
+    let padding = said("padding");
+    let first = "2026-12-24T15-00-00-018e6f6f-8d7b-7f5e-a244-f1d29de5a001";
+    let second = "2026-12-24T15-01-00-018e6f6f-8d7b-7f5e-a244-f1d29de5a001";
+    for (primary, backup) in [(first, second), (second, first)] {
+        let lab = Lab::empty("codex-cli");
+        let file = |name| format!(".codex/sessions/2026/12/24/rollout-{name}.jsonl");
+        let primary = file(primary);
+        let original = [header, &lines[0], &lines[1], &lines[2], &lines[3], &lines[4]];
+        lab.write(&primary, &original);
+        assert!(lab.import().is_empty());
+        lab.write(&file(backup), &original);
+        assert!(lab.import().is_empty());
+        let owner = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0).provenance;
+        let mut short = vec![header, &lines[0], &lines[1], &padding, &padding, &padding];
+        lab.write(&primary, &short);
+        let problems = lab.import();
+        assert!(
+            problems.iter().any(|problem| problem.starts_with("conflicting_sequence")),
+            "problems {problems:?}; sessions {:?}; owner {}|{}|{}",
+            lab.sessions(), owner.generation, owner.checkpoint.revision, owner.checkpoint.offset,
+        );
+        assert_eq!(lab.sessions(), [("shared".into(), 5, None, None)]);
+        let more = ["freshone", "freshtwo"].map(said);
+        for line in &more {
+            short.push(line);
+            lab.write(&primary, &short);
+            let problems = lab.import();
+            assert!(problems.iter().any(|problem| problem.starts_with("conflicting_sequence")), "{problems:?}");
+            let entries = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            assert_eq!(entries.len(), 1);
+            let current = entries.iter().find(|s| s.provenance.key() == owner.key()).unwrap();
+            assert_eq!(current.provenance.generation, owner.generation);
+            assert_eq!(lab.archive.session_messages(&current.id).unwrap().len(), 5);
+            assert_eq!(lab.archive.search("freshone", &Default::default()).unwrap().len(), 0);
+            assert_eq!(lab.archive.search("five", &Default::default()).unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_copy_is_tried_once_per_import_until_it_can_restore() {
     let lab = Lab::empty("claude-code");
     let primary = ".claude/projects/app/z.jsonl";
