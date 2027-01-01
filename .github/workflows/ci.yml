@@ -7,27 +7,30 @@ permissions:
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 jobs:
-  adapters:
+  crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: timeout -k 5 1500 cargo test --locked --workspace -- --test-threads=2
+  focused:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: timeout -k 5 900 cargo test --locked -p orrery-adapters --test codex_current -- --nocapture --test-threads=1
-  arm:
+      - run: |
+          timeout -k 5 900 cargo test --locked -p orrery-adapters --test codex_current -- --nocapture --test-threads=1
+          timeout -k 5 900 cargo test --locked -p orrery-archive --test arm_eight -- --nocapture --test-threads=1
+          timeout -k 5 900 cargo test --locked -p orrery-archive --test usage_report -- --nocapture --test-threads=1
+  perf:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: timeout -k 5 900 cargo test --locked -p orrery-archive --test arm_eight -- --nocapture --test-threads=1
-  usage:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: timeout -k 5 900 cargo test --locked -p orrery-archive --test usage_report -- --nocapture --test-threads=1
+      - run: timeout -k 5 1500 cargo test --locked -p orrery-archive --test perf_round2 -- --nocapture --test-threads=1
