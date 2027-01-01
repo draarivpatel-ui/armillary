@@ -1339,15 +1339,6 @@ impl Importer {
                     })
                     .filter(|other_store| copy_partner_ids.insert(other_store.id.clone()))
                     .collect();
-                let copy_removed_ids: BTreeSet<String> = if copy_partners.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    self.archive
-                        .removed_sessions()
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .collect()
-                };
                 let canonical_root = PathBuf::from(&store.canonical_root);
                 let codex = keeps_rollouts(&target.adapter.id);
                 let approved_roots = if codex {
@@ -1549,7 +1540,6 @@ impl Importer {
                                 self.archive.as_ref(),
                                 &mut batch,
                                 &copy_partners,
-                                &copy_removed_ids,
                             )
                             .map_err(|e| e.to_string())?;
 
@@ -1570,7 +1560,10 @@ impl Importer {
                                 Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
                                     .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
                             };
-                            let outcome = match self.archive.import_batch_since(&batch, self.emptied) {
+                            let outcome = match self
+                                .archive
+                                .import_batch_since_paired(&batch, self.emptied, &copy_partners)
+                            {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.

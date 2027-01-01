@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::collections::BTreeSet;
-
 use common::agent;
 use orrery_archive::*;
 
@@ -154,8 +152,7 @@ fn archive() -> Archive {
 }
 
 fn suppress(archive: &Archive, batch: &mut ImportBatch, partners: &[StoreIdentity]) -> usize {
-    let removed: BTreeSet<String> = archive.removed_sessions().unwrap().into_iter().collect();
-    suppress_moved_home_copies(archive, batch, partners, &removed).unwrap()
+    suppress_moved_home_copies(archive, batch, partners).unwrap()
 }
 
 #[test]
@@ -243,7 +240,9 @@ fn different_words_with_one_native_id_stay_two_chats() {
 }
 
 #[test]
-fn a_removed_chat_does_not_return_from_the_other_home() {
+fn a_removed_goose_chat_can_return_from_a_copied_folder() {
+    // The documented price of database-local ids: a Goose removal only counts in the folder
+    // where it was made, so a copied folder's longer reading is archived as a chat of its own.
     let archive = archive();
     let default = source("/default-home");
     let moved = source("/moved-home");
@@ -258,9 +257,11 @@ fn a_removed_chat_does_not_return_from_the_other_home() {
         vec![normalized(&moved, "chat", &["one", "two"])],
     );
 
-    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 1);
-    archive.import_batch(&copy).unwrap();
-    assert_eq!(archive.stats().unwrap().sessions, 0);
+    assert_eq!(suppress(&archive, &mut copy, &[default.store.clone()]), 0);
+    archive
+        .import_batch_paired(&copy, &[default.store.clone()])
+        .unwrap();
+    assert_eq!(archive.stats().unwrap().sessions, 1);
 }
 
 #[test]

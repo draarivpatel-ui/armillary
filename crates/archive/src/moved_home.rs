@@ -8,31 +8,41 @@ use crate::{Archive, Result};
 
 /// Drop sessions from `batch` when a paired default or moved home already holds every
 /// message they contain. A reading with anything new stays untouched, so it is archived
-/// under its own store-scoped id. A removed session id in either paired home blocks a
-/// reading that is not already stored under its own id. `other_stores` is deliberately
-/// small: the importer passes only stores of the same agent that form a default/moved pair.
+/// under its own store-scoped id. A chat and its taken-back part are one thing: when the
+/// chat is dropped its taken-back part is dropped too, and when the chat stays the part
+/// stays with it. A parent link that would point to a copy dropped here is turned to the
+/// copy that was kept. The removal question is not asked here any more: it is answered
+/// inside the archive's write transaction, where a removal made during the import is seen.
+/// `other_stores` is deliberately small: the importer passes only stores of the same agent
+/// that form a default/moved pair.
 /// Agents whose session ids are unique only inside one database. Goose numbers a chat by the
 /// day and the next free number in that one database, so two folders used on the same day hold
 /// different chats under one id. For these a removal mark counts only in the folder it was made
-/// in, exactly as in 0.1.12: the cross-store removal check below does not apply to them. The
-/// price is that a removed chat of such an agent comes back from a copied folder.
-const IDS_UNIQUE_ONLY_PER_DATABASE: &[&str] = &["goose"];
+/// in, exactly as in 0.1.12: the cross-store removal check in the archive's write does not
+/// apply to them. The price is that a removed chat of such an agent comes back from a copied
+/// folder.
+pub(crate) const IDS_UNIQUE_ONLY_PER_DATABASE: &[&str] = &["goose"];
 
 pub fn suppress_moved_home_copies(
     archive: &Archive,
     batch: &mut ImportBatch,
     other_stores: &[StoreIdentity],
-    removed_ids: &BTreeSet<String>,
 ) -> Result<usize> {
     if other_stores.is_empty() || batch.sessions.is_empty() {
         return Ok(0);
     }
 
     let mut dropped = BTreeSet::new();
+    // The kept copy each dropped reading was measured against, for parent links below.
+    let mut kept_for: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for reading in &batch.sessions {
         let Some(native_id) = reading.session.native_id.as_deref() else {
             continue;
         };
+        // A taken-back part is not judged on its own: it shares its chat's verdict below.
+        if native_id.ends_with("#taken-back") {
+            continue;
+        }
         for other_store in other_stores {
             if other_store.namespace != batch.source.store.namespace
                 || other_store.profile_id != batch.source.store.profile_id
@@ -40,17 +50,6 @@ pub fn suppress_moved_home_copies(
                 continue;
             }
             let other_id = armillary_model::stable_session_id(&other_store.id, native_id);
-            if removed_ids.contains(&other_id)
-                && !IDS_UNIQUE_ONLY_PER_DATABASE.contains(&reading.session.agent_id.as_str())
-            {
-                // Removal is only a reason to keep out a copy that never became a chat of
-                // its own. Once this store has the session, ordinary archive updates decide
-                // what happens to it, whichever paired copy was removed.
-                if archive.get_session(&reading.session.id)?.is_none() {
-                    dropped.insert(reading.session.id.clone());
-                    break;
-                }
-            }
             let Some(stored) = archive.get_session(&other_id)? else {
                 continue;
             };
@@ -68,9 +67,25 @@ pub fn suppress_moved_home_copies(
             }
             let stored_messages = archive.session_messages(&stored.id)?;
             if reading_within_stored(&reading.messages, &stored_messages) {
+                kept_for.insert(reading.session.id.clone(), stored.id.clone());
                 dropped.insert(reading.session.id.clone());
                 break;
             }
+        }
+    }
+
+    // A chat and its taken-back part are one thing: the part leaves when the chat leaves,
+    // and stays when the chat stays.
+    for reading in &batch.sessions {
+        let Some(native_id) = reading.session.native_id.as_deref() else {
+            continue;
+        };
+        let Some(main_native) = native_id.strip_suffix("#taken-back") else {
+            continue;
+        };
+        let main_id = armillary_model::stable_session_id(&batch.source.store.id, main_native);
+        if dropped.contains(&main_id) {
+            dropped.insert(reading.session.id.clone());
         }
     }
 
@@ -82,6 +97,48 @@ pub fn suppress_moved_home_copies(
         batch
             .live_updates
             .retain(|update| !dropped.contains(&update.session_id));
+    }
+
+    // A parent link that would point at a copy dropped here, or at a copy that was never
+    // stored because the other folder already had it, points to the kept copy instead.
+    let batch_ids: BTreeSet<String> = batch
+        .sessions
+        .iter()
+        .map(|n| n.session.id.clone())
+        .collect();
+    for reading in &mut batch.sessions {
+        let (Some(parent_id), Some(native_parent)) = (
+            reading.session.parent_id.clone(),
+            reading.session.native_parent_id.clone(),
+        ) else {
+            continue;
+        };
+        if batch_ids.contains(&parent_id) {
+            continue;
+        }
+        let mut resolved = kept_for.get(&parent_id).cloned();
+        if resolved.is_none() && archive.get_session(&parent_id)?.is_some() {
+            continue;
+        }
+        if resolved.is_none() {
+            for other_store in other_stores {
+                if other_store.namespace != batch.source.store.namespace
+                    || other_store.profile_id != batch.source.store.profile_id
+                {
+                    continue;
+                }
+                let candidate = armillary_model::stable_session_id(&other_store.id, &native_parent);
+                if let Some(stored) = archive.get_session(&candidate)? {
+                    if stored.agent_id == reading.session.agent_id {
+                        resolved = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(kept) = resolved {
+            reading.session.parent_id = Some(kept);
+        }
     }
     Ok(count)
 }
