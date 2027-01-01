@@ -6,6 +6,7 @@ permissions:
   contents: read
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
+  TZ: America/Chicago
 jobs:
   crates:
     runs-on: ubuntu-24.04
@@ -15,17 +16,29 @@ jobs:
         with:
           persist-credentials: false
       - run: timeout -k 5 1500 cargo test --locked --workspace -- --test-threads=2
-  focused:
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        old: [80132131d14282d4fc64c61b022ad16ef3fd54f4, d0983f25664ca7373ae8cc3e01628f235acee1de, e4c3b8352c1cc6f2e5f8542864e6742700b1980d]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: |
-          timeout -k 5 900 cargo test --locked -p orrery-adapters --test codex_current -- --nocapture --test-threads=1
-          timeout -k 5 900 cargo test --locked -p orrery-archive --test arm_eight -- --nocapture --test-threads=1
-          timeout -k 5 900 cargo test --locked -p orrery-archive --test usage_report -- --nocapture --test-threads=1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.old }}
+          path: old
+          persist-credentials: false
+      - name: Create a legacy archive and test the new reader
+        run: |
+          export PROBE_DB="$RUNNER_TEMP/archive.sqlite"
+          cat probes/fixtures.rs probes/writer.rs > old/crates/archive/tests/probe.rs
+          cat probes/fixtures.rs probes/reader.rs > crates/archive/tests/probe.rs
+          (cd old && timeout -k 4 420 nice -n 10 cargo test --locked -j 2 -p orrery-archive --test probe -- --nocapture --test-threads=1)
+          timeout -k 4 420 nice -n 10 cargo test --locked -j 2 -p orrery-archive --test probe -- --nocapture --test-threads=1
   perf:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
