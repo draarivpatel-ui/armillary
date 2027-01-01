@@ -3058,12 +3058,15 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch, partners: &[Store
                 // when the partner's chat itself is not marked: a part removed alone stays away,
                 // while the part of a chat that lives on comes in.
                 if let Some(main_native) = native.strip_suffix("#taken-back") {
+                    let partner_main = stable_session_id(&partner.id, main_native);
+                    let whole_removed = stmt.exists(params![partner_main.as_str()])?;
                     let main_here = stable_session_id(&batch.source.store.id, main_native);
-                    if stored_session(tx, &main_here)?.is_some() {
-                        let partner_main = stable_session_id(&partner.id, main_native);
-                        if stmt.exists(params![partner_main.as_str()])? {
-                            continue;
-                        }
+                    if whole_removed && stored_session(tx, &main_here)?.is_some() {
+                        continue;
+                    }
+                    if !whole_removed {
+                        // Preserve a standalone removal even if the other chat is removed later.
+                        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![n.session.id])?;
                     }
                 }
                 removed.insert(n.session.id.clone());
