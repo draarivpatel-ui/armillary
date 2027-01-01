@@ -249,8 +249,8 @@ pub fn stop_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
     crate::importer::cancel_running_imports();
     orrery_adapters::shell_env::cancel();
-    crate::live::clear_cached_live_scan();
     let stopped = SERVICES.stop();
+    crate::live::clear_cached_live_scan();
     if let Some(state) = app.try_state::<CoreState>() {
         state.set_targets(Vec::new());
     }

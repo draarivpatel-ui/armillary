@@ -11,6 +11,13 @@ use crate::{Archive, Result};
 /// under its own store-scoped id. A removed session id in either paired home blocks a
 /// reading that is not already stored under its own id. `other_stores` is deliberately
 /// small: the importer passes only stores of the same agent that form a default/moved pair.
+/// Agents whose session ids are unique only inside one database. Goose numbers a chat by the
+/// day and the next free number in that one database, so two folders used on the same day hold
+/// different chats under one id. For these a removal mark counts only in the folder it was made
+/// in, exactly as in 0.1.12: the cross-store removal check below does not apply to them. The
+/// price is that a removed chat of such an agent comes back from a copied folder.
+const IDS_UNIQUE_ONLY_PER_DATABASE: &[&str] = &["goose"];
+
 pub fn suppress_moved_home_copies(
     archive: &Archive,
     batch: &mut ImportBatch,
@@ -33,7 +40,9 @@ pub fn suppress_moved_home_copies(
                 continue;
             }
             let other_id = armillary_model::stable_session_id(&other_store.id, native_id);
-            if removed_ids.contains(&other_id) {
+            if removed_ids.contains(&other_id)
+                && !IDS_UNIQUE_ONLY_PER_DATABASE.contains(&reading.session.agent_id.as_str())
+            {
                 // Removal is only a reason to keep out a copy that never became a chat of
                 // its own. Once this store has the session, ordinary archive updates decide
                 // what happens to it, whichever paired copy was removed.

@@ -90,7 +90,7 @@ export const OrreryView: React.FC = () => {
       },
       showError,
     );
-  return () => {
+    return () => {
       mounted = false;
       unsubscribe?.();
     };

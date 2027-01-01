@@ -168,7 +168,9 @@ export const live_list = liveList;
 /** Whether the detector finished its first scan since services started. Without a core the mock answers at once. */
 export async function liveScanReady(): Promise<boolean> {
   if (!isCoreAvailable()) return true;
-  return call<boolean>("live_scan_ready").catch(() => false);
+  return call<boolean>("live_scan_ready").catch(() =>
+    call<boolean>("live_scan_ready").catch(() => false),
+  );
 }
 
 /** `live:update`: the detector's full current list whenever it changes. */

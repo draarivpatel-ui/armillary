@@ -22,6 +22,7 @@ pub const NAMES: [&str; 13] = crate::path_expansion::MOVED_HOME_VARS;
 
 const SHELL_LIMIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 1 << 20;
+#[cfg(test)]
 const MARK: &str = "__ARMILLARY_ENV__";
 
 type Found = Vec<(&'static str, String)>;
@@ -233,9 +234,12 @@ fn path_value(value: &str) -> Option<String> {
     path_value_under(value, home.as_deref())
 }
 
-fn parse(text: &str) -> Found {
-    let parts: Vec<&str> = text.split(MARK).collect();
-    if parts.len() < NAMES.len() + 2 {
+/// Read the answer. Anything that does not have exactly the expected number of marks in the
+/// expected places is discarded whole: a shifted or partial answer must never move a folder into
+/// another variable's field.
+fn parse_with(text: &str, marker: &str) -> Found {
+    let parts: Vec<&str> = text.split(marker).collect();
+    if parts.len() != NAMES.len() + 2 {
         return Vec::new();
     }
     NAMES
@@ -245,12 +249,35 @@ fn parse(text: &str) -> Found {
         .collect()
 }
 
+/// A marker that is different for every question, so startup text or a folder name can never
+/// carry it by accident. The random part mixes the kernel's random source with the time and the
+/// process id, so a missing or broken random source still never repeats the fixed shape startup
+/// noise could know.
+fn fresh_marker() -> String {
+    let mut bytes = [0_u8; 8];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut bytes);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(0);
+    let entropy = u64::from_ne_bytes(bytes) ^ nanos ^ ((std::process::id() as u64) << 17);
+    format!("__ARMILLARY_ENV_{entropy:016x}__")
+}
+
 fn printenv_script() -> String {
+    printenv_script_with(&fresh_marker())
+}
+
+fn printenv_script_with(marker: &str) -> String {
     let mut script = String::new();
     for name in NAMES {
-        script.push_str(&format!("printf '{MARK}'; /usr/bin/printenv '{name}'; "));
+        // `|| true`: one variable that is not set must only leave its own field empty, also in a
+        // shell whose startup files use `set -e`. This works in zsh, bash and fish.
+        script.push_str(&format!("printf '{marker}'; /usr/bin/printenv '{name}' || true; "));
     }
-    script.push_str(&format!("printf '{MARK}'"));
+    script.push_str(&format!("printf '{marker}'"));
     script
 }
 
@@ -273,7 +300,19 @@ fn set_shell_child(pid: Option<u32>) {
 /// Ask the user's login shell for the named variables and stop it after `limit`.
 /// Interactive startup output is discarded. Only values between the exact marks are read.
 fn ask(shell: &Path, limit: Duration) -> Found {
-    let script = printenv_script();
+    ask_with(shell, limit, &fresh_marker())
+}
+
+fn clear_shell_child_if(pid: u32) {
+    let shared = shared_state();
+    let mut slot = shared.child.lock().unwrap_or_else(|e| e.into_inner());
+    if *slot == Some(pid) {
+        *slot = None;
+    }
+}
+
+fn ask_with(shell: &Path, limit: Duration, marker: &str) -> Found {
+    let script = printenv_script_with(marker);
     let mut command = Command::new(shell);
     command.env_clear();
     for key in ["HOME", "USER", "LOGNAME", "TMPDIR", "ZDOTDIR"] {
@@ -322,6 +361,7 @@ fn ask(shell: &Path, limit: Duration) -> Found {
     };
 
     let (tx, rx) = mpsc::channel::<String>();
+    let reader_marker = marker.to_string();
     std::thread::spawn(move || {
         let mut all: Vec<u8> = Vec::new();
         let mut buf = [0_u8; 8192];
@@ -335,8 +375,8 @@ fn ask(shell: &Path, limit: Duration) -> Found {
                     let room = MAX_OUTPUT.saturating_sub(all.len());
                     all.extend_from_slice(&buf[..n.min(room)]);
                     let done = all
-                        .windows(MARK.len())
-                        .filter(|w| *w == MARK.as_bytes())
+                        .windows(reader_marker.len())
+                        .filter(|w| *w == reader_marker.as_bytes())
                         .count()
                         >= NAMES.len() + 1;
                     if done || all.len() >= MAX_OUTPUT {
@@ -351,15 +391,41 @@ fn ask(shell: &Path, limit: Duration) -> Found {
 
     let started = Instant::now();
     let text = rx.recv_timeout(limit).unwrap_or_default();
-    // A shell that already printed every mark has answered: kill its group and publish now
-    // instead of waiting for it to end. Only an incomplete answer is waited out.
+    // A shell that already printed every mark has answered: publish now and let the shell end
+    // by itself. Nothing waits for it meanwhile. It is killed only at the limit or at a stop,
+    // so a background job its startup files left running is not cut in half.
     let answered = text
         .as_bytes()
-        .windows(MARK.len())
-        .filter(|w| *w == MARK.as_bytes())
+        .windows(marker.len())
+        .filter(|w| *w == marker.as_bytes())
         .count()
         >= NAMES.len() + 1;
-    while !answered && started.elapsed() < limit {
+    if answered {
+        std::thread::spawn(move || {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if started.elapsed() >= limit {
+                            kill_process_group(child_id);
+                            let _ = child.kill();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = child.wait();
+            clear_shell_child_if(child_id);
+        });
+        return if shared_state().cancelled.load(Ordering::SeqCst) {
+            Vec::new()
+        } else {
+            parse_with(&text, marker)
+        };
+    }
+    while started.elapsed() < limit {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -367,10 +433,7 @@ fn ask(shell: &Path, limit: Duration) -> Found {
         }
     }
     if matches!(child.try_wait(), Ok(None)) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
+        kill_process_group(child_id);
         let _ = child.kill();
     }
     let _ = child.wait();
@@ -378,13 +441,46 @@ fn ask(shell: &Path, limit: Duration) -> Found {
     if shared_state().cancelled.load(Ordering::SeqCst) {
         Vec::new()
     } else {
-        parse(&text)
+        parse_with(&text, marker)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The marker the generated script prints, whatever shape it has. The script carries it
+    /// inside single quotes in each printf.
+    fn marker_inside(script: &str) -> String {
+        let start = script.find("printf '").map(|i| i + "printf '".len()).expect("a printf");
+        let end = script[start..].find('\'').map(|i| start + i).expect("quoted marker");
+        script[start..end].to_string()
+    }
+
+    fn startup_file(home: &Path, name: &str, text: &str) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join(name), text).unwrap();
+    }
+
+    /// Run the generated question through a real zsh whose startup files come from `home`.
+    /// Returns the raw stdout and the script that ran, so the test can read the marker the
+    /// question really used. Skips nothing: zsh exists on every supported Mac.
+    fn run_question_through_zsh(home: &Path) -> (String, String) {
+        let script = printenv_script();
+        let output = Command::new("/bin/zsh")
+            .arg("-ilc")
+            .arg(&script)
+            .env_clear()
+            .env("HOME", home)
+            .env("ZDOTDIR", home)
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .expect("zsh runs");
+        (String::from_utf8_lossy(&output.stdout).to_string(), script)
+    }
+
 
     #[test]
     fn a_terminal_start_never_runs_the_shell() {
@@ -416,13 +512,13 @@ mod tests {
         text.push_str(MARK);
         text.push_str("bye");
         assert_eq!(
-            parse(&text),
+            parse_with(&text, MARK),
             vec![
                 ("CLAUDE_CONFIG_DIR", format!("{root}cfg/claude code")),
                 ("CODEX_HOME", format!("{root}cfg/codex")),
             ]
         );
-        assert!(parse("").is_empty());
+        assert!(parse_with("", MARK).is_empty());
     }
 
     #[test]
@@ -472,7 +568,7 @@ mod tests {
         output.push_str(MARK);
         executable(&shell, &format!("#!/bin/sh\nprintf '%s' '{output}'\n"));
         assert_eq!(
-            ask(&shell, Duration::from_secs(2)),
+            ask_with(&shell, Duration::from_secs(2), MARK),
             vec![
                 ("CLAUDE_CONFIG_DIR", "/moved/claude".to_string()),
                 ("CODEX_HOME", "/moved/codex".to_string()),
@@ -482,39 +578,6 @@ mod tests {
 
 
     #[cfg(unix)]
-    #[test]
-    /// The marker the generated script prints, whatever shape it has. The script carries it
-    /// inside single quotes in each printf.
-    fn marker_inside(script: &str) -> String {
-        let start = script.find("printf '").map(|i| i + "printf '".len()).expect("a printf");
-        let end = script[start..].find('\'').map(|i| start + i).expect("quoted marker");
-        script[start..end].to_string()
-    }
-
-    fn startup_file(home: &Path, name: &str, text: &str) {
-        std::fs::create_dir_all(home).unwrap();
-        std::fs::write(home.join(name), text).unwrap();
-    }
-
-    /// Run the generated question through a real zsh whose startup files come from `home`.
-    /// Returns the raw stdout and the script that ran, so the test can read the marker the
-    /// question really used. Skips nothing: zsh exists on every supported Mac.
-    fn run_question_through_zsh(home: &Path) -> (String, String) {
-        let script = printenv_script();
-        let output = Command::new("/bin/zsh")
-            .arg("-ilc")
-            .arg(&script)
-            .env_clear()
-            .env("HOME", home)
-            .env("ZDOTDIR", home)
-            .env("TERM", "dumb")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .expect("zsh runs");
-        (String::from_utf8_lossy(&output.stdout).to_string(), script)
-    }
-
     #[test]
     fn an_unset_variable_leaves_only_its_own_field_empty_under_errexit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -569,7 +632,7 @@ mod tests {
             text.push_str("/some/folder\n");
         }
         assert!(
-            parse(&text).is_empty(),
+            parse_with(&text, MARK).is_empty(),
             "an answer that does not have exactly the expected marks is discarded"
         );
     }
@@ -595,7 +658,7 @@ mod tests {
                 witness.display()
             ),
         );
-        let found = ask(&shell, Duration::from_secs(4));
+        let found = ask_with(&shell, Duration::from_secs(4), MARK);
         assert_eq!(
             found,
             vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
@@ -633,7 +696,7 @@ mod tests {
             ),
         );
         let started = Instant::now();
-        let found = ask(&shell, Duration::from_millis(1200));
+        let found = ask_with(&shell, Duration::from_millis(1200), MARK);
         assert_eq!(
             found,
             vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
@@ -651,6 +714,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_shell_that_answered_is_not_awaited_while_it_lingers() {
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("lingering-shell");
@@ -667,7 +731,7 @@ mod tests {
             &format!("#!/bin/sh\nprintf '%s' '{output}'\n/bin/sleep 30\n"),
         );
         let started = Instant::now();
-        let found = ask(&shell, Duration::from_secs(2));
+        let found = ask_with(&shell, Duration::from_secs(2), MARK);
         assert_eq!(
             found,
             vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
@@ -687,7 +751,7 @@ mod tests {
         let shell = tmp.path().join("hanging-shell");
         executable(&shell, "#!/bin/sh\n/bin/sleep 30\n");
         let started = Instant::now();
-        assert!(ask(&shell, Duration::from_millis(60)).is_empty());
+        assert!(ask_with(&shell, Duration::from_millis(60), MARK).is_empty());
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the shell was not stopped: {:?}",
