@@ -1400,8 +1400,12 @@ impl LiveDetector {
                     project_root: project_root.clone(),
                     own_processes,
                 };
+                // The first lines of a chat can come without its folder. While a process is open whose chat
+                // is not known, this can be that chat, so nobody can say that it is done.
+                let has_no_folder_yet = project_root.is_none()
+                    && running_processes.iter().any(|p| agent.binaries.contains(&p.binary) && !says.contains_key(&p.pid));
                 if candidates.is_empty() {
-                    if elapsed_secs <= self.config.active_window_secs as i64 {
+                    if !has_no_folder_yet && elapsed_secs <= self.config.active_window_secs as i64 {
                         sessions.push((session, None));
                     }
                 } else {
@@ -6049,6 +6053,23 @@ mod tests {
         assert_eq!(states(vec![window(100), server(100)]), [Idle; 4]);
         add_codex_events(&path, &["task_complete"], now - Duration::from_secs(150));
         assert_eq!(states(vec![window(600), server(600)]), [Idle; 4]);
+    }
+
+    #[test]
+    fn a_chat_without_a_folder_yet_is_not_called_done_while_an_agent_is_open() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = dir.path().join("chat.jsonl");
+        fs::write(&path, "{\"type\":\"mode\",\"sessionId\":\"chat\"}\n").unwrap();
+        let process = started_process(41, "/proj", now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![process.clone()]);
+        assert!(detector.scan(ms(now)).is_empty());
+        write_claude_session(dir.path(), "chat.jsonl", "chat", "/proj", false, now);
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Working, Some(41))));
+        // With no agent open there is nothing that could have it.
+        fs::write(&path, "{\"type\":\"mode\",\"sessionId\":\"chat\"}\n").unwrap();
+        let mut detector = claim_detector(dir.path(), Vec::new());
+        assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Done, None)));
     }
 
     #[test]
