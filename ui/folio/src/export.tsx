@@ -3,7 +3,7 @@ import { buildBlocks, type BlockPlan, type FolioBlock, type MarginalNote } from 
 import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
 import { escapeHtmlText, renderBlocksStaticHtml } from "./markdown/staticHtml";
-import { REDACTED, redact, redactionSummary, type RedactionLabel } from "./redact";
+import { REDACTED, redact, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
 import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
 
@@ -21,7 +21,7 @@ export interface ExportSaveAnswer {
 }
 
 export interface ExportOptions {
-  /** Paths, emails, tokens and keys are masked unless the reader turns this off. */
+  /** The paths, emails, tokens and keys that are recognised are masked unless the reader turns this off. */
   redact?: boolean;
   theme?: Theme;
 }
@@ -104,7 +104,7 @@ function exactProjectRootRedactor(projectRoot: string | null): Redactor {
   if (!projectRoot || !/[^/\\][/\\]+[^/\\]/.test(projectRoot)) return redact;
   // With what follows it, so that no part of a longer path is left standing.
   const root = new RegExp(`${projectRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s"'\`,;)]*`, "g");
-  return (text) => redact(text.replace(root, REDACTED.path));
+  return (text) => redact(text, root);
 }
 
 function redactedSession(session: NormalizedSession): NormalizedSession {
@@ -189,9 +189,13 @@ function usageLine(session: NormalizedSession["session"]): string {
   ].join(" . ");
 }
 
-function summaryLine(labels: RedactionLabel[], counts: Record<RedactionLabel, number>): string {
-  const parts = labels.filter((label) => counts[label] > 0).map((label) => `${counts[label]} ${label}`);
-  return parts.length > 0 ? `Redaction pass: ${parts.join(", ")} masked.` : "Redaction pass: nothing to mask.";
+/** Counts the marks that stand in the written document, so the line says what the reader of the file sees. */
+function summaryLine(document: string): string {
+  const parts = (Object.keys(REDACTED) as RedactionLabel[])
+    .map((label) => ({ label, count: document.split(REDACTED[label]).length - 1 }))
+    .filter(({ count }) => count > 0)
+    .map(({ label, count }) => `${count} ${label}`);
+  return parts.length > 0 ? `Redaction pass: ${parts.join(", ")} masked.` : "Redaction pass: nothing recognised.";
 }
 
 /** The session as a Markdown document. Tool calls stay marginal: they follow the block they happened under. */
@@ -210,34 +214,9 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
   }
   parts.push(`---\n\n${usageLine(source.session)}`);
 
-  if (redaction) {
-    const joined = [
-      session.session.title ?? "",
-      session.session.agent_id,
-      session.session.model ?? "",
-      session.session.project_root ?? "",
-      ...session.messages.map((m) => m.text),
-      ...session.toolCalls.map(summaryOf),
-    ].join("\n");
-    const { counts } = redactionSummary(joined);
-    parts.push(summaryLine(["path", "email", "key", "token"], counts));
-  }
+  if (redaction) parts.push(summaryLine(parts.join("\n")));
 
   return parts.filter((part) => part !== "").join("\n\n") + "\n";
-}
-
-function summaryOf(call: ToolCall): string {
-  return [
-    call.name,
-    call.input_summary,
-    call.result_summary,
-    call.resultMarkdown ?? "",
-    call.error ?? "",
-    call.text ?? "",
-    call.files.join(" "),
-    ...(call.items ?? []).map((item) => item.text),
-    ...(call.edits ?? []).map((edit) => [edit.path, edit.diff ?? "", edit.before ?? "", edit.after ?? ""].join(" ")),
-  ].join(" ");
 }
 
 function escapeHtml(text: string): string {

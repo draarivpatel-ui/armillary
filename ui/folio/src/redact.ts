@@ -1,13 +1,11 @@
-/** Redaction pass for exports: paths, emails, tokens and keys are masked by pattern. */
+/**
+ * Redaction pass for exports: paths, emails, tokens and keys it recognises are masked.
+ *
+ * Every rule looks at the original text and only says "from here to there". The pieces are joined
+ * at the end, so one rule can never uncover what another one hides, and nothing else is changed.
+ */
 
 export type RedactionLabel = "path" | "email" | "key" | "token";
-
-export interface RedactionPattern {
-  label: RedactionLabel;
-  pattern: RegExp;
-  /** Groups whose content is kept (the label prefix), everything else is masked. */
-  keep?: number[];
-}
 
 export const REDACTED: Record<RedactionLabel, string> = {
   path: "[masked path]",
@@ -16,143 +14,350 @@ export const REDACTED: Record<RedactionLabel, string> = {
   token: "[masked token]",
 };
 
-const NAMED_KEY = /["']?(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]/gi;
-const BEARER_WORD = /\bBearer\s+/gi;
-
-interface NamedRedaction {
-  text: string;
-  keys: number;
-  tokens: number;
+interface Span {
+  start: number;
+  end: number;
+  label: RedactionLabel;
 }
 
-function isWordByte(char: string | undefined): boolean {
-  return char !== undefined && /[A-Za-z0-9_]/.test(char);
+interface RedactionPattern {
+  label: RedactionLabel;
+  /** A first group, where there is one, is text in front of the secret that stays. */
+  pattern: RegExp;
+  /** A match counts only with a digit in it, so that a long name in code is no key. */
+  digit?: boolean;
 }
 
-/** Mask assignment values without a backtracking pattern. Quoted values may contain any sign. */
-function redactNamedSecrets(input: string): NamedRedaction {
-  let text = input;
-  let keys = 0;
-  let out = "";
-  let copied = 0;
-  NAMED_KEY.lastIndex = 0;
-  for (;;) {
-    const match = NAMED_KEY.exec(text);
-    if (!match) break;
-    const start = match.index;
-    if (isWordByte(text[start - 1])) continue;
-    let valueStart = start + match[0].length;
-    while (valueStart < text.length && /\s/.test(text[valueStart])) valueStart += 1;
-    let end = valueStart;
-    // A Bearer value is one assignment value even though the key itself follows whitespace.
-    // Mask the scheme and the key together; stopping at the space would leave the key behind.
-    let bearerEnd = 0;
-    if (text.slice(valueStart, valueStart + 6).toLowerCase() === "bearer" && /\s/.test(text[valueStart + 6] ?? "")) {
-      let tokenStart = valueStart + 6;
-      while (tokenStart < text.length && /\s/.test(text[tokenStart])) tokenStart += 1;
-      let tokenEnd = tokenStart;
-      while (tokenEnd < text.length && /[A-Za-z0-9._~+/=-]/.test(text[tokenEnd])) tokenEnd += 1;
-      if (tokenEnd - tokenStart >= 8) bearerEnd = tokenEnd;
-    }
-    const quote = text[valueStart];
-    if (bearerEnd > 0) {
-      end = bearerEnd;
-    } else if (quote === "\"" || quote === "'") {
-      end = valueStart + 1;
-      while (end < text.length) {
-        if (text[end] === "\\") {
-          end += 2;
-        } else if (text[end] === quote) {
-          end += 1;
-          break;
-        } else {
-          end += 1;
-        }
-      }
-    } else {
-      while (end < text.length && !/[\s,;]/.test(text[end])) end += 1;
-    }
-    out += text.slice(copied, start) + text.slice(start, valueStart) + REDACTED.key;
-    copied = end;
-    keys += 1;
-    NAMED_KEY.lastIndex = Math.max(end, start + match[0].length);
-  }
-  out += text.slice(copied);
-  text = out;
-
-  let tokens = 0;
-  out = "";
-  copied = 0;
-  BEARER_WORD.lastIndex = 0;
-  for (;;) {
-    const match = BEARER_WORD.exec(text);
-    if (!match) break;
-    const start = match.index;
-    const tokenStart = start + match[0].length;
-    let end = tokenStart;
-    while (end < text.length && /[A-Za-z0-9._~+/=-]/.test(text[end])) end += 1;
-    if (end - tokenStart < 8) continue;
-    out += text.slice(copied, start) + REDACTED.token;
-    copied = end;
-    tokens += 1;
-    BEARER_WORD.lastIndex = end;
-  }
-  out += text.slice(copied);
-  return { text: out, keys, tokens };
-}
-
-export const REDACTION_PATTERNS: RedactionPattern[] = [
-  { label: "key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g },
-  { label: "key", pattern: /\b(AKIA|ASIA|SA)[0-9A-Z]{16,}\b/g },
-  { label: "key", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
-  { label: "key", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  // The limit is far above that of a real address. Without one, a long pasted line takes minutes.
-  { label: "email", pattern: /[A-Za-z0-9._%+-]{1,320}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
-  { label: "path", pattern: /(?:[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\?)+)/g },
-  { label: "path", pattern: /(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;)]+)/g },
-  { label: "path", pattern: /(^|[\s"'`([{<])(\/(?!(?:dev|Users|home|var|opt|private|mnt|Volumes)\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+)/g },
+/**
+ * Secrets that are known by their own shape, whatever stands in front of them.
+ * The new ones repeat no group and have a limit: a line of many megabytes can overflow the stack otherwise.
+ */
+const REDACTION_PATTERNS: RedactionPattern[] = [
+  { label: "key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/gi },
+  { label: "key", pattern: /\b(?:AKIA|ASIA|SA)[0-9A-Z]{16,}\b/gi },
+  { label: "key", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/gi },
+  { label: "key", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gi },
+  {
+    label: "key",
+    pattern: /\b(?:[sr]k_(?:live|test)_|github_pat_|glpat-|sbpat-|shpat_|sgp_|figd_|ntn_|npm_|hf_|xai-|ya29\.|AIza)[A-Za-z0-9_-]{20,10000}/g,
+    digit: true,
+  },
+  // JSON web token: two parts that start like JSON in base64, and a signature
+  { label: "token", pattern: /(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,100000}\.eyJ[A-Za-z0-9_-]{10,100000}\.[A-Za-z0-9_-]{1,10000}/g },
+  { label: "token", pattern: /(\bauthorization\\{0,8}["']?\s*[:=]\s*\\{0,8}["']?Basic\s+)[A-Za-z0-9+/=_-]{6,}/gi },
+  // the password in scheme://user:password@host
+  { label: "key", pattern: /(\b[a-z][a-z0-9+]{1,20}:\/\/[^\s/:@"'`]{0,200}:)[^\s/"'`]{1,200}(?=@)/gi },
+  { label: "key", pattern: /(\bhooks\.slack\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9/_-]+/gi },
+  { label: "path", pattern: /(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'`,;)]+)/gi },
+  { label: "path", pattern: /(^|[\s"'`([{<])\/(?!(?:dev|Users|home|var|opt|private|mnt|Volumes)\/)[^\s"'`,;:)\\/]+\/+[^\s"'`,;:)\\/][^\s"'`,;:)\\]*/gi },
   { label: "path", pattern: /(?:~\/[^\s"'`,;:)]+)/g },
 ];
 
-const MATCHER = new RegExp(
-  REDACTION_PATTERNS.map((entry) => `(${entry.pattern.source.replace(/^(\^|\$)/, "")})`).join("|"),
-  "gi",
-);
+/** The last word of a text shortened with three dots. A key cut there is too short for its own pattern. */
+const CUT_KEY =
+  /(^|[^A-Za-z0-9_-])(?:sk-|[sr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|sbpat-|shpat_|sgp_|figd_|ntn_|npm_|hf_|xai-|xox[baprs]-|ya29\.|AIza|AKIA|ASIA|eyJ|Bearer\s+|[a-z][a-z0-9+]{1,20}:\/\/[^\s/:@"'`]{0,200}:(?=[^\s/@]*[A-Za-z]))[^\s"'`]*\.\.\.$/;
 
-function splitUnixPathPrefix(text: string): [string, string] {
-  if (text.length > 1 && text[0] !== "/" && text[0] !== "~" && text[1] === "/" && /^\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+/.test(text.slice(1))) {
-    return [text[0], text.slice(1)];
-  }
-  return ["", text];
+/** Names whose value is a secret. A word in front is fine (DB_PASSWORD, authToken), a longer word is not (tokens). */
+const NAME =
+  "(?:api|access|private|secret|account)[_-]?key|access[_-]?token|client[_-]?secret|pgpassword|mysql_pwd|password|passwd|pwd|secret|token";
+/**
+ * The name, then the end of a quoted or marked name ("name", \"name\", **name**, `name`), then the sign.
+ * Or only a blank, which counts for a flag (--password value).
+ */
+const NAMED = new RegExp(`(${NAME})(?:(\\\\{0,8}["']|\\*\\*|\`)?(\\s*)(:=|=>|==+|::|[:=])(\\*\\*)?|[ \\t]+(?=\\S))`, "gi");
+/** The names, and below the signs of a value, that version 0.1.12 knew. What it hid stays hidden. */
+const FIRST_NAMES = /^(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)$/i;
+const FIRST_VALUE = /[A-Za-z0-9._~+/=-]*/y;
+
+/** Words that are code and no secret when they stand alone behind a name. */
+const CODE_WORD =
+  /^(?:&?str|&?string|bytes|bool|boolean|number|int|integer|any|unknown|object|null|none|nil|undefined|true|false|await|new|read|write|[0-9]{1,3}|\$\{\{|\$\{[A-Za-z_][A-Za-z0-9_.]*)$/i;
+/** A word that a sentence goes on behind is no secret either: "The secret: start early". */
+const PLAIN_WORD = /^[A-Z]?[a-z]{0,15}$/;
+const FLAG_WORD = /^(?:[<[(|&-].*|[A-Z]?[a-z]+|[A-Z_]+)[.:]?$/s;
+const CLOSERS = "`*()]}>\"':\\";
+const QUOTES = "\"'`";
+
+function matchesAt(pattern: RegExp, text: string, at: number): boolean {
+  pattern.lastIndex = at;
+  return pattern.test(text);
 }
 
-function labelFor(input: string): RedactionLabel {
-  const [, text] = splitUnixPathPrefix(input);
-  if (/@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(text) && !text.startsWith("/")) {
-    const atIndex = text.lastIndexOf("@");
-    const local = text.slice(0, atIndex);
-    if (/^[A-Za-z0-9._%+-]+$/.test(local)) return "email";
-  }
-  if (/^(?:[A-Za-z]:\\|\/(?!dev\/)[^\s"'`,;:)\\/]+(?:\/[^\s"'`,;:)\\/]+)+|~\/)/.test(text)) return "path";
-  if (/^Bearer\b/i.test(text)) return "token";
-  if (/\b(api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\b/i.test(text)) return "key";
-  return "key";
+/** Reads `pattern` (a sticky one) at `at` and gives the place behind it. */
+function past(pattern: RegExp, text: string, at: number): number {
+  return matchesAt(pattern, text, at) ? pattern.lastIndex : at;
 }
 
-/** Mask every path, email, token and key found in the text. */
-export function redact(input: string): string {
-  if (!input) return input;
-  const text = redactNamedSecrets(input).text;
-  return text.replace(MATCHER, (found) => {
-    const [pathPrefix, matched] = splitUnixPathPrefix(found);
-    const label = labelFor(matched);
-    if (label === "key") {
-      const pair = /^(\s*(?:[A-Za-z0-9_-]+\s*[:=]\s*))(.*)$/s.exec(matched);
-      if (pair) return `${pair[1]}${REDACTED.key}`;
+const ONLY_SIGNS = /["'=]*/y;
+const BLANKS = /\s*/y;
+const UNQUOTED = /[^\s,;]*/y;
+const BLOCK_SIGN = /[|>][+-]?[ \t]*\r?\n\s*/y;
+const TYPE_THEN_VALUE = /[\])}>]*[ \t]*=(?![=>])[ \t]*/y;
+const SENTENCE_GOES_ON = /[ \t]+[A-Za-z(]/y;
+const STRING_GOES_ON = /$|[\s+,;:.)\]}]/y;
+const OPENING = /(\\{0,15})(["'`])/y;
+
+function isAlnum(char: string | undefined): boolean {
+  return char !== undefined && /[A-Za-z0-9]/.test(char);
+}
+
+/** Is `at` the start of a word, also inside DB_PASSWORD and authToken, or behind a written \n? */
+function startsWord(text: string, at: number): boolean {
+  const before = text[at - 1];
+  if (!isAlnum(before)) return true;
+  if (/[A-Z]/.test(text[at]) && /[a-z]/.test(text[at + 1] ?? "")) return true;
+  return text[at - 2] === "\\" && /[nrt]/.test(before);
+}
+
+/** --password, --db-password and the like. */
+function isFlag(text: string, at: number): boolean {
+  let start = at;
+  while (start > 0 && at - start < 40 && /[A-Za-z0-9-]/.test(text[start - 1])) start -= 1;
+  return text.startsWith("--", start);
+}
+
+/** Masks the values behind names. Reads the text once from left to right. */
+function namedSecrets(text: string): Span[] {
+  const spans: Span[] = [];
+  // open quotes of the line so far, by sign and number of backslashes in front
+  let counted = 0;
+  let quotes = new Map<string, number>();
+  const openQuotes = (at: number, sign: string): boolean => {
+    for (; counted < at; counted += 1) {
+      const char = text[counted];
+      if (char === "\n") quotes = new Map();
+      else if (QUOTES.includes(char)) {
+        let slashes = counted;
+        while (slashes > 0 && counted - slashes < 16 && text[slashes - 1] === "\\") slashes -= 1;
+        const key = text.slice(slashes, counted + 1);
+        quotes.set(key, (quotes.get(key) ?? 0) + 1);
+      }
     }
-    if (label === "token") return REDACTED.token;
-    return `${pathPrefix}${REDACTED[label]}`;
-  });
+    return (quotes.get(sign) ?? 0) % 2 === 1;
+  };
+  // ends already found, so that many names inside one long value do not read it again and again
+  let line = -1;
+  let run = { end: -1, trimmed: -1 };
+  let first = -1;
+
+  const lineEnd = (at: number): number => {
+    if (line < at) {
+      line = text.indexOf("\n", at);
+      if (line < 0) line = text.length;
+    }
+    return line;
+  };
+  const unquoted = (at: number): { end: number; trimmed: number } => {
+    if (run.end <= at) {
+      const end = past(UNQUOTED, text, at);
+      let trimmed = end;
+      while (trimmed > at && CLOSERS.includes(text[trimmed - 1])) trimmed -= 1;
+      run = { end, trimmed };
+    }
+    return run;
+  };
+  /** The end of what 0.1.12 took as the value. */
+  const firstEnd = (at: number): number => {
+    const from = text[at] === "\"" || text[at] === "'" ? at + 1 : at;
+    if (first <= from) {
+      first = past(FIRST_VALUE, text, from);
+      if (text[first] === "\"" || text[first] === "'") first += 1;
+    }
+    return first;
+  };
+  /** The place behind the quote that closes the one at `at`, on the same line. */
+  const closing = (at: number, sign: string, slashes: number): number => {
+    const end = lineEnd(at);
+    let before = 0;
+    for (let i = at; i < end; i += 1) {
+      if (text[i] === "\\") before += 1;
+      else {
+        if (text[i] === sign && (before < slashes || (before - slashes) % (2 * (slashes + 1)) === 0)) return i + 1;
+        before = 0;
+      }
+    }
+    return -1;
+  };
+
+  /** Start and end of the secret at `at`, or null where there is none. */
+  const valueAt = (at: number, blank: boolean, flag: boolean, again: boolean): [number, number] | null => {
+    if (text.startsWith("[masked ", at)) return null;
+    OPENING.lastIndex = at;
+    const open = OPENING.exec(text);
+    if (open) {
+      const body = at + open[0].length;
+      // "token=" + value: the string was open already, this quote ends it
+      if (openQuotes(at + open[1].length, open[0]) && matchesAt(STRING_GOES_ON, text, body)) return null;
+      const end = closing(body, open[2], open[1].length);
+      if (end > 0) return end - open[0].length > body ? [at, end] : null;
+      // a quote that stays open: no further than its line
+      if (open[2] !== "`") return lineEnd(at) > body ? [at, lineEnd(at)] : null;
+    }
+    const { end, trimmed } = unquoted(at);
+    if (trimmed <= at) return null;
+    const word = text.slice(at, trimmed);
+    if (!/[\p{L}\p{N}]/u.test(word)) return null;
+    if (flag) return FLAG_WORD.test(word) ? null : [at, trimmed];
+    if (CODE_WORD.test(word)) {
+      // password: str = "value"
+      const next = past(TYPE_THEN_VALUE, text, trimmed);
+      return next > trimmed && !again ? valueAt(next, true, false, true) : null;
+    }
+    if (blank && word.startsWith("(")) return null;
+    if (blank && PLAIN_WORD.test(word) && end === trimmed && past(SENTENCE_GOES_ON, text, end) > end) return null;
+    return [at, trimmed];
+  };
+
+  NAMED.lastIndex = 0;
+  for (let match = NAMED.exec(text); match; match = NAMED.exec(text)) {
+    const [whole, name, mark, , sign] = match;
+    const at = match.index;
+    const behind = at + whole.length;
+    if (!sign) {
+      // no sign: read on right behind the name, the next word can be a name too
+      NAMED.lastIndex = at + name.length;
+      if (!startsWord(text, at) || !isFlag(text, at)) continue;
+      const value = valueAt(behind, true, true, true);
+      if (value) spans.push({ start: value[0], end: value[1], label: "key" });
+      continue;
+    }
+    // further names inside the value are looked at as well
+    NAMED.lastIndex = at + name.length + (mark?.length ?? 0);
+
+    if (FIRST_NAMES.test(name) && mark === undefined && !isAlnum(text[at - 1]) && text[at - 1] !== "_") {
+      let start = past(BLANKS, text, behind - (match[5]?.length ?? 0) - sign.length + 1);
+      const end = firstEnd(start);
+      while (start < end && text[start] === "=") start += 1;
+      if (past(ONLY_SIGNS, text, start) < end) spans.push({ start, end, label: "key" });
+    }
+
+    // a::b and a == b give no value, and the shell's own PWD is a folder
+    if (sign === "::" || sign.startsWith("==") || !startsWord(text, at) || (name === "PWD" && text[at - 1] !== "_")) continue;
+    let start = past(BLANKS, text, behind);
+    const blank = start > behind;
+    if (sign === ":") start = past(BLOCK_SIGN, text, start);
+    while (text[start] === "*") start += 1;
+    if (sign === "=>" && !/["'\\]/.test(text[start] ?? "")) continue;
+    const value = valueAt(start, blank, false, false);
+    if (value) spans.push({ start: value[0], end: value[1], label: "key" });
+  }
+  return spans;
+}
+
+const BEARER = /\bBearer\s+/gi;
+const BEARER_KEY = /[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{8,}/y;
+
+function bearerTokens(text: string): Span[] {
+  const spans: Span[] = [];
+  for (const match of text.matchAll(BEARER)) {
+    const from = match.index + match[0].length;
+    const end = past(BEARER_KEY, text, from);
+    if (end > from) spans.push({ start: match.index, end, label: "token" });
+  }
+  return spans;
+}
+
+const KEY_BLOCK = /-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----/g;
+const KEY_BLOCK_END = /-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----/y;
+const KEY_BLOCK_HEADER = /(?:Proc-Type|DEK-Info|Comment|Version):[^\n\\"]*/y;
+const KEY_BLOCK_GAP = /[\s"'`,>|]+|\\+[nrt]?|-(?!----)/y;
+const KEY_BLOCK_LINE = /[A-Za-z0-9+/=]+/y;
+
+function pastGaps(text: string, at: number): number {
+  for (let next = past(KEY_BLOCK_GAP, text, at); next > at; next = past(KEY_BLOCK_GAP, text, at)) at = next;
+  return at;
+}
+
+/** Private key blocks, line by line, so that a block without an end never hides the text after it. */
+function privateKeys(text: string): Span[] {
+  const spans: Span[] = [];
+  for (const match of text.matchAll(KEY_BLOCK)) {
+    const body = match.index + match[0].length;
+    let end = body;
+    for (;;) {
+      let at = pastGaps(text, end);
+      const header = past(KEY_BLOCK_HEADER, text, at);
+      const line = header > at ? header : past(KEY_BLOCK_LINE, text, at);
+      if (header === at && line - at < 16) {
+        // the last line of a key can be short
+        at = pastGaps(text, line);
+        end = past(KEY_BLOCK_END, text, at) > at ? KEY_BLOCK_END.lastIndex : end;
+        break;
+      }
+      end = line;
+    }
+    if (end > body) spans.push({ start: match.index, end, label: "key" });
+  }
+  return spans;
+}
+
+const DRIVE_PATH = /[A-Za-z]:\\[^\\/:*?"<>|\s][^/:*?"<>|\s]*/g;
+
+function drivePaths(text: string): Span[] {
+  const spans: Span[] = [];
+  DRIVE_PATH.lastIndex = 0;
+  for (let match = DRIVE_PATH.exec(text); match; match = DRIVE_PATH.exec(text)) {
+    const end = match.index + match[0].length;
+    spans.push({ start: match.index, end, label: "path" });
+    // the last letter can be the drive of a second path: C:\oneD:\two
+    if (text[end] === ":") DRIVE_PATH.lastIndex = end - 1;
+  }
+  return spans;
+}
+
+const EMAIL_SIGN = /[A-Za-z0-9._%+-]/;
+const EMAIL_HOST = /[A-Za-z0-9.-]+\.[A-Za-z]{2,}/y;
+
+/** Looks for the @ first: trying every letter of a long line as the start of an address takes seconds. */
+function emails(text: string): Span[] {
+  const spans: Span[] = [];
+  for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
+    let start = at;
+    while (start > 0 && at - start < 320 && EMAIL_SIGN.test(text[start - 1])) start -= 1;
+    const end = start < at ? past(EMAIL_HOST, text, at + 1) : at;
+    if (end > at + 1) spans.push({ start, end, label: "email" });
+  }
+  return spans;
+}
+
+function cutKey(text: string): Span[] {
+  if (!text.endsWith("...")) return [];
+  const from = Math.max(0, text.length - 400);
+  const match = CUT_KEY.exec(text.slice(from));
+  return match ? [{ start: from + match.index + match[1].length, end: text.length - 3, label: "key" }] : [];
+}
+
+/** Everything to mask, in order and without overlaps. `root` is the project folder of the session. */
+function findSecrets(text: string, root?: RegExp): Span[] {
+  const found = [...namedSecrets(text), ...bearerTokens(text), ...privateKeys(text), ...drivePaths(text), ...emails(text), ...cutKey(text)];
+  for (const { label, pattern, digit } of REDACTION_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      if (digit && !/[0-9]/.test(match[0])) continue;
+      found.push({ start: match.index + (match[1]?.length ?? 0), end: match.index + match[0].length, label });
+    }
+  }
+  if (root) for (const match of text.matchAll(root)) found.push({ start: match.index, end: match.index + match[0].length, label: "path" });
+
+  found.sort((a, b) => a.start - b.start);
+  const joined: Span[] = [];
+  for (const span of found) {
+    const last = joined[joined.length - 1];
+    if (last && span.start < last.end) last.end = Math.max(last.end, span.end);
+    else joined.push(span);
+  }
+  return joined;
+}
+
+/** Mask every path, email, token and key that is recognised in the text. */
+export function redact(text: string, root?: RegExp): string {
+  if (!text) return text;
+  let out = "";
+  let copied = 0;
+  for (const { start, end, label } of findSecrets(text, root)) {
+    out += text.slice(copied, start) + REDACTED[label];
+    copied = end;
+  }
+  return out + text.slice(copied);
 }
 
 export interface RedactionSummary {
@@ -160,20 +365,13 @@ export interface RedactionSummary {
   total: number;
 }
 
-export function redactionSummary(input: string): RedactionSummary {
+export function redactionSummary(text: string): RedactionSummary {
   const counts: Record<RedactionLabel, number> = { path: 0, email: 0, key: 0, token: 0 };
-  const named = redactNamedSecrets(input);
-  counts.key += named.keys;
-  counts.token += named.tokens;
-  for (const match of named.text.matchAll(MATCHER)) {
-    counts[labelFor(match[0])] += 1;
-  }
-  return { counts, total: counts.path + counts.email + counts.key + counts.token };
+  const found = findSecrets(text);
+  for (const { label } of found) counts[label] += 1;
+  return { counts, total: found.length };
 }
 
-export function containsSensitive(input: string): boolean {
-  const named = redactNamedSecrets(input);
-  if (named.keys + named.tokens > 0) return true;
-  MATCHER.lastIndex = 0;
-  return MATCHER.test(named.text);
+export function containsSensitive(text: string): boolean {
+  return findSecrets(text).length > 0;
 }
