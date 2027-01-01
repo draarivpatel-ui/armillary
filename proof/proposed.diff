@@ -1,0 +1,118 @@
+diff --git a/crates/archive/src/archive.rs b/crates/archive/src/archive.rs
+index 81b09ef..69b2716 100644
+--- a/crates/archive/src/archive.rs
++++ b/crates/archive/src/archive.rs
+@@ -1410,6 +1410,10 @@ impl Archive {
+         }
+         Ok(session)
+     }
++    /// The session with the parent link as its reader gave it, also when the parent is not in the archive.
++    pub(crate) fn session_as_stored(&self, id: &str) -> Result<Option<Session>> {
++        stored_session(&self.to_read(), id)
++    }
+     pub fn session_removed(&self, id: &str) -> Result<bool> {
+         let conn = self.to_read();
+         let count: i64 = conn.query_row(
+@@ -1742,7 +1746,8 @@ fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
+                     break;
+                 }
+                 let stored = load_messages(tx, &id)?;
+-                if !prefix(&stored, &reading.messages) {
++                let same_file = old.provenance.generation == source.generation;
++                if !prefix(&stored, &reading.messages) && !(same_file && has_every_line(&stored, &reading.messages, old.provenance.adapter_version == source.adapter_version)) {
+                     if !prefix(&reading.messages, &stored) {
+                         continue;
+                     }
+@@ -1778,6 +1783,38 @@ fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
+     Ok(changed)
+ }
+ 
++/// Whether every line of a stored Aider chat is still there, in the same order. A newer reader can
++/// keep a line that an older one left out or sort the same lines into other messages, and a file
++/// that was read in the middle of a write ends inside a line or an edit block.
++fn has_every_line(stored: &[Message], now: &[Message], same_reader: bool) -> bool {
++    let lines = |messages: &[Message]| -> Vec<String> {
++        let mut all = Vec::new();
++        for block in messages.iter().flat_map(|m| &m.blocks) {
++            let text = match block {
++                ContentBlock::Text { text } => text.clone(),
++                ContentBlock::ToolCall { input, .. } => {
++                    format!("{}\n{}", input["path"].as_str().unwrap_or(""), input["diff"].as_str().unwrap_or(""))
++                }
++                _ => continue,
++            };
++            all.extend(text.lines().map(|l| {
++                let l = l.trim();
++                l.strip_prefix("#### ").or_else(|| l.strip_prefix("> ")).unwrap_or(l).trim().to_string()
++            }).filter(|l| !l.is_empty() && !l.starts_with("```")));
++        }
++        all
++    };
++    let (stored, now) = (lines(stored), lines(now));
++    let mut rest = now.iter();
++    stored.iter().enumerate().all(|(i, line)| {
++        let last = i + 1 == stored.len();
++        let same = |n: &String| n == line || (last && n.starts_with(line.as_str()));
++        // The same reader does not find new lines between the old ones.
++        (if same_reader { rest.next().is_some_and(same) } else { rest.any(same) })
++            || (last && line.chars().all(|c| "#>`".contains(c)))
++    })
++}
++
+ /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
+ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
+     let kept: u32 = tx.one(
+diff --git a/crates/archive/src/moved_home.rs b/crates/archive/src/moved_home.rs
+index fa6c62e..97232f9 100644
+--- a/crates/archive/src/moved_home.rs
++++ b/crates/archive/src/moved_home.rs
+@@ -136,7 +136,7 @@ pub fn suppress_moved_home_copies(
+         };
+         // A link once stored does not change: the unchanged reading of a finished file must
+         // compare equal to what is stored, or it is refused at every import.
+-        if let Some(stored) = archive.get_session(&reading.session.id)? {
++        if let Some(stored) = archive.session_as_stored(&reading.session.id)? {
+             if stored.native_parent_id.as_deref() == Some(native_parent.as_str()) {
+                 reading.session.parent_id = stored.parent_id.clone();
+                 continue;
+diff --git a/crates/archive/tests/aider_restore.rs b/crates/archive/tests/aider_restore.rs
+index edcdf1e..9c19bea 100644
+--- a/crates/archive/tests/aider_restore.rs
++++ b/crates/archive/tests/aider_restore.rs
+@@ -130,3 +130,36 @@ fn restore_aider_then_continue_differently() {
+         assert_eq!(chats(&db), [vec!["another", "second answer"], vec!["first", "answer", "amber", "cobalt"]]);
+     }
+ }
++
++#[test]
++fn a_newer_reader_updates_an_old_aider_chat_in_place() {
++    // (what the file says, what the reader of 0.1.12 kept of it)
++    for (now, old) in [("# Title\n\nbody", "body"), ("# run this\nprint(1)", "print(1)")] {
++        let dir = tempfile::tempdir().unwrap();
++        let db = Archive::in_memory().unwrap();
++        db.register_agent(&common::agent("aider")).unwrap();
++        let text = format!("{FIRST}#### amber  \n\n{now}\n\n#### last  \n\nend\n\n");
++        fs::write(dir.path().join(".aider.chat.history.md"), &text).unwrap();
++        let mut b = AdapterEngine::fixture_batches(&get_builtin_adapter("aider").unwrap(), dir.path()).unwrap().pop().unwrap();
++        b.source.adapter_version = "1.2.0".into();
++        b.source.checkpoint.digest = "0".repeat(64);
++        b.sessions[0].session.provenance = b.source.clone();
++        b.sessions[0].messages[3].blocks = vec![ContentBlock::Text { text: old.into() }];
++        assert!(db.import_batch(&b).unwrap().applied);
++        read(&db, dir.path(), &text);
++        assert_eq!(chats(&db), [vec!["first", "answer", "amber", now, "last", "end"]]);
++    }
++}
++
++#[test]
++fn a_history_read_in_the_middle_of_a_write_stays_one_chat() {
++    let tail = "#### amber  \n\nI change it.\n\na.py\n```python\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n```\n\n> Tokens: 1.0k sent, 100 received.  \n\n";
++    for end in 1..tail.len() {
++        let dir = tempfile::tempdir().unwrap();
++        let db = Archive::in_memory().unwrap();
++        db.register_agent(&common::agent("aider")).unwrap();
++        read(&db, dir.path(), &format!("{FIRST}{}", &tail[..end]));
++        read(&db, dir.path(), &format!("{FIRST}{tail}"));
++        assert_eq!(db.sessions_query(&Default::default()).unwrap().items.len(), 1, "cut after {:?}", &tail[..end]);
++    }
++}
