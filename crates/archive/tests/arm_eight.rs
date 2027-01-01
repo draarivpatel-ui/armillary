@@ -163,6 +163,29 @@ fn damaged_continuation_keeps_the_readable_prefix_and_names_the_file() {
 }
 
 #[test]
+fn rewind_past_a_damaged_line_keeps_the_readable_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let next = visible(5, "new", "next");
+    let after = reply(6, "new", "after damage");
+    let part = format!("{h}\n{next}\n{{broken\n{after}\n");
+    write_text(p, &second_file(), &format!("{part}{}\n", visible(7, "later", "discard")));
+    let mut base = header();
+    base["ordinal"] = json!(7);
+    base["payload"]["history_base"] = json!({"thread_id":SECOND,"end_ordinal_exclusive":7,"end_byte_offset":part.len()});
+    let third = "01a2ccd3-0000-7000-8000-000000000003";
+    let file = format!("{LIVE}/rollout-2026-12-01T12-02-00-{THREAD}_{third}.jsonl");
+    write(p, &file, &[base, visible(8, "last", "continue")]);
+    let a = Archive::in_memory().unwrap();
+    let notes = read_with_notes(&a, "codex-cli", p, 1);
+    assert_eq!(display(&a), ["start", "ready", "next", "continue"], "{notes:?}");
+    assert_eq!(a.stats().unwrap().messages, 6);
+    assert!(all_display(&a).iter().any(|s| s == "oldanswer"));
+    assert!(notes.iter().any(|n| n.code == "damaged_line" && n.message.contains(SECOND)), "{notes:?}");
+}
+
+#[test]
 fn unreadable_continuation_does_not_undo_a_previous_rewind() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
@@ -185,6 +208,15 @@ fn unreadable_continuation_does_not_undo_a_previous_rewind() {
 
 #[test]
 fn oversized_join_does_not_replace_the_stored_conversation() {
+    check_oversized_history(0);
+}
+
+#[test]
+fn oversized_continuation_does_not_restore_undone_turns() {
+    check_oversized_history(1);
+}
+
+fn check_oversized_history(extra: u64) {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
     continuation(p, LIVE, &[first(p), visible(5, "new", "next")]);
@@ -193,11 +225,16 @@ fn oversized_join_does_not_replace_the_stored_conversation() {
     let path = p.join(second_file());
     let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
     let remaining = orrery_adapters::boundary::MAX_SOURCE_BYTES - file.metadata().unwrap().len();
-    std::io::copy(&mut std::io::repeat(b' ').take(remaining), &mut file).unwrap();
+    std::io::copy(&mut std::io::repeat(b' ').take(remaining + extra), &mut file).unwrap();
     let notes = read_with_notes(&a, "codex-cli", p, 2);
     assert!(notes.iter().any(|n| n.code == "limit" && n.message.contains("too large")), "{notes:?}");
     assert_eq!(display(&a), ["start", "ready", "next"]);
     assert_eq!(a.stats().unwrap().messages, 5);
+    let name = format!("rollout-2026-12-01T12-01-00-{THREAD}_{SECOND}.jsonl");
+    assert!(notes.iter().all(|n| n.code != "limit" || n.message.ends_with(&name)), "{notes:?}");
+    let fresh = Archive::in_memory().unwrap();
+    read(&fresh, "codex-cli", p, 1);
+    assert_eq!(fresh.stats().unwrap().messages, 0);
 }
 
 #[test]
@@ -237,6 +274,14 @@ fn default_mode_shows_a_literal_plan_once() {
     let text = format!("Here is the block\n{PLAN}");
     let event = line(1, "event_msg", json!({"type":"agent_message","message":text}));
     assert_eq!(codex_words(&[event, provider("assistant", &text)]), [text]);
+}
+
+#[test]
+fn default_mode_shows_a_plan_with_a_memory_citation_once() {
+    let text = format!("Here is the block\n{PLAN}");
+    let raw = format!("{text}\n<oai-mem-citation>source</oai-mem-citation>");
+    let event = line(1, "event_msg", json!({"type":"agent_message","message":text}));
+    assert_eq!(codex_words(&[event, provider("assistant", &raw)]), [text]);
 }
 
 #[test]
