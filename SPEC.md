@@ -9,7 +9,7 @@ Status: v0.1 design and contract. "Armillary" is a working name; the live view i
 - **How it looks:** an antique observatory at night. Deep ink, gilt line work, vermilion for anything that needs the user, parchment for documents. Not a terminal, not a generic dashboard. Celestial instruments, star charts and gilt hairlines.
 - **Signature view:** the Orrery. Each project is a sun; each live agent session is a planet orbiting it; orbit speed follows activity; a session that needs the user swings to the front, turns vermilion and rings a small bell.
 - **Stack:** Tauri v2 (Rust core) + React 19 + TypeScript + Vite; SQLite with FTS5 for the archive; Canvas 2D for the orrery; xterm.js + portable-pty for embedded terminals. No Tailwind and no component kit: a custom design system (section 3).
-- **Privacy:** everything stays on the machine. No network calls from the app (except an opt-in update check later). Agent data is read-only; the app never modifies an agent's files. Credential files are never opened.
+- **Privacy:** everything stays on the machine. No network calls from the app (except an opt-in update check later). In 0.1 the Switchboard is read-only and Armillary never modifies an agent's files. Copying rules or servers is a plan for 0.2. Credential files are never opened.
 
 ## 1. Who it is for and why it wins
 
