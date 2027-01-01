@@ -64,14 +64,19 @@ const NAME =
  * The name, then the end of a quoted or marked name ("name", \"name\", **name**, `name`), then the sign.
  * Or only a blank, which counts for a flag (--password value).
  */
-const NAMED = new RegExp(`(${NAME})(?:(\\\\{0,8}["']|\\*\\*|\`)?(\\s*)(:=|=>|==+|::|[:=])(\\*\\*)?|[ \\t]+(?=\\S))`, "gi");
+const NAMED = new RegExp(`(${NAME})(?:(\\\\{0,8}["']|\\*\\*|\`)?\\s*(:=(?!=)|=>|={2,3}(?!=)|::|[:=])(?:\\*\\*)?|[ \\t]+(?=\\S))`, "gi");
 /** The names, and below the signs of a value, that version 0.1.12 knew. What it hid stays hidden. */
 const FIRST_NAMES = /^(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)$/i;
 const FIRST_VALUE = /[A-Za-z0-9._~+/=-]*/y;
 
+const TYPE = "&?str|&?string|bytes|bool|boolean|number|int|integer|any|unknown|object";
 /** Words that are code and no secret when they stand alone behind a name. */
-const CODE_WORD =
-  /^(?:&?str|&?string|bytes|bool|boolean|number|int|integer|any|unknown|object|null|none|nil|undefined|true|false|await|new|read|write|[0-9]{1,3}|\$\{\{|\$\{[A-Za-z_][A-Za-z0-9_.]*)$/i;
+const CODE_WORD = new RegExp(
+  `^(?:${TYPE}|null|none|nil|undefined|true|false|await|new|read|write|[0-9]{1,3}|\\$\\{\\{|\\$\\{[A-Za-z_][A-Za-z0-9_.]*)$`,
+  "i",
+);
+/** password: str = "value" */
+const TYPE_AND_SIGN = new RegExp(`(?:${TYPE})[ \\t]*=(?![=>])[ \\t]*`, "iy");
 /** A word that a sentence goes on behind is no secret either: "The secret: start early". */
 const PLAIN_WORD = /^[A-Z]?[a-z]{0,15}$/;
 const FLAG_WORD = /^(?:[<[(|&-].*|[A-Z]?[a-z]+|[A-Z_]+)[.:]?$/s;
@@ -89,12 +94,14 @@ function past(pattern: RegExp, text: string, at: number): number {
 }
 
 const ONLY_SIGNS = /["'=]*/y;
-const BLANKS = /\s*/y;
+const ANY_BLANKS = /\s*/y;
+const BLANKS = /[^\S\r\n]*/y;
 const UNQUOTED = /[^\s,;]*/y;
 const BLOCK_SIGN = /[|>][+-]?[ \t]*\r?\n\s*/y;
-const TYPE_THEN_VALUE = /[\])}>]*[ \t]*=(?![=>])[ \t]*/y;
 const SENTENCE_GOES_ON = /[ \t]+[A-Za-z(]/y;
-const STRING_GOES_ON = /$|[\s+,;:.)\]}]/y;
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/uy;
+/** The apostrophe in "don't" opens no string. */
+const SHORT_FORM = /'(?:s|t|d|m|re|ve|ll)(?![A-Za-z0-9])/y;
 const OPENING = /(\\{0,15})(["'`])/y;
 
 function isAlnum(char: string | undefined): boolean {
@@ -126,7 +133,7 @@ function namedSecrets(text: string): Span[] {
     for (; counted < at; counted += 1) {
       const char = text[counted];
       if (char === "\n") quotes = new Map();
-      else if (QUOTES.includes(char)) {
+      else if (QUOTES.includes(char) && !(isAlnum(text[counted - 1]) && matchesAt(SHORT_FORM, text, counted))) {
         let slashes = counted;
         while (slashes > 0 && counted - slashes < 16 && text[slashes - 1] === "\\") slashes -= 1;
         const key = text.slice(slashes, counted + 1);
@@ -179,45 +186,45 @@ function namedSecrets(text: string): Span[] {
     return -1;
   };
 
-  /** Start and end of the secret at `at`, or null where there is none. */
-  const valueAt = (at: number, blank: boolean, flag: boolean, again: boolean): [number, number] | null => {
+  /** Start and end of the secret at `at`, or null where there is none. `mark` is the quote that ended the name. */
+  const valueAt = (at: number, blank: boolean, flag: boolean, mark?: string): [number, number] | null => {
     if (text.startsWith("[masked ", at)) return null;
     OPENING.lastIndex = at;
     const open = OPENING.exec(text);
     if (open) {
       const body = at + open[0].length;
-      // "token=" + value: the string was open already, this quote ends it
-      if (openQuotes(at + open[1].length, open[0]) && matchesAt(STRING_GOES_ON, text, body)) return null;
-      const end = closing(body, open[2], open[1].length);
-      if (end > 0) return end - open[0].length > body ? [at, end] : null;
-      // a quote that stays open: no further than its line
-      if (open[2] !== "`") return lineEnd(at) > body ? [at, lineEnd(at)] : null;
+      if (mark !== open[0] && openQuotes(at + open[1].length, open[0])) {
+        // "token=" + value: this quote ends a string. Only a word that touches it is a value.
+        // In "token": "value" it never does, also where the line began inside another string.
+        if (!matchesAt(LETTER_OR_DIGIT, text, body)) return null;
+        at = body;
+      } else {
+        const end = closing(body, open[2], open[1].length);
+        if (end > 0) return end - open[0].length > body ? [at, end] : null;
+        // a quote that stays open: no further than its line
+        if (open[2] !== "`") return lineEnd(at) > body ? [at, lineEnd(at)] : null;
+      }
     }
     const { end, trimmed } = unquoted(at);
     if (trimmed <= at) return null;
     const word = text.slice(at, trimmed);
     if (!/[\p{L}\p{N}]/u.test(word)) return null;
     if (flag) return FLAG_WORD.test(word) ? null : [at, trimmed];
-    if (CODE_WORD.test(word)) {
-      // password: str = "value"
-      const next = past(TYPE_THEN_VALUE, text, trimmed);
-      return next > trimmed && !again ? valueAt(next, true, false, true) : null;
-    }
-    if (blank && word.startsWith("(")) return null;
+    if (CODE_WORD.test(word) || (blank && word.startsWith("("))) return null;
     if (blank && PLAIN_WORD.test(word) && end === trimmed && past(SENTENCE_GOES_ON, text, end) > end) return null;
     return [at, trimmed];
   };
 
   NAMED.lastIndex = 0;
   for (let match = NAMED.exec(text); match; match = NAMED.exec(text)) {
-    const [whole, name, mark, , sign] = match;
+    const [whole, name, mark, sign] = match;
     const at = match.index;
     const behind = at + whole.length;
     if (!sign) {
       // no sign: read on right behind the name, the next word can be a name too
       NAMED.lastIndex = at + name.length;
       if (!startsWord(text, at) || !isFlag(text, at)) continue;
-      const value = valueAt(behind, true, true, true);
+      const value = valueAt(behind, true, true);
       if (value) spans.push({ start: value[0], end: value[1], label: "key" });
       continue;
     }
@@ -225,20 +232,26 @@ function namedSecrets(text: string): Span[] {
     NAMED.lastIndex = at + name.length + (mark?.length ?? 0);
 
     if (FIRST_NAMES.test(name) && mark === undefined && !isAlnum(text[at - 1]) && text[at - 1] !== "_") {
-      let start = past(BLANKS, text, behind - (match[5]?.length ?? 0) - sign.length + 1);
-      const end = firstEnd(start);
-      while (start < end && text[start] === "=") start += 1;
-      if (past(ONLY_SIGNS, text, start) < end) spans.push({ start, end, label: "key" });
+      const signAt = text.indexOf(sign[0], at + name.length);
+      const from = past(ANY_BLANKS, text, signAt + 1);
+      const end = firstEnd(from);
+      if (sign.length > 1) {
+        // the operator itself and the quote behind it are no value
+        const start = signAt + sign.length;
+        if (past(ONLY_SIGNS, text, start) < end) spans.push({ start, end, label: "key" });
+      } else if (from < end && !(end - from === 1 && QUOTES.includes(text[from]) && openQuotes(from, text[from]))) {
+        spans.push({ start: from, end, label: "key" });
+      }
     }
 
-    // a::b and a == b give no value, and the shell's own PWD is a folder
-    if (sign === "::" || sign.startsWith("==") || !startsWord(text, at) || (name === "PWD" && text[at - 1] !== "_")) continue;
+    // the value stands on the line of its name, a::b and a == b give none, and the shell's own PWD is a folder
+    if (whole.includes("\n") || sign === "::" || sign.startsWith("==") || !startsWord(text, at) || (name === "PWD" && text[at - 1] !== "_")) continue;
     let start = past(BLANKS, text, behind);
     const blank = start > behind;
-    if (sign === ":") start = past(BLOCK_SIGN, text, start);
+    if (sign === ":") start = past(BLOCK_SIGN, text, past(TYPE_AND_SIGN, text, start));
     while (text[start] === "*") start += 1;
     if (sign === "=>" && !/["'\\]/.test(text[start] ?? "")) continue;
-    const value = valueAt(start, blank, false, false);
+    const value = valueAt(start, blank, false, mark);
     if (value) spans.push({ start: value[0], end: value[1], label: "key" });
   }
   return spans;
@@ -348,9 +361,7 @@ function findSecrets(text: string, root?: RegExp): Span[] {
   return joined;
 }
 
-/** Mask every path, email, token and key that is recognised in the text. */
-export function redact(text: string, root?: RegExp): string {
-  if (!text) return text;
+function mask(text: string, root?: RegExp): string {
   let out = "";
   let copied = 0;
   for (const { start, end, label } of findSecrets(text, root)) {
@@ -358,6 +369,16 @@ export function redact(text: string, root?: RegExp): string {
     copied = end;
   }
   return out + text.slice(copied);
+}
+
+/** Mask every path, email, token and key that is recognised in the text. */
+export function redact(text: string): string {
+  return mask(text);
+}
+
+/** `redact` that also masks the project folder. It takes the text alone, so a list can be mapped with it. */
+export function redactWithin(root: RegExp): (text: string) => string {
+  return (text) => mask(text, root);
 }
 
 export interface RedactionSummary {

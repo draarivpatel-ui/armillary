@@ -3,7 +3,7 @@ import { buildBlocks, type BlockPlan, type FolioBlock, type MarginalNote } from 
 import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
 import { escapeHtmlText, renderBlocksStaticHtml } from "./markdown/staticHtml";
-import { REDACTED, redact, type RedactionLabel } from "./redact";
+import { REDACTED, redact, redactWithin, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
 import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
 
@@ -85,7 +85,7 @@ function redactToolCall(call: ToolCall, redactText: Redactor): ToolCall {
     input_summary: redactText(call.input_summary),
     result_summary: redactText(call.result_summary),
     resultMarkdown: call.resultMarkdown ? redactText(call.resultMarkdown) : call.resultMarkdown,
-    files: call.files.map(redactText),
+    files: call.files.map((file) => redactText(file)),
     error: call.error ? redactText(call.error) : call.error,
     text: call.text ? redactText(call.text) : call.text,
     items: call.items?.map((item) => ({ ...item, text: redactText(item.text) })),
@@ -104,7 +104,7 @@ function exactProjectRootRedactor(projectRoot: string | null): Redactor {
   if (!projectRoot || !/[^/\\][/\\]+[^/\\]/.test(projectRoot)) return redact;
   // With what follows it, so that no part of a longer path is left standing.
   const root = new RegExp(`${projectRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s"'\`,;)]*`, "g");
-  return (text) => redact(text, root);
+  return redactWithin(root);
 }
 
 function redactedSession(session: NormalizedSession): NormalizedSession {
@@ -194,8 +194,8 @@ function summaryLine(document: string): string {
   const parts = (Object.keys(REDACTED) as RedactionLabel[])
     .map((label) => ({ label, count: document.split(REDACTED[label]).length - 1 }))
     .filter(({ count }) => count > 0)
-    .map(({ label, count }) => `${count} ${label}`);
-  return parts.length > 0 ? `Redaction pass: ${parts.join(", ")} masked.` : "Redaction pass: nothing recognised.";
+    .map(({ label, count }) => `${count} ${label}${count === 1 ? "" : "s"}`);
+  return parts.length > 0 ? `Redaction marks in this file: ${parts.join(", ")}.` : "Redaction: nothing recognised.";
 }
 
 /** The session as a Markdown document. Tool calls stay marginal: they follow the block they happened under. */

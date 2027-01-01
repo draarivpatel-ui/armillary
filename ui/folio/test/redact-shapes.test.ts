@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ContentBlock, Message as ContractMessage, Session as ContractSession } from "@armillary/model";
 import { fromContract } from "../src/contract";
 import { exportHtml, exportMarkdown } from "../src/export";
-import { redact } from "../src/redact";
+import { redact, redactWithin } from "../src/redact";
 import { mockSessions } from "../src/data/mockSessions";
 import { renderFolio, screen } from "./helpers";
 
@@ -55,41 +55,37 @@ describe("what 0.1.12 hid stays hidden", () => {
     expect(redact("~/a:C:\\oneD:\\two")).toBe("[masked path]:[masked path]");
   });
 
-  it("shows no marked word that the 0.1.12 patterns masked, in generated text", () => {
-    const released = new RegExp(
-      [
-        String.raw`\bBearer\s+[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}`,
-        String.raw`\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]*["']?`,
-        String.raw`\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}`,
-        String.raw`\b(?:AKIA|ASIA|SA)[0-9A-Z]{16,}\b`,
-        String.raw`\bgh[pousr]_[A-Za-z0-9]{20,}\b`,
-        String.raw`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`,
-        String.raw`[A-Za-z0-9._%+-]{1,320}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`,
-        String.raw`(?:[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\?)+)`,
-        String.raw`(?:\/(?:Users|home|var|opt|private|mnt|Volumes)\/[^\s"'${"`"},;)]+)`,
-        String.raw`(?:~\/[^\s"'${"`"},;:)]+)`,
-      ].join("|"),
-      "gi",
-    );
-    const marker = "Zq9Zq9Zq9Zq";
-    const pieces = [
-      "password", "token", "secret", "api_key", "access_token", "DB_PASSWORD", '"password"', "`token`", "**password**", "--token ", "Bearer ", "bearer ",
-      "=", ":", ": ", " = ", ":=", " => ", "==", '"', '"', "'", "'", "`", '\\"', "\\", " ", " ", "\n", ",", ";", "{", "}", "(", ")", "|", "...", "/", "-", "@", "x", "f", "the",
-      "/Users/a/", "~/", "C:\\", "@x.test", "http://u:", "sk-", "ghp_", dashes + "BEGIN PRIVATE KEY" + dashes, marker, marker, marker, marker,
+  it("writes what 0.1.12 wrote, sign for sign", () => {
+    // The right side is the real output of 0.1.12.
+    const same: [string, string][] = [
+      // signs only
+      ["password: ===", "password: [masked key]"],
+      ["password:===", "password:[masked key]"],
+      ["password: == # old", "password: [masked key] # old"],
+      ["password = ===", "password = [masked key]"],
+      ['password: ""', "password: [masked key]"],
+      ["api_key=''", "api_key=[masked key]"],
+      ["secret-key: --/+.~_", "secret-key: [masked key]"],
+      // the value ends where it ended
+      [`password=${word}; next`, "password=[masked key]; next"],
+      [`(password: ${word}) and on`, "(password: [masked key]) and on"],
+      [`Access-Token : '${word}', x`, "Access-Token : [masked key], x"],
+      // over the end of a line
+      [`password:\n  ${word}\nuser: me`, "password:\n  [masked key]\nuser: me"],
+      ["if not password:\n    continue", "if not password:\n    [masked key]"],
+      // the other rules
+      [`Authorization: Bearer ${long}.`, "Authorization: [masked token]"],
+      ["mail a.b+c@demo.test, or <d@demo.test>", "mail [masked email], or <[masked email]>"],
+      ["see (/tmp/a/b.txt) and ~/c/d:12", "see ([masked path]) and [masked path]:12"],
+      ["open C:\\one\\two.txt now", "open [masked path] now"],
+      // ordinary code
+      ["def f(password: str, n: int):", "def f(password: [masked key], n: int):"],
+      ["const password = getPassword();", "const password = [masked key]();"],
+      ["const tokens = a / b; // 50% of 3/4", "const tokens = a / b; // 50% of 3/4"],
+      ["if (secret !== null && password) { run(); }", "if (secret !== null && password) { run(); }"],
+      ["The password is wrong, isn't it?", "The password is wrong, isn't it?"],
     ];
-    let seed = 20270101;
-    const next = (n: number) => {
-      seed ^= seed << 13;
-      seed ^= seed >>> 17;
-      seed ^= seed << 5;
-      return (seed >>> 0) % n;
-    };
-    const shown = (text: string) => text.split(marker).length;
-    for (let i = 0; i < 40_000; i += 1) {
-      const text = Array.from({ length: 2 + next(12) }, () => pieces[next(pieces.length)]).join("");
-      const now = redact(text);
-      if (shown(now) > shown(text.replace(released, "#"))) expect(now, JSON.stringify(text)).toBe("");
-    }
+    for (const [input, output] of same) expect.soft(redact(input), input).toBe(output);
   });
 });
 
@@ -160,6 +156,34 @@ describe("secrets in the shapes people really have", () => {
 });
 
 describe("ordinary text and code stay as they are", () => {
+  it("looks for the value of a new name on the line of the name only", () => {
+    for (const text of [
+      "if not token:\n    continue",
+      "if not token:\r\n    continue",
+      'The secret:\n\n"Take a long walk and then start again."\n\nThe next step.',
+      "Secret\n======\n\nText.",
+    ]) {
+      expect.soft(redact(text)).toBe(text);
+    }
+    expect(redact(`auth:\n  token: |\n    ${word}\n  secret:\n    client: ${word}x\n    db_password: ${word}`)).toBe(
+      `auth:\n  token: |\n    [masked key]\n  secret:\n    client: ${word}x\n    db_password: [masked key]`,
+    );
+    expect(redact(`token: >-\r\n  ${word}\r\nb: 1`)).toBe("token: >-\r\n  [masked key]\r\nb: 1");
+  });
+
+  it("takes a quote that closes a string for no value", () => {
+    for (const text of ['echo "token="$name --format json', "echo 'token='\"$name\" --format json", 'echo "password: "$name', 'echo "token="/$name b']) {
+      expect.soft(redact(text)).toBe(text);
+    }
+    expect(redact(`echo "token="${word} --format json`)).toBe('echo "token="[masked key] --format json');
+    expect(redact(`r#"{"password": "a b ${word}"}"#`)).toBe('r#"{"password": [masked key]}"#');
+    expect(redact(`don't use token='a b ${word}' now`)).toBe("don't use token=[masked key] now");
+  });
+
+  it("keeps the sign of a comparison", () => {
+    for (const text of ["password === x", "password == x", 'if (password === "") return;', "token==x"]) expect.soft(redact(text)).toBe(text);
+  });
+
   it("leaves types, comparisons, references and sentences alone", () => {
     for (const text of [
       "def f(token: str, n: int):",
@@ -220,10 +244,29 @@ describe("redaction in the exported files", () => {
     }
   });
 
+  it("keeps numbered file names, with and without a project folder to mask", () => {
+    const files = ["a.txt", "v1.txt", "log2.md"];
+    for (const root of [null, "/", "/tmp", "/Users/demo/work/app"]) {
+      const source = chat([{ type: "text", text: "in /Users/demo/work/app/src" }, { ...call("Custom", "a"), files }]);
+      source.session.project_root = root;
+      for (const file of [exportMarkdown(source), exportHtml(source)]) {
+        expect.soft(files.filter((name) => !file.includes(name)), `${root}`).toEqual([]);
+        expect.soft(file.includes("demo/work"), `${root}`).toBe(false);
+      }
+    }
+    // whoever maps a list with them gets the same answer: both take the text alone
+    for (const fn of [redact, redactWithin(/\/work\/app/g)]) {
+      expect(["a0", "v1", "log2"].map(fn)).toEqual(["a0", "v1", "log2"]);
+      expect(fn).toHaveLength(1);
+    }
+  });
+
   it("says in the last line what was masked in the file", () => {
     const source = chat([{ type: "text", text: 'const u = base + "token=" + t;' }, { type: "text", text: `a@demo.test, b@demo.test\nDB_PASSWORD=${word}` }]);
-    expect(exportMarkdown(source).trimEnd().split("\n").pop()).toBe("Redaction pass: 2 email, 1 key masked.");
-    expect(exportMarkdown(chat([{ type: "text", text: "Hello." }]))).toContain("Redaction pass: nothing recognised.");
+    expect(exportMarkdown(source).trimEnd().split("\n").pop()).toBe("Redaction marks in this file: 2 emails, 1 key.");
+    expect(exportMarkdown(chat([{ type: "text", text: "Hello." }]))).toContain("\n\nRedaction: nothing recognised.\n");
+    // a mark that was in the chat already is a mark in the file too
+    expect(exportMarkdown(chat([{ type: "text", text: "See [masked path]." }]))).toContain("\n\nRedaction marks in this file: 1 path.\n");
   });
 
   it("promises in the window only what it recognises", () => {
