@@ -384,6 +384,16 @@ fn is_search_tool_run(cmd: &[OsString]) -> bool {
     cmd.first().is_some_and(|arg0| matches!(path_tail_lower(arg0).as_str(), "bfs" | "ugrep" | "rg"))
 }
 
+/// Codex starts one shared server and its updater beside the first window, in that window's folder.
+/// Both stay when the window ends, so neither shows that a chat is open. An app-server that another
+/// program starts for itself is not meant.
+fn is_codex_background_run(args: &[OsString]) -> bool {
+    let positional = codex_positionals(args);
+    let word = |at: usize| positional.get(at).map(|index| args[*index].to_string_lossy());
+    word(0).as_deref() == Some("app-server")
+        && (word(1).as_deref() == Some("daemon") || args.iter().any(|arg| arg == "--managed-daemon"))
+}
+
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
 fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
@@ -652,6 +662,10 @@ impl ProcessScanner for SysinfoProcessScanner {
                     } else {
                         1
                     };
+                    let agent_args = process.cmd().get(agent_args_start..).unwrap_or(&[]);
+                    if known_lower == "codex" && is_codex_background_run(agent_args) {
+                        break;
+                    }
                     let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     let started_at = {
                         let st = process.start_time();
@@ -5100,6 +5114,55 @@ mod tests {
             .expect("the real codex resume process must be found");
         assert_eq!(found.resume, Some(ResumeTarget::Session("codex-target".to_string())));
         child.end();
+    }
+
+    /// A real process called codex in `cwd`, with these arguments.
+    #[cfg(unix)]
+    fn spawn_codex(program: &Path, cwd: &Path, args: &[&str]) -> ChildGuard {
+        ChildGuard(std::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap())
+    }
+
+    /// The command lines are those of Codex 0.180.0, seen after its window had ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_codex_chat_is_not_held_open_by_the_background_server() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let history = dir.path().join("history");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&history).unwrap();
+        let project = project.canonicalize().unwrap();
+        let program = compile_sleep_program(dir.path(), "codex");
+        let server = spawn_codex(&program, &project, &["app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon"]);
+        let updater = spawn_codex(&program, &project, &["app-server", "daemon", "pid-update-loop"]);
+        let own_server = spawn_codex(&program, &project, &["app-server"]);
+        let scanner = SysinfoProcessScanner::new();
+        assert!(scan_for_pid(&scanner, "codex", own_server.id()).is_some(), "the server of another program still counts");
+        own_server.end();
+        for (name, id) in [("one.jsonl", "one"), ("two.jsonl", "two")] {
+            write_codex_session(&history, name, id, project.to_str().unwrap(), SystemTime::now());
+        }
+        let mut detector = codex_claim_detector(&history, Vec::new());
+        detector.scanner = Box::new(SysinfoProcessScanner::new());
+        // A process can be looked at between fork and exec, so look for a while.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            let list = detector.scan(now_unix_ms());
+            assert_eq!(list.len(), 2, "{list:?}");
+            assert!(list.iter().all(|live| live.state == LiveState::Done), "no window is open: {list:?}");
+        }
+        let window = spawn_codex(&program, &project, &[]);
+        assert!(scan_for_pid(&scanner, "codex", window.id()).is_some(), "an open window still counts");
+        for child in [server, updater, window] {
+            child.end();
+        }
     }
 
     #[cfg(unix)]
