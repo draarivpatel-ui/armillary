@@ -66,6 +66,15 @@ describe("what 0.1.12 hid stays hidden", () => {
       ['password: ""', "password: [masked key]"],
       ["api_key=''", "api_key=[masked key]"],
       ["secret-key: --/+.~_", "secret-key: [masked key]"],
+      // a sign that belongs to the value
+      ["PASSWORD==Blossom73\nLANG=en", "PASSWORD=[masked key]\nLANG=en"],
+      ["https://demo.test/?password==Blossom73&lang=en", "https://demo.test/?password=[masked key]&lang=en"],
+      ["PASSWORD==", "PASSWORD=[masked key]"],
+      ["PASSWORD===\r\nLANG=en", "PASSWORD=[masked key]\r\nLANG=en"],
+      ["api_key:=Blossom73", "api_key:[masked key]"],
+      ["password ==Blossom73", "password =[masked key]"],
+      ["password== Blossom", "password=[masked key] Blossom"],
+      ["if(password==submitted) save();", "if(password=[masked key]) save();"],
       // the value ends where it ended
       [`password=${word}; next`, "password=[masked key]; next"],
       [`(password: ${word}) and on`, "(password: [masked key]) and on"],
@@ -171,6 +180,10 @@ describe("ordinary text and code stay as they are", () => {
     expect(redact(`token: >-\r\n  ${word}\r\nb: 1`)).toBe("token: >-\r\n  [masked key]\r\nb: 1");
   });
 
+  it("leads from a YAML block sign to an indented line only", () => {
+    for (const text of ['The secret: >\n\n"This is a paragraph, not a value."\n\nContinue.', "token: |\nNext line."]) expect.soft(redact(text)).toBe(text);
+  });
+
   it("takes a quote that closes a string for no value", () => {
     for (const text of ['echo "token="$name --format json', "echo 'token='\"$name\" --format json", 'echo "password: "$name', 'echo "token="/$name b']) {
       expect.soft(redact(text)).toBe(text);
@@ -241,6 +254,32 @@ describe("redaction in the exported files", () => {
       const html = exportHtml(source);
       expect.soft(html, name).not.toContain(word);
       expect.soft(html.replace(/<[^>]+>/g, ""), name).not.toContain(word);
+    }
+  });
+
+  it("takes one word behind a Bearer inside a named value and nothing of the next line", () => {
+    const shown = (text: string) => {
+      const source = chat([{ type: "code", language: "text", code: text }]);
+      const page = new DOMParser().parseFromString(exportHtml(source), "text/html");
+      const markdown = exportMarkdown(source);
+      return [/```text\n([^]*?)\n```/.exec(markdown)?.[1], page.querySelector("article pre")?.textContent?.trimEnd()].map((body) => body?.replace(/\r\n/g, "\n"));
+    };
+    const cases: [string, string][] = [
+      [`API_KEY=Bearer ${long}\nNODE_ENV=production\nPORT=3000`, "API_KEY=[masked key]\nNODE_ENV=production\nPORT=3000"],
+      [`API_KEY=Bearer ${long}\nPORT=3000`, "API_KEY=[masked key]\nPORT=3000"],
+      [`API_KEY=Bearer abc\nNODE_ENV=production`, "API_KEY=[masked key]\nNODE_ENV=production"],
+      [`API_KEY="Bearer ${long}"\nNODE_ENV=production`, "API_KEY=[masked key]\nNODE_ENV=production"],
+      [`api_key: Bearer ${long}\n\nCompleted\n\nThe end.`, "api_key: [masked key]\n\nCompleted\n\nThe end."],
+      [`curl -d "password=Bearer ${long}" x`, 'curl -d "password=[masked key]" x'],
+      [`{"env":"API_KEY=Bearer ${long}\\nPORT=3000"}`, '{"env":"API_KEY=[masked key]\\nPORT=3000"}'],
+      // on its own, also over two lines: the output of 0.1.12
+      [`Authorization: Bearer ${long}\n${long}\nnext`, "Authorization: [masked token]\nnext"],
+      [`PASSWORD=\nsecret_key: Bearer ${long}\n${long}`, "PASSWORD=\n[masked key]: [masked key]"],
+      [`Authorization: Bearer ${long}\nnext line`, "Authorization: [masked token]\nnext line"],
+    ];
+    for (const [input, output] of cases) {
+      expect.soft(shown(input), input).toEqual([output, output]);
+      expect.soft(shown(input.replaceAll("\n", "\r\n")), `CRLF ${input}`).toEqual([output, output]);
     }
   });
 
