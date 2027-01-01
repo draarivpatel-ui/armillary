@@ -810,6 +810,65 @@ fn inside_app_bundle(path: Option<&Path>) -> bool {
     })
 }
 
+fn same_agent_child_in_same_folder(
+    info: &ProcessInfo,
+    parent: Option<u32>,
+    candidates_by_pid: &HashMap<u32, (String, Option<PathBuf>)>,
+) -> bool {
+    parent.is_some_and(|parent| {
+        candidates_by_pid.get(&parent).is_some_and(|(parent_binary, parent_cwd)| {
+            parent_binary == &info.binary
+                && match (&info.cwd, parent_cwd) {
+                    (Some(child), Some(parent)) => same_path_text(
+                        &child.to_string_lossy(),
+                        &parent.to_string_lossy(),
+                    ),
+                    _ => false,
+                }
+        })
+    })
+}
+
+/// A dropped child can carry the only whole command line of an exec. Move that one boolean
+/// up through same-agent ancestors, never the pid, folder or resume target. The visited pids
+/// make the walk end even if the parent table has a circle.
+fn pass_may_exec_to_same_binary_ancestors(
+    candidates: &mut [(ProcessInfo, Option<u32>)],
+    candidates_by_pid: &HashMap<u32, (String, Option<PathBuf>)>,
+) {
+    let index_by_pid: HashMap<u32, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, (info, _))| (info.pid, index))
+        .collect();
+    let starts: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (info, parent))| {
+            info.may_exec && same_agent_child_in_same_folder(info, *parent, candidates_by_pid)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for start in starts {
+        let binary = candidates[start].0.binary.clone();
+        let mut seen = HashSet::from([candidates[start].0.pid]);
+        let mut parent = candidates[start].1;
+        while let Some(pid) = parent {
+            if !seen.insert(pid) {
+                break;
+            }
+            let Some(&index) = index_by_pid.get(&pid) else {
+                break;
+            };
+            if candidates[index].0.binary != binary {
+                break;
+            }
+            candidates[index].0.may_exec = true;
+            parent = candidates[index].1;
+        }
+    }
+}
+
 impl ProcessScanner for SysinfoProcessScanner {
     fn scan(&self, known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
         let mut sys = self.system.lock().unwrap_or_else(|e| e.into_inner());
@@ -967,22 +1026,10 @@ impl ProcessScanner for SysinfoProcessScanner {
             .iter()
             .map(|(info, _)| (info.pid, (info.binary.clone(), info.cwd.clone())))
             .collect();
+        pass_may_exec_to_same_binary_ancestors(&mut candidates, &candidates_by_pid);
         candidates
             .into_iter()
-            .filter(|(info, parent)| {
-                parent.is_none_or(|parent| {
-                    candidates_by_pid.get(&parent).is_none_or(|(parent_binary, parent_cwd)| {
-                        parent_binary != &info.binary
-                            || match (&info.cwd, parent_cwd) {
-                                (Some(child), Some(parent)) => !same_path_text(
-                                    &child.to_string_lossy(),
-                                    &parent.to_string_lossy(),
-                                ),
-                                _ => true,
-                            }
-                    })
-                })
-            })
+            .filter(|(info, parent)| !same_agent_child_in_same_folder(info, *parent, &candidates_by_pid))
             .map(|(info, _)| info)
             .collect()
     }
@@ -5476,6 +5523,65 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn compile_tree_parent_program(dir: &Path, binary_name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let source = dir.join(format!("{binary_name}-parent.rs"));
+        let built = dir.join(format!("{binary_name}-parent.build"));
+        let binary = dir.join(binary_name);
+        fs::write(
+            &source,
+            r#"fn main() {
+                let pid_file = std::env::var("ARM_PID_FILE").expect("pid file");
+                let run = std::env::var("ARM_CHILD").expect("child command");
+                let mut words = run.lines();
+                let mut command = std::process::Command::new(words.next().expect("child program"));
+                command.args(words);
+                if let Ok(cwd) = std::env::var("ARM_CHILD_CWD") {
+                    command.current_dir(cwd);
+                }
+                if let Ok(next) = std::env::var("ARM_NEXT") {
+                    command.env("ARM_CHILD", next);
+                } else {
+                    command.env_remove("ARM_CHILD");
+                }
+                if let Ok(cwd) = std::env::var("ARM_NEXT_CWD") {
+                    command.env("ARM_CHILD_CWD", cwd);
+                } else {
+                    command.env_remove("ARM_CHILD_CWD");
+                }
+                if let Ok(pid_file) = std::env::var("ARM_NEXT_PID_FILE") {
+                    command.env("ARM_PID_FILE", pid_file);
+                } else {
+                    command.env_remove("ARM_PID_FILE");
+                }
+                command.env_remove("ARM_NEXT");
+                command.env_remove("ARM_NEXT_CWD");
+                command.env_remove("ARM_NEXT_PID_FILE");
+                let mut child = command.spawn().expect("spawn child");
+                std::fs::write(pid_file, child.id().to_string()).expect("write pid");
+                let _ = child.wait();
+            }"#,
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("--crate-name")
+            .arg("arm_tree_parent")
+            .arg("-o")
+            .arg(&built)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "tree parent did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::rename(built, &binary).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
     fn print_real_process_shape(label: &str, pid: u32) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -6337,6 +6443,191 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn written_pid(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse() {
+                    return pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "a test parent never wrote its child pid");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[cfg(unix)]
+    fn scan_only_folders(scanner: &SysinfoProcessScanner, rule: &ProcessMatchRule, folders: &[PathBuf]) -> Vec<ProcessInfo> {
+        scanner
+            .scan(std::slice::from_ref(rule))
+            .into_iter()
+            .filter(|p| p.cwd.as_ref().is_some_and(|cwd| folders.iter().any(|folder| folder.as_path() == cwd.as_path())))
+            .collect()
+    }
+
+    #[test]
+    fn may_exec_climbs_same_binary_ancestors_and_ends_in_a_pid_circle() {
+        let mut first = claude_proc(1, "/proj");
+        first.binary = "codex".to_string();
+        let mut second = claude_proc(2, "/proj");
+        second.binary = "codex".to_string();
+        let mut leaf = claude_proc(3, "/proj");
+        leaf.binary = "codex".to_string();
+        leaf.may_exec = true;
+        let mut candidates = vec![(first, Some(2)), (second, Some(1)), (leaf, Some(2))];
+        let by_pid: HashMap<u32, (String, Option<PathBuf>)> = candidates
+            .iter()
+            .map(|(info, _)| (info.pid, (info.binary.clone(), info.cwd.clone())))
+            .collect();
+        pass_may_exec_to_same_binary_ancestors(&mut candidates, &by_pid);
+        assert!(candidates[0].0.may_exec);
+        assert!(candidates[1].0.may_exec);
+        assert!(candidates[2].0.may_exec);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_moves_exec_evidence_to_same_agent_ancestors() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let other = dir.path().join("other");
+        for folder in [&project, &other] {
+            fs::create_dir(folder).unwrap();
+        }
+        let project = project.canonicalize().unwrap();
+        let other = other.canonicalize().unwrap();
+        let leaf_dir = dir.path().join("leaf");
+        fs::create_dir(&leaf_dir).unwrap();
+        let leaf = compile_sleep_program(&leaf_dir, "codex");
+        let parent = compile_tree_parent_program(&dir.path().join("parent-bin"), "codex");
+        let node = compile_tree_parent_program(&dir.path().join("node-bin"), "node");
+        let middle = compile_tree_parent_program(&dir.path().join("middle-bin"), "codex");
+        let script = write_npm_script(dir.path(), "@openai/codex", "bin/codex.js");
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let scanner = SysinfoProcessScanner::new();
+        let folders = [project.clone(), other.clone()];
+        let leaf_command = format!("{}\nexec\na\nprompt", leaf.display());
+        let mut wrong = Vec::new();
+
+        // A direct child in the same folder is dropped, so the parent is the one row and carries the mark.
+        let child_pid_file = dir.path().join("same-child.pid");
+        let same_parent = std::process::Command::new(&parent)
+            .current_dir(&project)
+            .env("ARM_PID_FILE", &child_pid_file)
+            .env("ARM_CHILD", &leaf_command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let same_parent = ChildGuard(same_parent);
+        let same_child_pid = written_pid(&child_pid_file);
+        let mut same_found = Vec::new();
+        for _ in 0..40 {
+            same_found = scan_only_folders(&scanner, &rule, &folders);
+            if same_found.len() == 1 && same_found[0].pid == same_parent.id() && same_found[0].may_exec {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let same_shape = same_found.len() == 1 && same_found[0].pid == same_parent.id();
+        let same_marked = same_shape && same_found[0].may_exec;
+        unsafe { libc::kill(same_child_pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_millis(50));
+        same_parent.end();
+        if !same_shape {
+            wrong.push("same folder list");
+        }
+        if !same_marked {
+            wrong.push("same folder mark");
+        }
+
+        // In another folder the child is a second entry. Nothing moves to the parent.
+        let other_pid_file = dir.path().join("other-child.pid");
+        let other_parent = std::process::Command::new(&parent)
+            .current_dir(&project)
+            .env("ARM_PID_FILE", &other_pid_file)
+            .env("ARM_CHILD", &leaf_command)
+            .env("ARM_CHILD_CWD", &other)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let other_parent = ChildGuard(other_parent);
+        let other_child_pid = written_pid(&other_pid_file);
+        let mut other_found = Vec::new();
+        for _ in 0..40 {
+            other_found = scan_only_folders(&scanner, &rule, &folders);
+            if other_found.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let other_shape = other_found.len() == 2
+            && other_found.iter().any(|p| p.pid == other_parent.id())
+            && other_found.iter().any(|p| p.pid == other_child_pid as u32);
+        let other_parent_unmarked = other_found.iter().find(|p| p.pid == other_parent.id()).is_some_and(|p| !p.may_exec);
+        let other_child_marked = other_found.iter().find(|p| p.pid == other_child_pid as u32).is_some_and(|p| p.may_exec);
+        unsafe { libc::kill(other_child_pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_millis(50));
+        other_parent.end();
+        if !other_shape {
+            wrong.push("other folder list");
+        }
+        if !other_parent_unmarked {
+            wrong.push("other folder parent mark");
+        }
+        if !other_child_marked {
+            wrong.push("other folder child mark");
+        }
+
+        // node codex.js, its native child, and the exec form a chain of three codex candidates.
+        let middle_pid_file = dir.path().join("chain-middle.pid");
+        let chain_leaf_pid_file = dir.path().join("chain-leaf.pid");
+        let chain_outer = std::process::Command::new(&node)
+            .arg(&script)
+            .current_dir(&project)
+            .env("ARM_PID_FILE", &middle_pid_file)
+            .env("ARM_CHILD", middle.display().to_string())
+            .env("ARM_CHILD_CWD", &project)
+            .env("ARM_NEXT", &leaf_command)
+            .env("ARM_NEXT_CWD", &project)
+            .env("ARM_NEXT_PID_FILE", &chain_leaf_pid_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let chain_outer = ChildGuard(chain_outer);
+        let chain_middle_pid = written_pid(&middle_pid_file);
+        let chain_leaf_pid = written_pid(&chain_leaf_pid_file);
+        let mut chain_found = Vec::new();
+        for _ in 0..40 {
+            chain_found = scan_only_folders(&scanner, &rule, &folders);
+            if chain_found.len() == 1 && chain_found[0].pid == chain_outer.id() && chain_found[0].may_exec {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let chain_shape = chain_found.len() == 1 && chain_found[0].pid == chain_outer.id();
+        let chain_marked = chain_shape && chain_found[0].may_exec;
+        unsafe { libc::kill(chain_leaf_pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_millis(50));
+        unsafe { libc::kill(chain_middle_pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_millis(50));
+        chain_outer.end();
+        if !chain_shape {
+            wrong.push("chain list");
+        }
+        if !chain_marked {
+            wrong.push("chain mark");
+        }
+
+        assert!(wrong.is_empty(), "unmarked or wrongly marked ancestors: {}", wrong.join("; "));
+    }
+
     /// The command lines are those of Codex 0.180.0, seen after its window had ended.
     #[cfg(unix)]
     #[test]
@@ -6474,6 +6765,12 @@ mod tests {
             ("named-resume", "exec", vec![exec(&["exec", "resume", "some-name", "a prompt"])], working(42)),
             ("anywhere", "exec", vec![window.clone(), resumed_elsewhere], working(41)),
             ("tool-call", "exec", vec![window.clone(), exec(&["exec", "a prompt"])], (LiveState::Unknown, Some(42))),
+            ("parent-marked", "exec", vec![{
+                let mut parent = codex(45, &[], open);
+                parent.may_exec = true;
+                parent
+            }], working(45)),
+            ("automatic-resume", "exec", vec![codex(46, &["resume", "--last"], open)], working(46)),
             // The newer window takes the chat, but the exec is still there.
             ("newer window", "exec", vec![codex(43, &[], now - Duration::from_secs(160)), exec(&["e", "a prompt"])], working(43)),
             ("own turn", "user", vec![window.clone()], working(41)),
