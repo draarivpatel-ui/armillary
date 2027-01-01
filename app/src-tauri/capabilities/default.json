@@ -11,6 +11,7 @@
     "allow-agents-list",
     "allow-config-list",
     "allow-live-list",
+    "allow-live-scan-ready",
     "allow-pty-open",
     "allow-pty-write",
     "allow-pty-resize",

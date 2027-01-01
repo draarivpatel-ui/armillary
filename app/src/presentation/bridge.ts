@@ -209,6 +209,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
       }
       case "live_list":
         return liveLists[liveStep] ?? [];
+      case "live_scan_ready":
+        return true;
       case "sessions_query":
         return querySessions(sessions, (args.query as Args) ?? {});
       case "projects_list":
