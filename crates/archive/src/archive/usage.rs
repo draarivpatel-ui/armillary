@@ -9,9 +9,10 @@ use crate::{
     error::{ArchiveError, Result},
     model::{Usage, UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
 };
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{functions::FunctionFlags, Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 /// The report takes the same filter as sessions_query. Limit and offset are paging controls and
@@ -46,6 +47,7 @@ struct SessionUsage {
     parent_id: Option<String>,
     adapter_id: String,
     adapter_version: String,
+    started_at: Option<i64>,
     semantics: UsageSemantics,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -59,7 +61,8 @@ struct StoredMessage {
     role: String,
     native_id: Option<String>,
     at: Option<i64>,
-    words: String,
+    words_hash: String,
+    text_len: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -78,8 +81,7 @@ struct Totals {
 
 #[derive(Clone, Default)]
 struct CopyDecision {
-    uncountable: bool,
-    deductions: Vec<(u64, u64)>,
+    deductions: BTreeSet<usize>,
     unknown_model: bool,
 }
 
@@ -180,9 +182,31 @@ fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageRepor
     for session in &mut sessions {
         recheck_stored_usage(session);
     }
-    let copy_decisions = claude_copy_decisions(conn)?;
+    let copy_decisions = if claude_selected(conn, filter, &where_sql)? {
+        claude_copy_decisions(conn)?
+    } else {
+        HashMap::new()
+    };
     apply_claude_copy_decisions(&mut sessions, &copy_decisions);
     Ok(build_usage_report(sessions, &rules))
+}
+
+/// Ownership is decided over the whole archive, but the expensive message scan happens only when
+/// the exact report filter can contain a Claude chat.
+fn claude_selected(conn: &Connection, filter: &UsageFilter, where_sql: &str) -> Result<bool> {
+    if filter.agent.as_deref().is_some_and(|agent| agent != "claude-code") {
+        return Ok(false);
+    }
+    let sql = format!("SELECT 1 FROM sessions {where_sql} AND sessions.agent_id='claude-code' LIMIT 1");
+    Ok(conn.prepare(&sql)?.exists(rusqlite::params![
+        filter.agent,
+        filter.project,
+        filter.from,
+        filter.to,
+        filter.status,
+        filter.model,
+        statuses_json(filter)
+    ])?)
 }
 
 fn usage_rules(conn: &Connection) -> Result<UsageRules> {
@@ -218,7 +242,7 @@ fn usage_rules(conn: &Connection) -> Result<UsageRules> {
 /// First take the matching row ids without their payloads. The payload reads then end every few
 /// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
 /// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
-fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<Vec<SessionUsage>> {
+fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool, messages: bool) -> Result<Vec<SessionUsage>> {
     const CHUNK: usize = 500;
     let mut out = Vec::with_capacity(rowids.len());
     for (index, ids) in rowids.chunks(CHUNK).enumerate() {
@@ -228,6 +252,7 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<V
                     json_extract(sessions.payload,'$.parent_id'),
                     json_extract(sessions.payload,'$.provenance.adapter_id'),
                     json_extract(sessions.payload,'$.provenance.adapter_version'),
+                    sessions.started_at,
                     json_extract(sessions.payload,'$.usage.semantics'),
                     json_extract(sessions.payload,'$.usage.input_tokens'),
                     json_extract(sessions.payload,'$.usage.output_tokens'),
@@ -237,7 +262,7 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<V
         let mut chunk = {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-                let observations_json = r.get::<_, Option<String>>(10)?;
+                let observations_json = r.get::<_, Option<String>>(11)?;
                 let (observations, malformed) = match observations_json {
                     Some(json) => match serde_json::from_str::<Vec<UsageObservation>>(&json) {
                         Ok(observations) => (observations, false),
@@ -252,9 +277,10 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<V
                     parent_id: r.get(4)?,
                     adapter_id: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     adapter_version: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                    semantics: parse_semantics(r.get::<_, Option<String>>(7)?.as_deref()),
-                    input_tokens: r.get::<_, Option<i64>>(8)?.and_then(nonnegative_u64),
-                    output_tokens: r.get::<_, Option<i64>>(9)?.and_then(nonnegative_u64),
+                    started_at: r.get::<_, Option<i64>>(7)?,
+                    semantics: parse_semantics(r.get::<_, Option<String>>(8)?.as_deref()),
+                    input_tokens: r.get::<_, Option<i64>>(9)?.and_then(nonnegative_u64),
+                    output_tokens: r.get::<_, Option<i64>>(10)?.and_then(nonnegative_u64),
                     observations,
                     messages: vec![],
                     uncountable: malformed,
@@ -262,7 +288,9 @@ fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<V
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        read_stored_messages(conn, &mut chunk)?;
+        if messages {
+            read_stored_messages(conn, &mut chunk)?;
+        }
         out.extend(chunk);
         if pause && (index + 1) * CHUNK < rowids.len() {
             std::thread::sleep(Duration::from_millis(1));
@@ -296,7 +324,7 @@ fn read_usage_summaries(
     )?;
     let rowids = rowids.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(id_stmt);
-    read_usage_chunks(conn, &rowids, true)
+    read_usage_chunks(conn, &rowids, true, false)
 }
 
 fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
@@ -307,7 +335,22 @@ fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(id_stmt);
-    read_usage_chunks(conn, &rowids, false)
+    read_usage_chunks(conn, &rowids, false, true)
+}
+
+fn register_words_hash(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "arm_words_hash",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut hash);
+            Ok(format!("{:016x}", hash.finish()))
+        },
+    )?;
+    Ok(())
 }
 
 fn read_stored_messages(
@@ -322,14 +365,17 @@ fn read_stored_messages(
     if session_ids.is_empty() {
         return Ok(());
     }
+    register_words_hash(conn)?;
     let marks = session_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT m.session_id, m.seq,
                 json_extract(m.payload,'$.native_id'),
                 json_extract(m.payload,'$.role'),
                 m.at,
-                (SELECT group_concat(json_extract(blocks.value,'$.text'), char(10))
-                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks)
+                COALESCE((SELECT arm_words_hash(group_concat(arm_words_hash(json_extract(blocks.value,'$.text')), char(10)))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),''),
+                COALESCE((SELECT sum(length(json_extract(blocks.value,'$.text')))
+                 FROM json_each(json_extract(m.payload,'$.blocks')) blocks),0)
          FROM messages m WHERE m.session_id IN ({marks})
          ORDER BY m.session_id, m.seq"
     );
@@ -341,7 +387,8 @@ fn read_stored_messages(
                 native_id: r.get::<_, Option<String>>(2)?.filter(|id| !id.is_empty()),
                 role: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 at: r.get::<_, Option<i64>>(4)?,
-                words: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                words_hash: r.get::<_, String>(5)?,
+                text_len: r.get::<_, i64>(6)?.max(0) as usize,
             },
         ))
     })?;
@@ -386,11 +433,11 @@ fn answer_key(message: &StoredMessage) -> Option<AnswerKey> {
         return Some(AnswerKey::Id(id.clone()));
     }
     let at = message.at?;
-    (!message.words.trim().is_empty()).then(|| AnswerKey::WordsAt(at, message.words.trim().to_string()))
+    (message.text_len > 0).then(|| AnswerKey::WordsAt(at, message.words_hash.clone()))
 }
 
 fn same_print(a: &StoredMessage, b: &StoredMessage) -> bool {
-    a.role == b.role && a.native_id == b.native_id && a.at == b.at && a.words == b.words
+    a.role == b.role && a.native_id == b.native_id && a.at == b.at && a.words_hash == b.words_hash && a.text_len == b.text_len
 }
 
 fn strict_prefix(shorter: &SessionUsage, longer: &SessionUsage) -> bool {
@@ -413,22 +460,86 @@ fn strict_prefix_cached(
         .or_insert_with(|| strict_prefix(&sessions[shorter], &sessions[longer]))
 }
 
-fn observations_at<'a>(
+fn observations_at(
     index: &HashMap<i64, Vec<usize>>,
-    observations: &'a [UsageObservation],
     at: Option<i64>,
-) -> Vec<&'a UsageObservation> {
-    at.and_then(|at| index.get(&at))
-        .into_iter()
-        .flatten()
-        .map(|index| &observations[*index])
-        .collect()
+) -> Vec<usize> {
+    at.and_then(|at| index.get(&at)).into_iter().flatten().copied().collect()
+}
+
+fn choose_owner(
+    sessions: &[SessionUsage],
+    candidates: &[usize],
+    prefix_cache: &mut HashMap<(usize, usize), bool>,
+) -> usize {
+    // A helper file repeats rows of its parent. The parent is the conversation they belong to.
+    let mut parents: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter_map(|child| {
+            candidates.iter().copied().find(|parent| {
+                *parent != child
+                    && sessions[child].parent_id.as_deref() == Some(sessions[*parent].session_id.as_str())
+            })
+        })
+        .collect();
+    parents.sort_by(|a, b| sessions[*a].session_id.cmp(&sessions[*b].session_id));
+    if let Some(parent) = parents.first() {
+        return *parent;
+    }
+
+    // Equal histories are not a strict beginning of one another and fall through to the time rule.
+    let strict: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|possible| {
+            candidates.iter().copied().all(|other| {
+                other == *possible || strict_prefix_cached(sessions, *possible, other, prefix_cache)
+            })
+        })
+        .collect();
+    if strict.len() == 1 {
+        return strict[0];
+    }
+
+    candidates
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let at = sessions[*a].started_at.unwrap_or(i64::MAX);
+            let bt = sessions[*b].started_at.unwrap_or(i64::MAX);
+            at.cmp(&bt)
+                .then_with(|| sessions[*a].session_id.cmp(&sessions[*b].session_id))
+        })
+        .unwrap_or(candidates[0])
+}
+
+fn fresh_model_proof(session: &SessionUsage) -> bool {
+    version_at_least(&session.adapter_version, [1, 9, 2])
+}
+
+fn choose_deduction(
+    observations: &[UsageObservation],
+    candidates: &[usize],
+    owner_amounts: &[(Option<u64>, Option<u64>)],
+    used: Option<&BTreeSet<usize>>,
+) -> Option<usize> {
+    let open: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|index| used.is_none_or(|used| !used.contains(index)))
+        .collect();
+    let amount = |index: usize| (observations[index].input_tokens, observations[index].output_tokens);
+    open.iter()
+        .copied()
+        .find(|index| owner_amounts.contains(&amount(*index)))
+        .or_else(|| open.first().copied())
 }
 
 /// Copied Claude answers are decided over the whole archive, never only over the rows a report
-/// filter selected. The only ownership proof used here is the stored conversation itself: when one
-/// chat is exactly the beginning of another, the shorter chat owns the shared prefix. Adapter
-/// versions and database order say nothing about who wrote an answer.
+/// filter selected. One answer counts once: direct parent before strict prefix, then the chat that
+/// started first. Database order and import order play no part. Copies never make a chat uncountable;
+/// at most one observation in another chat is deducted for the shared answer.
 fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecision>> {
     let mut decisions = HashMap::new();
     let any_claude = conn
@@ -456,7 +567,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
             let mut index = HashMap::<i64, Vec<usize>>::new();
             for (at, observation) in session.observations.iter().enumerate() {
                 if let Some(time) = observation.at {
-                    index.entry(time).or_insert_with(Vec::new).push(at);
+                    index.entry(time).or_default().push(at);
                 }
             }
             index
@@ -464,110 +575,63 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         .collect();
 
     let mut prefix_cache = HashMap::new();
-    for (key, places) in by_answer {
+    for (_key, places) in by_answer {
         let mut first_in_session = BTreeMap::<usize, usize>::new();
-        let mut repeated = HashSet::new();
         for (session_index, message_index) in places.iter().copied() {
-            if first_in_session.insert(session_index, message_index).is_some() {
-                repeated.insert(session_index);
-            }
+            first_in_session.entry(session_index).or_insert(message_index);
         }
         if first_in_session.len() < 2 {
             continue;
         }
-        for session_index in repeated {
-            decisions.entry(sessions[session_index].session_id.clone()).or_insert_with(CopyDecision::default).uncountable = true;
-        }
-        let places: Vec<(usize, usize)> = first_in_session.into_iter().collect();
-        let session_indexes: Vec<usize> = places.iter().map(|(session_index, _)| *session_index).collect();
+        let holders: Vec<usize> = first_in_session.keys().copied().collect();
 
-        // An owner proved by a strict prefix is necessarily the one shortest session.
-        // Testing only that candidate keeps the scan linear in the stored messages.
-        let shortest = session_indexes
-            .iter()
-            .map(|index| sessions[*index].messages.len())
-            .min()
-            .unwrap_or(0);
-        let candidates: Vec<usize> = session_indexes
+        // A stored model can come from the copied parent answer in archives written before
+        // adapter 1.9.2. A different model, or a model read by the repaired adapter, is own proof.
+        let model_owner = choose_owner(&sessions, &holders, &mut prefix_cache);
+        for copy in holders.iter().copied().filter(|copy| *copy != model_owner) {
+            if sessions[copy].model.is_some()
+                && sessions[copy].model == sessions[model_owner].model
+                && !fresh_model_proof(&sessions[copy])
+            {
+                decisions
+                    .entry(sessions[copy].session_id.clone())
+                    .or_insert_with(CopyDecision::default)
+                    .unknown_model = true;
+            }
+        }
+
+        let count_holders: Vec<usize> = holders
             .iter()
             .copied()
-            .filter(|index| sessions[*index].messages.len() == shortest)
-            .collect();
-        let owner = (candidates.len() == 1).then(|| candidates[0]).filter(|possible| {
-            session_indexes.iter().copied().all(|other| {
-                other == *possible || strict_prefix_cached(&sessions, *possible, other, &mut prefix_cache)
+            .filter(|session_index| {
+                let message = &sessions[*session_index].messages[first_in_session[session_index]];
+                !observations_at(&observation_index[*session_index], message.at).is_empty()
             })
-        });
-
-        let proven_by_id = matches!(key, AnswerKey::Id(_));
-        if let Some(owner) = owner {
-            let owner_session = &sessions[owner];
-            for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
-                let copy_message = &sessions[copy].messages[copy_message_index];
-                let owner_message_index = places.iter().find(|(session_index, _)| *session_index == owner).map(|(_, message_index)| *message_index).unwrap();
-                let owner_message = &owner_session.messages[owner_message_index];
-                let decision = decisions.entry(sessions[copy].session_id.clone()).or_insert_with(CopyDecision::default);
-                if sessions[copy].model.is_some() && sessions[copy].model == owner_session.model {
-                    decision.unknown_model = true;
-                }
-                if !proven_by_id && owner_message.at != copy_message.at {
-                    decision.uncountable = true;
-                    continue;
-                }
-                let owner_observations = observations_at(
-                    &observation_index[owner],
-                    &sessions[owner].observations,
-                    owner_message.at,
-                );
-                let copy_observations = observations_at(
-                    &observation_index[copy],
-                    &sessions[copy].observations,
-                    copy_message.at,
-                );
-                match (owner_observations.as_slice(), copy_observations.as_slice()) {
-                    // The copy did not count the answer. Fresh marked forks take this path.
-                    (_, []) => {}
-                    // One count at the copied answer's time is the copied count when ownership is
-                    // proven. Remove exactly it; usage written after the copied prefix stays whole.
-                    ([], [copy_event]) | ([_], [copy_event]) => {
-                        if owner_observations.len() == 1
-                            && (owner_observations[0].input_tokens, owner_observations[0].output_tokens)
-                                != (copy_event.input_tokens, copy_event.output_tokens)
-                        {
-                            // Another count at the same time is not the copied count. In a fresh
-                            // fork this is the fork's own next answer and it stays countable.
-                        } else if let (Some(input), Some(output)) = (copy_event.input_tokens, copy_event.output_tokens) {
-                            decision.deductions.push((input, output));
-                        } else {
-                            decision.uncountable = true;
-                        }
-                    }
-                    _ => decision.uncountable = true,
-                }
-            }
-        } else {
-            // Without an owner the shared answer itself counts nowhere. Its own count is still
-            // removed where the answer's time identifies exactly one count; usage at other times
-            // is independent evidence and stays. An ambiguous same-time count makes that chat unknown.
-            for (copy, copy_message_index) in places.iter().copied() {
-                let copy_message = &sessions[copy].messages[copy_message_index];
-                let decision = decisions.entry(sessions[copy].session_id.clone()).or_insert_with(CopyDecision::default);
-                let copy_observations = observations_at(
-                    &observation_index[copy],
-                    &sessions[copy].observations,
-                    copy_message.at,
-                );
-                match copy_observations.as_slice() {
-                    [] => {}
-                    [copy_event] => {
-                        if let (Some(input), Some(output)) = (copy_event.input_tokens, copy_event.output_tokens) {
-                            decision.deductions.push((input, output));
-                        } else {
-                            decision.uncountable = true;
-                        }
-                    }
-                    _ => decision.uncountable = true,
-                }
+            .collect();
+        if count_holders.len() < 2 {
+            continue;
+        }
+        let owner = choose_owner(&sessions, &count_holders, &mut prefix_cache);
+        let owner_message = &sessions[owner].messages[first_in_session[&owner]];
+        let owner_amounts: Vec<_> = observations_at(&observation_index[owner], owner_message.at)
+            .into_iter()
+            .map(|index| {
+                let observation = &sessions[owner].observations[index];
+                (observation.input_tokens, observation.output_tokens)
+            })
+            .collect();
+        for copy in count_holders.iter().copied().filter(|copy| *copy != owner) {
+            let copy_message = &sessions[copy].messages[first_in_session[&copy]];
+            let candidates = observations_at(&observation_index[copy], copy_message.at);
+            let used = decisions
+                .get(&sessions[copy].session_id)
+                .map(|decision| &decision.deductions);
+            if let Some(index) = choose_deduction(&sessions[copy].observations, &candidates, &owner_amounts, used) {
+                decisions
+                    .entry(sessions[copy].session_id.clone())
+                    .or_insert_with(CopyDecision::default)
+                    .deductions
+                    .insert(index);
             }
         }
     }
@@ -580,21 +644,14 @@ fn apply_claude_copy_decisions(sessions: &mut [SessionUsage], decisions: &HashMa
         if decision.unknown_model {
             session.model = None;
         }
-        if decision.uncountable {
-            session.uncountable = true;
-            continue;
-        }
-        for (input, output) in &decision.deductions {
-            let Some(input_left) = session.input_tokens.and_then(|total| total.checked_sub(*input)) else {
-                session.uncountable = true;
-                break;
-            };
-            let Some(output_left) = session.output_tokens.and_then(|total| total.checked_sub(*output)) else {
-                session.uncountable = true;
-                break;
-            };
-            session.input_tokens = Some(input_left);
-            session.output_tokens = Some(output_left);
+        for index in &decision.deductions {
+            let Some(observation) = session.observations.get(*index) else { continue };
+            if let Some(input) = observation.input_tokens {
+                session.input_tokens = session.input_tokens.map(|total| total.saturating_sub(input));
+            }
+            if let Some(output) = observation.output_tokens {
+                session.output_tokens = session.output_tokens.map(|total| total.saturating_sub(output));
+            }
         }
     }
 }

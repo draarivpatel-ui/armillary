@@ -6,7 +6,7 @@ from pathlib import Path
 
 T = 1_790_000_000_000
 MAX_SAFE = 9_007_199_254_740_991
-OWN_USAGE_ADAPTERS = {("test", "1")}
+OWN_USAGE_ADAPTERS = {("test", "1"), ("claude-code", "1.9.2")}
 
 def obs(i, sem, inp, out, at="default"):
     x = {"id": f"u{i}", "semantics": sem}
@@ -43,8 +43,50 @@ def fork_pair(witness=True):
     child["messages"][0]["id"] = parent["messages"][0]["id"] if witness else "child-first"
     return [parent, child]
 
+
+def claude(native, model="sonnet", version="1.4.0", started=T, parent=None):
+    s = session(native, "delta", agent="claude-code", model=model, started=started, parent=parent, version=version)
+    s["adapter_id"] = "claude-code"
+    return s
+
+def shared_messages():
+    return [
+        {"id": "q1", "at": T + 1000, "role": "user", "text": "question"},
+        {"id": "a1", "at": T + 2000, "role": "assistant", "text": "shared answer"},
+    ]
+
+def with_own(base, tag, start):
+    return base + [
+        {"id": "q" + tag, "at": T + start * 1000, "role": "user", "text": "question " + tag},
+        {"id": "a" + tag, "at": T + (start + 1) * 1000, "role": "assistant", "text": "answer " + tag},
+    ]
+
+def claude_copy_case(kind):
+    shared = shared_messages()
+    if kind == "prefix":
+        parent, child = claude("parent", started=T), claude("child", started=T + 1000)
+        parent["messages"], child["messages"] = shared, shared + with_own([], "c", 3)
+    elif kind == "disjoint":
+        parent, child = claude("parent", started=T), claude("child", started=T + 1000)
+        parent["messages"], child["messages"] = with_own(shared, "p", 3), with_own(shared, "c", 5)
+    elif kind == "equal":
+        parent, child = claude("first", started=T), claude("second", started=T + 1000)
+        parent["messages"] = child["messages"] = shared
+    else:
+        parent, child = claude("parent", started=T), claude("helper", started=T + 1000, parent="parent")
+        parent["messages"], child["messages"] = with_own(shared, "p", 3), with_own(shared, "h", 5)
+    if kind == "helper":
+        parent["adapter_version"] = child["adapter_version"] = "1.9.2"
+    parent["observations"] = [obs(2, "delta", 100, 12)]
+    child["observations"] = [obs(2, "delta", 100, 12)]
+    if kind in ("disjoint", "helper"):
+        parent["observations"].append(obs(4, "delta", 20, 2))
+    if kind in ("prefix", "disjoint", "helper"):
+        child["observations"].append(obs(4 if kind == "prefix" else 6, "delta", 40 if kind != "helper" else 10, 6 if kind != "helper" else 1))
+    return [child, parent]
+
 def one_case(i):
-    k, n = i % 22, f"c{i:03d}"
+    k, n = i % 26, f"c{i:03d}"
     sessions, removed, pins, filt = [session(n, "delta")], [], [], {}
     if k == 1: sessions = [session(n, "cumulative")]
     elif k == 2: sessions = [session(n, "partial")]
@@ -86,6 +128,10 @@ def one_case(i):
         sessions, pins, filt = [session("pinned"), session("plain")], ["pinned"], {"pinned": True}
     elif k == 21:
         sessions = [session("huge-a", "huge"), session("huge-b", "huge"), session("huge-c", "huge")]
+    elif k == 22: sessions = claude_copy_case("prefix")
+    elif k == 23: sessions = claude_copy_case("disjoint")
+    elif k == 24: sessions = claude_copy_case("equal")
+    elif k == 25: sessions = claude_copy_case("helper")
     return {"sessions": sessions, "removed": removed, "pins": pins, "filter": filt}
 
 def unique(observations):
@@ -128,9 +174,82 @@ def clear_totals(s):
 def own_usage_adapter(s):
     return (s.get("adapter_id", "test"), s.get("adapter_version", "1")) in OWN_USAGE_ADAPTERS
 
-def countable(s):
+def same_print(a, b):
+    return all(a.get(k) == b.get(k) for k in ("id", "role", "at", "text"))
+
+def strict_prefix(shorter, longer):
+    a, b = shorter.get("messages", []), longer.get("messages", [])
+    return bool(a) and len(a) < len(b) and all(same_print(x, y) for x, y in zip(a, b))
+
+def answer_key(m):
+    if m.get("role") != "assistant": return None
+    if m.get("id"): return ("id", m["id"])
+    if m.get("at") is not None and m.get("text"):
+        return ("words", m["at"], m["text"])
+    return None
+
+def choose_copy_owner(sessions, indexes):
+    parents = []
+    for child in indexes:
+        for parent in indexes:
+            if parent != child and sessions[child].get("parent_native") == sessions[parent]["native_id"]:
+                parents.append(parent)
+    if parents: return sorted(parents, key=lambda i: sessions[i]["native_id"])[0]
+    strict = [i for i in indexes if all(j == i or strict_prefix(sessions[i], sessions[j]) for j in indexes)]
+    if len(strict) == 1: return strict[0]
+    return min(indexes, key=lambda i: (sessions[i].get("started_at") is None, sessions[i].get("started_at") or 0, sessions[i]["native_id"]))
+
+def copy_decisions(sessions):
+    indexes = [i for i, s in enumerate(sessions) if s.get("adapter_id") == "claude-code"]
+    by_answer = {}
+    for i in indexes:
+        seen = set()
+        for m in sessions[i].get("messages", []):
+            key = answer_key(m)
+            if key and key not in seen:
+                seen.add(key)
+                by_answer.setdefault(key, []).append((i, m))
+    deductions, unknown_model = {}, set()
+    for places in by_answer.values():
+        first = {}
+        for i, m in places:
+            first.setdefault(i, m)
+        if len(first) < 2: continue
+        holders = sorted(first)
+        model_owner = choose_copy_owner(sessions, holders)
+        for i in holders:
+            if i != model_owner and sessions[i].get("model") == sessions[model_owner].get("model") and not version_at_least(sessions[i].get("adapter_version", "1"), (1, 9, 2)):
+                unknown_model.add(sessions[i]["native_id"])
+        counted = []
+        for i in holders:
+            at = first[i].get("at")
+            if any(o.get("at") == at for o in sessions[i].get("observations", [])):
+                counted.append(i)
+        if len(counted) < 2: continue
+        owner = choose_copy_owner(sessions, counted)
+        owner_at = first[owner].get("at")
+        owner_amounts = [
+            (o.get("input_tokens"), o.get("output_tokens"))
+            for o in sessions[owner].get("observations", []) if o.get("at") == owner_at
+        ]
+        for i in counted:
+            if i == owner: continue
+            native = sessions[i]["native_id"]
+            used = deductions.setdefault(native, set())
+            at = first[i].get("at")
+            candidates = [n for n, o in enumerate(sessions[i].get("observations", [])) if o.get("at") == at and n not in used]
+            if not candidates: continue
+            exact = [n for n in candidates if (sessions[i]["observations"][n].get("input_tokens"), sessions[i]["observations"][n].get("output_tokens")) in owner_amounts]
+            used.add(exact[0] if exact else candidates[0])
+    return deductions, unknown_model
+
+def countable(s, deductions=()):
     sem, inp, out = clear_totals(s)
     if inp is None or out is None: return None, None
+    for index in deductions:
+        o = s["observations"][index]
+        if "input_tokens" in o: inp = max(0, inp - o["input_tokens"])
+        if "output_tokens" in o: out = max(0, out - o["output_tokens"])
     if s.get("parent_native") and not (sem == "delta" and own_usage_adapter(s)): return None, None
     return inp, out
 
@@ -155,14 +274,16 @@ def add_safe(total, add):
 def report(case):
     removed, pinned, filt = set(case.get("removed", [])), set(case.get("pins", [])), case.get("filter", {})
     sessions = [s for s in case["sessions"] if s["native_id"] not in removed]
+    deductions, unknown_model = copy_decisions(sessions)
     rows, covered, total = {}, 0, 0
     for s in sessions:
         if not selected(s, filt, pinned): continue
         total += 1
-        inp, out = countable(s)
+        inp, out = countable(s, deductions.get(s["native_id"], ()))
         if inp is None or out is None: continue
         covered += 1
-        key = (s["agent_id"], s.get("model"))
+        model = None if s["native_id"] in unknown_model else s.get("model")
+        key = (s["agent_id"], model)
         row = rows.setdefault(key, {"input_tokens": 0, "output_tokens": 0, "sessions": 0})
         row["sessions"] += 1
         row["input_tokens"] = add_safe(row["input_tokens"], inp)
