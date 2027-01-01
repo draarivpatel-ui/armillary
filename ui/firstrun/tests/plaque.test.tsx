@@ -1,6 +1,7 @@
 // P3-3 / V-REG-6 (r2 fix round 1, asked first by R2-REV-4): the plaque says what Not now does to
 // sessions that were already imported (they stay until Delete archive and reset).
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import React, { act } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -67,7 +68,7 @@ describe("consent plaque", () => {
   });
 
   it("wraps folder paths inside the open all-folders disclosure so each one can be read in full", () => {
-    const css = readFileSync(new URL("../src/host/firstrun.css", import.meta.url), "utf8");
+    const css = readFileSync(path.resolve(__dirname, "../src/host/firstrun.css"), "utf8");
     expect(css).toMatch(/\.fr-plaque__all-list \.fr-plaque__agent code \{[^}]*white-space: normal/);
     expect(css).toMatch(/\.fr-plaque__all-list \.fr-plaque__agent code \{[^}]*overflow-wrap: anywhere/);
   });

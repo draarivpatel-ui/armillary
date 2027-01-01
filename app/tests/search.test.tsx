@@ -556,7 +556,7 @@ describe("Search View (SPEC 2.7)", () => {
   });
 
   it("keeps the hit count and pin reachable when a project name is long", () => {
-    const css = readFileSync(new URL("../src/views/Search/Search.css", import.meta.url), "utf8");
+    const css = readFileSync(path.resolve(__dirname, "../src/views/Search/Search.css"), "utf8");
     expect(css).toMatch(/\.search-group__meta \{[^}]*flex: 0 1 auto/);
     expect(css).toMatch(/\.search-group__meta \{[^}]*text-overflow: ellipsis/);
     expect(css).toMatch(/\.search-group__meta \+ \.search-group__meta,[\s\S]*?flex: none/);
