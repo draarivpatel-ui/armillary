@@ -6,6 +6,14 @@ use armillary_model::{ContentBlock, ImportBatch, Message, StoreIdentity};
 
 use crate::{Archive, Result};
 
+/// Agents whose session ids are unique only inside one database. Goose numbers a chat by the
+/// day and the next free number in that one database, so two folders used on the same day hold
+/// different chats under one id. For these a removal mark counts only in the folder it was made
+/// in, exactly as in 0.1.12: the cross-store removal check in the archive's write does not
+/// apply to them. The price is that a removed chat of such an agent comes back from a copied
+/// folder.
+pub(crate) const IDS_UNIQUE_ONLY_PER_DATABASE: &[&str] = &["goose"];
+
 /// Drop sessions from `batch` when a paired default or moved home already holds every
 /// message they contain. A reading with anything new stays untouched, so it is archived
 /// under its own store-scoped id. A chat and its taken-back part are one thing: when the
@@ -15,14 +23,6 @@ use crate::{Archive, Result};
 /// inside the archive's write transaction, where a removal made during the import is seen.
 /// `other_stores` is deliberately small: the importer passes only stores of the same agent
 /// that form a default/moved pair.
-/// Agents whose session ids are unique only inside one database. Goose numbers a chat by the
-/// day and the next free number in that one database, so two folders used on the same day hold
-/// different chats under one id. For these a removal mark counts only in the folder it was made
-/// in, exactly as in 0.1.12: the cross-store removal check in the archive's write does not
-/// apply to them. The price is that a removed chat of such an agent comes back from a copied
-/// folder.
-pub(crate) const IDS_UNIQUE_ONLY_PER_DATABASE: &[&str] = &["goose"];
-
 pub fn suppress_moved_home_copies(
     archive: &Archive,
     batch: &mut ImportBatch,
@@ -41,6 +41,11 @@ pub fn suppress_moved_home_copies(
         };
         // A taken-back part is not judged on its own: it shares its chat's verdict below.
         if native_id.ends_with("#taken-back") {
+            continue;
+        }
+        // A chat already stored under its own id is a chat of its own: the copy rule would
+        // leave out exactly the readings that update it, for example a rewind.
+        if archive.get_session(&reading.session.id)?.is_some() {
             continue;
         }
         for other_store in other_stores {
@@ -113,6 +118,14 @@ pub fn suppress_moved_home_copies(
         ) else {
             continue;
         };
+        // A link once stored does not change: the unchanged reading of a finished file must
+        // compare equal to what is stored, or it is refused at every import.
+        if let Some(stored) = archive.get_session(&reading.session.id)? {
+            if stored.native_parent_id.as_deref() == Some(native_parent.as_str()) {
+                reading.session.parent_id = stored.parent_id.clone();
+                continue;
+            }
+        }
         if batch_ids.contains(&parent_id) {
             continue;
         }
@@ -120,7 +133,7 @@ pub fn suppress_moved_home_copies(
         if resolved.is_none() && archive.get_session(&parent_id)?.is_some() {
             continue;
         }
-        if resolved.is_none() {
+        if resolved.is_none() && !IDS_UNIQUE_ONLY_PER_DATABASE.contains(&reading.session.agent_id.as_str()) {
             for other_store in other_stores {
                 if other_store.namespace != batch.source.store.namespace
                     || other_store.profile_id != batch.source.store.profile_id

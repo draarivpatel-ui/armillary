@@ -2735,15 +2735,6 @@ fn remove_session_write(conn: &mut Connection, id: &str) -> Result<bool> {
     let mut ids = BTreeSet::from([id.to_owned()]);
     if let Some(native) = session.native_id.as_deref() {
         ids.insert(stable_session_id(&session.provenance.store.id, &taken_back_id(native)));
-        // A chat and its taken-back part are one thing. The part can have been read from a
-        // copied folder, where its store-scoped id differs: find it by what it is, not by
-        // where it was read, so removing the chat leaves no message and no search hit behind.
-        let back = taken_back_id(native);
-        let mut found = tx.prepare_cached("SELECT id FROM sessions WHERE native_id=?1 AND agent_id=?2")?;
-        let extra = found
-            .query_map(params![back, session.agent_id.as_str()], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ids.extend(extra);
     }
     let mut sessions = Vec::new();
     for id in &ids {
@@ -2975,6 +2966,19 @@ fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch, partners: &[Store
             }
             let other_id = stable_session_id(&partner.id, native);
             if stmt.exists(params![other_id.as_str()])? {
+                // A mark on the partner's taken-back part can come from removing the partner's
+                // whole chat, and then it says nothing about this folder's part. It counts only
+                // when the partner's chat itself is not marked: a part removed alone stays away,
+                // while the part of a chat that lives on comes in.
+                if let Some(main_native) = native.strip_suffix("#taken-back") {
+                    let main_here = stable_session_id(&batch.source.store.id, main_native);
+                    if stored_session(tx, &main_here)?.is_some() {
+                        let partner_main = stable_session_id(&partner.id, main_native);
+                        if stmt.exists(params![partner_main.as_str()])? {
+                            continue;
+                        }
+                    }
+                }
                 removed.insert(n.session.id.clone());
                 break;
             }
