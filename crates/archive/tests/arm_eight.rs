@@ -42,6 +42,13 @@ fn read_with_notes(a: &Archive, id: &str, root: &Path, rev: u64) -> Vec<ImportDi
     let mut notes = Vec::new();
     for mut b in AdapterEngine::fixture_batches(&adapter, root).unwrap() {
         b.source.checkpoint.revision = rev;
+        // The importer treats a shorter reading as a new generation.
+        if let Some(old) = a.source_checkpoint(&b.source.key()).unwrap() {
+            if b.source.checkpoint.offset < old.checkpoint.offset || b.source.checkpoint.records < old.checkpoint.records {
+                b.source.generation = old.generation + 1;
+                b.source.checkpoint.revision = 1;
+            }
+        }
         for n in &mut b.sessions {
             n.session.provenance = b.source.clone();
         }
@@ -167,11 +174,13 @@ fn unreadable_continuation_does_not_undo_a_previous_rewind() {
     let third = "01a2ccd3-0000-7000-8000-000000000003";
     let file = format!("{LIVE}/rollout-2026-12-01T12-02-00-{THREAD}_{third}.jsonl");
     write_text(p, &file, "");
+    write_text(p, &format!("{file}.zst"), "invalid compressed data");
     let notes = read_with_notes(&a, "codex-cli", p, 2);
     assert_eq!(display(&a), expected, "{notes:?}");
     assert_eq!(a.stats().unwrap().messages, 6);
     assert!(all_display(&a).iter().any(|s| s == "oldanswer"));
-    assert!(notes.iter().any(|n| n.message.contains(third)), "{notes:?}");
+    assert!(notes.iter().any(|n| n.message.ends_with(&file)), "{notes:?}");
+    assert!(notes.iter().any(|n| n.message.ends_with(&format!("{file}.zst"))), "{notes:?}");
 }
 
 #[test]

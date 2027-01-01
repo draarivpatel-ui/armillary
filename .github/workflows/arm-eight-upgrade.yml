@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - run: timeout -k 4 600 nice -n 10 cargo test --locked -j 2 -p orrery-archive --test arm_eight -- --test-threads=2
   upgrade:
-    if: github.event.head_commit.message != 'Run the reader regressions on Linux'
+    if: startsWith(github.event.head_commit.message, 'Check upgrades')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
