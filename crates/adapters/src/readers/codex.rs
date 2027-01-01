@@ -357,9 +357,12 @@ fn task_failure(row: &mut Value) {
     });
 }
 
-/// Codex keeps memory citations and proposed-plan markup in the provider's response item, while
-/// the visible conversation text has it removed. Strip the same two hidden forms before comparing words.
-fn without_hidden_markup(text: &str) -> String {
+/// An assistant response may have a second spelling in the visible history. A standalone
+/// plan pairs with a Plan item, not with an unrelated answer or an absent row.
+fn without_hidden_markup(text: &str) -> Option<(&'static str, String)> {
+    if !text.contains("<oai-mem-citation>") && !text.contains("<proposed_plan>") {
+        return None;
+    }
     let mut citations = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find("<oai-mem-citation>") {
@@ -373,6 +376,7 @@ fn without_hidden_markup(text: &str) -> String {
     citations.push_str(rest);
 
     let mut out = String::with_capacity(citations.len());
+    let mut plan = String::new();
     let mut hidden = false;
     for line in citations.split_inclusive('\n') {
         let plain = line.strip_suffix('\n').unwrap_or(line).trim();
@@ -380,11 +384,17 @@ fn without_hidden_markup(text: &str) -> String {
             hidden = true;
         } else if plain == "</proposed_plan>" && hidden {
             hidden = false;
-        } else if !hidden {
+        } else if hidden {
+            plan.push_str(line);
+        } else {
             out.push_str(line);
         }
     }
-    out
+    if out.trim().is_empty() && !plan.trim().is_empty() {
+        Some(("plan", plan))
+    } else {
+        (out != text).then_some(("assistant", out))
+    }
 }
 
 pub(crate) fn project(rows: &mut [Value]) {
@@ -487,6 +497,11 @@ pub(crate) fn project(rows: &mut [Value]) {
                         text_of(&item["content"]),
                         item["id"].as_str().unwrap_or_default().to_string(),
                     ),
+                    Some("Plan") => (
+                        "plan",
+                        item["text"].as_str().map(str::to_owned).unwrap_or_else(|| text_of(&item["content"])),
+                        item["id"].as_str().unwrap_or_default().to_string(),
+                    ),
                     _ => return None,
                 }
             }
@@ -510,12 +525,21 @@ pub(crate) fn project(rows: &mut [Value]) {
         index: usize,
         role: String,
         text: String,
-        comparison: String,
+        comparison: Option<(&'static str, String)>,
         id: String,
         turn: String,
         part: usize,
         provenance: Option<bool>,
         matched: bool,
+    }
+    impl ResponseMessage {
+        fn words(&self, fallback: bool) -> Option<(&str, &str)> {
+            if fallback {
+                self.comparison.as_ref().map(|(role, text)| (*role, text.trim()))
+            } else {
+                Some((&self.role, self.text.trim()))
+            }
+        }
     }
     let mut responses = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -539,8 +563,8 @@ pub(crate) fn project(rows: &mut [Value]) {
             .as_str()
             .or_else(|| payload.pointer("/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str))
             .unwrap_or_default();
-        let comparison = without_hidden_markup(&text);
-        let hidden_only = comparison.trim().is_empty();
+        let comparison = if role == "assistant" { without_hidden_markup(&text) } else { None };
+        let hidden_only = comparison.as_ref().is_some_and(|(_, words)| words.trim().is_empty());
         responses.push(ResponseMessage {
             index,
             role: role.to_string(),
@@ -593,17 +617,18 @@ pub(crate) fn project(rows: &mut [Value]) {
             }
         }
     }
-    for response in &mut responses {
-        if response.matched || response.turn.is_empty() {
-            continue;
-        }
-        let key = (response.role.clone(), response.turn.clone(), response.comparison.trim().to_string());
-        if let Some(candidates) = by_turn_words.get_mut(&key) {
-            while let Some(index) = candidates.pop_front() {
-                if let Some(visible) = visibles[index].as_mut().filter(|visible| !visible.matched) {
-                    visible.matched = true;
-                    response.matched = true;
-                    break;
+    // Spend every literal match before trying a spelling Codex may have shown in plan mode.
+    for fallback in [false, true] {
+        for response in responses.iter_mut().filter(|r| !r.matched && !r.turn.is_empty()) {
+            let Some((role, text)) = response.words(fallback) else { continue };
+            let key = (role.to_owned(), response.turn.clone(), text.to_owned());
+            if let Some(candidates) = by_turn_words.get_mut(&key) {
+                while let Some(index) = candidates.pop_front() {
+                    if let Some(visible) = visibles[index].as_mut().filter(|visible| !visible.matched) {
+                        visible.matched = true;
+                        response.matched = true;
+                        break;
+                    }
                 }
             }
         }
@@ -620,36 +645,32 @@ pub(crate) fn project(rows: &mut [Value]) {
                 .push(index);
         }
     }
-    let mut pairs = Vec::new();
-    for (response_index, response) in responses.iter().enumerate().filter(|(_, response)| !response.matched) {
-        let key = (response.role.clone(), response.part, response.comparison.trim().to_string());
-        let Some(candidates) = by_words.get(&key) else { continue };
-        for (candidate_index, index) in candidates.iter().enumerate() {
-            let compatible = visibles[*index].as_ref().is_some_and(|visible| {
-                !visible.matched
-                    && (response.turn.is_empty() || visible.turn.is_empty() || visible.turn == response.turn)
-            });
-            if compatible {
-                // Equal word evidence does not say which copy belongs to which visible message.
-                // Take the closest pairs first; a provider row after its visible message wins a tie.
-                pairs.push((
-                    response.index.abs_diff(*index),
-                    response.index <= *index,
-                    response_index,
-                    candidate_index,
-                    *index,
-                ));
+    for fallback in [false, true] {
+        let mut pairs = Vec::new();
+        for (response_index, response) in responses.iter().enumerate().filter(|(_, r)| !r.matched) {
+            let Some((role, text)) = response.words(fallback) else { continue };
+            let key = (role.to_owned(), response.part, text.to_owned());
+            let Some(candidates) = by_words.get(&key) else { continue };
+            for &index in candidates {
+                let compatible = visibles[index].as_ref().is_some_and(|visible| {
+                    !visible.matched
+                        && (response.turn.is_empty() || visible.turn.is_empty() || visible.turn == response.turn)
+                });
+                if compatible {
+                    // Closest pairs first; a provider row after its visible message wins a tie.
+                    pairs.push((response.index.abs_diff(index), response.index <= index, response_index, index));
+                }
             }
         }
-    }
-    pairs.sort();
-    for (_, _, response_index, _, visible_index) in pairs {
-        if responses[response_index].matched {
-            continue;
-        }
-        if let Some(visible) = visibles[visible_index].as_mut().filter(|visible| !visible.matched) {
-            visible.matched = true;
-            responses[response_index].matched = true;
+        pairs.sort();
+        for (_, _, response_index, visible_index) in pairs {
+            if responses[response_index].matched {
+                continue;
+            }
+            if let Some(visible) = visibles[visible_index].as_mut().filter(|visible| !visible.matched) {
+                visible.matched = true;
+                responses[response_index].matched = true;
+            }
         }
     }
 
