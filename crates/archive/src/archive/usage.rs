@@ -399,20 +399,6 @@ fn strict_prefix(shorter: &SessionUsage, longer: &SessionUsage) -> bool {
         && shorter.messages.iter().zip(&longer.messages).all(|(a, b)| same_print(a, b))
 }
 
-fn strict_prefix_cached(
-    sessions: &[SessionUsage],
-    shorter: usize,
-    longer: usize,
-    cache: &mut HashMap<(usize, usize), bool>,
-) -> bool {
-    if shorter == longer {
-        return false;
-    }
-    *cache
-        .entry((shorter, longer))
-        .or_insert_with(|| strict_prefix(&sessions[shorter], &sessions[longer]))
-}
-
 fn observations_at<'a>(
     index: &HashMap<i64, Vec<usize>>,
     observations: &'a [UsageObservation],
@@ -462,7 +448,6 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
             index
         })
         .collect();
-    let mut prefix_cache = HashMap::new();
 
     for (key, places) in by_answer {
         let mut first_in_session = BTreeMap::<usize, usize>::new();
@@ -481,19 +466,23 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         let places: Vec<(usize, usize)> = first_in_session.into_iter().collect();
         let session_indexes: Vec<usize> = places.iter().map(|(session_index, _)| *session_index).collect();
 
-        // A unique chat that is a strict beginning of every other chat is the owner of this shared
-        // answer. If the histories diverge, nobody is proven to own it; that is uncertainty, not a guess.
-        let owners: Vec<usize> = session_indexes
+        // An owner proved by a strict prefix is necessarily the one shortest session.
+        // Testing only that candidate keeps the scan linear in the stored messages.
+        let shortest = session_indexes
+            .iter()
+            .map(|index| sessions[*index].messages.len())
+            .min()
+            .unwrap_or(0);
+        let candidates: Vec<usize> = session_indexes
             .iter()
             .copied()
-            .filter(|possible| {
-                session_indexes.iter().copied().all(|other| {
-                    other == *possible
-                        || strict_prefix_cached(&sessions, *possible, other, &mut prefix_cache)
-                })
-            })
+            .filter(|index| sessions[*index].messages.len() == shortest)
             .collect();
-        let owner = (owners.len() == 1).then(|| owners[0]);
+        let owner = (candidates.len() == 1).then(|| candidates[0]).filter(|possible| {
+            session_indexes.iter().copied().all(|other| {
+                other == *possible || strict_prefix(&sessions[*possible], &sessions[other])
+            })
+        });
 
         let proven_by_id = matches!(key, AnswerKey::Id(_));
         if let Some(owner) = owner {
