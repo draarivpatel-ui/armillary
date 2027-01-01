@@ -267,6 +267,27 @@ fn pi_tool_images_are_removed_without_a_limit_on_ordinary_details() {
 }
 
 #[test]
+fn pi_branch_skips_unstored_settings_on_the_way_to_its_parent() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("tree.jsonl"), r#"{"type":"session","id":"tree","version":3}
+{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"first"}}
+{"type":"message","id":"main","parentId":"root","message":{"role":"user","content":"main"}}
+{"type":"message","id":"side","parentId":"root","message":{"role":"user","content":"side"}}
+{"type":"message","id":"end","parentId":"side","message":{"role":"user","content":"end"}}
+{"type":"model_change","id":"model","parentId":"side","provider":"mock","modelId":"new"}
+{"type":"label","id":"label","parentId":"model","targetId":"side","label":"mark"}
+{"type":"message","id":"child","parentId":"model","message":{"role":"user","content":"later"}}
+"#).unwrap();
+    let batches = dispatch_pi_dir(dir.path());
+    let sessions = &batches[0].sessions;
+    assert_eq!(sessions.len(), 3);
+    let child = &sessions[2].session;
+    assert_eq!(child.native_id.as_deref(), Some("tree#branch-side+model+child"));
+    assert_eq!(child.native_parent_id.as_deref(), Some("tree#branch-side"));
+    assert_eq!(child.parent_id.as_ref(), Some(&sessions[1].session.id));
+}
+
+#[test]
 fn test_pi_metadata_only_branch_is_not_a_chat() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("metadata-branch.jsonl");

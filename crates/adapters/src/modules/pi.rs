@@ -288,6 +288,7 @@ fn parse_pi_file(
 
     let mut omissions = Omissions::default();
     let mut sessions = Vec::new();
+    let mut branches = Vec::new();
     for leaf in leaf_order {
         let path = entry_path(&entries, leaf, &by_id, version)?;
         let branch_key = branch_key(&entries, &children, &path, main_root, version);
@@ -317,13 +318,22 @@ fn parse_pi_file(
                     Some(stable_session_id(&provenance.store.id, native_parent));
             }
         } else {
-            let parent_key = &branch_key[..branch_key.len() - 1];
-            let parent_native = branch_native_id(&session_native_id, parent_key);
-            session.session.native_parent_id = Some(parent_native.clone());
-            session.session.parent_id =
-                Some(stable_session_id(&provenance.store.id, &parent_native));
+            branches.push((sessions.len(), branch_key));
         }
         sessions.push(session);
+    }
+    // A leaf can precede its parent's leaf in the file, and a settings-only
+    // path has no chat. Resolve to the closest path we actually emitted.
+    let emitted: HashSet<_> = sessions.iter().filter_map(|s| s.session.native_id.clone()).collect();
+    for (index, key) in branches {
+        let parent = (0..key.len()).rev()
+            .map(|end| branch_native_id(&session_native_id, &key[..end]))
+            .find(|id| emitted.contains(id));
+        if let Some(native) = parent {
+            let child = &mut sessions[index].session;
+            child.parent_id = Some(stable_session_id(&provenance.store.id, &native));
+            child.native_parent_id = Some(native);
+        }
     }
     Ok(ParsedPiFile { sessions, omissions })
 }

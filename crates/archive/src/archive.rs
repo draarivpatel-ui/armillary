@@ -1404,15 +1404,11 @@ impl Archive {
     }
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         let conn = self.to_read();
-        let p: Option<String> = conn
-            .query_row(
-                "SELECT payload FROM sessions WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        p.map(|p| serde_json::from_str(&p).map_err(Into::into))
-            .transpose()
+        let mut session = stored_session(&conn, id)?;
+        if let Some(s) = &mut session {
+            check_pi_link(&conn, s)?;
+        }
+        Ok(session)
     }
     pub fn session_removed(&self, id: &str) -> Result<bool> {
         let conn = self.to_read();
@@ -1557,11 +1553,15 @@ impl Archive {
         let mut s = conn.prepare(&format!(
             "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?8 OFFSET ?9) ORDER BY started_at DESC,id"
         ))?;
+        let mut items: Vec<Session> = decode_rows(
+            &mut s,
+            params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f), limit, offset],
+        )?;
+        for item in &mut items {
+            check_pi_link(&conn, item)?;
+        }
         Ok(Page {
-            items: decode_rows(
-                &mut s,
-                params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f), limit, offset],
-            )?,
+            items,
             total,
             limit,
             offset,
@@ -4156,6 +4156,20 @@ fn without_ids(m: &Message) -> Message {
     }
     m
 }
+/// A Pi parent may still be on its way or have been removed. Keep the reader's
+/// evidence for replay and usage, but never offer a link to a missing chat.
+fn check_pi_link(conn: &Connection, session: &mut Session) -> Result<()> {
+    if session.provenance.adapter_id == "pi" {
+        if let Some(id) = &session.parent_id {
+            if *id == session.id || !conn.prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?.exists([id])? {
+                session.parent_id = None;
+                session.native_parent_id = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
         .one("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
