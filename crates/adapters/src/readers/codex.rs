@@ -350,7 +350,7 @@ fn without_hidden_markup(text: &str) -> String {
     let mut out = String::with_capacity(citations.len());
     let mut hidden = false;
     for line in citations.split_inclusive('\n') {
-        let plain = line.strip_suffix('\n').unwrap_or(line);
+        let plain = line.strip_suffix('\n').unwrap_or(line).trim();
         if plain == "<proposed_plan>" {
             hidden = true;
         } else if plain == "</proposed_plan>" && hidden {

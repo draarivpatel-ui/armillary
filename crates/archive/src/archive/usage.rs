@@ -533,7 +533,6 @@ fn choose_deduction(
     open.iter()
         .copied()
         .find(|index| owner_amounts.contains(&amount(*index)))
-        .or_else(|| open.first().copied())
 }
 
 /// Copied Claude answers are decided over the whole archive, never only over the rows a report

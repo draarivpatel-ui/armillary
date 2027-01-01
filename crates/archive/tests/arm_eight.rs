@@ -145,12 +145,12 @@ fn a_compressed_true_extension_is_delivered() {
 }
 
 #[test]
-fn divergent_copies_reach_the_archive_and_archived_growth_survives() {
+fn a_shorter_active_copy_does_not_hide_archived_growth() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
     let h = first(p);
     let rows = [h, visible(5, "new", "next"), reply(6, "new", "newanswer"), meter(7, 2)];
-    let active = rows[..2].iter().map(|r| r.to_string().replacen("\":", "\" :", 1) + "\n").collect::<String>();
+    let active = rows[..2].iter().map(|r| format!("{r}\n")).collect::<String>();
     let archived = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
     write_text(p, "sessions/2026/12/01/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &active);
     write_text(p, "archived_sessions/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &archived);

@@ -240,7 +240,7 @@ def copy_decisions(sessions):
             candidates = [n for n, o in enumerate(sessions[i].get("observations", [])) if o.get("at") == at and n not in used]
             if not candidates: continue
             exact = [n for n in candidates if (sessions[i]["observations"][n].get("input_tokens"), sessions[i]["observations"][n].get("output_tokens")) in owner_amounts]
-            used.add(exact[0] if exact else candidates[0])
+            if exact: used.add(exact[0])
     return deductions, unknown_model
 
 def countable(s, deductions=()):

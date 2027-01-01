@@ -1811,7 +1811,7 @@ fn a_divergent_codex_backup_is_refused_and_the_first_reading_stays() {
     let header = r#"{"type":"session_meta","payload":{"id":"shared","cwd":"/work/app"}}"#;
     let said = |text: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
     let lines = ["one", "two", "three", "four", "five"].map(said);
-    let padding = format!(r#"{{"type":"ignored","padding":"{}"}}"#, "x".repeat(500));
+    let padding = said("padding");
     for (primary, backup) in [("a", "z"), ("z", "a")] {
         let lab = Lab::empty("codex-cli");
         let file = |name| format!(".codex/sessions/2026/12/24/rollout-{name}.jsonl");
