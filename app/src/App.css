@@ -379,11 +379,18 @@ textarea,
 
 .view-head {
   position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: var(--space-6);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  column-gap: var(--space-6);
+  row-gap: var(--space-4);
   padding-bottom: var(--space-5);
+}
+
+/* The title and lede ask for room of their own. Sooner the figures go a row below than the lede is
+   squeezed to a word a line, as at 200 percent text size or in a narrow window. */
+.view-head > :first-child {
+  flex: 1 1 24rem;
 }
 
 /* The engraved rule under every view title: a hairline whose first stretch is gilt, with a diamond. */
