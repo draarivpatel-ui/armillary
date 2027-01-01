@@ -306,7 +306,7 @@ fn the_amp_version_guard_uses_the_provenance_adapter_id() {
             "messages": []
         })
     };
-    for (native, version) in [("old-amp", "1.1.0"), ("new-amp", "1.1.1")] {
+    for (native, version) in [("old-amp", "1.1.0"), ("before-deltas", "1.1.1"), ("new-amp", "1.2.0")] {
         let s = session(native, version);
         assert!(
             archive
@@ -319,7 +319,7 @@ fn the_amp_version_guard_uses_the_provenance_adapter_id() {
     let report = archive.usage_report(&UsageFilter::default()).unwrap();
     assert_eq!(
         (report.sessions_total, report.sessions_with_usage),
-        (2, 1),
+        (3, 1),
         "the old adapter is unknown even when the shown agent is not amp"
     );
     assert_eq!(report.rows.len(), 1);

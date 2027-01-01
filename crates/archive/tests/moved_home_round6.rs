@@ -308,6 +308,14 @@ fn a_part_removed_alone_stays_away_through_the_other_folder() {
             .is_some(),
         "the chat itself is archived as a chat of its own"
     );
+    assert!(archive.remove_session(&stable_session_id(&default.store.id, "chat-x")).unwrap());
+    assert_replay_is_clean(&archive, &copy, &[default.store.clone()]);
+    copy.sessions[0] = normalized(&moved, "claude-code", "chat-x", &["a", "b", "e", "f", "g"]);
+    advance_read(&mut copy, 2);
+    suppress(&archive, &mut copy, &[default.store.clone()]);
+    assert!(archive.import_batch_paired(&copy, &[default.store.clone()]).unwrap().applied);
+    assert!(archive.get_session(&stable_session_id(&moved.store.id, &taken_back_id("chat-x"))).unwrap().is_none());
+    assert_eq!(archive.session_message_count(&stable_session_id(&moved.store.id, "chat-x")).unwrap(), 5);
 }
 
 /// The fork import chain for Must 2: the fork is read first and its link goes to the kept

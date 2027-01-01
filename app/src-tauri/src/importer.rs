@@ -3048,6 +3048,25 @@ mod tests {
     }
 
     #[test]
+    fn joined_pi_pairs_both_moved_settings_with_the_default_session_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let adapter = orrery_adapters::get_builtin_adapter("pi").unwrap();
+        let default = home.join(".pi/agent/sessions");
+        for (name, suffix) in [("PI_CODING_AGENT_DIR", "sessions"), ("PI_CODING_AGENT_SESSION_DIR", "")] {
+            let root = home.join(name);
+            let moved = root.join(suffix);
+            std::fs::create_dir_all(&moved).unwrap();
+            let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+                .with_var(name, root.to_str().unwrap());
+            let context = MovedHomeContext::new(&adapter, &env);
+            assert!(context.contains(&moved), "{name}");
+            assert_eq!(context.defaults.len(), 1);
+            assert_eq!(store_identity(&adapter, &context.defaults[0]).id, store_identity(&adapter, &default).id);
+        }
+    }
+
+    #[test]
     fn discover_targets_limits_pi_to_session_folders() {
         let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
             .with_var("PI_CODING_AGENT_SESSION_DIR", "/fakehome/pi-custom-sessions");
@@ -3514,6 +3533,32 @@ mod tests {
             "no source rejected: {:?}",
             events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn joined_goose_unchanged_moved_database_after_removal_is_a_clean_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let import = || {
+            let targets = discover_targets(&env, &fs);
+            let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+            result.unwrap();
+            let errors: Vec<_> = events.into_iter().filter_map(|p| p.error).collect();
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+        import();
+        let before = archive.sessions_query(&SessionFilter::default()).unwrap();
+        std::fs::create_dir_all(moved_root.join("data")).unwrap();
+        std::fs::rename(home.join(".local/share/goose/sessions"), moved_root.join("data/sessions")).unwrap();
+        import();
+        assert_eq!(archive.stats().unwrap().sessions, before.total);
+        assert!(archive.remove_session(&before.items[0].id).unwrap());
+        import();
+        assert_eq!(archive.stats().unwrap().sessions, before.total - 1);
     }
 
     #[test]
@@ -5694,7 +5739,7 @@ mod aider_pi_project_import {
     pub(super) fn seed_project_root(archive: &Archive, root: &Path) {
         archive.register_agent(&catalogue_agent(&adapter("claude-code"))).unwrap();
         let root = root.canonicalize().unwrap();
-        let store = orrery_adapters::StoreIdentity::new("seed-history", "seed://store", "synthetic");
+        let store = orrery_adapters::StoreIdentity::new("seed-history", &root.to_string_lossy(), "synthetic");
         let source_path = "seed.jsonl";
         let native_id = "seed-session";
         let session_id = armillary_model::normalized_session_id(&store.id, Some(native_id), source_path);
@@ -5802,6 +5847,40 @@ mod aider_pi_project_import {
         archive
             .sessions_query(&SessionFilter { agent: Some("aider".into()), ..SessionFilter::default() })
             .unwrap()
+    }
+
+    #[test]
+    fn joined_aider_rename_and_live_copy_have_different_rules() {
+        for (rename, removed, expected) in [(true, false, 1), (true, true, 0), (false, false, 2), (false, true, 1)] {
+            let home = crate::archive_api::testkit::tmp();
+            let old = home.path().join("old");
+            let new = home.path().join("new");
+            std::fs::create_dir(&old).unwrap();
+            let file = ".aider.chat.history.md";
+            write_aider_start(&old.join(file));
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            seed_project_root(&archive, &old);
+            let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![], notes: vec![] }];
+            let importer = Importer::new(archive.clone()).with_aider_project_files(true);
+            let import = || importer.run_reporting_inferred(&targets, None, &|p| assert!(p.error.is_none(), "{p:?}")).unwrap();
+            import();
+            let id = aider_page(&archive).items[0].id.clone();
+            if removed {
+                assert!(archive.remove_session(&id).unwrap());
+            }
+            if rename {
+                std::fs::rename(&old, &new).unwrap();
+            } else {
+                std::fs::create_dir(&new).unwrap();
+                std::fs::copy(old.join(file), new.join(file)).unwrap();
+            }
+            seed_project_root(&archive, &new);
+            for _ in 0..2 {
+                import();
+                assert_eq!(aider_page(&archive).items.len(), expected, "rename={rename} removed={removed}");
+            }
+            assert_eq!(archive.get_session(&id).unwrap().is_none(), removed);
+        }
     }
 
     #[test]
