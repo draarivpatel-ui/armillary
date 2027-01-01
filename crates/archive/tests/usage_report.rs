@@ -769,7 +769,7 @@ fn current_versions_still_compare_an_unmarked_copied_answer() {
 }
 
 #[test]
-fn a_continuing_parent_keeps_disjoint_usage_in_either_import_order() {
+fn a_continuing_parent_keeps_independent_usage_in_either_import_order() {
     for reverse in [false, true] {
         let archive = Archive::in_memory().unwrap();
         archive.register_agent(&agent("claude-code")).unwrap();
@@ -811,8 +811,11 @@ fn a_continuing_parent_keeps_disjoint_usage_in_either_import_order() {
             assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
         }
         let report = archive.usage_report(&UsageFilter::default()).unwrap();
-        assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 0), "reverse={reverse}");
-        assert!(report.rows.is_empty(), "reverse={reverse}: {:?}", report.rows);
+        assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
+        assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 60, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 8, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(20), "reverse={reverse}");
+        assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40), "reverse={reverse}");
     }
 }
 

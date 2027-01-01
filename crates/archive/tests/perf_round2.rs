@@ -105,7 +105,7 @@ fn import_five_thousand_chat_files_measurement() {
         assert!(archive.import_batch(batch).unwrap().applied);
     }
     let import_ms = import_started.elapsed().as_millis();
-    println!("round2-file-read-5000-ms={read_ms} round2-import-5000-ms={import_ms}");
+    println!("file-read-5000-ms={read_ms} import-5000-ms={import_ms}");
 }
 
 fn copied_fork_batches(native_a: &str, native_b: &str, shared: usize, extra: usize) -> [ImportBatch; 2] {
@@ -138,6 +138,6 @@ fn copied_fork_report_measurements_stay_linear() {
         }
         let start = Instant::now();
         let report = archive.usage_report(&UsageFilter::default()).unwrap();
-        println!("round2-fork-report-n{size}-ms={} rows={}", start.elapsed().as_millis(), report.rows.len());
+        println!("fork-report-n{size}-ms={} rows={}", start.elapsed().as_millis(), report.rows.len());
     }
 }

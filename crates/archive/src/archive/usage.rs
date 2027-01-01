@@ -531,10 +531,28 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
                 }
             }
         } else {
-            // Without an owner the archive cannot tell which chat the shared answer belongs to.
-            // Both sides are left out with the unclear-use notice rather than guessed by order.
-            for (session_index, _) in places.iter().copied() {
-                decisions.entry(sessions[session_index].session_id.clone()).or_insert_with(CopyDecision::default).uncountable = true;
+            // Without an owner the shared answer itself counts nowhere. Its own count is still
+            // removed where the answer's time identifies exactly one count; usage at other times
+            // is independent evidence and stays. An ambiguous same-time count makes that chat unknown.
+            for (copy, copy_message_index) in places.iter().copied() {
+                let copy_message = &sessions[copy].messages[copy_message_index];
+                let decision = decisions.entry(sessions[copy].session_id.clone()).or_insert_with(CopyDecision::default);
+                let copy_observations = observations_at(
+                    &observation_index[copy],
+                    &sessions[copy].observations,
+                    copy_message.at,
+                );
+                match copy_observations.as_slice() {
+                    [] => {}
+                    [copy_event] => {
+                        if let (Some(input), Some(output)) = (copy_event.input_tokens, copy_event.output_tokens) {
+                            decision.deductions.push((input, output));
+                        } else {
+                            decision.uncountable = true;
+                        }
+                    }
+                    _ => decision.uncountable = true,
+                }
             }
         }
     }
