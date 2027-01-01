@@ -55,7 +55,7 @@ const REDACTION_PATTERNS: RedactionPattern[] = [
 
 /** The last word of a text shortened with three dots. A key cut there is too short for its own pattern. */
 const CUT_KEY =
-  /(^|[^A-Za-z0-9_-])(?:sk-|[sr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|sbpat-|shpat_|sgp_|figd_|ntn_|npm_|hf_|xai-|xox[baprs]-|ya29\.|AIza|AKIA|ASIA|eyJ|Bearer\s+|[a-z][a-z0-9+]{1,20}:\/\/[^\s/:@"'`]{0,200}:(?=[^\s/@]*[A-Za-z]))[^\s"'`]*\.\.\.$/;
+  /(^|[^A-Za-z0-9_-])(?:sk-|[sr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|sbpat-|shpat_|sgp_|figd_|ntn_|npm_|hf_|xai-|xox[baprs]-|ya29\.|AIza|AKIA|ASIA|eyJ|Bearer[ \t]+|[a-z][a-z0-9+]{1,20}:\/\/[^\s/:@"'`]{0,200}:(?=[^\s/@]*[A-Za-z]))[^\s"'`]*\.\.\.$/;
 
 /** Names whose value is a secret. A word in front is fine (DB_PASSWORD, authToken), a longer word is not (tokens). */
 const NAME =
@@ -69,6 +69,7 @@ const NAMED = new RegExp(`(${NAME})(?:(\\\\{0,8}["']|\\*\\*|\`)?\\s*(:=(?!=)|=>|
 /**
  * The rules of version 0.1.12, all but the one for addresses. What it hid stays hidden, so its matches are
  * looked up and not guessed: they went from left to right, and none began inside the one before it.
+ * Two exceptions stand where a value is taken: the second sign of a comparison, and a quote that closes a string.
  */
 const RELEASED = new RegExp(
   [
@@ -309,6 +310,7 @@ function coveredBy(spans: Span[]): (at: number) => boolean {
 /**
  * Bearer and its key. What 0.1.12 took can go on in the next line. Anywhere else, as in a named value
  * (API_KEY=Bearer abc) or inside the key of the Bearer before it, it is the next word of the line.
+ * Outside of those a word counts from eight letters on, because "the bearer of this" is a sentence.
  */
 function bearerTokens(text: string, named: Span[], first: Map<number, number>): Span[] {
   const spans: Span[] = [];
@@ -319,9 +321,8 @@ function bearerTokens(text: string, named: Span[], first: Map<number, number>): 
     const from = start + match[0].length;
     const end = first.get(start);
     if (end !== undefined) spans.push({ start, end: (taken = end), label: "token" });
-    if (/[\r\n]/.test(match[0])) continue;
+    if (/[\r\n\u2028\u2029]/.test(match[0])) continue;
     const word = past(WORD, text, from);
-    // on its own, a short word behind it is a sentence: "the bearer of this"
     if (word - from >= 8 || (word > from && (start < taken || isNamed(start)))) spans.push({ start, end: word, label: "token" });
   }
   return spans;

@@ -274,7 +274,7 @@ describe("redaction in the exported files", () => {
       [`{"env":"API_KEY=Bearer ${long}\\nPORT=3000"}`, '{"env":"API_KEY=[masked key]\\nPORT=3000"}'],
       // on its own, also over two lines: the output of 0.1.12
       [`Authorization: Bearer ${long}\n${long}\nnext`, "Authorization: [masked token]\nnext"],
-      [`PASSWORD=\nsecret_key: Bearer ${long}\n${long}`, "PASSWORD=\n[masked key]: [masked key]"],
+      [`PASSWORD=\nsecret_key: Bearer ${long}\n${long}`, "PASSWORD=\n[masked key]: [masked token]"],
       [`Authorization: Bearer ${long}\nnext line`, "Authorization: [masked token]\nnext line"],
       // a second Bearer right below the first one
       [`AUTH_HEADER=Bearer ${word}\nAPI_KEY=Bearer ${long}\nNODE_ENV=production\nPORT=3000`, "AUTH_HEADER=[masked token]\nNODE_ENV=production\nPORT=3000"],
@@ -292,6 +292,14 @@ describe("redaction in the exported files", () => {
       expect.soft(shown(input), input).toEqual([output, output]);
       expect.soft(shown(input.replaceAll("\n", "\r\n")), `CRLF ${input}`).toEqual([output, output]);
     }
+  });
+
+  it("keeps a last line with three dots below an empty Bearer", () => {
+    for (const text of ["Authorization: Bearer\nDone...", "Authorization: Bearer\n\nWait...", "API_KEY=Bearer\r\n\r\nRetrying..."]) {
+      const source = chat([{ type: "text", text }]);
+      for (const file of [exportMarkdown(source), exportHtml(source)]) expect.soft(file, text).toMatch(/Done|Wait|Retrying/);
+    }
+    expect(redact("Authorization: Bearer ABC...")).toBe("Authorization: [masked key]...");
   });
 
   it("keeps numbered file names, with and without a project folder to mask", () => {
