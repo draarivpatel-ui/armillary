@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export interface ScrollEdges {
   /** The content is wider than the box, so the box scrolls sideways. */
@@ -26,11 +26,7 @@ export function useScrollEdges<T extends HTMLElement>() {
     );
   }, []);
 
-  useLayoutEffect(() => {
-    measure();
-  });
-
-  useLayoutEffect(() => {
+  useEffect(() => {
     measure();
     const el = ref.current;
     el?.addEventListener("scroll", measure, { passive: true });
