@@ -232,6 +232,27 @@ describe("redaction in the exported files", () => {
   const call = (name: string, input: unknown) => ({ type: "tool_call", call_id: "c", name, input, files: [] });
   const nested = `secret:\n  password: ${word}`;
 
+  it("masks system rows and both fields of an error in HTML and Markdown", () => {
+    const keys = ["a", "b", "c"].map((letter) => ["gh", "p_", letter.repeat(36)].join(""));
+    const source = fromContract(session, [
+      { id: "m1", session_id: "s1", seq: 1, role: "system", blocks: [{ type: "text", text: `Context ${keys[0]}` }] },
+      { id: "m2", session_id: "s1", seq: 2, role: "assistant", blocks: [
+        { type: "text", text: "Stopped" },
+        { type: "error", code: keys[1], message: `Failure ${keys[2]}` },
+      ] },
+    ]);
+    for (const render of [exportHtml, exportMarkdown]) {
+      const plain = render(source, { redact: false });
+      const masked = render(source, { redact: true });
+      for (const key of keys) {
+        expect(plain).toContain(key);
+        expect(masked).not.toContain(key);
+      }
+      expect(masked).toContain("Context");
+      expect(masked).toContain("Failure");
+    }
+  });
+
   it("masks the secret in every kind of field", () => {
     const cases: Record<string, ReturnType<typeof chat>> = {
       title: chat([{ type: "text", text: "a" }], `secret: password: ${word}`),
