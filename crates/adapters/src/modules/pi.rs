@@ -10,7 +10,7 @@
 // that left its parent path, so it stays stable as either side of the branch grows. Thinking blocks
 // are not part of the reply and are not stored.
 
-use super::shared::{failed_file_batch, make_provenance, parse_timestamp_val};
+use super::shared::{failed_file_batch, guarded, make_provenance, parse_timestamp_val};
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::{ReadBoundary, digest};
 use crate::credentials::is_credential_file;
@@ -74,54 +74,35 @@ pub fn parse_batches(
     // Several forks can name the same large transcript. Keep only the header answer for this pass.
     let mut parent_ids = HashMap::new();
     for (relative, path) in files {
-        let bytes = match boundary.read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                batches.push(failed_file_batch(
-                    adapter, source, context, &relative, &error,
-                ));
-                continue;
+        let batch = guarded(|| {
+            let bytes = boundary.read(&path)?;
+            let rows = parse_jsonl(&bytes.bytes[..])?;
+            let provenance = make_provenance(
+                context,
+                adapter,
+                source,
+                &relative,
+                bytes.bytes.len() as u64,
+                rows.len() as u64,
+                &digest(&bytes.bytes),
+            );
+            if let Some(header) = rows.first() {
+                parent_ids.entry(path).or_insert_with(|| header_id(header));
             }
-        };
-        let rows = match parse_jsonl(&bytes.bytes[..]) {
-            Ok(rows) => rows,
-            Err(error) => {
-                batches.push(failed_file_batch(
-                    adapter, source, context, &relative, &error,
-                ));
-                continue;
-            }
-        };
-        let provenance = make_provenance(
-            context,
-            adapter,
-            source,
-            &relative,
-            bytes.bytes.len() as u64,
-            rows.len() as u64,
-            &digest(&bytes.bytes),
-        );
-        if let Some(header) = rows.first() {
-            parent_ids.entry(path).or_insert_with(|| header_id(header));
-        }
-        match parse_pi_file(adapter, &provenance, &rows, root, boundary, &mut parent_ids) {
-            Ok(parsed) => {
-                let diagnostics = parsed.omissions.diagnostics(&provenance);
-                batches.push(ImportBatch {
-                    source: provenance,
-                    mode: ImportMode::Snapshot,
-                    read_status: ReadStatus::Complete,
-                    sessions: parsed.sessions,
-                    diagnostics,
-                    live_updates: vec![],
-                })
-            }
-            Err(error) => {
-                batches.push(failed_file_batch(
-                    adapter, source, context, &relative, &error,
-                ));
-            }
-        }
+            let parsed = parse_pi_file(adapter, &provenance, &rows, root, boundary, &mut parent_ids)?;
+            let diagnostics = parsed.omissions.diagnostics(&provenance);
+            Ok(ImportBatch {
+                source: provenance,
+                mode: ImportMode::Snapshot,
+                read_status: ReadStatus::Complete,
+                sessions: parsed.sessions,
+                diagnostics,
+                live_updates: vec![],
+            })
+        })
+        .and_then(|read| read)
+        .unwrap_or_else(|error| failed_file_batch(adapter, source, context, &relative, &error));
+        batches.push(batch);
     }
     Ok(batches)
 }
