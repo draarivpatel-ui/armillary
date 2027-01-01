@@ -324,6 +324,11 @@
   outline: 2px solid var(--fr-gilt-deep);
   outline-offset: 2px;
 }
+
+.fr-plaque__all-list .fr-plaque__agent code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .fr-plaque__note {
   margin: 16px 0 0;
   font: 400 calc(12 * var(--fr-u)) / 1.4 "Instrument Sans", system-ui, sans-serif;

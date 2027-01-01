@@ -151,10 +151,22 @@
 
 .search-group__meta,
 .search-group__count {
-  flex: none;
   font-size: var(--text-sm);
   color: var(--color-dust);
   font-variant-numeric: lining-nums tabular-nums;
+}
+
+.search-group__meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-group__meta + .search-group__meta,
+.search-group__count {
+  flex: none;
 }
 
 .search-group__count {

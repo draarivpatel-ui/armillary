@@ -76,6 +76,7 @@
 /* ---------- Matrix ---------- */
 .sb-mx {
   position: relative;
+  overflow-x: auto;
 }
 
 .sb-mx:focus-visible {
@@ -267,13 +268,6 @@
   padding: var(--space-6) var(--space-2) !important;
   font-size: var(--text-sm);
   color: var(--color-dust);
-}
-
-/* Narrower than 1280 px the matrix keeps its widths and scrolls sideways inside its own box. */
-@media (max-width: 1279px) {
-  .sb-mx {
-    overflow-x: auto;
-  }
 }
 
 /* ---------- Side by side ---------- */
