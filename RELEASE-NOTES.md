@@ -1,3 +1,15 @@
+# Armillary 0.1.15
+
+Unreleased.
+
+## What changed since 0.1.14
+
+- **A question Codex asks you with choices now shows as needs you.** With Codex 0.88.0 or newer the question is written down as it is asked, so Armillary can tell it apart from a step that only runs long. The kind that waits for its answer shows while the window or the background server of its very turn is there, never one a killed window left behind. The kind that does not wait shows until you send the answer. An approval prompt is never written down, so it stays unknown rather than guessed.
+- **A finished Codex chat in an open window reads idle within one look**, instead of working for up to two minutes. One you broke off reads the same. A turn that goes on, a new turn after one ended, a compaction and a helper chat still at work never read idle.
+- **A window that runs a `codex exec` for another folder no longer counts as an exec for its own folder while that run lives.** The run's own row in the other folder still does.
+- **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
+- **The Orrery and The Almanac give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
+
 # Armillary 0.1.14
 
 4 January 2027
