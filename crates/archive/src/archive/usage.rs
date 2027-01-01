@@ -641,10 +641,10 @@ fn parse_semantics(s: Option<&str>) -> UsageSemantics {
 }
 
 /// Amp's own published CLI appends one ledger event for every `inference:completed` usage object
-/// (`@sourcegraph/amp` 0.0.1767211275-g453f32, dist/main.js). Adapter 1.1.1 writes those events as
-/// deltas. Archives written by 1.1.0 or older carry the opposite label and are never remapped.
+/// (`@sourcegraph/amp` 0.0.1767211275-g453f32, dist/main.js). Adapter 1.2.0 first writes those
+/// events as deltas. Older readings cannot be trusted as per-event counts.
 fn amp_is_trusted(row: &SessionUsage) -> bool {
-    row.adapter_id != "amp" || version_at_least(&row.adapter_version, [1, 1, 1])
+    row.adapter_id != "amp" || version_at_least(&row.adapter_version, [1, 2, 0])
 }
 
 fn version_at_least(version: &str, want: [u64; 3]) -> bool {

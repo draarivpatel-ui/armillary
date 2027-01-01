@@ -111,7 +111,7 @@ def one_case(i):
         sessions = [session(n, agent="test-a", version="1.1.0")]
         sessions[0]["adapter_id"] = "amp"
     elif k == 13:
-        sessions = [session(n, agent="amp", version="1.1.1")]
+        sessions = [session(n, agent="amp", version="1.2.0")]
         sessions[0]["adapter_id"] = "amp"
     elif k == 14: sessions = [session(n, agent="aider")]
     elif k == 15:
@@ -141,7 +141,7 @@ def unique(observations):
             seen.add(o["id"]); out.append(o)
     return out
 
-def version_at_least(v, want=(1, 1, 1)):
+def version_at_least(v, want=(1, 2, 0)):
     try: got = [int(x) for x in str(v or "").split(".")]
     except ValueError: return False
     return (got + [0, 0, 0])[:3] >= list(want)
