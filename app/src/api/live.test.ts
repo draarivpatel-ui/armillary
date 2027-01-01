@@ -1,6 +1,6 @@
 // The first answer of the live model must say whether a real scan has finished yet,
 // so the Orrery never claims "No agent is running" before the first look.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { watchLiveModel, resetLiveCaches, type LiveListResult } from "./live";
 
 const { mockCall, mockSubscribe, core } = vi.hoisted(() => ({
@@ -103,5 +103,66 @@ describe("watchLiveModel scan completeness", () => {
     handler!([]);
     await settle();
     expect(models[models.length - 1].scanComplete).toBe(true);
+  });
+});
+
+describe("watchLiveModel while the archive is busy", () => {
+  const live = (id: string, state: string) => ({ session_id: id, state, since: 1, observed_at: 1, evidence: [], confidence: "high", process: null, expires_at: null });
+  const row = (id: string) => ({ session: { id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" } });
+  let update: (lives: unknown[]) => void;
+  let held: Map<string, (row: unknown) => void>;
+  let models: LiveListResult[];
+  const shown = () => models[models.length - 1]?.sessions.map((s) => [s.id, s.state, s.archived]);
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    mockCall.mockReset();
+    mockSubscribe.mockReset();
+    resetLiveCaches();
+    core.value = true;
+    held = new Map();
+    models = [];
+    mockSubscribe.mockImplementation(async (_event: string, cb: (lives: unknown[]) => void) => {
+      update = cb;
+      return () => {};
+    });
+    mockCall.mockImplementation((cmd: string, args?: { id?: string }) => {
+      if (cmd === "live_scan_ready") return Promise.resolve(true);
+      if (cmd === "session_get") return new Promise((resolve) => held.set(args?.id ?? "", resolve));
+      return Promise.resolve([]);
+    });
+    await watchLiveModel((m) => models.push(m), () => {});
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("shows that a chat needs you before its title is there", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "waiting", false]]);
+    const before = models.length;
+    held.get("one")!(row("one"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shown()).toEqual([["one", "waiting", true]]);
+    expect(models.length).toBe(before + 1);
+    // The next list has the title at once, also while the archive is busy again.
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "working", true]]);
+  });
+
+  it("shows a list once when the archive answers soon, and never an older list", async () => {
+    const before = models.length;
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(100);
+    update([live("two", "working")]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(models.length).toBe(before);
+    held.get("two")!(row("two"));
+    await vi.advanceTimersByTimeAsync(1);
+    held.get("one")!(row("one"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(models.length).toBe(before + 1);
+    expect(shown()).toEqual([["two", "working", true]]);
   });
 });
