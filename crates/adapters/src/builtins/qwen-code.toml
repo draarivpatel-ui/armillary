@@ -10,7 +10,7 @@ name = "Qwen Code"
 vendor = "Alibaba"
 family = "Chinese labs"
 kind = "cli"
-adapter_version = "0.8.0-unverified"
+adapter_version = "0.8.1-unverified"
 homepage = "https://qwenlm.github.io/qwen-code-docs/"
 docs_url = "https://qwenlm.github.io/qwen-code-docs/"
 

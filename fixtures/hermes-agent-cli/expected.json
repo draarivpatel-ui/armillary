@@ -14,7 +14,7 @@
         },
         "source_id": "hermes-state-db",
         "adapter_id": "hermes-agent-cli",
-        "adapter_version": "0.3.0-unverified",
+        "adapter_version": "0.3.1-unverified",
         "source_path": "state.db",
         "file_identity": "synthetic:state.db",
         "generation": 1,

@@ -14,7 +14,7 @@
         },
         "source_id": "t3-code-statev2",
         "adapter_id": "t3-code",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.2.1-unverified",
         "source_path": "userdata/statev2.sqlite#thread-1",
         "file_identity": "synthetic:userdata/statev2.sqlite#thread-1",
         "generation": 1,

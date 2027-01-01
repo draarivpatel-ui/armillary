@@ -14,7 +14,7 @@
         },
         "source_id": "copilot-events",
         "adapter_id": "github-copilot-cli",
-        "adapter_version": "0.3.0-unverified",
+        "adapter_version": "0.3.1-unverified",
         "source_path": "session-state/sess-12345/events.jsonl",
         "file_identity": "synthetic:session-state/sess-12345/events.jsonl",
         "generation": 1,
