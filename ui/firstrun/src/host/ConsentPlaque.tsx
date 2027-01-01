@@ -109,7 +109,8 @@ export const ConsentPlaque: React.FC<ConsentPlaqueProps> = ({ plan, interactive,
               scanned until you continue, and nothing leaves {where}.
             </p>
             <p className="fr-plaque__lede">
-              On a Mac started outside a terminal, Armillary asks your login shell where your agents keep their folders.
+              When you open Armillary from the Dock or Finder, it asks your login shell where your agents keep their
+              folders. This runs your shell&apos;s startup files.
             </p>
             <div className="fr-plaque__lists">
               <section aria-label="Armillary reads">

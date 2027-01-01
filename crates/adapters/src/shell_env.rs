@@ -1,10 +1,12 @@
 //! The documented folder variables of the agents, when a Mac app does not inherit the user's shell.
 //!
-//! A terminal-started Armillary already has these variables. A Finder or Dock start normally does
-//! not. After consent, and only after consent, one login-shell lookup per app run asks for the
-//! names in [`NAMES`]. The lookup runs on its own thread, callers use only what is already cached,
-//! and bounded waits exist for the first discovery and the user-started first scan. No other
-//! environment variable is kept, shown or logged.
+//! A terminal-started Armillary already has the exported ones of these variables; variables set
+//! in a startup file without `export` stay invisible there too. A Finder or Dock start normally
+//! has none. After consent, and only after consent, one login-shell lookup at a time asks for the
+//! names in [`NAMES`]; a stop clears the answer, so a later consent can start a fresh lookup. The
+//! lookup runs on its own thread, callers use only what is already cached, and bounded waits exist
+//! for the first discovery and the user-started first scan. No other environment variable is kept,
+//! shown or logged.
 
 use crate::env::{Environment, TargetOs};
 use std::ffi::OsString;
@@ -349,7 +351,15 @@ fn ask(shell: &Path, limit: Duration) -> Found {
 
     let started = Instant::now();
     let text = rx.recv_timeout(limit).unwrap_or_default();
-    while started.elapsed() < limit {
+    // A shell that already printed every mark has answered: kill its group and publish now
+    // instead of waiting for it to end. Only an incomplete answer is waited out.
+    let answered = text
+        .as_bytes()
+        .windows(MARK.len())
+        .filter(|w| *w == MARK.as_bytes())
+        .count()
+        >= NAMES.len() + 1;
+    while !answered && started.elapsed() < limit {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),

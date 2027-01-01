@@ -1323,13 +1323,17 @@ impl Importer {
                 let store = store_identity(&target.adapter, data_dir);
                 let current_moved = moved_home.contains(data_dir);
                 let mut copy_partner_ids = BTreeSet::new();
+                // Partners are the folders found now and the agent's declared default folders,
+                // also when those no longer exist: a folder moved away by renaming must still pair
+                // with the store id its chats were archived under. A default that never existed
+                // costs one lookup that finds nothing.
                 let copy_partners: Vec<armillary_model::StoreIdentity> = target
                     .data_dirs
                     .iter()
+                    .chain(moved_home.defaults.iter())
                     .filter_map(|other_dir| {
                         let other_store = store_identity(&target.adapter, other_dir);
                         let paired = other_store.id != store.id
-                            && other_dir.exists()
                             && (current_moved != moved_home.contains(other_dir));
                         paired.then_some(other_store)
                     })

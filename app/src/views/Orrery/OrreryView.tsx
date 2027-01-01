@@ -90,7 +90,7 @@ export const OrreryView: React.FC = () => {
       },
       showError,
     );
-    return () => {
+  return () => {
       mounted = false;
       unsubscribe?.();
     };
@@ -174,6 +174,7 @@ export const OrreryView: React.FC = () => {
   const projects = liveData?.projects || [];
   const sessions = liveData?.sessions || [];
   const telemetry = liveData?.telemetry || EMPTY_MODEL.telemetry;
+  const lookingForAgents = isCoreAvailable() && liveData.scanComplete !== true && sessions.length === 0;
   const selectedSession = sessions.find((session) => session.id === selectedId);
   const selectedProject = selectedSession
     ? projects.find((p) => selectedSession.project_root === p.root)?.name
@@ -237,10 +238,19 @@ export const OrreryView: React.FC = () => {
         ) : (
           <div className="orrery-empty">
             <ArmillaryMark size={56} className="orrery-empty__mark" />
-            <p className="orrery-empty__title">No agent is running right now.</p>
-            <p className="orrery-empty__body">
-              Sessions appear here while an agent works. Finished ones settle into the Almanac.
-            </p>
+            {lookingForAgents ? (
+              <>
+                <p className="orrery-empty__title">Looking for agents</p>
+                <p className="orrery-empty__body">The first look at your agents is on its way.</p>
+              </>
+            ) : (
+              <>
+                <p className="orrery-empty__title">No agent is running right now.</p>
+                <p className="orrery-empty__body">
+                  Sessions appear here while an agent works. Finished ones settle into the Almanac.
+                </p>
+              </>
+            )}
           </div>
         )}
       </div>

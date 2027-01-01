@@ -1954,6 +1954,15 @@ fn last_scan_cell() -> &'static Mutex<Vec<Live>> {
 
 fn remember_live_scan(list: &[Live]) {
     *last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()) = list.to_vec();
+    FIRST_SCAN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+static FIRST_SCAN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the detector finished at least one scan since services last started. Until then an
+/// empty answer only means "not looked yet", never "no agent is running".
+pub fn first_scan_done() -> bool {
+    FIRST_SCAN_DONE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn cached_live_scan() -> Vec<Live> {
@@ -1962,6 +1971,7 @@ fn cached_live_scan() -> Vec<Live> {
 
 pub(crate) fn clear_cached_live_scan() {
     last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FIRST_SCAN_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn get_global_detector() -> &'static Mutex<LiveDetector> {
@@ -2109,6 +2119,13 @@ pub fn live_list_in(
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
     live_list_from(detector, archive)
+}
+
+#[tauri::command]
+pub fn live_scan_ready(app: tauri::AppHandle) -> Result<bool, crate::archive_api::ApiError> {
+    let data_dir = crate::archive_api::app_data_dir_of(&app)?;
+    crate::archive_api::consent::require(&data_dir)?;
+    Ok(first_scan_done())
 }
 
 #[tauri::command]

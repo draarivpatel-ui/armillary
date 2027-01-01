@@ -50,6 +50,7 @@ fn main() {
             agents::agents_list,
             config_scan::config_list,
             live::live_list,
+            live::live_scan_ready,
             pty::pty_open,
             pty::pty_write,
             pty::pty_resize,

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use armillary_model::{ImportBatch, Message, StoreIdentity};
+use armillary_model::{ContentBlock, ImportBatch, Message, StoreIdentity};
 
 use crate::{Archive, Result};
 
@@ -88,8 +88,36 @@ fn reading_within_stored(reading: &[Message], stored: &[Message]) -> bool {
         return false;
     }
     contained_in_order(reading, stored, |a, b| {
-        a.role == b.role && a.blocks == b.blocks
+        a.role == b.role && blocks_same(&a.blocks, &b.blocks)
     })
+}
+
+fn blocks_same(a: &[ContentBlock], b: &[ContentBlock]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| block_same(x, y))
+}
+
+/// A tool call the agent gave no id of its own carries a made-up call id that names the store
+/// it was read from, so it differs between exact copies. Compare such a call without it.
+fn block_same(a: &ContentBlock, b: &ContentBlock) -> bool {
+    match (a, b) {
+        (
+            ContentBlock::ToolCall {
+                call_id: _,
+                native_id: None,
+                name: n1,
+                input: i1,
+                files: f1,
+            },
+            ContentBlock::ToolCall {
+                call_id: _,
+                native_id: None,
+                name: n2,
+                input: i2,
+                files: f2,
+            },
+        ) => n1 == n2 && i1 == i2 && f1 == f2,
+        _ => a == b,
+    }
 }
 
 fn contained_in_order(
