@@ -39,11 +39,12 @@ fn current_codex_rollouts_in_both_folders() {
         assert_eq!(n.messages.len(), 4);
         assert_eq!(n.session.usage.input_tokens, Some(120));
         assert!(matches!(&n.messages[2].blocks[0], ContentBlock::ToolResult { output, .. } if output == "sky"));
-        // The plain file wins during materialization even if the compressed sibling is stale.
+        // Divergent plain and compressed copies are both delivered; the archive compares them.
         fs::write(dir.join(NAME), LOG.replace("Sky", "Ocean")).unwrap();
         let batches = read(temp.path());
-        assert_eq!(batches.len(), 1);
-        assert!(matches!(&batches[0].sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Ocean"));
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().any(|b| matches!(&b.sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Ocean")));
+        assert!(batches.iter().any(|b| matches!(&b.sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Sky")));
     }
 }
 
