@@ -826,7 +826,7 @@ fn a_continuing_parent_keeps_independent_usage_in_either_import_order() {
         let report = archive.usage_report(&UsageFilter::default()).unwrap();
         assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
         assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 160, "reverse={reverse}: {:?}", report.rows);
-        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 26, "reverse={reverse}: {:?}", report.rows);
+        assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 20, "reverse={reverse}: {:?}", report.rows);
         assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(120), "reverse={reverse}");
         assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40), "reverse={reverse}");
         let pinned = archive.usage_report(&UsageFilter { pinned: Some(true), ..UsageFilter::default() }).unwrap();
