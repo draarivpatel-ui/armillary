@@ -158,6 +158,50 @@ fn moved_claude_machine_row_needs_the_same_transcript_to_match_an_old_user_row()
     assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 0, "no reader change");
 }
 
+#[test]
+fn moved_gemini_context_matches_only_an_older_reading_with_the_same_blocks() {
+    let source = |root: &str, version: &str| {
+        let mut src = source_with("gemini-cli-chats", root, "project/chats/session-x.jsonl");
+        src.adapter_id = "gemini-cli".into();
+        src.adapter_version = version.into();
+        src
+    };
+    for (before, after, copies) in [
+        ("0.8.0-unverified", "0.12.1-unverified", 1),
+        ("0.8.0", "0.12.1", 1),
+        ("0.12.1", "0.12.1", 0),
+        ("0.13.0-unverified", "0.12.1-unverified", 0),
+        ("0.12.1", "0.8.0", 0),
+        ("unknown", "0.12.1", 0),
+    ] {
+        let archive = archive_with("gemini-cli");
+        let old = source("/default/.gemini/tmp", before);
+        let moved = source("/moved/.gemini/tmp", after);
+        let words = ["<session_context>project</session_context>", "answer", "my question"];
+        let chat = |src: &SourceProvenance| {
+            let mut chat = normalized(src, "gemini-cli", "chat-x", &words);
+            chat.messages[2].blocks.push(ContentBlock::Text { text: "my second part".into() });
+            chat
+        };
+        archive.import_batch(&batch(old.clone(), vec![chat(&old)])).unwrap();
+        // The old folder is gone. Only its archived reading is available, and the
+        // new reader includes .project_root in the digest.
+        let partners = [old.store];
+        let mut reading = chat(&moved);
+        reading.messages[0].role = "system".into();
+        let mut copy = batch(moved, vec![reading]);
+        let mut changed = copy.clone();
+        changed.sessions[0].messages[2].blocks[1] = ContentBlock::Text { text: "new words".into() };
+        assert_eq!(suppress(&archive, &mut changed, &partners), 0, "typed words changed");
+        let mut reordered = copy.clone();
+        reordered.sessions[0].messages[2].blocks.reverse();
+        assert_eq!(suppress(&archive, &mut reordered, &partners), 0, "block order changed");
+        assert_eq!(suppress(&archive, &mut copy, &partners), copies, "{before} to {after}");
+        archive.import_batch_paired(&copy, &partners).unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, if copies == 1 { 1 } else { 2 });
+    }
+}
+
 /// One chat in two folders, each entry with its own taken-back part. `go_on` makes the moved
 /// chat a chat of its own.
 fn two_entries_each_with_a_part(agent_id: &str) -> (Archive, SourceProvenance, SourceProvenance, ImportBatch) {
