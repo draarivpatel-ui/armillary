@@ -156,20 +156,19 @@ fn report_two_hundred_thousand_two_kb_messages_measurement() {
         let mut sessions = Vec::new();
         for session_index in first..first + 20 {
             let native = format!("large-{session_index}");
-            let path = format!("{native}.jsonl");
             let source = SourceProvenance {
                 store: store.clone(),
                 source_id: "perf-large".into(),
                 adapter_id: "claude-code".into(),
                 adapter_version: "1.9.2".into(),
-                source_path: path,
-                file_identity: format!("synthetic:{native}:1"),
+                source_path: "large-share.jsonl".into(),
+                file_identity: "synthetic:large-share".into(),
                 generation: 1,
                 checkpoint: Checkpoint {
-                    revision: 1,
-                    offset: 1_000,
-                    records: 1_000,
-                    digest: stable_id("checkpoint", &[&native, "1000"]),
+                    revision: (first / 20 + 1) as u64,
+                    offset: 20_000,
+                    records: 20_000,
+                    digest: stable_id("checkpoint", &[&first.to_string(), "20000"]),
                 },
             };
             let session_id = normalized_session_id(&source.store.id, Some(native.as_str()), &source.source_path);
@@ -213,7 +212,7 @@ fn report_two_hundred_thousand_two_kb_messages_measurement() {
                     started_at: Some(1_700_000_000_000 + session_index as i64),
                     ended_at: Some(1_700_000_001_000),
                     model: Some("perf-model".into()),
-                    status: "done".into(),
+                    status: "unknown".into(),
                     completion: None,
                     turns: 500,
                     usage,
