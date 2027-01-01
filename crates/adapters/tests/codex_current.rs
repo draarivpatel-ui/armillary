@@ -395,7 +395,7 @@ fn told(batches: &[ImportBatch]) -> Vec<(String, String, Option<u64>)> {
 }
 
 #[test]
-fn continuations_are_delivered_as_independent_rollouts() {
+fn continuations_are_read_with_the_first_rollout() {
     let second = "01a2ccd2-0000-7000-8000-000000000002";
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("sessions/2026/12/01");
@@ -406,13 +406,11 @@ fn continuations_are_delivered_as_independent_rollouts() {
     fs::write(dir.join(&two.0), &two.1).unwrap();
 
     let batches = read(temp.path());
-    assert_eq!(batches.len(), 2, "every rollout copy is delivered for the archive to compare");
-    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&one.0)));
-    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&two.0)));
+    assert_eq!(batches.len(), 1, "the continuation is read behind the first rollout");
+    assert!(batches[0].source.source_path.ends_with(&one.0));
     let told = told(&batches);
-    assert!(told.iter().any(|(_, words, _)| words == "Amber Amber! Bronze Bronze! Cobalt Cobalt!"), "{told:?}");
-    assert!(told.iter().any(|(_, words, _)| words == "Amber Amber! Bronze Bronze! Denim Denim!"), "{told:?}");
-    assert!(told.iter().all(|(id, _, _)| !id.ends_with("#taken-back")), "{told:?}");
+    assert!(told.iter().any(|(id, words, _)| id == THREAD && words == "Amber Amber! Bronze Bronze! Denim Denim!"), "{told:?}");
+    assert!(told.iter().any(|(id, words, _)| id == &format!("{THREAD}#taken-back") && words == "Cobalt Cobalt!"), "{told:?}");
 }
 
 #[test]
@@ -451,11 +449,11 @@ fn an_inherited_prompt_does_not_consume_a_provider_prompt_after_the_join() {
     fs::write(dir.join(&two.0), rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
 
     let batches = read(temp.path());
-    let continuation = batches.iter().find(|batch| batch.source.source_path.ends_with(&two.0)).unwrap();
-    let yes = continuation.sessions[0].messages.iter().filter(|message| {
+    let first = batches.iter().find(|batch| batch.source.source_path.ends_with(&one.0)).unwrap();
+    let yes = first.sessions[0].messages.iter().filter(|message| {
         message.role == "user" && message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "yes"))
     }).count();
-    assert_eq!(yes, 2, "{:?}", continuation.sessions[0].messages);
+    assert_eq!(yes, 2, "{:?}", first.sessions[0].messages);
 }
 
 #[test]

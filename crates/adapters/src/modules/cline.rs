@@ -144,7 +144,16 @@ pub fn parse_batches(
                         }
                     }
                 }
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(error)) => {
+                    batches.push(super::shared::failed_file_batch(
+                        adapter,
+                        source,
+                        context,
+                        &relative,
+                        &crate::readers::jsonl::ReaderError::Parse(error.to_string()),
+                    ));
+                }
+                Err(_) => {
                     batches.push(super::shared::panic_file_batch(adapter, source, context, &relative));
                 }
             }

@@ -89,6 +89,16 @@ describe("buildBlocks", () => {
     ]);
   });
 
+  it("scans 200,000 line breaks without quadratic regex backtracking", () => {
+    const messages = [
+      { session_id: "s-1", role: "assistant" as const, seq: 1, at: 1000, text: `${"\n".repeat(200_000)}ok` },
+    ];
+    const started = performance.now();
+    const { blocks } = buildBlocks(messages, []);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(blocks[0].isError).toBe(false);
+  });
+
   it("cuts at the right place after tabs, double spaces and emoji", () => {
     const heading = (text: string) => {
       const { blocks } = buildBlocks([{ session_id: "s-1", role: "user" as const, seq: 1, at: 1000, text }], []);

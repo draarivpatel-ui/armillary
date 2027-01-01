@@ -332,6 +332,36 @@ fn task_failure(row: &mut Value) {
     });
 }
 
+/// Codex keeps memory citations and proposed-plan markup in the provider's response item, while
+/// the visible conversation text has it removed. Strip the same two hidden forms before comparing words.
+fn without_hidden_markup(text: &str) -> String {
+    let mut citations = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("<oai-mem-citation>") {
+        citations.push_str(&rest[..open]);
+        let after = &rest[open + "<oai-mem-citation>".len()..];
+        match after.find("</oai-mem-citation>") {
+            Some(close) => rest = &after[close + "</oai-mem-citation>".len()..],
+            None => rest = "",
+        }
+    }
+    citations.push_str(rest);
+
+    let mut out = String::with_capacity(citations.len());
+    let mut hidden = false;
+    for line in citations.split_inclusive('\n') {
+        let plain = line.strip_suffix('\n').unwrap_or(line);
+        if plain == "<proposed_plan>" {
+            hidden = true;
+        } else if plain == "</proposed_plan>" && hidden {
+            hidden = false;
+        } else if !hidden {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub(crate) fn project(rows: &mut [Value]) {
     for row in rows.iter_mut() {
         task_failure(row);
@@ -455,6 +485,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         index: usize,
         role: String,
         text: String,
+        comparison: String,
         id: String,
         turn: String,
         part: usize,
@@ -483,15 +514,18 @@ pub(crate) fn project(rows: &mut [Value]) {
             .as_str()
             .or_else(|| payload.pointer("/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str))
             .unwrap_or_default();
+        let comparison = without_hidden_markup(&text);
+        let hidden_only = comparison.trim().is_empty();
         responses.push(ResponseMessage {
             index,
             role: role.to_string(),
             text,
+            comparison,
             id: payload["id"].as_str().unwrap_or_default().to_string(),
             turn: turn.to_string(),
             part: part_of[index],
             provenance,
-            matched: false,
+            matched: hidden_only,
         });
     }
 
@@ -538,7 +572,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         if response.matched || response.turn.is_empty() {
             continue;
         }
-        let key = (response.role.clone(), response.turn.clone(), response.text.trim().to_string());
+        let key = (response.role.clone(), response.turn.clone(), response.comparison.trim().to_string());
         if let Some(candidates) = by_turn_words.get_mut(&key) {
             while let Some(index) = candidates.pop_front() {
                 if let Some(visible) = visibles[index].as_mut().filter(|visible| !visible.matched) {
@@ -563,7 +597,7 @@ pub(crate) fn project(rows: &mut [Value]) {
     }
     let mut pairs = Vec::new();
     for (response_index, response) in responses.iter().enumerate().filter(|(_, response)| !response.matched) {
-        let key = (response.role.clone(), response.part, response.text.trim().to_string());
+        let key = (response.role.clone(), response.part, response.comparison.trim().to_string());
         let Some(candidates) = by_words.get(&key) else { continue };
         for (candidate_index, index) in candidates.iter().enumerate() {
             let compatible = visibles[*index].as_ref().is_some_and(|visible| {
@@ -694,6 +728,43 @@ mod tests {
 
     fn append_rollout_line(bytes: &str, word: &str) -> String {
         format!("{}{}\n", bytes, serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":word}}))
+    }
+
+    fn response_pair(visible: &str, response: &str) -> Vec<Value> {
+        vec![
+            serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":visible}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":response}]}}),
+        ]
+    }
+
+    #[test]
+    fn hidden_markup_does_not_make_a_response_a_second_answer() {
+        for (visible, response) in [
+            ("done", "done<oai-mem-citation>memory source</oai-mem-citation>"),
+            ("before\nafter", "before\n<proposed_plan>\n- step\n</proposed_plan>\nafter"),
+            ("plain answer", "plain answer"),
+        ] {
+            let mut rows = response_pair(visible, response);
+            project(&mut rows);
+            assert_eq!(rows[1]["type"], "response_item", "{visible}: {rows:?}");
+        }
+        let mut rows = response_pair("visible", "another answer");
+        project(&mut rows);
+        assert_eq!(rows[1]["type"], "event_msg", "a different answer still stays");
+    }
+
+    #[test]
+    fn a_response_with_only_hidden_markup_is_not_a_message_of_its_own() {
+        for text in [
+            "<oai-mem-citation>memory source</oai-mem-citation>",
+            "<proposed_plan>\n- step\n</proposed_plan>",
+        ] {
+            let mut rows = vec![serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]}})];
+            project(&mut rows);
+            assert_eq!(rows[0]["type"], "response_item", "{text}: {rows:?}");
+        }
     }
 
     #[test]
