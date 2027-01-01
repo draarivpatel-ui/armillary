@@ -217,14 +217,14 @@ def copy_decisions(sessions):
         if len(first) < 2: continue
         holders = sorted(first)
         model_owner = choose_copy_owner(sessions, holders)
-        for i in holders:
-            if i != model_owner and sessions[i].get("model") == sessions[model_owner].get("model") and not version_at_least(sessions[i].get("adapter_version", "1"), (1, 9, 2)):
-                unknown_model.add(sessions[i]["native_id"])
         counted = []
         for i in holders:
             at = first[i].get("at")
-            if any(o.get("at") == at for o in sessions[i].get("observations", [])):
+            if at is not None and any(o.get("at") == at for o in sessions[i].get("observations", [])):
                 counted.append(i)
+            if (i != model_owner and sessions[i].get("model") == sessions[model_owner].get("model")
+                    and (i in counted or not version_at_least(sessions[i].get("adapter_version", "1"), (1, 9, 2)))):
+                unknown_model.add(sessions[i]["native_id"])
         if len(counted) < 2: continue
         owner = choose_copy_owner(sessions, counted)
         owner_at = first[owner].get("at")

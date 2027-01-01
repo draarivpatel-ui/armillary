@@ -504,10 +504,6 @@ fn choose_owner(
         .unwrap_or(candidates[0])
 }
 
-fn fresh_model_proof(session: &SessionUsage) -> bool {
-    version_at_least(&session.adapter_version, [1, 9, 2])
-}
-
 fn choose_deduction(
     observations: &[UsageObservation],
     candidates: &[usize],
@@ -563,29 +559,29 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         }
         let holders: Vec<usize> = first_in_session.keys().copied().collect();
 
-        // A stored model can come from the copied parent answer in archives written before
-        // adapter 1.9.2. A different model, or a model read by the repaired adapter, is own proof.
+        // Since 1.9.2 a marked copy contributes neither a count nor a model. A resume
+        // without that marker still carries both, so its first model can be the parent's.
         let model_owner = choose_owner(&sessions, &holders, &mut prefix_cache);
-        for copy in holders.iter().copied().filter(|copy| *copy != model_owner) {
-            if sessions[copy].model.is_some()
-                && sessions[copy].model == sessions[model_owner].model
-                && !fresh_model_proof(&sessions[copy])
+        let mut count_holders = Vec::new();
+        for &copy in &holders {
+            let session = &sessions[copy];
+            let at = session.messages[first_in_session[&copy]].at;
+            let counted = at.is_some_and(|time| observation_index[copy].contains_key(&time));
+            if counted {
+                count_holders.push(copy);
+            }
+            if copy != model_owner
+                && session.model.is_some()
+                && session.model == sessions[model_owner].model
+                && (counted || !version_at_least(&session.adapter_version, [1, 9, 2]))
             {
                 decisions
-                    .entry(sessions[copy].session_id.clone())
+                    .entry(session.session_id.clone())
                     .or_insert_with(CopyDecision::default)
                     .unknown_model = true;
             }
         }
 
-        let count_holders: Vec<usize> = holders
-            .iter()
-            .copied()
-            .filter(|session_index| {
-                let at = sessions[*session_index].messages[first_in_session[session_index]].at;
-                !observations_at(&observation_index[*session_index], at).is_empty()
-            })
-            .collect();
         if count_holders.len() < 2 {
             continue;
         }
