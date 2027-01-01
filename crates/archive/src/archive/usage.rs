@@ -533,15 +533,11 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
                 })
             })
             .collect();
-        let owner = (owners.len() == 1).then_some(owners[0]);
+        let owner = (owners.len() == 1).then(|| owners[0]);
 
         if let Some(owner) = owner {
             let owner_session = &sessions[owner];
             for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
-                if copy_message_index >= sessions[copy].messages.len() {
-                    eprintln!("missing copy message copy={copy} index={copy_message_index} len={} id={}", sessions[copy].messages.len(), sessions[copy].session_id);
-                    continue;
-                }
                 let copy_message = &sessions[copy].messages[copy_message_index];
                 let owner_message_index = places.iter().find(|(session_index, _)| *session_index == owner).map(|(_, message_index)| *message_index).unwrap();
                 let owner_message = &owner_session.messages[owner_message_index];

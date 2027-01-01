@@ -196,6 +196,22 @@ fn equal_words_in_known_different_turns_are_not_paired() {
     assert_eq!(all_display(&a).iter().filter(|s| s.as_str() == "yes").count(), 2, "{:?}", all_display(&a));
 }
 
+
+#[test]
+fn a_rewound_copy_is_a_second_entry_not_a_hidden_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let new_prompt = line(5, "response_item", json!({"type":"message","role":"user","id":"q-new","turn_id":"new","content":[{"type":"input_text","text":"retry"}],
+      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}));
+    continuation(p, "sessions/2026/12/01", &[h, new_prompt, reply(6, "new", "newanswer"), meter(7, 2)]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    let all = all_display(&a);
+    assert!(all.iter().any(|s| s == "oldanswer"), "{all:?}");
+    assert!(all.iter().any(|s| s == "newanswer"), "{all:?}");
+}
+
 #[test]
 fn unrelated_claude_chat_survives_a_damaged_meta_row() {
     use orrery_adapters::{engine::SourceContext, MockEnvironment, TargetOs};
@@ -254,10 +270,6 @@ fn fresh_claude_fork_credits_its_own_model() {
     fork(tmp.path());
     read(&a, "claude-code", tmp.path(), 1);
     let c = report(&a, "claude-code");
-    for s in a.sessions_query(&Default::default()).unwrap().items {
-        eprintln!("session native={:?} model={:?} parent={:?} usage={:?}", s.native_id, s.model, s.parent_id, s.usage);
-    }
-    eprintln!("report {c:?}");
     assert_eq!(c.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
     assert_eq!(c.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
 }
