@@ -71,7 +71,13 @@ pub fn suppress_moved_home_copies(
                 continue;
             }
             let stored_messages = archive.session_messages(&stored.id)?;
-            if reading_within_stored(&reading.messages, &stored_messages) {
+            // Claude 1.4.0 recorded machine context as user text. Only allow
+            // that role correction when both readers saw the same file bytes.
+            let reclassified = stored.agent_id == "claude-code"
+                && stored.provenance.adapter_version == "1.4.0"
+                && batch.source.adapter_version != stored.provenance.adapter_version
+                && batch.source.checkpoint.digest == stored.provenance.checkpoint.digest;
+            if reading_within_stored(&reading.messages, &stored_messages, reclassified) {
                 kept_for.insert(reading.session.id.clone(), stored.id.clone());
                 dropped.insert(reading.session.id.clone());
                 break;
@@ -157,9 +163,8 @@ pub fn suppress_moved_home_copies(
 }
 
 /// Whether every message of `reading` already occurs in `stored`, in the same order. Message
-/// ids deliberately play no part: the same is role plus every content block, exactly and in
-/// order. Any difference, including a tool input, result, edit or attachment, keeps the reading.
-fn reading_within_stored(reading: &[Message], stored: &[Message]) -> bool {
+/// ids deliberately play no part. Even a corrected role needs every content block to match.
+fn reading_within_stored(reading: &[Message], stored: &[Message], reclassified: bool) -> bool {
     if reading.is_empty() {
         return true;
     }
@@ -167,7 +172,8 @@ fn reading_within_stored(reading: &[Message], stored: &[Message]) -> bool {
         return false;
     }
     contained_in_order(reading, stored, |a, b| {
-        a.role == b.role && blocks_same(&a.blocks, &b.blocks)
+        (a.role == b.role || (reclassified && a.role == "system" && b.role == "user"))
+            && blocks_same(&a.blocks, &b.blocks)
     })
 }
 

@@ -136,7 +136,7 @@ fn moved_claude_machine_row_needs_the_same_transcript_to_match_an_old_user_row()
     let mut old = source("/default-home");
     old.adapter_version = "1.4.0".into();
     let mut moved = source("/moved-home");
-    moved.adapter_version = "1.9.3".into();
+    moved.adapter_version = "1.5.0".into();
     let words = ["machine context", "answer"];
     let stored = normalized(&old, "claude-code", "chat-x", &words);
     archive.import_batch(&batch(old.clone(), vec![stored])).unwrap();
@@ -152,6 +152,10 @@ fn moved_claude_machine_row_needs_the_same_transcript_to_match_an_old_user_row()
     changed.sessions[0].messages[1].blocks = vec![ContentBlock::Text { text: "another answer".into() }];
     assert_eq!(suppress(&archive, &mut changed, &partners), 0, "different content");
     assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 1, "unchanged isMeta record");
+    moved.adapter_version = "1.9.3".into();
+    assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 1, "joined reader");
+    moved.adapter_version = "1.4.0".into();
+    assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 0, "no reader change");
 }
 
 /// One chat in two folders, each entry with its own taken-back part. `go_on` makes the moved
