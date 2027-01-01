@@ -1671,8 +1671,9 @@ impl LiveDetector {
                     match own_status {
                         // What the process says now counts more than an old record in the chat.
                         Some(status) => status == "waiting",
-                        // Several processes have the chat and do not all wait, so an old prompt says nothing.
-                        None if own_processes.len() > 1 => false,
+                        // A subagent has no prompt state of its own. Several processes have the chat and
+                        // do not all wait, so an old prompt says nothing in either case.
+                        None if shares_parent_process || own_processes.len() > 1 => false,
                         None => files_seen[index].1.is_waiting(&agent.agent_id, &file_path),
                     }
                 } {
@@ -1825,6 +1826,7 @@ impl LiveDetector {
 
     fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, Stamp)> {
         let mut out = Vec::new();
+        let mut by_real_file: HashMap<PathBuf, usize> = HashMap::new();
 
         if !self.config.history_roots.is_empty() {
             if let Some(custom_root) = self.config.history_roots.get(&agent.agent_id) {
@@ -1853,7 +1855,18 @@ impl LiveDetector {
                     }
                     let Some(real) = real_dirs[dir].as_ref().map(|dir| dir.join(name)) else { continue };
                     if real.starts_with(base) && !credential_path(&real) && !credential_path(&entry) {
-                        out.push((entry, Stamp::of(&meta)));
+                        let stamp = Stamp::of(&meta);
+                        // Two patterns can name the same file, for example the moved and the ordinary
+                        // Claude folder. Its place in the list is the first match, but the path kept
+                        // for it is the lexically first name, so pattern order does not change it.
+                        if let Some(&index) = by_real_file.get(&real) {
+                            if entry.as_os_str() < out[index].0.as_os_str() {
+                                out[index] = (entry, stamp);
+                            }
+                        } else {
+                            by_real_file.insert(real.clone(), out.len());
+                            out.push((entry, stamp));
+                        }
                     }
                 }
             }
@@ -4652,6 +4665,30 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_subagents_own_waiting_record_does_not_count() {
+        for pids in [vec![41], vec![41, 42]] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let start = now - Duration::from_secs(300);
+            claude_folder(dir.path(), &[("parent", 30)], now);
+            let project = dir.path().join("projects/-proj");
+            let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
+            add_text(&subagent, "{\"type\":\"permission_prompt\"}\n", now - Duration::from_secs(5));
+            for pid in &pids {
+                claude_status(dir.path(), *pid, "parent", start, "busy");
+            }
+            let processes = pids.iter().map(|pid| started_process(*pid, "/proj", start)).collect();
+            let mut detector = claim_detector(&dir.path().join("projects"), processes);
+            assert_eq!(
+                seen(&mut detector, &subagent, "agent-one", now),
+                Some((LiveState::Working, Some(41))),
+                "a subagent's own prompt record must not count: {pids:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_quiet_subagent_has_no_row_while_its_parent_goes_on() {
         let dir = tempdir().unwrap();
@@ -6740,6 +6777,90 @@ mod tests {
         let before = OPENED.with(|opened| opened.get());
         look();
         OPENED.with(|opened| opened.get()) - before
+    }
+
+
+    /// Runs itself again with an invented home folder, because the default patterns are built from it.
+    #[test]
+    fn the_default_claude_folder_named_twice_is_read_once_per_look() {
+        const AGAIN: &str = "ARMILLARY_TEST_CLAUDE_DEFAULT_TWICE";
+        const REVERSE: &str = "ARMILLARY_TEST_CLAUDE_REVERSE_PATTERNS";
+        let test_name = "live::tests::the_default_claude_folder_named_twice_is_read_once_per_look";
+        if std::env::var_os(AGAIN).is_none() {
+            let dir = tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let real = home.join(".claude");
+            fs::create_dir_all(&real).unwrap();
+            let mut values = vec![
+                ("plain", real.to_string_lossy().to_string()),
+                ("trailing", format!("{}/", real.to_string_lossy())),
+                ("tilde", "~/.claude".to_string()),
+            ];
+            #[cfg(unix)]
+            {
+                let link = home.join("config-link");
+                std::os::unix::fs::symlink(&real, &link).unwrap();
+                values.push(("link", link.to_string_lossy().to_string()));
+            }
+            let mut proofs = Vec::new();
+            for (mode, value) in values {
+                for reverse in ["0", "1"] {
+                    let run = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--nocapture", "--exact", test_name])
+                        .env(AGAIN, "1")
+                        .env(REVERSE, reverse)
+                        .env("HOME", &home)
+                        .env("CLAUDE_CONFIG_DIR", &value)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        run.status.success(),
+                        "{mode} reverse={reverse}\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&run.stdout),
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&run.stdout);
+                    let proof = stdout.lines().find(|line| line.starts_with("PROOF_DEDUP "))
+                        .unwrap_or_else(|| panic!("no proof line for {mode} reverse={reverse}: {stdout}"));
+                    proofs.push(proof.to_string());
+                }
+            }
+            let ids = proofs.iter().map(|line| {
+                line.split(" id=").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().to_string()
+            }).collect::<BTreeSet<_>>();
+            assert_eq!(ids.len(), 1, "the folder form or pattern order changed the session id: {proofs:?}");
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = home.join(".claude");
+        let now = SystemTime::now();
+        claude_folder(&root, &[("chat", 60)], now);
+        let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(vec![])));
+        detector.reads_claude_status = true;
+        if std::env::var(REVERSE).ok().as_deref() == Some("1") {
+            let agent = detector.known_agents.iter_mut().find(|agent| agent.agent_id == "claude-code").unwrap();
+            agent.history_patterns.reverse();
+        }
+        let mut first = Vec::new();
+        let first_opens = opened_by(|| {
+            first = detector.scan(ms(now));
+        });
+        let mut second = Vec::new();
+        let second_opens = opened_by(|| {
+            second = detector.scan(ms(now) + 2000);
+        });
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(first[0].session_id, second[0].session_id);
+        println!(
+            "PROOF_DEDUP order={} id={} first={} second={}",
+            if std::env::var(REVERSE).ok().as_deref() == Some("1") { "reversed" } else { "given" },
+            first[0].session_id,
+            first_opens,
+            second_opens
+        );
+        assert_eq!((first_opens, second_opens), (1, 0), "one file may be opened once, then not again while unchanged");
     }
 
     #[test]
