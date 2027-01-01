@@ -803,6 +803,7 @@ fn a_continuing_parent_keeps_independent_usage_in_either_import_order() {
             serde_json::json!([{"id":"f-af","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}]),
             fork_messages,
         );
+        let fork_id = normalized_session_id(&store.id, Some("fork"), "fork.jsonl");
         let mut sessions = [fork, parent];
         if reverse {
             sessions.reverse();
@@ -810,12 +811,17 @@ fn a_continuing_parent_keeps_independent_usage_in_either_import_order() {
         for session in sessions {
             assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
         }
+        archive.pin_session(&fork_id).unwrap();
         let report = archive.usage_report(&UsageFilter::default()).unwrap();
         assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2), "reverse={reverse}");
         assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 60, "reverse={reverse}: {:?}", report.rows);
         assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 8, "reverse={reverse}: {:?}", report.rows);
         assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("sonnet")).and_then(|r| r.input_tokens), Some(20), "reverse={reverse}");
         assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40), "reverse={reverse}");
+        let pinned = archive.usage_report(&UsageFilter { pinned: Some(true), ..UsageFilter::default() }).unwrap();
+        assert_eq!((pinned.rows[0].input_tokens, pinned.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
+        let opus = archive.usage_report(&UsageFilter { model: Some("opus".into()), ..UsageFilter::default() }).unwrap();
+        assert_eq!((opus.rows[0].input_tokens, opus.rows[0].output_tokens), (Some(40), Some(6)), "reverse={reverse}");
     }
 }
 
