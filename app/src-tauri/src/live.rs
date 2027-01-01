@@ -1545,6 +1545,13 @@ impl LiveDetector {
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
                 let expires_at = Some(mtime_ms + active_window_ms);
 
+                // After two minutes without a write, what the chat says of its last turn. A turn that was
+                // left open before this window and this server began is not running any more.
+                let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
+                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms))
+                        || codex_server_of(&running_processes, &file_path, mtime_ms).is_some()))
+                    .then(|| files_seen[index].1.codex_turn(&file_path));
+
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
                         LiveState::Unknown,
@@ -1587,9 +1594,23 @@ impl LiveDetector {
                             at: Some(mtime_ms),
                         }],
                     )
-                } else if in_server && (quiet_ms >= idle_threshold_ms
-                    || files_seen[index].1.codex_turn(&file_path) == Turn::NotKnown) {
-                    // No window has this chat open. A long thought and a crash look the same here.
+                } else if quiet_turn == Some(Turn::Open) && !in_server && quiet_ms < active_window_ms {
+                    (
+                        LiveState::Working,
+                        Confidence::Medium,
+                        vec![Evidence {
+                            kind: "turn_without_end".to_string(),
+                            detail: format!(
+                                "Process {} is open and the last turn has no end yet; no writes for {elapsed_secs}s. Codex does not write down when it waits for an answer",
+                                pid.unwrap_or_default()
+                            ),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if quiet_turn.is_some_and(|turn| turn != Turn::Ended)
+                    || (in_server && files_seen[index].1.codex_turn(&file_path) == Turn::NotKnown) {
+                    // A long thought and a crash look the same here.
                     (
                         LiveState::Unknown,
                         Confidence::Low,
@@ -5999,6 +6020,35 @@ mod tests {
         let list = detector.scan(ms(now));
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|live| live.state == LiveState::Done), "{list:?}");
+    }
+
+    #[test]
+    fn a_quiet_codex_turn_in_an_open_window_is_working_and_then_unknown() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let window = |ago: u64| {
+            let mut window = started_process(78, "/proj", now - Duration::from_secs(ago));
+            window.binary = "codex".to_string();
+            window.resume = Some(ResumeTarget::Any);
+            window
+        };
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 150, &["task_started"]);
+        let states = |processes: Vec<ProcessInfo>| {
+            let mut detector = codex_claim_detector(dir.path(), processes);
+            detector.config.active_window_secs = 900;
+            // 150 s, 899 s, 901 s and a day after the last write.
+            [0, 749_000, 751_000, 86_400_000].map(|later| detector.scan(ms(now) + later).first().unwrap().state)
+        };
+        use LiveState::{Idle, Unknown, Working};
+        assert_eq!(states(vec![window(600)]), [Working, Working, Unknown, Unknown]);
+        // The turn crashed, and the chat was opened again after that.
+        assert_eq!(states(vec![window(100)]), [Idle; 4]);
+        // The window was closed and opened again while the server went on with the turn.
+        let server = |ago: u64| codex_server(dir.path(), now - Duration::from_secs(ago));
+        assert_eq!(states(vec![window(100), server(600)]), [Working, Working, Unknown, Unknown]);
+        assert_eq!(states(vec![window(100), server(100)]), [Idle; 4]);
+        add_codex_events(&path, &["task_complete"], now - Duration::from_secs(150));
+        assert_eq!(states(vec![window(600), server(600)]), [Idle; 4]);
     }
 
     #[test]
