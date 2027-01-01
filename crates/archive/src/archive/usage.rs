@@ -40,7 +40,6 @@ pub struct UsageReport {
 }
 
 struct SessionUsage {
-    rowid: i64,
     session_id: String,
     agent_id: String,
     model: Option<String>,
@@ -268,7 +267,6 @@ fn read_usage_summaries(
                     None => (vec![], false),
                 };
                 Ok(SessionUsage {
-                    rowid: r.get(0)?,
                     session_id: r.get(1)?,
                     agent_id: r.get(2)?,
                     model: r.get(3)?,
@@ -330,7 +328,6 @@ fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
                     None => (vec![], false),
                 };
                 Ok(SessionUsage {
-                    rowid: r.get(0)?,
                     session_id: r.get(1)?,
                     agent_id: r.get(2)?,
                     model: r.get(3)?,
@@ -541,6 +538,9 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         if let Some(owner) = owner {
             let owner_session = &sessions[owner];
             for (copy, copy_message_index) in places.iter().copied().filter(|(copy, _)| *copy != owner) {
+                if copy_message_index >= sessions[copy].messages.len() {
+                    eprintln!("copy index missing copy={copy} at={copy_message_index} len={} session={} messages={:?}", sessions[copy].messages.len(), sessions[copy].session_id, sessions[copy].messages);
+                }
                 let copy_message = &sessions[copy].messages[copy_message_index];
                 let owner_message_index = places.iter().find(|(session_index, _)| *session_index == owner).map(|(_, message_index)| *message_index).unwrap();
                 let owner_message = &owner_session.messages[owner_message_index];

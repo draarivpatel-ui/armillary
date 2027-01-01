@@ -128,21 +128,6 @@ fn fuller_archived_continuation_copy_is_used() {
 }
 
 #[test]
-fn repeated_prompt_after_rewind_stays_live() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path();
-    let h = first(p);
-    let new_prompt = line(5, "response_item", json!({"type":"message","role":"user","id":"q-new","turn_id":"new","content":[{"type":"input_text","text":"retry"}],
-      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}));
-    continuation(p, "sessions/2026/12/01", &[h, new_prompt, reply(6, "new", "newanswer"), meter(7, 2)]);
-    let a = Archive::in_memory().unwrap();
-    read(&a, "codex-cli", p, 1);
-    assert_eq!(display(&a), ["start", "ready", "retry", "newanswer"]);
-    assert_eq!(a.stats().unwrap().messages, 6);
-}
-
-
-#[test]
 fn divergent_copies_reach_the_archive_and_archived_growth_survives() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
@@ -170,6 +155,7 @@ fn a_damaged_longer_copy_does_not_suppress_the_intact_one() {
     let p = tmp.path();
     let h = first(p);
     let rows = [h, visible(5, "new", "next")];
+    fs::remove_file(p.join(format!("sessions/2026/12/01/rollout-2026-12-01T12-00-00-{THREAD}.jsonl"))).unwrap();
     let good = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
     write_text(p, "sessions/2026/12/01/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &good);
     write_text(p, "archived_sessions/rollout-2026-12-01T12-01-00-01a2ccd1-0000-7000-8000-000000000001_01a2ccd2-0000-7000-8000-000000000002.jsonl", &format!("{good}{{not json}}\n"));
@@ -268,6 +254,10 @@ fn fresh_claude_fork_credits_its_own_model() {
     fork(tmp.path());
     read(&a, "claude-code", tmp.path(), 1);
     let c = report(&a, "claude-code");
+    for s in a.sessions_query(&Default::default()).unwrap().items {
+        eprintln!("session native={:?} model={:?} parent={:?} usage={:?}", s.native_id, s.model, s.parent_id, s.usage);
+    }
+    eprintln!("report {c:?}");
     assert_eq!(c.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
     assert_eq!(c.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
 }

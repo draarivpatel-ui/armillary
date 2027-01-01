@@ -592,7 +592,7 @@ fn normalize(
     raw: Raw,
     taken_back: &[bool],
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
-    let mut mapping = source
+    let mapping = source
         .mapping
         .clone()
         .unwrap_or_else(|| default_mapping(&source.format));

@@ -577,3 +577,32 @@ pub(super) fn apply_task_ui_messages(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::guarded;
+    use crate::boundary::ReadBoundary;
+    use crate::readers::jsonl::ReaderError;
+
+    /// One panicking read must not take the file after it down, nor the repaired first file.
+    #[test]
+    fn a_panicking_reader_is_isolated_and_later_reads_go_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first.jsonl");
+        let second = tmp.path().join("second.jsonl");
+        std::fs::write(&first, b"broken\n").unwrap();
+        std::fs::write(&second, b"{\"ok\":true}\n").unwrap();
+        let boundary = ReadBoundary::new(&[tmp.path().to_path_buf()]).unwrap();
+
+        let panicked = guarded(|| -> Result<(), ReaderError> { panic!("synthetic reader failure") });
+        assert!(matches!(panicked, Err(ReaderError::Panic)));
+        assert!(boundary.read(&second).is_ok(), "a healthy file still reads after the panic");
+
+        std::fs::write(&first, b"{\"repaired\":true}\n").unwrap();
+        let repaired = guarded(|| boundary.read(&first).map(|bytes| bytes.bytes));
+        match repaired {
+            Ok(Ok(bytes)) => assert_eq!(bytes, b"{\"repaired\":true}\n".to_vec()),
+            other => panic!("repaired file did not read: {other:?}"),
+        }
+    }
+}
