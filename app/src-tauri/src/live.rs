@@ -416,10 +416,15 @@ fn started_before(process: &ProcessInfo, mtime_ms: i64) -> bool {
     process.started_at.is_some_and(|start| start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1)
 }
 
+/// A start in the future: the clock was set back since, so nothing says which came first.
+fn starts_later(process: &ProcessInfo, now_ms: i64) -> bool {
+    process.started_at.is_some_and(|start| start > now_ms)
+}
+
 /// The server that can have written this chat last. A turn goes on there when its window is closed.
 /// A server that started after the last write had no part in it, and an archived chat is at rest.
-fn codex_server_of<'a>(processes: &'a [ProcessInfo], file_path: &Path, mtime_ms: i64) -> Option<&'a ProcessInfo> {
-    processes.iter().filter(|p| p.binary == CODEX_SERVER && started_before(p, mtime_ms)).find(|server| {
+fn codex_server_of<'a>(processes: &'a [ProcessInfo], file_path: &Path, mtime_ms: i64, now_ms: i64) -> Option<&'a ProcessInfo> {
+    processes.iter().filter(|p| p.binary == CODEX_SERVER && (started_before(p, mtime_ms) || starts_later(p, now_ms))).find(|server| {
         let sessions = server.cwd.as_ref().and_then(|home| home.join("sessions").canonicalize().ok());
         sessions.is_some_and(|sessions| file_path.canonicalize().is_ok_and(|real| real.starts_with(sessions)))
     })
@@ -1411,13 +1416,20 @@ impl LiveDetector {
                 }
                 seen_sessions.insert(session_id.clone(), ());
 
-                let mut candidates = matching_processes_cached(
-                    agent,
-                    project_root.as_deref(),
-                    &running_processes,
-                    now_ms,
-                    &self.path_cache,
-                );
+                // An archived Codex chat is at rest: no process has it, and it is no sign of one at work.
+                let archived = agent.agent_id == "codex-cli"
+                    && file_path.parent().is_some_and(|dir| dir.ends_with("archived_sessions"));
+                let mut candidates = if archived {
+                    Vec::new()
+                } else {
+                    matching_processes_cached(
+                        agent,
+                        project_root.as_deref(),
+                        &running_processes,
+                        now_ms,
+                        &self.path_cache,
+                    )
+                };
                 let own_processes: HashSet<u32> = if says.is_empty() {
                     HashSet::new()
                 } else {
@@ -1444,7 +1456,7 @@ impl LiveDetector {
                 };
                 // The first lines of a chat can come without its folder. While a process is open whose chat
                 // is not known, this can be that chat, so nobody can say that it is done.
-                let has_no_folder_yet = project_root.is_none()
+                let has_no_folder_yet = project_root.is_none() && !archived
                     && running_processes.iter().any(|p| agent.binaries.contains(&p.binary) && !says.contains_key(&p.pid));
                 if candidates.is_empty() {
                     if !has_no_folder_yet && elapsed_secs <= self.config.active_window_secs as i64 {
@@ -1496,10 +1508,9 @@ impl LiveDetector {
                         // can round a write down to the second before that start.
                         .filter(|p| {
                             let has_write_evidence = p.started_at.is_none_or(|start| {
-                                start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
-                                    // A start in the future: the clock was set back since, and a
-                                    // fresh write is all that can be known.
-                                    || (start > now_ms && session.elapsed_secs <= self.config.active_window_secs as i64)
+                                started_before(p, session.mtime_ms)
+                                    // The clock was set back, and a fresh write is all that can be known.
+                                    || (starts_later(p, now_ms) && session.elapsed_secs <= self.config.active_window_secs as i64)
                                     // If the parent process exits, its unchanged transcript
                                     // must not take the process we saw resume in the child.
                                     || self.previous_claims.get(&p.pid).is_some_and(|old|
@@ -1551,15 +1562,15 @@ impl LiveDetector {
                     if stop() {
                         return None;
                     }
-                    *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms)
+                    *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms)
                         .filter(|_| files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended);
                 }
                 for session in behind_another {
                     if stop() {
                         return None;
                     }
-                    let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms);
-                    if server.is_some() && files_seen[session.index].1.codex_turn(&session.file_path) == Turn::Open {
+                    let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms);
+                    if server.is_some() && files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended {
                         sessions.push((session, server));
                     }
                 }
@@ -1573,6 +1584,7 @@ impl LiveDetector {
                     mtime_ms,
                     session_id,
                     elapsed_secs,
+                    own_processes,
                     ..
                 } = session;
                 if stop() {
@@ -1588,7 +1600,9 @@ impl LiveDetector {
                     started_at: p.started_at,
                 });
 
-                let quiet_ms = (now_ms - mtime_ms).max(0);
+                // A time in the future says nothing, so what counts is how long the file stays as it is.
+                let quiet_since = if mtime_ms > now_ms { files_seen[index].1.first_seen_ms } else { mtime_ms };
+                let quiet_ms = now_ms - quiet_since;
                 let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
@@ -1597,9 +1611,12 @@ impl LiveDetector {
                 // After two minutes without a write, what the chat says of its last turn. A turn that was
                 // left open before this window and this server began is not running any more.
                 let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
-                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms))
-                        || codex_server_of(&running_processes, &file_path, mtime_ms).is_some()))
+                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
+                        || codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()))
                     .then(|| files_seen[index].1.codex_turn(&file_path));
+                let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
+                    || (matching_process.is_some_and(|p| starts_later(p, now_ms))
+                        && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
 
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
@@ -1630,6 +1647,8 @@ impl LiveDetector {
                     match own_status {
                         // What the process says now counts more than an old record in the chat.
                         Some(status) => status == "waiting",
+                        // Several processes have the chat and do not all wait, so an old prompt says nothing.
+                        None if own_processes.len() > 1 => false,
                         None => files_seen[index].1.is_waiting(&agent.agent_id, &file_path),
                     }
                 } {
@@ -1639,6 +1658,17 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "native_waiting_signal".to_string(),
                             detail: format!("Native waiting event observed in session log for {}", agent.agent_id),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if own_status.is_none() && clock_was_set_back {
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "clock_set_back".to_string(),
+                            detail: "The process or the last write has a time in the future, so what the chat does now is unknown".to_string(),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -6331,6 +6361,89 @@ mod tests {
         assert_eq!(state(&(codex_call("custom_tool_call", "c") + &codex_call("custom_tool_call_output", "c")), 0), works);
         assert_eq!(state(&(open("a") + &turn("turn_aborted") + &turn("task_started")), 0), works, "a was in another turn");
         assert_eq!(state(&(open("a") + &turn("task_complete")), 0), (LiveState::Idle, false));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_ends_no_codex_turn() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let hour = 3_600;
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 30, &["task_started"]);
+        let server = codex_server(dir.path(), before(now, 600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        add_codex_events(&path, &["token_count"], before(now, hour + 5));
+        let live = detector.scan(ms(now) - 3_600_000).remove(0);
+        assert_eq!((live.state, live.process.map(|p| p.pid)), (LiveState::Unknown, Some(77)));
+        // The same turn in a window, quiet for more than two minutes.
+        add_codex_events(&path, &["token_count"], before(now, hour + 150));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let live = detector.scan(ms(now) - 3_600_000).remove(0);
+        assert_eq!((live.state, live.process.map(|p| p.pid)), (LiveState::Unknown, Some(78)));
+    }
+
+    #[test]
+    fn a_file_time_in_the_future_is_fresh_for_two_minutes_only() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 10, &["task_started"]);
+        let claude = claude_folder(&dir.path().join("claude"), &[("chat", 10)], now);
+        let mut codex = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 7_200))]);
+        let mut claude = claim_detector(claude[0].parent().unwrap(), vec![started_process(41, "/proj", before(now, 7_200))]);
+        let back = ms(now) - 3_600_000;
+        for detector in [&mut codex, &mut claude] {
+            let states = [0, 60_000, 119_000, 121_000, 1_200_000].map(|later| detector.scan(back + later)[0].state);
+            use LiveState::{Unknown, Working};
+            assert_eq!(states, [Working, Working, Working, Unknown, Unknown]);
+        }
+        // A new write is fresh again, also with a time in the future.
+        add_codex_events(&path, &["token_count"], before(now, 5));
+        assert_eq!(codex.scan(back + 1_202_000)[0].state, LiveState::Working);
+    }
+
+    #[test]
+    fn an_archived_codex_chat_has_no_window_and_hides_none() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let ended: &[&str] = &["task_started", "task_complete"];
+        let open = codex_home(dir.path(), "sessions", "open", "/proj", 50, ended);
+        let archived = codex_home(dir.path(), "archived_sessions", "archived", "/proj", 10, &["task_started"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), codex_window("/proj", before(now, 300))]);
+        let (open, archived) = (expected_codex_session_id(&detector, &open, "open"), expected_codex_session_id(&detector, &archived, "archived"));
+        let list = detector.scan(ms(now));
+        let of = |id: &str| list.iter().find(|live| live.session_id == id).map(|live| (live.state, live.process.as_ref().map(|p| p.pid)));
+        assert_eq!(of(&open), Some((LiveState::Working, Some(78))));
+        assert_eq!(of(&archived), Some((LiveState::Done, None)));
+    }
+
+    #[test]
+    fn an_old_prompt_says_nothing_when_two_claude_processes_have_the_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = before(now, 300);
+        claude_folder(dir.path(), &[], now);
+        let project = dir.path().join("projects/-proj");
+        let path = write_claude_session(&project, "chat.jsonl", "chat", "/proj", true, before(now, 20));
+        for (second, state) in [("unknown", LiveState::Working), ("busy", LiveState::Working), ("idle", LiveState::Idle), ("waiting", LiveState::Waiting)] {
+            claude_status(dir.path(), 41, "chat", start, "waiting");
+            claude_status(dir.path(), 42, "chat", start, second);
+            let mut detector = claim_detector(&project, vec![started_process(41, "/proj", start), started_process(42, "/proj", start)]);
+            assert_eq!(seen(&mut detector, &path, "chat", now).unwrap().0, state, "{second}");
+        }
+    }
+
+    #[test]
+    fn a_codex_chat_behind_a_window_is_unknown_when_its_turn_is_not_found() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "long", "/proj", 55, &["task_started"]);
+        let long = "x".repeat(1 << 20);
+        add_codex_events(&path, &[long.as_str(); 17], before(now, 50));
+        codex_home(dir.path(), "sessions", "window", "/proj", 5, &["task_started", "task_complete"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), codex_window("/proj", before(now, 300))]);
+        let wanted = expected_codex_session_id(&detector, &path, "long");
+        let list = detector.scan(ms(now));
+        assert_eq!(list.iter().find(|live| live.session_id == wanted).map(|live| live.state), Some(LiveState::Unknown), "{list:?}");
     }
 
     #[test]
