@@ -60,7 +60,12 @@ fn batch(native: &str, messages: usize) -> ImportBatch {
         ended_at: Some(1_700_000_001_000),
         model: Some("perf-model".into()),
         status: "done".into(),
-        completion: None,
+        completion: Some(Evidence {
+            kind: "native_completion".into(),
+            detail: "performance fixture completion".into(),
+            native_event_id: None,
+            at: Some(1_700_000_001_000),
+        }),
         turns: 1,
         usage,
         parent_id: None,
