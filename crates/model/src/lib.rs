@@ -228,7 +228,7 @@ impl Usage {
             if mixed || semantics == UsageSemantics::Unknown {
                 return Ok(None);
             }
-            let values = unique.iter().filter_map(|o| {
+            let values = unique.iter().map(|o| {
                 if input {
                     o.input_tokens
                 } else {
@@ -237,7 +237,15 @@ impl Usage {
             });
             let mut total = None;
             let mut fell = false;
-            for v in values {
+            for value in values {
+                // In a delta series a missing count is unknown, never zero. A cumulative row can
+                // omit one side in one sample without erasing the side it already established.
+                let Some(v) = value else {
+                    if semantics == UsageSemantics::Delta {
+                        return Ok(None);
+                    }
+                    continue;
+                };
                 if v > MAX_SAFE_INTEGER {
                     return Err("usage exceeds JSON safe integer range".into());
                 }

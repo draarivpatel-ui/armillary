@@ -63,7 +63,15 @@ fn cumulative_delta_unknown_and_zero_have_distinct_meanings() {
     ])
     .unwrap();
     assert_eq!(d.input_tokens, Some(250));
-    assert_eq!(d.output_tokens, Some(0));
+    assert_eq!(d.output_tokens, None);
+    let explicit_zero = Usage::from_observations(vec![observation(
+        "zero",
+        UsageSemantics::Delta,
+        Some(25),
+        Some(0),
+    )])
+    .unwrap();
+    assert_eq!(explicit_zero.output_tokens, Some(0));
     let u = Usage::from_observations(vec![observation(
         "1",
         UsageSemantics::Unknown,

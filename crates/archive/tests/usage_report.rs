@@ -543,6 +543,43 @@ fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
         "the scan pinned the archive rewrite log: {wal_size} bytes"
     );
 }
+
+#[test]
+fn missing_one_usage_side_is_unknown_but_zero_stays_zero() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "partial-usage");
+    let make = |native: &str, observations: Value| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "claude-code",
+            "adapter_id": "claude-code",
+            "adapter_version": "1.4.0",
+            "status": "done",
+            "ended_at": 4,
+            "model": "sonnet",
+            "observations": observations,
+            "messages": []
+        })
+    };
+    let partial = make("partial", serde_json::json!([
+        {"id":"p1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":1},
+        {"id":"p2","semantics":"delta","input_tokens":40,"at":2}
+    ]));
+    let zero = make("zero", serde_json::json!([
+        {"id":"z1","semantics":"delta","input_tokens":7,"output_tokens":0,"at":1}
+    ]));
+    for session in [partial, zero] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 1));
+    assert_eq!(
+        report.rows.iter().map(|r| (r.input_tokens, r.output_tokens)).collect::<Vec<_>>(),
+        vec![(Some(7), Some(0))]
+    );
+}
+
 #[test]
 fn stored_falling_cumulative_series_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
@@ -581,6 +618,7 @@ fn stored_falling_cumulative_series_is_unknown() {
     let report = archive.usage_report(&UsageFilter::default()).unwrap();
     assert_eq!((report.sessions_total, report.sessions_with_usage), (1, 0));
 }
+
 #[test]
 fn stored_claude_fork_counts_a_copied_answer_once() {
     let archive = Archive::in_memory().unwrap();
