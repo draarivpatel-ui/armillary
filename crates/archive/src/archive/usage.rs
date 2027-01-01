@@ -399,6 +399,20 @@ fn strict_prefix(shorter: &SessionUsage, longer: &SessionUsage) -> bool {
         && shorter.messages.iter().zip(&longer.messages).all(|(a, b)| same_print(a, b))
 }
 
+fn strict_prefix_cached(
+    sessions: &[SessionUsage],
+    shorter: usize,
+    longer: usize,
+    cache: &mut HashMap<(usize, usize), bool>,
+) -> bool {
+    if shorter == longer {
+        return false;
+    }
+    *cache
+        .entry((shorter, longer))
+        .or_insert_with(|| strict_prefix(&sessions[shorter], &sessions[longer]))
+}
+
 fn observations_at<'a>(
     index: &HashMap<i64, Vec<usize>>,
     observations: &'a [UsageObservation],
@@ -449,6 +463,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
         })
         .collect();
 
+    let mut prefix_cache = HashMap::new();
     for (key, places) in by_answer {
         let mut first_in_session = BTreeMap::<usize, usize>::new();
         let mut repeated = HashSet::new();
@@ -480,7 +495,7 @@ fn claude_copy_decisions(conn: &Connection) -> Result<HashMap<String, CopyDecisi
             .collect();
         let owner = (candidates.len() == 1).then(|| candidates[0]).filter(|possible| {
             session_indexes.iter().copied().all(|other| {
-                other == *possible || strict_prefix(&sessions[*possible], &sessions[other])
+                other == *possible || strict_prefix_cached(&sessions, *possible, other, &mut prefix_cache)
             })
         });
 
