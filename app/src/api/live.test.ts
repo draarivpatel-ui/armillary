@@ -108,10 +108,17 @@ describe("watchLiveModel scan completeness", () => {
 
 describe("watchLiveModel while the archive is busy", () => {
   const live = (id: string, state: string) => ({ session_id: id, state, since: 1, observed_at: 1, evidence: [], confidence: "high", process: null, expires_at: null });
-  const row = (id: string) => ({ session: { id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" } });
+  const row = (id: string) => ({ id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" });
   let update: (lives: unknown[]) => void;
   let held: Map<string, (row: unknown) => void>;
   let models: LiveListResult[];
+  let off: () => void;
+  const removed = (id: string) => ({ ...live(id, "waiting"), evidence: [{ kind: "removed_from_archive" }] });
+  const titles = () => models[models.length - 1]?.sessions.map((s) => s.title);
+  const answer = async (id: string, value: unknown = row(id)) => {
+    held.get(id)!(value);
+    await vi.advanceTimersByTimeAsync(1);
+  };
   const shown = () => models[models.length - 1]?.sessions.map((s) => [s.id, s.state, s.archived]);
 
   beforeEach(async () => {
@@ -131,7 +138,7 @@ describe("watchLiveModel while the archive is busy", () => {
       if (cmd === "session_get") return new Promise((resolve) => held.set(args?.id ?? "", resolve));
       return Promise.resolve([]);
     });
-    await watchLiveModel((m) => models.push(m), () => {});
+    off = await watchLiveModel((m) => models.push(m), () => {});
     await vi.advanceTimersByTimeAsync(1);
   });
   afterEach(() => vi.useRealTimers());
@@ -156,13 +163,59 @@ describe("watchLiveModel while the archive is busy", () => {
     update([live("one", "waiting")]);
     await vi.advanceTimersByTimeAsync(100);
     update([live("two", "working")]);
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(50);
+    await answer("one");
     expect(models.length).toBe(before);
-    held.get("two")!(row("two"));
-    await vi.advanceTimersByTimeAsync(1);
-    held.get("one")!(row("one"));
+    await answer("two");
     await vi.advanceTimersByTimeAsync(500);
     expect(models.length).toBe(before + 1);
     expect(shown()).toEqual([["two", "working", true]]);
+  });
+
+  it("looks titles up for one list at a time, and then for the newest", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([live("two", "working")]);
+    update([live("three", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect([...held.keys()]).toEqual(["one"]);
+    expect(shown()).toEqual([["three", "working", false]]);
+    await answer("one");
+    expect([...held.keys()]).toEqual(["one", "three"]);
+    await answer("three");
+    expect(titles()).toEqual(["Title of three"]);
+  });
+
+  it("forgets the title of a removed chat at once", async () => {
+    update([live("gone", "idle"), live("kept", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    held.get("gone")!(row("gone"));
+    await answer("kept");
+    expect(titles()).toEqual(["Title of gone", "Title of kept"]);
+    update([removed("gone"), live("kept", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Removed chat", "Title of kept"]);
+    // The mark can come late for the next list. The title is not shown again for it.
+    update([live("gone", "working"), live("kept", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session", "Title of kept"]);
+  });
+
+  it("keeps no title for the next view after it is closed", async () => {
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(titles()).toEqual(["Title of one"]);
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    off();
+    const before = models.length;
+    await answer("one");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(models.length, "a closed view is not told anything").toBe(before);
+    await watchLiveModel((m) => models.push(m), () => {});
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session"]);
   });
 });

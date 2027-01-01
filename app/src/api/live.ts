@@ -423,8 +423,6 @@ async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
 }
 
 let familyCache: Map<string, string> | null = null;
-/** The archive rows of the last joined list, for the time the next join takes. */
-let sessionCache = new Map<string, Session>();
 /** A busy archive can hold the titles back. The states are shown without them after this time. */
 const STATES_ALONE_MS = 200;
 
@@ -438,7 +436,6 @@ async function familiesFor(): Promise<Map<string, string>> {
 /** Model for a given live list (core mode). */
 export async function liveModelFor(lives: Live[]): Promise<LiveListResult> {
   const [sessions, families] = await Promise.all([sessionsFor(lives), familiesFor()]);
-  sessionCache = sessions;
   return buildLiveModel(lives, sessions, families);
 }
 
@@ -450,39 +447,49 @@ export async function fetchLiveList(): Promise<LiveListResult> {
 
 /**
  * Subscribe before reading the initial list. Only the newest list may finish the archive join. Its
- * states do not wait for that: when the join is slow they are shown first, with the titles known so far.
+ * states do not wait for that: when the join is slow they are shown first, with the titles of the
+ * list shown before. One join runs at a time, and of the lists that come meanwhile only the last is joined.
  */
 export async function watchLiveModel(
   onModel: (model: LiveListResult) => void,
   onError: (error: unknown) => void,
 ): Promise<Unsubscribe> {
   let latest = 0;
-  const publish = (request: Promise<LiveListResult>, scanComplete: boolean, lives?: Live[]) => {
+  let titles = new Map<string, Session>();
+  let join: Promise<void> = Promise.resolve();
+  const publish = (lives: Live[], scanComplete: boolean) => {
     const generation = ++latest;
-    const early = lives && setTimeout(() => {
-      if (generation === latest) onModel({ ...buildLiveModel(lives, sessionCache, familyCache ?? new Map()), scanComplete });
-    }, STATES_ALONE_MS);
-    request.finally(() => clearTimeout(early)).then(
-      (model) => { if (generation === latest) onModel({ ...model, scanComplete }); },
-      (error) => { if (generation === latest) onError(error); },
-    );
+    const show = (sessions: Map<string, Session>) => {
+      if (generation === latest) onModel({ ...buildLiveModel(lives, sessions, familyCache ?? new Map()), scanComplete });
+    };
+    for (const live of lives) if (isRemovedLive(live)) titles.delete(live.session_id);
+    const early = setTimeout(() => show(titles), STATES_ALONE_MS);
+    join = join.then(async () => {
+      if (generation !== latest) return;
+      const [sessions] = await Promise.all([sessionsFor(lives), familiesFor()]);
+      if (generation === latest) titles = sessions;
+      show(sessions);
+    }).catch((error) => { if (generation === latest) onError(error); }).finally(() => clearTimeout(early));
   };
   // A live:update can only exist after a scan finished, so updates are always complete answers.
-  const off = await onLiveUpdate((lives) => publish(liveModelFor(lives), true, lives));
+  const off = await onLiveUpdate((lives) => publish(lives, true));
   if (!latest) {
     const ready = await liveScanReady();
     if (!latest && !isCoreAvailable()) {
-      publish(fetchLiveList(), ready);
+      onModel({ ...getMockLiveList(), scanComplete: ready });
     } else if (!latest) {
       const first = await liveList().catch((error) => { if (!latest) onError(error); });
-      if (first && !latest) publish(liveModelFor(first), ready, first);
+      if (first && !latest) publish(first, ready);
     }
   }
-  return off;
+  return () => {
+    latest += 1;
+    titles.clear();
+    off();
+  };
 }
 
 /** Test helper. */
 export function resetLiveCaches(): void {
   familyCache = null;
-  sessionCache = new Map();
 }

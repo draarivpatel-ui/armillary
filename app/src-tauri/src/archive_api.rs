@@ -1462,9 +1462,17 @@ pub fn usage_report(state: tauri::State<'_, CoreState>, query: SessionQuery) -> 
     result
 }
 
+/// The Orrery asks for each live chat while a removal can hold the archive for seconds, so this waits
+/// neither on the main thread nor on one that serves other commands.
+pub(crate) async fn session_get_away(archive: Arc<Archive>, id: String) -> Result<SessionRow, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || session_get_core(&archive, &id))
+        .await
+        .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())))
+}
+
 #[tauri::command]
-pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
-    let result = session_get_core(&state.archive, &id);
+pub async fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
+    let result = session_get_away(state.archive.clone(), id).await;
     trace_result("session_get", &result, |_| "items=1".to_string());
     result
 }

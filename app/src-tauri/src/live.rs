@@ -6489,6 +6489,27 @@ mod tests {
         assert!(detector.learned.is_empty());
     }
 
+    /// The asker is the main thread, or the one that serves other commands. The archive is held.
+    #[test]
+    fn a_title_lookup_gives_its_thread_back_while_the_archive_is_busy() {
+        use std::future::Future;
+        let RemovedLiveFixture { archive, archive_path, removed_id, _dir, .. } = one_removed_live_fixture();
+        let archive = std::sync::Arc::new(archive);
+        let outside = rusqlite::Connection::open(&archive_path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = archive.clone();
+        let removal = std::thread::spawn(move || writer.remove_session(&"b".repeat(64)));
+        std::thread::sleep(Duration::from_millis(250));
+        let asked = Instant::now();
+        let mut answer = Box::pin(crate::archive_api::session_get_away(archive, removed_id.clone()));
+        let first = answer.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(first.is_pending(), "the archive was not busy");
+        assert!(asked.elapsed() < Duration::from_millis(100), "{:?}", asked.elapsed());
+        outside.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(tauri::async_runtime::block_on(answer).unwrap().session.id, removed_id);
+        removal.join().unwrap().unwrap();
+    }
+
     thread_local! {
         /// How many history files this test opened.
         static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
