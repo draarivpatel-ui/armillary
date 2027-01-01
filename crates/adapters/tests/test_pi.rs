@@ -250,7 +250,9 @@ fn pi_tool_images_are_removed_without_a_limit_on_ordinary_details() {
     let row = serde_json::json!({
         "type":"message","id":"t1","parentId":null,
         "message":{"role":"toolResult","toolCallId":"preview","toolName":"preview","isError":false,
-            "content":[image], "details":{"preview":[image],"data":text},
+            "content":[image], "details":{"preview":[image],"data":text,
+                "size":{"mimeType":"image/png","data":{"width":10,"note":"words"}},
+                "rows":{"type":"image","data":["kept",image]}},
             "nestedCalls":{"calls":[{"result":{"content":[image]}}]}, "durationMs":42}
     });
     let header = r#"{"type":"session","version":3,"id":"tool"}"#;
@@ -262,6 +264,9 @@ fn pi_tool_images_are_removed_without_a_limit_on_ordinary_details() {
     };
     assert!(!output.to_string().contains("PICTURE_BYTES"));
     assert_eq!(output["details"]["data"], text);
+    assert_eq!(output["details"]["size"]["data"], serde_json::json!({"width":10,"note":"words"}));
+    assert_eq!(output["details"]["rows"]["data"][0], "kept");
+    assert_eq!(output["details"]["rows"]["data"][1]["type"], "image");
     assert_eq!(output["nestedCalls"]["calls"][0]["result"]["content"][0]["mimeType"], "image/png");
     assert_eq!(output["durationMs"], 42);
 }

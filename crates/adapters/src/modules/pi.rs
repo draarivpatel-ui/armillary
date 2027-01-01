@@ -1068,7 +1068,7 @@ fn without_image_data(value: &Value) -> Value {
                     fields.get(*key).and_then(Value::as_str).is_some_and(|mime| mime.starts_with("image/"))
                 });
             for (key, inner) in fields {
-                if is_image && key == "data" {
+                if is_image && key == "data" && inner.is_string() {
                     continue;
                 }
                 out.insert(key.clone(), without_image_data(inner));
