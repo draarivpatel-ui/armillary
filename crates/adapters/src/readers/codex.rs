@@ -143,7 +143,7 @@ pub(crate) fn with_reverts<'a>(
     let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
     let continuations = continuation_copies(thread, files, boundary, shadowed)?;
     let mut parts = vec![(thread, bytes.to_vec(), header(bytes, thread)?, file)];
-    let mut damaged = Vec::new();
+    let mut damaged = BTreeMap::new();
     let mut size = bytes.len();
     for (id, copy) in continuations {
         let (path, mut plain, first) = match copy {
@@ -156,7 +156,7 @@ pub(crate) fn with_reverts<'a>(
         }
         if let Some(end) = damaged_at(&plain) {
             plain.truncate(end);
-            damaged.push(path.file_name()?.to_string_lossy().into_owned());
+            damaged.insert(parts.len(), path.file_name()?.to_string_lossy().into_owned());
         }
         parts.push((id, plain, first, path));
     }
@@ -171,6 +171,8 @@ pub(crate) fn with_reverts<'a>(
             if at == 0 { break } else { return None }
         };
         let end = usize::try_from(base["end_byte_offset"].as_u64()?).ok()?;
+        // A later rewind can point beyond the readable prefix of a damaged part.
+        let end = if damaged.contains_key(&before) { end.min(parts[before].1.len()) } else { end };
         if end == 0 || parts[before].1.get(end - 1) != Some(&b'\n') {
             return None;
         }
@@ -204,7 +206,7 @@ pub(crate) fn with_reverts<'a>(
         }
         joined.append(&mut part);
     }
-    Some(Ok(Joined { bytes: joined, taken_back, shortened, damaged }))
+    Some(Ok(Joined { bytes: joined, taken_back, shortened, damaged: damaged.into_values().collect() }))
 }
 
 /// Whether this rollout is read with the first one of its thread.
