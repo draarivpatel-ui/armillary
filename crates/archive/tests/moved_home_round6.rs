@@ -318,9 +318,8 @@ fn a_part_removed_alone_stays_away_through_the_other_folder() {
     assert_eq!(archive.session_message_count(&stable_session_id(&moved.store.id, "chat-x")).unwrap(), 5);
 }
 
-/// The fork import chain for Must 2: the fork is read first and its link goes to the kept
-/// parent copy. Returns the replayed fork batch.
-fn fork_chain(goes_on: bool) -> (Archive, SourceProvenance, ImportBatch) {
+/// Read a fork on either side of the first import of its parent's moved copy.
+fn fork_chain(fork_first: bool, goes_on: bool) -> (Archive, SourceProvenance, ImportBatch) {
     let archive = archive_with("claude-code");
     let default = source_with("claude-code-history", "/default-home", "session-p.jsonl");
     archive
@@ -333,18 +332,26 @@ fn fork_chain(goes_on: bool) -> (Archive, SourceProvenance, ImportBatch) {
         vec![normalized(&moved_parent, "claude-code", "parent-p", &["root", "branch"])],
     );
     advance_read(&mut parent_copy, 1);
-    suppress(&archive, &mut parent_copy, &[default.store.clone()]);
-    archive.import_batch_paired(&parent_copy, &[default.store.clone()]).unwrap();
+    let mut read_parent = || {
+        suppress(&archive, &mut parent_copy, &[default.store.clone()]);
+        archive.import_batch_paired(&parent_copy, &[default.store.clone()]).unwrap();
+    };
+    if !fork_first {
+        read_parent();
+    }
 
-    // The fork's file is read before the parent's: the link goes to the copy that was kept.
+    // The link goes to the copy that was kept.
     let moved_fork = source_with("claude-code-history", "/moved-home", "chats/subagent-f.jsonl");
     let mut fork = normalized(&moved_fork, "claude-code", "fork-f", &["root", "branch", "own"]);
     fork.session.native_parent_id = Some("parent-p".into());
     fork.session.parent_id = Some(stable_session_id(&moved_fork.store.id, "parent-p"));
     let fork_batch = batch(moved_fork.clone(), vec![fork]);
-    let mut fork_first = fork_batch.clone();
-    suppress(&archive, &mut fork_first, &[default.store.clone()]);
-    archive.import_batch_paired(&fork_first, &[default.store.clone()]).unwrap();
+    let mut reading = fork_batch.clone();
+    suppress(&archive, &mut reading, &[default.store.clone()]);
+    archive.import_batch_paired(&reading, &[default.store.clone()]).unwrap();
+    if fork_first {
+        read_parent();
+    }
 
     if goes_on {
         // Later the parent goes on in the moved folder and becomes a chat of its own.
@@ -375,20 +382,20 @@ fn assert_replay_is_clean(archive: &Archive, replay: &ImportBatch, partners: &[S
 
 #[test]
 fn a_subagent_link_read_before_its_parent_does_not_turn() {
-    let (archive, default, fork_batch) = fork_chain(true);
+    let (archive, default, fork_batch) = fork_chain(true, true);
     assert_replay_is_clean(&archive, &fork_batch, &[default.store.clone()]);
 }
 
 #[test]
 fn a_fork_link_whose_parent_goes_on_later_does_not_turn() {
     // The parent copy is a plain copy first and goes on only after the fork was read.
-    let (archive, default, fork_batch) = fork_chain(true);
+    let (archive, default, fork_batch) = fork_chain(false, true);
     assert_replay_is_clean(&archive, &fork_batch, &[default.store.clone()]);
 }
 
 #[test]
 fn a_fork_link_survives_the_removal_of_the_parent() {
-    let (archive, default, fork_batch) = fork_chain(false);
+    let (archive, default, fork_batch) = fork_chain(false, false);
     assert!(archive.remove_session(&stable_session_id(&default.store.id, "parent-p")).unwrap());
     assert_replay_is_clean(&archive, &fork_batch, &[default.store.clone()]);
 }
