@@ -232,6 +232,10 @@ fn check_oversized_history(extra: u64) {
     assert_eq!(a.stats().unwrap().messages, 5);
     let name = format!("rollout-2026-12-01T12-01-00-{THREAD}_{SECOND}.jsonl");
     assert!(notes.iter().all(|n| n.code != "limit" || n.message.ends_with(&name)), "{notes:?}");
+    if extra > 0 {
+        // The unreadable continuation must also be delivered under its own source path.
+        assert!(notes.iter().any(|n| n.code == "limit" && n.message.ends_with(&second_file())), "{notes:?}");
+    }
     let fresh = Archive::in_memory().unwrap();
     read(&fresh, "codex-cli", p, 1);
     assert_eq!(fresh.stats().unwrap().messages, 0);

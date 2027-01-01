@@ -60,8 +60,9 @@ pub(crate) fn rollout_bytes(file: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, Read
     Ok(plain)
 }
 
-/// The readable copy chosen for a continuation, preferring the live folder and a plain file.
-type ChosenCopy<'a> = (&'a PathBuf, Vec<u8>, Value);
+type RewindError<'a> = (&'a Path, ReaderError);
+/// The preferred readable continuation or the error that prevents a safe join.
+type ChosenCopy<'a> = Result<(&'a Path, Vec<u8>, Value), RewindError<'a>>;
 
 /// Copies that can take part in a rewind chain, one chosen copy for each continuation id.
 fn continuation_copies<'a>(
@@ -87,12 +88,23 @@ fn continuation_copies<'a>(
         copies.sort_by_key(|file| {
             (file.to_string_lossy().contains("archived_sessions"), file.extension().is_some_and(|e| e == "zst"))
         });
-        if let Some(copy) = copies.iter().find_map(|file| {
-            let plain = plain_file(file, boundary).ok()?;
+        let mut failed = None;
+        if let Some(copy) = copies.into_iter().find_map(|file| {
+            let plain = match plain_file(file, boundary) {
+                Ok(plain) => plain,
+                Err(e @ (ReaderError::Limit(_) | ReaderError::Changed(_))) => {
+                    failed = Some((file.as_path(), e));
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let first = header(&plain, thread)?;
-            Some((*file, plain, first))
+            Some((file.as_path(), plain, first))
         }) {
-            chosen.insert(id, copy);
+            chosen.insert(id, Ok(copy));
+        } else if let Some(error) = failed {
+            // Reading the first rollout alone would put taken-back turns back in the chat.
+            chosen.insert(id, Err(error));
         }
     }
     (!chosen.is_empty()).then_some(chosen)
@@ -121,28 +133,32 @@ fn damaged_at(bytes: &[u8]) -> Option<usize> {
 /// record of an earlier one the conversation still counts. Put these rollouts behind the first one of the thread,
 /// in the order they were started, so that no record changes its place. The flags say which records were taken back.
 /// `None`: this is not the first rollout, there is no other one, or they do not fit together.
-pub(crate) fn with_reverts(
-    file: &Path,
+pub(crate) fn with_reverts<'a>(
+    file: &'a Path,
     bytes: &[u8],
-    files: &[PathBuf],
+    files: &'a [PathBuf],
     boundary: &ReadBoundary,
     shadowed: &HashSet<PathBuf>,
-) -> Option<Result<Joined, ReaderError>> {
+) -> Option<Result<Joined, RewindError<'a>>> {
     let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
     let continuations = continuation_copies(thread, files, boundary, shadowed)?;
-    let mut parts = vec![(thread, bytes.to_vec(), header(bytes, thread)?)];
+    let mut parts = vec![(thread, bytes.to_vec(), header(bytes, thread)?, file)];
     let mut damaged = Vec::new();
     let mut size = bytes.len();
-    for (id, (path, mut plain, first)) in continuations {
+    for (id, copy) in continuations {
+        let (path, mut plain, first) = match copy {
+            Ok(copy) => copy,
+            Err(error) => return Some(Err(error)),
+        };
         size += plain.len();
         if size > MAX_SOURCE_BYTES as usize {
-            return Some(Err(ReaderError::Limit("Codex rewind exceeds the source size limit".into())));
+            return Some(Err((path, ReaderError::Limit("Codex rewind exceeds the source size limit".into()))));
         }
         if let Some(end) = damaged_at(&plain) {
             plain.truncate(end);
             damaged.push(path.file_name()?.to_string_lossy().into_owned());
         }
-        parts.push((id, plain, first));
+        parts.push((id, plain, first, path));
     }
     // The last one is the conversation. Follow it back to see how much of the others is still in it.
     let last = parts.len() - 1;
@@ -162,7 +178,7 @@ pub(crate) fn with_reverts(
         at = before;
     }
     let (mut joined, mut taken_back, mut shortened) = (Vec::new(), Vec::new(), false);
-    for (i, (_, mut part, _)) in parts.into_iter().enumerate() {
+    for (i, (_, mut part, _, path)) in parts.into_iter().enumerate() {
         let mut counts = counts[i];
         if i < last {
             // Nothing is written there any more, so half a line stays one.
@@ -172,7 +188,7 @@ pub(crate) fn with_reverts(
             let own = part.len();
             (part, shortened) = match with_history(part, files, boundary) {
                 Ok(history) => history,
-                Err(e @ ReaderError::Limit(_)) => return Some(Err(e)),
+                Err(e @ ReaderError::Limit(_)) => return Some(Err((path, e))),
                 Err(_) => return None,
             };
             if counts > 0 {
@@ -184,7 +200,7 @@ pub(crate) fn with_reverts(
             taken_back.extend((0..all).map(|record| record >= kept));
         }
         if joined.len() + part.len() > MAX_SOURCE_BYTES as usize {
-            return Some(Err(ReaderError::Limit("Codex rewind exceeds the source size limit".into())));
+            return Some(Err((path, ReaderError::Limit("Codex rewind exceeds the source size limit".into()))));
         }
         joined.append(&mut part);
     }
@@ -207,8 +223,8 @@ pub(crate) fn read_with_the_first(
         let Ok(bytes) = plain_file(first, boundary) else { return false };
         continuation_copies(thread, files, boundary, shadowed)
             .is_some_and(|copies| {
-                copies.get(id).is_some_and(|chosen| {
-                    chosen.0.as_path() == file || plain_file(file, boundary).is_ok_and(|plain| plain == chosen.1)
+                copies.get(id).and_then(|copy| copy.as_ref().ok()).is_some_and(|chosen| {
+                    chosen.0 == file || plain_file(file, boundary).is_ok_and(|plain| plain == chosen.1)
                 })
                     && with_reverts(first, &bytes, files, boundary, shadowed).is_some()
             })

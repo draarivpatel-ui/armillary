@@ -296,6 +296,7 @@ impl AdapterEngine {
             },
         };
         let mut notices: Vec<ImportDiagnostic> = Vec::new();
+        let mut diagnostic_file = relative;
         let result = (|| -> Result<Vec<NormalizedSession>, ReaderError> {
             adapter
                 .validate()
@@ -328,7 +329,10 @@ impl AdapterEngine {
                     bytes.bytes = codex::rollout_bytes(file, bytes.bytes)?;
                     let shortened;
                     if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary, prefix_shadowed) {
-                        let whole = whole?;
+                        let whole = whole.map_err(|(path, error)| {
+                            diagnostic_file = path.file_name().and_then(|name| name.to_str()).unwrap_or(relative);
+                            error
+                        })?;
                         (bytes.bytes, taken_back, shortened) = (whole.bytes, whole.taken_back, whole.shortened);
                         for name in whole.damaged {
                             notices.push(ImportDiagnostic {
@@ -458,7 +462,7 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
+                let d = crate::modules::shared::failure_diagnostic(&provenance, diagnostic_file, &e);
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,
