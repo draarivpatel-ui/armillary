@@ -760,7 +760,8 @@ pub async fn firstrun_scan(
         return Err("consent not recorded".to_string());
     }
     let archive = state.archive.clone();
-    let live_sessions = crate::live::live_list_in(&data_dir, crate::live::get_global_detector(), &archive)
+    let stopped = || importer::current_epoch() != epoch;
+    let live_sessions = crate::live::live_list_in(&data_dir, crate::live::get_global_detector(), &archive, &stopped)
         .map(|list| {
             list.iter()
                 .filter(|l| l.state != crate::live::LiveState::Done)

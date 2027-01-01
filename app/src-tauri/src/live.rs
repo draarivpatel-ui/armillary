@@ -1245,13 +1245,11 @@ impl LiveDetector {
     }
 
     pub fn scan(&mut self, now_ms: i64) -> Vec<Live> {
-        let never = std::sync::atomic::AtomicBool::new(false);
-        self.scan_until(now_ms, &never).unwrap_or_default()
+        self.scan_until(now_ms, &|| false).unwrap_or_default()
     }
 
-    pub fn scan_until(&mut self, now_ms: i64, stop: &std::sync::atomic::AtomicBool) -> Option<Vec<Live>> {
-        use std::sync::atomic::Ordering;
-        if stop.load(Ordering::SeqCst) {
+    pub fn scan_until(&mut self, now_ms: i64, stop: &dyn Fn() -> bool) -> Option<Vec<Live>> {
+        if stop() {
             return None;
         }
         let process_rules: Vec<ProcessMatchRule> = self
@@ -1278,7 +1276,7 @@ impl LiveDetector {
                 *cwd = PathBuf::from(real);
             }
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop() {
             return None;
         }
 
@@ -1294,7 +1292,7 @@ impl LiveDetector {
         let mut claimed_pids: HashSet<u32> = HashSet::new();
 
         for (agent_index, agent) in self.known_agents.iter().enumerate() {
-            if stop.load(Ordering::SeqCst) {
+            if stop() {
                 return None;
             }
             let mut files = self.collect_agent_session_files(agent);
@@ -1321,7 +1319,7 @@ impl LiveDetector {
                 for process in running_processes.iter().filter(|p| agent.binaries.contains(&p.binary)) {
                     let mut own = Vec::new();
                     for (place, home) in homes.iter().enumerate() {
-                        if stop.load(Ordering::SeqCst) {
+                        if stop() {
                             return None;
                         }
                         own.extend(ClaudeSays::read(home, process).map(|says| ClaudeSays { home: place, ..says }));
@@ -1339,7 +1337,7 @@ impl LiveDetector {
             let mut newest_write = HashMap::new();
             let mut exact_owner_pids = HashSet::new();
             for (file_path, stamp) in files {
-                if stop.load(Ordering::SeqCst) {
+                if stop() {
                     return None;
                 }
                 if orrery_adapters::credentials::is_credential_file(&file_path) {
@@ -1435,7 +1433,7 @@ impl LiveDetector {
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
                 for (depth, session, candidates) in claims {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
                     let process = candidates.iter().copied()
@@ -1506,14 +1504,14 @@ impl LiveDetector {
 
             if agent.agent_id == "codex-cli" {
                 for (session, process) in sessions.iter_mut().filter(|(_, process)| process.is_none()) {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
                     *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms)
                         .filter(|_| files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended);
                 }
                 for session in behind_another {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
                     let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms);
@@ -1533,7 +1531,7 @@ impl LiveDetector {
                     elapsed_secs,
                     ..
                 } = session;
-                if stop.load(Ordering::SeqCst) {
+                if stop() {
                     return None;
                 }
                 let is_alive = matching_process.is_some();
@@ -1582,7 +1580,7 @@ impl LiveDetector {
                         }],
                     )
                 } else if {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop() {
                         return None;
                     }
                     match own_status {
@@ -1698,13 +1696,12 @@ impl LiveDetector {
                 .map(|(path, seen)| ((agent_index, path), seen)));
         }
 
-        if stop.load(Ordering::SeqCst) {
+        if !remember_live_scan(&results, stop) {
             return None;
         }
         // Only consecutive observations count toward the same wait.
         self.state_tracker = next_tracker;
         self.previous_claims = next_claims;
-        remember_live_scan(&results);
         Some(results)
     }
 
@@ -1755,9 +1752,8 @@ impl LiveDetector {
         out
     }
 
-    pub fn get_live_list(&mut self) -> Vec<Live> {
-        let now_ms = now_unix_ms();
-        self.scan(now_ms)
+    pub fn get_live_list(&mut self, stop: &dyn Fn() -> bool) -> Vec<Live> {
+        self.scan_until(now_unix_ms(), stop).unwrap_or_default()
     }
 
     pub fn maybe_emit_update<R: tauri::Runtime>(
@@ -1806,7 +1802,7 @@ impl LiveDetector {
             return Ok(false);
         }
 
-        let Some(mut list) = self.scan_until(now_ms, stop) else {
+        let Some(mut list) = self.scan_until(now_ms, &|| stop.load(std::sync::atomic::Ordering::SeqCst)) else {
             return Ok(false);
         };
         mark_removed_sessions(&mut list, removed);
@@ -2422,9 +2418,16 @@ fn last_scan_cell() -> &'static Mutex<Vec<Live>> {
     LAST_SCAN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn remember_live_scan(list: &[Live]) {
-    *last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()) = list.to_vec();
+/// False after a stop, and then nothing is kept. Whoever stops the detector empties this after the
+/// stop, so the stop is looked at while the list is held.
+fn remember_live_scan(list: &[Live], stop: &dyn Fn() -> bool) -> bool {
+    let mut last = last_scan_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if stop() {
+        return false;
+    }
+    *last = list.to_vec();
     FIRST_SCAN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 static FIRST_SCAN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2535,13 +2538,14 @@ fn mark_removed_sessions(list: &mut [Live], removed_ids: &[String]) {
 fn live_list_from_reading(
     detector: &Mutex<LiveDetector>,
     removed: &[String],
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let mut list = {
         let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
             code: "live_failed".to_string(),
             message: format!("Detector lock error: {}", e),
         })?;
-        d.get_live_list()
+        d.get_live_list(stop)
     };
     mark_removed_sessions(&mut list, removed);
     Ok(list)
@@ -2552,9 +2556,10 @@ fn live_list_from_reading(
 pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
     archive: &orrery_archive::Archive,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let removed = archive.removed_sessions_nonblocking();
-    live_list_from_reading(detector, &removed)
+    live_list_from_reading(detector, &removed, stop)
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -2584,17 +2589,18 @@ pub fn start_background_detector<R: tauri::Runtime>(
 }
 
 /// Consent-gated form of the command: without recorded consent neither the process table nor any
-/// history file is read.
+/// history file is read. A stop ends the look, and nothing of it is kept.
 pub fn live_list_in(
     data_dir: &Path,
     detector: &Mutex<LiveDetector>,
     archive: &orrery_archive::Archive,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
     if let Ok(mut detector) = detector.lock() {
         detector.reads_claude_status = crate::archive_api::consent::told_claude_status(data_dir);
     }
-    live_list_from(detector, archive)
+    live_list_from(detector, archive, stop)
 }
 
 #[tauri::command]
@@ -3043,13 +3049,13 @@ mod tests {
                 write_declined(data.path());
             }
             let archive = orrery_archive::Archive::in_memory().unwrap();
-            let err = live_list_in(data.path(), &detector, &archive).unwrap_err();
+            let err = live_list_in(data.path(), &detector, &archive, &|| false).unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0, "no process scan");
         }
         write_consented(data.path());
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+        let list = live_list_in(data.path(), &detector, &archive, &|| false).unwrap();
         assert_eq!(list.len(), 1, "control: consent reads the fake history");
         assert!(scans.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
@@ -3363,7 +3369,7 @@ mod tests {
     #[test]
     fn test_live_list_command() {
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let list = live_list_from(get_global_detector(), &archive);
+        let list = live_list_from(get_global_detector(), &archive, &|| false);
         assert!(list.is_ok());
     }
 
@@ -3477,7 +3483,7 @@ mod tests {
         let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
         let detector = Mutex::new(detector);
 
-        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+        let list = live_list_in(data.path(), &detector, &archive, &|| false).unwrap();
 
         let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
         assert_eq!(removed.state, LiveState::Working);
@@ -3499,7 +3505,7 @@ mod tests {
         let detector = scan_disabled_detector(dir.path(), 600);
         let id = expected_session_id(&detector, &path, "one");
         let detector = Mutex::new(detector);
-        let list = live_list_from_reading(&detector, &[id]).unwrap();
+        let list = live_list_from_reading(&detector, &[id], &|| false).unwrap();
         assert_eq!(list.len(), 1);
         assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
     }
@@ -3544,7 +3550,7 @@ mod tests {
     fn live_list_keeps_last_marks_when_marker_read_fails() {
         let fixture = one_removed_live_fixture();
         assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
-        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false).unwrap();
         assert!(first[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
 
         rusqlite::Connection::open(&fixture.archive_path)
@@ -3552,7 +3558,7 @@ mod tests {
             .execute_batch("DROP TABLE removed_sessions")
             .unwrap();
 
-        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false)
             .expect("a marker read failure must not hide running agents");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, LiveState::Working);
@@ -3570,7 +3576,7 @@ mod tests {
             let removal = scope.spawn(|| fixture.archive.remove_session(&fixture.removed_id));
             std::thread::sleep(Duration::from_millis(250));
             let started = Instant::now();
-            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false)
                 .expect("a busy archive must not hide running agents");
             assert!(
                 started.elapsed() < Duration::from_secs(1),
@@ -3583,7 +3589,7 @@ mod tests {
 
             outside.execute_batch("ROLLBACK").unwrap();
             assert!(removal.join().unwrap().unwrap(), "the synthetic chat is removed once the archive is free");
-            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false).unwrap();
             assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "a later scan reads the mark");
         });
     }
@@ -3621,7 +3627,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             for _ in 0..5 {
                 let started = Instant::now();
-                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive);
+                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive, &|| false);
                 let took = started.elapsed();
                 let still_held = !write.is_finished();
                 if took > Duration::from_secs(1) || !still_held {
@@ -3914,7 +3920,7 @@ mod tests {
                 .join();
         });
         let archive = orrery_archive::Archive::in_memory().unwrap();
-        let err = live_list_from(&detector, &archive).unwrap_err();
+        let err = live_list_from(&detector, &archive, &|| false).unwrap_err();
         assert_eq!(err.code, "live_failed");
         assert!(!err.message.is_empty());
     }
@@ -4334,7 +4340,7 @@ mod tests {
             }),
         );
         assert!(
-            detector.scan_until(ms(now), &stop).is_none(),
+            detector.scan_until(ms(now), &|| stop.load(std::sync::atomic::Ordering::SeqCst)).is_none(),
             "a live scan pass must stop immediately when stop is set during the pass"
         );
     }
@@ -5677,7 +5683,7 @@ mod tests {
         let detector = Mutex::new(claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]));
         for (told, state) in [("", LiveState::Working), (",\"toldClaudeStatus\":true", LiveState::Waiting), ("", LiveState::Working)] {
             fs::write(data.path().join("firstrun.json"), format!("{{\"version\":1,\"consentedAt\":1,\"completedAt\":2{told}}}")).unwrap();
-            assert_eq!(live_list_in(data.path(), &detector, &archive).unwrap()[0].state, state);
+            assert_eq!(live_list_in(data.path(), &detector, &archive, &|| false).unwrap()[0].state, state);
         }
     }
 
@@ -6134,7 +6140,7 @@ mod tests {
         // The flag is set when the first tail is opened, after the 50 headers.
         let before = OPENED.with(|opened| opened.get());
         STOP_AT.with(|at| at.set(Some((before + 51, &STOP))));
-        assert!(detector.scan_until(now_unix_ms(), &STOP).is_none());
+        assert!(detector.scan_until(now_unix_ms(), &|| STOP.load(std::sync::atomic::Ordering::SeqCst)).is_none());
         STOP_AT.with(|at| at.set(None));
         assert_eq!(OPENED.with(|opened| opened.get()) - before, 51, "no file is opened after the stop");
     }
@@ -6152,6 +6158,36 @@ mod tests {
         add_codex_events(&path, &["task_complete", &long], now);
         assert_eq!(CodexTurn::read(&path, None).unwrap().turn, Turn::Ended);
         assert_eq!(CodexTurn::read(&path, Some(first)).unwrap().turn, Turn::Ended);
+    }
+
+    fn before(now: SystemTime, secs: u64) -> SystemTime {
+        now - Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_stop_during_the_first_look_reads_and_keeps_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        struct Declined(PathBuf);
+        impl ProcessScanner for Declined {
+            fn scan(&self, _: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
+                crate::archive_api::testkit::write_declined(&self.0);
+                STOP.store(true, SeqCst);
+                vec![started_process(81, "/proj", SystemTime::now() - Duration::from_secs(300))]
+            }
+        }
+        let (data, home) = (tempdir().unwrap(), tempdir().unwrap());
+        crate::archive_api::testkit::write_consented(data.path());
+        claude_folder(home.path(), &[("a", 12), ("b", 20)], SystemTime::now());
+        let mut detector = claim_detector(&home.path().join("projects"), vec![]);
+        detector.scanner = Box::new(Declined(data.path().to_path_buf()));
+        let detector = Mutex::new(detector);
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let opened = opened_by(|| {
+            assert!(live_list_in(data.path(), &detector, &archive, &|| STOP.load(SeqCst)).unwrap().is_empty());
+        });
+        assert_eq!(opened, 0);
+        assert!(!remember_live_scan(&[], &|| true));
     }
 
     thread_local! {
