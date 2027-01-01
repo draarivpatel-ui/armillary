@@ -71,6 +71,8 @@ pub fn parse_batches(
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // Several forks can name the same large transcript. Keep only the header answer for this pass.
+    let mut parent_ids = HashMap::new();
     for (relative, path) in files {
         let bytes = match boundary.read(&path) {
             Ok(bytes) => bytes,
@@ -99,7 +101,10 @@ pub fn parse_batches(
             rows.len() as u64,
             &digest(&bytes.bytes),
         );
-        match parse_pi_file(adapter, &provenance, &rows, root, boundary) {
+        if let Some(header) = rows.first() {
+            parent_ids.entry(path).or_insert_with(|| header_id(header));
+        }
+        match parse_pi_file(adapter, &provenance, &rows, root, boundary, &mut parent_ids) {
             Ok(parsed) => {
                 let diagnostics = parsed.omissions.diagnostics(&provenance);
                 batches.push(ImportBatch {
@@ -194,6 +199,7 @@ fn parse_pi_file(
     rows: &[Value],
     root: &Path,
     boundary: &ReadBoundary,
+    parent_ids: &mut HashMap<PathBuf, Option<String>>,
 ) -> Result<ParsedPiFile, ReaderError> {
     let Some(header) = rows.first() else {
         return Err(ReaderError::Parse("pi session file is empty".into()));
@@ -297,7 +303,7 @@ fn parse_pi_file(
         .get("parentSession")
         .or_else(|| header.get("branchedFrom"))
         .and_then(Value::as_str)
-        .and_then(|path| parent_native_id(path, root, boundary));
+        .and_then(|path| parent_native_id(path, root, boundary, parent_ids));
 
     let mut omissions = Omissions::default();
     let mut sessions = Vec::new();
@@ -508,7 +514,7 @@ fn branch_adds_content(entries: &[PiEntry<'_>], path: &[usize], branch_key: &[St
     let start = path
         .iter()
         .position(|&index| entries[index].id.as_deref() == Some(last_fork.as_str()))
-        .unwrap_or(0);
+        .expect("a branch key comes from a fork on this path");
     path[start..].iter().any(|&index| !contentless_entry(entries[index].kind))
 }
 
@@ -1096,7 +1102,12 @@ fn session_title(rows: &[Value]) -> Option<String> {
     None
 }
 
-fn parent_native_id(parent_session: &str, root: &Path, boundary: &ReadBoundary) -> Option<String> {
+fn parent_native_id(
+    parent_session: &str,
+    root: &Path,
+    boundary: &ReadBoundary,
+    parent_ids: &mut HashMap<PathBuf, Option<String>>,
+) -> Option<String> {
     let raw = Path::new(parent_session);
     let full = if raw.is_absolute() {
         raw.to_path_buf()
@@ -1108,8 +1119,8 @@ fn parent_native_id(parent_session: &str, root: &Path, boundary: &ReadBoundary) 
     if !full.starts_with(&root) {
         return None;
     }
-    if let Some(id) = parent_id_from_header(&full, boundary) {
-        return Some(id);
+    if let Some(id) = parent_ids.entry(full.clone()).or_insert_with(|| parent_id_from_header(&full, boundary)) {
+        return Some(id.clone());
     }
     let stem = full.file_stem()?.to_str()?;
     pi_filename_parent_id(stem)
@@ -1146,6 +1157,10 @@ fn parent_id_from_header(path: &Path, boundary: &ReadBoundary) -> Option<String>
     let first = bytes.bytes.split(|byte| *byte == b'\n').next()?;
     let first = if first.last() == Some(&b'\r') { &first[..first.len() - 1] } else { first };
     let row: Value = serde_json::from_slice(first).ok()?;
+    header_id(&row)
+}
+
+fn header_id(row: &Value) -> Option<String> {
     if row.get("type").and_then(Value::as_str) != Some("session") {
         return None;
     }
