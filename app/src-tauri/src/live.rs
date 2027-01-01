@@ -1626,6 +1626,11 @@ impl LiveDetector {
                 let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
+                // A subagent has no state of its own. It is listed only while its file is being written.
+                if shares_parent_process && quiet_ms >= idle_threshold_ms {
+                    continue;
+                }
+                let own_status = own_status.filter(|_| !shares_parent_process);
                 let expires_at = Some(mtime_ms + active_window_ms);
 
                 // After two minutes without a write, what the chat says of its last turn. A turn that was
@@ -1637,9 +1642,6 @@ impl LiveDetector {
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
                         && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
-                // A busy parent proves who writes the subagent file, not that this subagent still runs.
-                let quiet_subagent = shares_parent_process && own_status == Some("busy") && quiet_ms >= idle_threshold_ms;
-
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
                         LiveState::Unknown,
@@ -1691,17 +1693,6 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "clock_set_back".to_string(),
                             detail: "The process or the last write has a time in the future, so what the chat does now is unknown".to_string(),
-                            native_event_id: None,
-                            at: Some(mtime_ms),
-                        }],
-                    )
-                } else if quiet_subagent {
-                    (
-                        LiveState::Unknown,
-                        Confidence::Low,
-                        vec![Evidence {
-                            kind: "subagent_without_output".to_string(),
-                            detail: format!("The parent process is busy, but this subagent transcript has no writes for {elapsed_secs}s"),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -1779,7 +1770,7 @@ impl LiveDetector {
                     )
                 };
 
-                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan && !quiet_subagent) {
+                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan) {
                     Some((own, status)) => (Confidence::High, vec![Evidence {
                         kind: evidence[0].kind.clone(),
                         detail: format!("Process {} says in its own status that it is {status}", own.pid),
@@ -4645,12 +4636,8 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_takes_the_state_of_its_parent_process_but_not_when_it_is_gone() {
-        for (status, wanted) in [
-            ("busy", LiveState::Working),
-            ("idle", LiveState::Idle),
-            ("waiting", LiveState::Waiting),
-        ] {
+    fn a_fresh_subagent_is_working_whatever_the_parent_status_is_and_done_when_it_is_gone() {
+        for status in ["busy", "idle", "waiting"] {
             let dir = tempdir().unwrap();
             let now = SystemTime::now();
             let start = now - Duration::from_secs(300);
@@ -4659,14 +4646,14 @@ mod tests {
             let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
             claude_status(dir.path(), 41, "parent", start, status);
             let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
-            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((wanted, Some(41))), "{status}");
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((LiveState::Working, Some(41))), "{status}");
             detector.scanner = Box::new(FakeProcessScanner::new(vec![]));
             assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((LiveState::Done, None)), "{status}");
         }
     }
 
     #[test]
-    fn a_quiet_subagent_is_not_working_for_ever_while_its_parent_goes_on() {
+    fn a_quiet_subagent_has_no_row_while_its_parent_goes_on() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         let start = now - Duration::from_secs(900);
@@ -4677,9 +4664,72 @@ mod tests {
         let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
         assert_eq!(
             seen(&mut detector, &subagent, "agent-one", now),
-            Some((LiveState::Unknown, Some(41))),
-            "a subagent quiet past the idle line is not still working only because its parent is"
+            None,
+            "a subagent quiet past the idle line has no row of its own"
         );
+    }
+
+    #[test]
+    fn only_a_fresh_subagent_is_listed_and_it_is_working() {
+        for (status, parent_state) in [
+            ("busy", LiveState::Working),
+            ("idle", LiveState::Idle),
+            ("waiting", LiveState::Waiting),
+        ] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let start = now - Duration::from_secs(300);
+            let paths = claude_folder(dir.path(), &[("parent", 30)], now);
+            let project = dir.path().join("projects/-proj");
+            let ages = [5, 200, 600, 172_800];
+            let agents = ["agent-fresh", "agent-quiet", "agent-ten-minutes", "agent-old"];
+            let subagents = ages.iter().zip(agents).map(|(age, agent)| {
+                write_claude_subagent(&project, "parent", agent, now - Duration::from_secs(*age))
+            }).collect::<Vec<_>>();
+            claude_status(dir.path(), 41, "parent", start, status);
+            let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+            let parent_id = expected_session_id(&detector, &paths[0], "parent");
+            let subagent_ids = subagents.iter().zip(agents).map(|(path, agent)| expected_session_id(&detector, path, agent)).collect::<Vec<_>>();
+            let list = detector.scan(ms(now));
+            assert_eq!(list.len(), 2, "{status}: only the parent and the fresh subagent have rows: {list:?}");
+            let parent_row = list.iter().find(|live| live.session_id == parent_id)
+                .unwrap_or_else(|| panic!("parent missing: {list:?}"));
+            assert_eq!(parent_row.state, parent_state, "{status}");
+            assert_eq!(parent_row.process.as_ref().map(|p| p.pid), Some(41), "{status}");
+            let fresh_row = list.iter().find(|live| live.session_id == subagent_ids[0])
+                .unwrap_or_else(|| panic!("fresh subagent missing: {list:?}"));
+            assert_eq!(fresh_row.state, LiveState::Working, "{status}");
+            assert_eq!(fresh_row.process.as_ref().map(|p| p.pid), Some(41), "{status}");
+            for id in &subagent_ids[1..] {
+                assert!(!list.iter().any(|live| live.session_id == id.as_str()), "{status}: quiet subagent listed: {list:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subagent_without_its_parent_uses_the_old_done_window() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        claude_folder(dir.path(), &[("parent", 30)], now);
+        let project = dir.path().join("projects/-proj");
+        let ages = [5, 600, 960, 172_800];
+        let agents = ["agent-fresh", "agent-ten-minutes", "agent-past-window", "agent-old"];
+        let subagents = ages.iter().zip(agents).map(|(age, agent)| {
+            write_claude_subagent(&project, "parent", agent, now - Duration::from_secs(*age))
+        }).collect::<Vec<_>>();
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![]);
+        detector.config.active_window_secs = 900;
+        let subagent_ids = subagents.iter().zip(agents).map(|(path, agent)| expected_session_id(&detector, path, agent)).collect::<Vec<_>>();
+        let list = detector.scan(ms(now));
+        for id in &subagent_ids[..2] {
+            let row = list.iter().find(|live| live.session_id == id.as_str())
+                .unwrap_or_else(|| panic!("subagent inside the old window missing: {list:?}"));
+            assert_eq!(row.state, LiveState::Done, "{list:?}");
+            assert_eq!(row.process.as_ref().map(|p| p.pid), None, "{list:?}");
+        }
+        for id in &subagent_ids[2..] {
+            assert!(!list.iter().any(|live| live.session_id == id.as_str()), "subagent past the old window listed: {list:?}");
+        }
     }
 
     #[test]
