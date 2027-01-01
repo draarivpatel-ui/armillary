@@ -303,7 +303,6 @@ impl AdapterEngine {
             let mut taken_back = Vec::<bool>::new();
             let mut sidecar_project_root = None;
             let mut qwen_sidecars = None;
-            let mut suppress_usage = false;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -369,9 +368,6 @@ impl AdapterEngine {
                         if let Some(sidecars) = &qwen_sidecars {
                             qwen::apply_sidecars(&mut rows, sidecars);
                         }
-                        if adapter.id == "claude-code" {
-                            suppress_usage = claude::copy_looking_head(&rows);
-                        }
                         if codex::keeps_rollouts(&adapter.id) {
                             taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
@@ -425,7 +421,6 @@ impl AdapterEngine {
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
-                suppress_usage,
             )?;
             if let Some(root) = sidecar_project_root {
                 for session in &mut sessions {
@@ -596,21 +591,11 @@ fn normalize(
     installation_id: Option<String>,
     raw: Raw,
     taken_back: &[bool],
-    suppress_usage: bool,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
     let mut mapping = source
         .mapping
         .clone()
         .unwrap_or_else(|| default_mapping(&source.format));
-    if suppress_usage {
-        if let Some(session) = mapping.session.as_mut() {
-            session.tokens_in = None;
-            session.tokens_out = None;
-        }
-        if let Some(records) = mapping.records.as_mut() {
-            records.usage = None;
-        }
-    }
     match raw {
         Raw::Document(doc) => {
             let pointer = mapping
