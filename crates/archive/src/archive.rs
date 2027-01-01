@@ -473,6 +473,8 @@ impl Archive {
         }
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
+        let histories = aider_histories(&tx, batch)?;
+        let batch = histories.as_ref().unwrap_or(batch);
         let result = Self::apply_batch(&tx, batch, Pass { again, partners, ..Pass::default() }, &mut notice);
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
@@ -1710,6 +1712,72 @@ fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<(
     )?;
     Ok(())
 }
+/// Aider appends to a Markdown file. A new chat can hide a cut in an earlier one from
+/// the file checkpoint. Compare each chat before replay and removal checks, not just
+/// when the whole file shrank. Aider has no undo records or native message ids.
+fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<ImportBatch>> {
+    let source = &batch.source;
+    if source.adapter_id != "aider" || batch.read_status != ReadStatus::Complete || !matches!(batch.mode, ImportMode::Snapshot) {
+        return Ok(None);
+    }
+    let prefix = |a: &[Message], b: &[Message]| {
+        a.len() <= b.len() && a.iter().zip(b).enumerate().all(|(i, (x, y))| {
+            x.role == y.role && (x.blocks == y.blocks || (i + 1 == a.len() && still_says(x, y, true)))
+        })
+    };
+    let key = source.key();
+    let mut changed = None;
+    let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    for (index, reading) in batch.sessions.iter().enumerate() {
+        let Some(native) = &reading.session.native_id else { continue };
+        let mut first_removed = None;
+        // The first full reading keeps its id. A different continuation gets its
+        // own entry, not a reply to a question from the abandoned continuation.
+        for number in 0u64.. {
+            let mut name = if number == 0 { native.clone() } else { format!("{native}#continued-{number}") };
+            let mut id = stable_session_id(&source.store.id, &name);
+            let mut fuller = None;
+            if let Some(old) = stored_session(tx, &id)? {
+                if old.provenance.key() != key || old.provenance.adapter_id != "aider" {
+                    break;
+                }
+                let stored = load_messages(tx, &id)?;
+                if !prefix(&stored, &reading.messages) {
+                    if !prefix(&reading.messages, &stored) {
+                        continue;
+                    }
+                    fuller = Some((old, stored));
+                }
+            } else if removed.exists([&id])? {
+                // An already archived continuation can still grow after removal of
+                // the original. Never assign an unknown reading past a removal.
+                first_removed.get_or_insert((name, id));
+                continue;
+            } else if let Some(mark) = first_removed {
+                (name, id) = mark;
+            }
+            if fuller.is_none() && id == reading.session.id {
+                break;
+            }
+            let n = &mut changed.get_or_insert_with(|| batch.clone()).sessions[index];
+            if let Some((old, stored)) = fuller {
+                n.session = old;
+                n.session.provenance = source.clone();
+                n.messages = stored;
+            } else {
+                n.session.id = id;
+                n.session.native_id = Some(name);
+            }
+            for m in &mut n.messages {
+                m.session_id.clone_from(&n.session.id);
+                m.id = normalized_message_id(&n.session.id, None, &key, source.generation, m.seq);
+            }
+            break;
+        }
+    }
+    Ok(changed)
+}
+
 /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
 fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
     let kept: u32 = tx.one(

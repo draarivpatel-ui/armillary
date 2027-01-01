@@ -1,0 +1,132 @@
+//! Aider appends several conversations to a single Markdown history.
+mod common;
+
+use orrery_adapters::{engine::AdapterEngine, get_builtin_adapter};
+use orrery_archive::{Archive, ContentBlock, SessionFilter};
+use std::{fs, path::Path};
+
+const FIRST: &str = "# aider chat started at 2026-12-30 10:00:01\n\n#### first  \n\nanswer\n\n";
+const TAIL: &str = "#### amber  \n\ncobalt\n\n";
+const OTHER: &str = "# aider chat started at 2026-12-30 10:00:02\n\n#### another  \n\nsecond answer\n\n";
+
+fn read(db: &Archive, dir: &Path, text: &str) {
+    fs::write(dir.join(".aider.chat.history.md"), text).unwrap();
+    let adapter = get_builtin_adapter("aider").unwrap();
+    let mut b = AdapterEngine::fixture_batches(&adapter, dir).unwrap().pop().unwrap();
+    if let Some(old) = db.source_checkpoint(&b.source.key()).unwrap() {
+        let p = &mut b.source;
+        let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
+        p.generation = old.generation + u64::from(shorter);
+        if !shorter {
+            p.checkpoint.revision = old.checkpoint.revision + u64::from(p.checkpoint.digest != old.checkpoint.digest);
+        }
+        for n in &mut b.sessions {
+            n.session.provenance = p.clone();
+            for m in &mut n.messages {
+                m.id = orrery_archive::normalized_message_id(&n.session.id, None, &p.key(), p.generation, m.seq);
+            }
+        }
+    }
+    let out = db.import_batch(&b).unwrap();
+    assert!(out.applied || out.reason.as_deref() == Some("replay"), "{out:?}");
+    assert!(out.refused.is_empty(), "{out:?}");
+}
+
+fn chats(db: &Archive) -> Vec<Vec<String>> {
+    let mut result: Vec<Vec<String>> = db.sessions_query(&SessionFilter::default()).unwrap().items.iter().map(|s| {
+        db.session_messages(&s.id).unwrap().into_iter().map(|m| match &m.blocks[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        }).collect()
+    }).collect();
+    result.sort();
+    result
+}
+
+#[test]
+fn restore_aider_then_start_another_chat() {
+    for observe in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let db = Archive::open(&path).unwrap();
+        db.register_agent(&common::agent("aider")).unwrap();
+        read(&db, dir.path(), &format!("{FIRST}{TAIL}"));
+        if observe {
+            read(&db, dir.path(), FIRST);
+        }
+        let now = format!("{FIRST}{OTHER}");
+        read(&db, dir.path(), &now);
+        drop(db);
+        let db = Archive::open(&path).unwrap();
+        read(&db, dir.path(), &now);
+        assert_eq!(chats(&db), [vec!["another", "second answer"], vec!["first", "answer", "amber", "cobalt"]]);
+        for word in ["amber", "cobalt"] {
+            assert_eq!(db.search(word, &Default::default()).unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn restore_aider_then_finish_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Archive::in_memory().unwrap();
+    db.register_agent(&common::agent("aider")).unwrap();
+    let read = |text: &str| read(&db, dir.path(), text);
+    read(&format!("{FIRST}{TAIL}"));
+    read(&format!("{FIRST}#### amber  \n\ncob"));
+    assert_eq!(chats(&db), [vec!["first", "answer", "amber", "cobalt"]]);
+    read(&format!("{FIRST}{TAIL}#### later  \n\ngold\n"));
+    assert_eq!(chats(&db), [vec!["first", "answer", "amber", "cobalt", "later", "gold"]]);
+    let id = db.sessions_query(&Default::default()).unwrap().items[0].id.clone();
+    assert!(db.remove_session(&id).unwrap());
+    read(&format!("{FIRST}{OTHER}"));
+    assert_eq!(chats(&db), [vec!["another", "second answer"]]);
+}
+
+#[test]
+fn restore_aider_then_remove_the_original_but_keep_writing_in_the_other_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Archive::in_memory().unwrap();
+    db.register_agent(&common::agent("aider")).unwrap();
+    let read = |text: &str| read(&db, dir.path(), text);
+    read(&format!("{FIRST}{TAIL}"));
+    let id = db.sessions_query(&Default::default()).unwrap().items[0].id.clone();
+    let fork = format!("{FIRST}#### apricot  \n\nsilver\n\n");
+    read(&fork);
+    assert!(db.remove_session(&id).unwrap());
+    let grown = format!("{fork}#### later  \n\ngold\n\n");
+    read(&grown);
+    read(&grown);
+    assert_eq!(chats(&db), [vec!["first", "answer", "apricot", "silver", "later", "gold"]]);
+    read(&format!("{FIRST}{TAIL}"));
+    assert_eq!(chats(&db), [vec!["first", "answer", "apricot", "silver", "later", "gold"]]);
+}
+
+#[test]
+fn restore_aider_then_continue_differently() {
+    for observe in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Archive::in_memory().unwrap();
+        db.register_agent(&common::agent("aider")).unwrap();
+        let read = |text: &str| read(&db, dir.path(), text);
+        read(&format!("{FIRST}{TAIL}"));
+        if observe {
+            read(FIRST);
+            assert_eq!(chats(&db), [vec!["first", "answer", "amber", "cobalt"]]);
+        }
+        let fork = format!("{FIRST}#### apricot  \n\nsilver\n\n");
+        read(&fork);
+        read(&fork);
+        let grown = format!("{fork}#### later  \n\ngold\n\n");
+        read(&grown);
+        read(&grown);
+        assert_eq!(chats(&db), [
+            vec!["first", "answer", "amber", "cobalt"],
+            vec!["first", "answer", "apricot", "silver", "later", "gold"],
+        ]);
+        let id = db.sessions_query(&Default::default()).unwrap().items.into_iter().find(|s| s.turns == 3).unwrap().id;
+        assert!(db.remove_session(&id).unwrap());
+        read(&format!("{grown}{OTHER}"));
+        assert_eq!(chats(&db), [vec!["another", "second answer"], vec!["first", "answer", "amber", "cobalt"]]);
+    }
+}
