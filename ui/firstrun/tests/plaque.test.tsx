@@ -30,6 +30,16 @@ function stub2dContext(): CanvasRenderingContext2D {
 }
 
 describe("consent plaque", () => {
+  it("tells before the yes that the login shell is asked where agents keep folders", () => {
+    render(
+      <ConsentPlaque plan={LOG.plan} interactive={true} onContinue={() => {}}
+        onDecline={() => {}} rigRef={React.createRef<HTMLDivElement>()} />,
+    );
+    expect(
+      screen.getByText(/When you open Armillary from the Dock or Finder, it asks your login shell where your agents keep their folders/),
+    ).toBeTruthy();
+  });
+
   it("leaves Enter on the folder disclosure to the browser without giving consent", () => {
     const onContinue = vi.fn();
     render(

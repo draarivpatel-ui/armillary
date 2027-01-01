@@ -125,6 +125,28 @@ fn advance_read(batch: &mut ImportBatch, revision: u64) {
     }
 }
 
+
+fn tool_copy(source: &SourceProvenance, call_id: &str) -> NormalizedSession {
+    let mut session = normalized(source, "chat", &["one"]);
+    let id = session.session.id.clone();
+    session.messages.push(Message {
+        id: stable_message_id(&id, "event-2"),
+        session_id: id,
+        native_id: Some("event-2".into()),
+        seq: 2,
+        role: "assistant".into(),
+        at: Some(1_700_000_002_000),
+        blocks: vec![ContentBlock::ToolCall {
+            call_id: call_id.into(),
+            native_id: None,
+            name: "benchmark_query".into(),
+            input: serde_json::json!({"path": "src/db.rs"}),
+            files: vec![],
+        }],
+    });
+    session
+}
+
 fn archive() -> Archive {
     let archive = Archive::in_memory().unwrap();
     archive.register_agent(&agent("goose")).unwrap();
@@ -440,4 +462,27 @@ fn a_stored_default_copy_keeps_updating_after_the_moved_one_is_removed() {
     archive.import_batch(&later).unwrap();
     let stats = archive.stats().unwrap();
     assert_eq!((stats.sessions, stats.messages), (1, 3));
+}
+
+#[test]
+fn a_tool_call_without_an_id_of_its_own_compares_without_the_made_up_id() {
+    let archive = archive();
+    let default = source("/default-home");
+    let moved = source("/moved-home");
+    archive
+        .import_batch(&batch(
+            default.clone(),
+            vec![tool_copy(&default, "made-up-inside-the-default-store")],
+        ))
+        .unwrap();
+    let mut reading = batch(
+        moved.clone(),
+        vec![tool_copy(&moved, "made-up-inside-the-moved-store")],
+    );
+    assert_eq!(
+        suppress(&archive, &mut reading, &[default.store.clone()]),
+        1,
+        "a call the agent gave no id is the same call in both copies"
+    );
+    assert!(reading.sessions.is_empty());
 }

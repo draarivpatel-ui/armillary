@@ -470,6 +470,38 @@ mod tests {
         );
     }
 
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_answered_is_not_awaited_while_it_lingers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("lingering-shell");
+        let mut output = String::new();
+        for i in 0..NAMES.len() {
+            output.push_str(MARK);
+            if i == 0 {
+                output.push_str("/moved/claude\n");
+            }
+        }
+        output.push_str(MARK);
+        executable(
+            &shell,
+            &format!("#!/bin/sh\nprintf '%s' '{output}'\n/bin/sleep 30\n"),
+        );
+        let started = Instant::now();
+        let found = ask(&shell, Duration::from_secs(2));
+        assert_eq!(
+            found,
+            vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
+            "the answer is complete"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the answer is published without waiting for the shell to end: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_shell_that_hangs_is_stopped_after_the_limit() {

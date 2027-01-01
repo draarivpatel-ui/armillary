@@ -75,6 +75,8 @@ export interface LiveListResult {
   projects: LiveProject[];
   sessions: LiveSession[];
   telemetry: LiveTelemetry;
+  /** False until the detector's first scan since the last start has finished. */
+  scanComplete?: boolean;
 }
 
 /**

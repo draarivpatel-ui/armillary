@@ -3001,6 +3001,238 @@ mod tests {
         }
     }
 
+    fn goose_default_home(home: &Path) -> (PathBuf, MockEnvironment) {
+        let default_sessions = home.join(".local/share/goose/sessions");
+        std::fs::create_dir_all(&default_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            default_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let moved_root = home.join("moved-goose");
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("GOOSE_PATH_ROOT", moved_root.to_str().unwrap());
+        (moved_root, env)
+    }
+
+    fn stage_goose_moved_copy(home: &Path, moved_root: &Path) {
+        let moved_sessions = moved_root.join("data/sessions");
+        std::fs::create_dir_all(&moved_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            moved_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let _ = home;
+    }
+
+    #[test]
+    fn a_renamed_default_home_neither_doubles_chats_nor_revives_removals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default_projects = home.join(".claude/projects");
+        std::fs::create_dir_all(default_projects.join("app")).unwrap();
+        let first = appended_user_record_with_uuid("first words", "one");
+        std::fs::write(
+            default_projects.join("app/session.jsonl"),
+            format!("{first}\n"),
+        )
+        .unwrap();
+        let moved_config = home.join("moved-claude");
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved_config.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("first import");
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+        assert_eq!(archive.stats().unwrap().sessions, 0);
+
+        // The plain way to move a folder: rename it where the variable already points.
+        std::fs::rename(home.join(".claude"), &moved_config).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude target");
+        assert!(
+            claude.data_dirs.iter().any(|p| p.starts_with(&moved_config)),
+            "moved home found after the rename: {:?}",
+            claude.data_dirs
+        );
+        let (result, events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        result.expect("import after the rename");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "nothing doubled and the removed chat stayed away"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no source rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_renamed_goose_database_neither_doubles_chats_nor_revives_removals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0, "fixture sessions came in");
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+        let kept = archive.stats().unwrap().sessions;
+
+        std::fs::create_dir_all(moved_root.join("data")).unwrap();
+        std::fs::rename(
+            home.join(".local/share/goose/sessions"),
+            moved_root.join("data/sessions"),
+        )
+        .unwrap();
+        let targets = discover_targets(&env, &fs);
+        let goose = targets
+            .iter()
+            .find(|t| t.adapter.id == "goose")
+            .expect("goose target");
+        assert!(
+            goose.data_dirs.iter().any(|p| p.starts_with(&moved_root)),
+            "moved goose home found after the rename: {:?}",
+            goose.data_dirs
+        );
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import after the rename");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            kept,
+            "no chat doubled and the removed chat stayed away"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no source rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_claude_copy_that_outlives_the_default_home_is_neither_rejected_nor_revived() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let _ = targets;
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("first import");
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+
+        // The default folder goes away later; the copy in the moved folder is unchanged.
+        std::fs::remove_dir_all(home.join(".claude")).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        result.expect("import with only the moved home");
+        assert_eq!(archive.stats().unwrap().sessions, 0);
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "the unchanged copy is not rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("the removed chat must not return", "two"),
+        );
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("import after the append");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the removal holds even when the copy grows"
+        );
+    }
+
+    #[test]
+    fn a_goose_copy_that_outlives_the_default_home_is_neither_rejected_nor_revived() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        stage_goose_moved_copy(&home, &moved_root);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0, "copied database counts once");
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].clone();
+        let victim_native = victim.native_id.clone().expect("goose native id");
+        assert!(archive.remove_session(&victim.id).unwrap());
+        let kept = archive.stats().unwrap().sessions;
+
+        std::fs::remove_dir_all(home.join(".local/share/goose")).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import with only the moved database");
+        assert_eq!(archive.stats().unwrap().sessions, kept);
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "the unchanged copy is not rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+
+        // A new message for the removed chat inside the one shared database.
+        let conn = rusqlite::Connection::open(moved_root.join("data/sessions/sessions.db")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (message_id, session_id, id, role, content_json, created_at) \
+             VALUES (?1, ?2, 99, 'user', '[{\"type\":\"text\",\"text\":\"more words\"}]', '2026-10-12 10:00:00')",
+            rusqlite::params![format!("msg_{victim_native}_99"), victim_native],
+        )
+        .unwrap();
+        drop(conn);
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("import after the database grew");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            kept,
+            "the removal holds even when the database grows"
+        );
+    }
+
     // ---- run_reporting: the import:progress payload stream ----
 
     fn scoped_env(home: &Path) -> MockEnvironment {
