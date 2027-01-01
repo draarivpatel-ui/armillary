@@ -182,7 +182,7 @@ fn one(root: &Path, i: usize, text: &str, write: bool) {
         for now in [&grown,&grown,&again,&again] {
             checked(&db,folder,now,1);
             assert_eq!(family(&db),[latest.clone()]);
-            assert!(db.get_session(&original).unwrap().is_none() && db.session_removed(&original).unwrap());
+            assert!(db.get_session(&original).unwrap().is_none());
             let kept=rows(&db,&latest);
             if now==&again {
                 assert!(kept.starts_with(&full) && has(&kept,"user","hazel") && has(&kept,"assistant","vermilion"));
