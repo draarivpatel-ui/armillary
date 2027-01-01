@@ -1,6 +1,6 @@
 # Armillary 0.1.13
 
-2 January 2027
+3 January 2027
 
 This release is for Apple silicon Macs. Download `Armillary-0.1.13.dmg` or `Armillary-0.1.13.app.zip` from the [v0.1.13 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.13). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
 
@@ -8,6 +8,7 @@ This release is for Apple silicon Macs. Download `Armillary-0.1.13.dmg` or `Armi
 
 - **Aider can read project history.** Armillary looks only for `.aider.chat.history.md` in projects already named by imported chats. The Field Guide lets you turn this on or off. Turning it off leaves chats already copied in the archive. A renamed project can keep its old entry without adding a copy. Two projects that still exist stay separate.
 - **A shorter Aider history no longer cuts off an archived chat.** If you go on from an earlier point with different words, you see both versions, each with the part they share. If the file ends in the middle of a new chat's first line, that line comes in with a later import.
+- An Aider chat that an older version copied from `~/.aider` or one of its subfolders can appear twice after the update, and the Almanac then counts the tokens shared by both entries twice. Removing the older entry leaves the newer one in place.
 - **Pi joins the history list.** A fork can link to a parent imported later. If the parent file has an unusual name and disappears, the link can disappear too, even if the parent is still in the archive. A change of label or setting alone does not make a new chat. Unsupported parts get a notice. Armillary leaves out thinking blocks and the picture data in Pi's own image blocks, even inside tool results. A picture a tool saved in another form can stay.
 - **Moved agent folders are checked alongside the usual ones.** Armillary skips copies when the messages match. An OpenCode or Kilo chat that an older version read before you moved its folder can appear twice. A chat continued after the move appears whole beside its old entry. Moving back or between custom folders can bring back duplicates or removed chats. A removed Goose chat can return from a copied folder.
 - **Aider project files and your login shell need a new yes.** Pi's chats and folders named in an agent's own settings are covered by the consent you already gave. To include Aider project files alone, use the Field Guide. To let Armillary ask your login shell where agents keep their folders when launched from the Dock or Finder, replay the first run and choose Continue. This runs the shell's startup files. Continue also turns on reading Aider's project files, even if you turned it off before.

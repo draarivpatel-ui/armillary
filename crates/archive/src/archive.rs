@@ -474,8 +474,10 @@ impl Archive {
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
         let histories = aider_histories(&tx, batch)?;
+        // Filing a continuation under a new id does not mean the reader lost the original.
+        let listed = histories.as_ref().map(|_| batch.sessions.as_slice());
         let batch = histories.as_ref().unwrap_or(batch);
-        let result = Self::apply_batch(&tx, batch, Pass { again, partners, ..Pass::default() }, &mut notice);
+        let result = Self::apply_batch(&tx, batch, Pass { again, partners, listed, ..Pass::default() }, &mut notice);
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
             Err(_) => notice.is_some(),
@@ -1757,10 +1759,7 @@ fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
                     break;
                 }
                 let stored = load_messages(tx, &id)?;
-                let from = &old.provenance;
-                let upgrade = from.adapter_version == "1.2.0" && source.adapter_version != from.adapter_version
-                    && from.generation == source.generation && from.checkpoint.digest == source.checkpoint.digest;
-                if !prefix(&stored, &reading.messages) && !(upgrade && holds_legacy_aider(&stored, &reading.messages)) {
+                if !prefix(&stored, &reading.messages) {
                     if !prefix(&reading.messages, &stored) {
                         continue;
                     }
@@ -1794,51 +1793,6 @@ fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
         }
     }
     Ok(changed)
-}
-
-/// Only for the same bytes read by 0.1.11 or 0.1.12. Compare whole messages:
-/// a line in a tool report is not a substitute for a missing answer.
-fn holds_legacy_aider(stored: &[Message], now: &[Message]) -> bool {
-    let mut rest = now.iter();
-    for (i, old) in stored.iter().enumerate() {
-        let Some(new) = rest.by_ref().find(|m| {
-            // The old reader could omit an entire answer made up of headings.
-            m.role == old.role || m.role != "assistant" || !matches!(m.blocks.as_slice(),
-                [ContentBlock::Text { text }] if text.lines().all(|l| l.is_empty() || l.starts_with("# ")))
-        }) else { return false };
-        if old.role != new.role {
-            return false;
-        }
-        if old.blocks == new.blocks {
-            continue;
-        }
-        let ([ContentBlock::Text { text: before }], [ContentBlock::Text { text: after }]) =
-            (old.blocks.as_slice(), new.blocks.as_slice()) else { return false };
-        if old.role == "user" && after.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim() == before {
-            continue;
-        }
-        if old.role != "assistant" {
-            return false;
-        }
-        let body = after.lines().skip_while(|l| l.is_empty() || l.starts_with("# ")).collect::<Vec<_>>().join("\n");
-        if body.trim() == before {
-            continue;
-        }
-        // An unclosed fence swallowed the token report and the rest of the file.
-        // Require the entire old tail, including its Markdown speaker markers.
-        if i + 1 != stored.len() || !before.contains("```") || !before.contains("\n> Tokens:") {
-            return false;
-        }
-        let mut tail = after.clone();
-        for m in rest {
-            let [ContentBlock::Text { text }] = m.blocks.as_slice() else { return false };
-            let mark = match m.role.as_str() { "user" => "#### ", "system" => "> ", _ => "" };
-            tail.push_str("\n\n");
-            tail.push_str(&text.lines().map(|line| format!("{mark}{line}")).collect::<Vec<_>>().join("\n"));
-        }
-        return tail == *before;
-    }
-    true
 }
 
 /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.

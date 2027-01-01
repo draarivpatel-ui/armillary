@@ -133,23 +133,36 @@ fn restore_aider_then_continue_differently() {
 }
 
 #[test]
-fn upgrade_keeps_the_id_when_the_old_reader_skipped_a_heading() {
-    for (reply, old) in [("# Title\n\nbody", "body"), ("# run this\nprint(1)", "print(1)")] {
+fn an_old_aider_reading_and_its_replacement_stay_separate_on_replay() {
+    for reply in ["# Title\n\nbody", "# Title"] {
         let dir = tempfile::tempdir().unwrap();
         let db = Archive::in_memory().unwrap();
         db.register_agent(&common::agent("aider")).unwrap();
         let text = format!("{FIRST}#### amber  \n\n{reply}\n\n#### last  \n\nend\n\n");
-        fs::write(dir.path().join(".aider.chat.history.md"), &text).unwrap();
-        let mut b = AdapterEngine::fixture_batches(&get_builtin_adapter("aider").unwrap(), dir.path()).unwrap().pop().unwrap();
+        let batch = |history: &str| {
+            fs::write(dir.path().join(".aider.chat.history.md"), history).unwrap();
+            AdapterEngine::fixture_batches(&get_builtin_adapter("aider").unwrap(), dir.path()).unwrap().pop().unwrap()
+        };
+        // Reader 1.2.0 skipped a leading heading but checkpointed the whole file.
+        let mut b = batch(&text.replace("# Title\n", ""));
+        let now = batch(&text);
+        b.source.checkpoint.digest = now.source.checkpoint.digest;
+        b.source.checkpoint.offset = now.source.checkpoint.offset;
         b.source.adapter_version = "1.2.0".into();
         b.sessions[0].session.provenance = b.source.clone();
-        b.sessions[0].messages[3].blocks = vec![ContentBlock::Text { text: old.into() }];
+        let old = &b.sessions[0];
         assert!(db.import_batch(&b).unwrap().applied);
+        let newer = vec!["first", "answer", "amber", reply, "last", "end"];
         for _ in 0..2 {
             read(&db, dir.path(), &text);
-            assert_eq!(chats(&db), [vec!["first", "answer", "amber", reply, "last", "end"]]);
-            assert!(db.get_session(&b.sessions[0].session.id).unwrap().is_some());
+            assert_eq!(db.session_messages(&old.session.id).unwrap(), old.messages);
+            let entries = chats(&db);
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|entry| entry == &newer));
         }
+        assert!(db.remove_session(&old.session.id).unwrap());
+        read(&db, dir.path(), &text);
+        assert_eq!(chats(&db), [newer]);
     }
 }
 
