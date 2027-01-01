@@ -111,6 +111,7 @@ describe("watchLiveModel while the archive is busy", () => {
   const row = (id: string) => ({ id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" });
   let update: (lives: unknown[]) => void;
   let held: Map<string, (row: unknown) => void>;
+  let failedLookups: Map<string, unknown>;
   let models: LiveListResult[];
   let off: () => void;
   const removed = (id: string) => ({ ...live(id, "waiting"), evidence: [{ kind: "removed_from_archive" }] });
@@ -128,6 +129,7 @@ describe("watchLiveModel while the archive is busy", () => {
     resetLiveCaches();
     core.value = true;
     held = new Map();
+    failedLookups = new Map();
     models = [];
     mockSubscribe.mockImplementation(async (_event: string, cb: (lives: unknown[]) => void) => {
       update = cb;
@@ -135,7 +137,11 @@ describe("watchLiveModel while the archive is busy", () => {
     });
     mockCall.mockImplementation((cmd: string, args?: { id?: string }) => {
       if (cmd === "live_scan_ready") return Promise.resolve(true);
-      if (cmd === "session_get") return new Promise((resolve) => held.set(args?.id ?? "", resolve));
+      if (cmd === "session_get") {
+        const id = args?.id ?? "";
+        if (failedLookups.has(id)) return Promise.reject(failedLookups.get(id));
+        return new Promise((resolve) => held.set(id, resolve));
+      }
       return Promise.resolve([]);
     });
     off = await watchLiveModel((m) => models.push(m), () => {});
@@ -242,4 +248,37 @@ describe("watchLiveModel while the archive is busy", () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(titles()).toEqual(["Untitled session"]);
   });
+  it("forgets archive fields when the lookup says session_removed, and learns them again later", async () => {
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(shown()).toEqual([["one", "working", true]]);
+
+    failedLookups.set("one", { code: "archive_busy", message: "busy" });
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "idle", true]]);
+
+    update([]);
+    await vi.advanceTimersByTimeAsync(1);
+    failedLookups.set("one", { code: "session_removed", message: "removed" });
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "waiting", false]]);
+    const returned = models[models.length - 1].sessions[0];
+    expect([returned.title, returned.project_root, returned.turns]).toEqual(["Untitled session", "", 0]);
+
+    update([removed("one")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Removed chat"]);
+
+    failedLookups.delete("one");
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "working", true]]);
+    expect(titles()).toEqual(["Title of one"]);
+  });
+
 });

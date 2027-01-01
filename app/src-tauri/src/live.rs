@@ -447,6 +447,8 @@ struct CodexTurn {
     turn: Turn,
     /// The calls of an open turn that have no output yet.
     calls: Vec<String>,
+    /// The turn is one of `codex exec`. It runs in that process and never in the server.
+    exec: bool,
     /// The end of the last whole line, and what stands right before it. Empty without a whole line.
     read_to: u64,
     mark: Vec<u8>,
@@ -462,13 +464,13 @@ impl CodexTurn {
             read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
                 .is_some_and(|bytes| bytes == before.mark)
         });
-        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), read_to: 0, mark: Vec::new() });
+        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), exec: false, read_to: 0, mark: Vec::new() });
         for window in [64 << 10, 1 << 20, 16 << 20] {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
-            let (turn, calls) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
-                (Turn::NotKnown, _) if from > start.read_to && window < 16 << 20 => continue,
+            let (turn, calls, exec) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                (Turn::NotKnown, ..) if from > start.read_to && window < 16 << 20 => continue,
                 found => found,
             };
             let mark = if lines.is_empty() && from == start.read_to {
@@ -476,7 +478,7 @@ impl CodexTurn {
             } else {
                 lines[lines.len().saturating_sub(64)..].to_vec()
             };
-            return Some(Self { turn, calls, read_to: from + lines.len() as u64, mark });
+            return Some(Self { turn, calls, exec, read_to: from + lines.len() as u64, mark });
         }
         None
     }
@@ -492,9 +494,10 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 == size).then_some(bytes)
 }
 
-/// The state of the last turn in these lines and its calls without an output. `before` is what is
+/// The state of the last turn in these lines, its calls without an output, and whether it is one of
+/// `codex exec`. `before` is what is
 /// known of the lines in front of them, if anything is.
-fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
+fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>, bool) {
     let mut answered = HashSet::new();
     let mut open = Vec::new();
     for line in lines.rsplit(|byte| *byte == b'\n') {
@@ -502,8 +505,11 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
             continue;
         };
         match (record.as_str(), payload.payload_type.as_deref().unwrap_or_default(), payload.call_id) {
-            ("event_msg", "task_started" | "turn_started", _) => return (Turn::Open, open),
-            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new()),
+            ("event_msg", "task_started" | "turn_started", _) => {
+                let trigger = payload.turn_attribution.as_ref().and_then(|turn| turn.get("turn_trigger"));
+                return (Turn::Open, open, trigger.is_some_and(|trigger| trigger == "exec"));
+            }
+            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new(), false),
             ("response_item", kind, Some(id)) if kind.ends_with("_output") => {
                 answered.insert(id);
             }
@@ -514,10 +520,10 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
     match before {
         Some(before) if before.turn == Turn::Open => {
             open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
-            (Turn::Open, open)
+            (Turn::Open, open, before.exec)
         }
-        Some(before) => (before.turn, Vec::new()),
-        None => (Turn::NotKnown, Vec::new()),
+        Some(before) => (before.turn, Vec::new(), before.exec),
+        None => (Turn::NotKnown, Vec::new(), false),
     }
 }
 
@@ -1052,6 +1058,8 @@ struct Learned {
     /// `None` when the file could not be read. Then the next look tries again.
     header: Option<SessionHeader>,
     waiting: Option<bool>,
+    /// Whether the answer of a Claude Code subagent is there.
+    answered: Option<bool>,
     /// The last turn of a Codex chat, and whether it was read for this stamp.
     turn: Option<CodexTurn>,
     turn_is_read: bool,
@@ -1075,6 +1083,7 @@ impl Learned {
                 first_seen_ms,
                 header: parse_session_header(agent_id, path),
                 waiting: None,
+                answered: None,
                 turn: before.filter(|known| stamp.grew_from(&known.stamp))
                     .and_then(|known| known.turn)
                     .filter(|turn| !turn.mark.is_empty()),
@@ -1094,6 +1103,18 @@ impl Learned {
             self.waiting = is_waiting_record(agent_id, path);
         }
         self.waiting == Some(true)
+    }
+
+    fn subagent_has_answered(&mut self, path: &Path) -> bool {
+        if self.answered.is_none() {
+            self.answered = claude_has_answered(path);
+        }
+        self.answered == Some(true)
+    }
+
+    /// Whether the last turn can go on in Codex's server when no window has the chat.
+    fn may_run_in_server(&mut self, path: &Path) -> bool {
+        self.codex_turn(path) != Turn::Ended && !self.turn.as_ref().is_some_and(|read| read.exec)
     }
 
     fn codex_turn(&mut self, path: &Path) -> Turn {
@@ -1582,14 +1603,14 @@ impl LiveDetector {
                         return None;
                     }
                     *process = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms)
-                        .filter(|_| files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended);
+                        .filter(|_| files_seen[session.index].1.may_run_in_server(&session.file_path));
                 }
                 for session in behind_another {
                     if stop() {
                         return None;
                     }
                     let server = codex_server_of(&running_processes, &session.file_path, session.mtime_ms, now_ms);
-                    if server.is_some() && files_seen[session.index].1.codex_turn(&session.file_path) != Turn::Ended {
+                    if server.is_some() && files_seen[session.index].1.may_run_in_server(&session.file_path) {
                         sessions.push((session, server));
                     }
                 }
@@ -1626,9 +1647,16 @@ impl LiveDetector {
                 let in_server = matching_process.is_some_and(|p| p.binary == CODEX_SERVER);
                 let active_window_ms = (self.config.active_window_secs * 1000) as i64;
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
-                // A subagent has no state of its own. It is listed only while its file is being written.
-                if shares_parent_process && quiet_ms >= idle_threshold_ms {
-                    continue;
+                // A subagent has no state of its own. It is listed only while its file is being written,
+                // and not after its answer: the window it ran in can stay open for hours.
+                // One that a window before this one left behind ended with that window.
+                if shares_parent_process {
+                    let could_write = running_processes.iter().any(|p| {
+                        own_processes.contains(&p.pid) && (started_before(p, mtime_ms) || starts_later(p, now_ms))
+                    });
+                    if !could_write || quiet_ms >= idle_threshold_ms || files_seen[index].1.subagent_has_answered(&file_path) {
+                        continue;
+                    }
                 }
                 let own_status = own_status.filter(|_| !shares_parent_process);
                 let expires_at = Some(mtime_ms + active_window_ms);
@@ -1637,7 +1665,8 @@ impl LiveDetector {
                 // left open before this window and this server began is not running any more.
                 let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
                     && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
-                        || codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()))
+                        || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
+                            && files_seen[index].1.may_run_in_server(&file_path))))
                     .then(|| files_seen[index].1.codex_turn(&file_path));
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
@@ -1671,8 +1700,9 @@ impl LiveDetector {
                     match own_status {
                         // What the process says now counts more than an old record in the chat.
                         Some(status) => status == "waiting",
-                        // Several processes have the chat and do not all wait, so an old prompt says nothing.
-                        None if own_processes.len() > 1 => false,
+                        // A subagent has no prompt state of its own. Several processes have the chat and
+                        // do not all wait, so an old prompt says nothing in either case.
+                        None if shares_parent_process || own_processes.len() > 1 => false,
                         None => files_seen[index].1.is_waiting(&agent.agent_id, &file_path),
                     }
                 } {
@@ -1825,6 +1855,7 @@ impl LiveDetector {
 
     fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, Stamp)> {
         let mut out = Vec::new();
+        let mut by_real_file: HashMap<PathBuf, usize> = HashMap::new();
 
         if !self.config.history_roots.is_empty() {
             if let Some(custom_root) = self.config.history_roots.get(&agent.agent_id) {
@@ -1853,7 +1884,19 @@ impl LiveDetector {
                     }
                     let Some(real) = real_dirs[dir].as_ref().map(|dir| dir.join(name)) else { continue };
                     if real.starts_with(base) && !credential_path(&real) && !credential_path(&entry) {
-                        out.push((entry, Stamp::of(&meta)));
+                        let stamp = Stamp::of(&meta);
+                        // Two patterns can name the same file, for example the moved and the ordinary
+                        // Claude folder. Its place in the list is the first match. The real path is
+                        // kept when one name is it, as the importer does; otherwise the lexically
+                        // first name, so pattern order does not change it.
+                        if let Some(&index) = by_real_file.get(&real) {
+                            if entry == real || (out[index].0 != real && entry.as_os_str() < out[index].0.as_os_str()) {
+                                out[index] = (entry, stamp);
+                            }
+                        } else {
+                            by_real_file.insert(real.clone(), out.len());
+                            out.push((entry, stamp));
+                        }
                     }
                 }
             }
@@ -2350,12 +2393,40 @@ struct PayloadTypeProbe {
     payload_type: Option<String>,
     call_id: Option<String>,
     item: Option<ItemTypeProbe>,
+    turn_attribution: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct ItemTypeProbe {
     #[serde(rename = "type")]
     item_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeTurnProbe {
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    message: Option<ClaudeStopProbe>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStopProbe {
+    stop_reason: Option<String>,
+}
+
+/// Whether the last message of a Claude Code transcript is an answer that ends the turn. Notes that
+/// Claude Code makes for itself can stand behind it. `None` when the file could not be read.
+fn claude_has_answered(path: &Path) -> Option<bool> {
+    let mut file = open_history_file(path)?;
+    let len = file.metadata().ok()?.len();
+    let lines = read_part(&mut file, len.saturating_sub(256 << 10), len)?;
+    let last = lines.rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<ClaudeTurnProbe>(line).ok())
+        .find(|probe| matches!(probe.record_type.as_deref(), Some("user" | "assistant")));
+    Some(last.is_some_and(|probe| {
+        probe.record_type.as_deref() == Some("assistant")
+            && probe.message.and_then(|message| message.stop_reason).as_deref() == Some("end_turn")
+    }))
 }
 
 /// `None` when the file has no line that could be read.
@@ -4652,6 +4723,30 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_subagents_own_waiting_record_does_not_count() {
+        for pids in [vec![41], vec![41, 42]] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let start = now - Duration::from_secs(300);
+            claude_folder(dir.path(), &[("parent", 30)], now);
+            let project = dir.path().join("projects/-proj");
+            let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
+            add_text(&subagent, "{\"type\":\"permission_prompt\"}\n", now - Duration::from_secs(5));
+            for pid in &pids {
+                claude_status(dir.path(), *pid, "parent", start, "busy");
+            }
+            let processes = pids.iter().map(|pid| started_process(*pid, "/proj", start)).collect();
+            let mut detector = claim_detector(&dir.path().join("projects"), processes);
+            assert_eq!(
+                seen(&mut detector, &subagent, "agent-one", now),
+                Some((LiveState::Working, Some(41))),
+                "a subagent's own prompt record must not count: {pids:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_quiet_subagent_has_no_row_while_its_parent_goes_on() {
         let dir = tempdir().unwrap();
@@ -4704,6 +4799,55 @@ mod tests {
                 assert!(!list.iter().any(|live| live.session_id == id.as_str()), "{status}: quiet subagent listed: {list:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_subagent_with_its_answer_is_not_working() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("parent", 30)], now);
+        claude_status(dir.path(), 41, "parent", start, "idle");
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", now);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        // What Claude Code 2.1.358 wrote, one after the other. The note came behind the answer in one of seven.
+        let call = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"tool_use"}}"#;
+        let result = r#"{"type":"user","message":{"role":"user","content":[]}}"#;
+        let note = r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#;
+        let answer = r#"{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"end_turn"}}"#;
+        let working = Some((LiveState::Working, Some(41)));
+        for (line, expected) in [
+            (call, working), (result, working), (note, working), (answer, None), (note, None),
+            // The parent can send it another message.
+            (result, working), (answer, None),
+        ] {
+            let mut text = fs::read_to_string(&subagent).unwrap();
+            text.push_str(line);
+            text.push('\n');
+            fs::write(&subagent, text).unwrap();
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), expected, "after {line}");
+        }
+    }
+
+    #[test]
+    fn a_subagent_left_by_a_killed_window_is_not_working_when_the_chat_is_resumed() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let wrote = now - Duration::from_secs(20);
+        claude_folder(dir.path(), &[("parent", 20)], now);
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", wrote);
+        let resumed = now - Duration::from_secs(5);
+        let older = now - Duration::from_secs(300);
+        claude_status(dir.path(), 41, "parent", older, "busy");
+        claude_status(dir.path(), 42, "parent", resumed, "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(42, "/proj", resumed)]);
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now), None);
+        // While the window that started it is open too, it can still be at work.
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![
+            started_process(41, "/proj", older),
+            started_process(42, "/proj", resumed),
+        ]));
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now).map(|(state, _)| state), Some(LiveState::Working));
     }
 
     #[test]
@@ -6226,6 +6370,70 @@ mod tests {
     }
 
     #[test]
+    fn a_killed_codex_exec_is_not_held_open_by_the_server() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("sessions");
+        fs::create_dir(&history).unwrap();
+        let now = SystemTime::now();
+        let write = now - Duration::from_secs(20);
+        let start = now - Duration::from_secs(300);
+        // The line Codex 0.180.0 writes: a turn of `codex exec` says so, one of a window says "user".
+        for (trigger, without_process) in [("exec", (LiveState::Done, None)), ("user", (LiveState::Working, Some(77)))] {
+            let path = write_codex_session(&history, &format!("{trigger}.jsonl"), trigger, "/proj", write);
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str(&format!(r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_attribution":{{"turn_trigger":"{trigger}"}}}}}}"#));
+            text.push('\n');
+            fs::write(&path, text).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
+            let mut process = started_process(41, "/proj", start);
+            process.binary = "codex".to_string();
+            let server = codex_server(dir.path(), start);
+            // The first look is without the killed process, so the turn is read before the file grows.
+            let mut detector = codex_claim_detector(&history, vec![server.clone()]);
+            let wanted = expected_codex_session_id(&detector, &path, trigger);
+            let mut state = |detector: &mut LiveDetector| {
+                let list = detector.scan(ms(now));
+                let live = list.iter().find(|live| live.session_id == wanted).unwrap();
+                (live.state, live.process.as_ref().map(|p| p.pid))
+            };
+            assert_eq!(state(&mut detector), without_process, "{trigger} before the file grows");
+            // These records are inside the same turn. The next read must remember that it was an exec turn.
+            add_codex_events(&path, &["item_completed", "token_count"], write);
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![process, server.clone()]));
+            assert_eq!(state(&mut detector), (LiveState::Working, Some(41)), "{trigger} after the file grows");
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![server]));
+            assert_eq!(state(&mut detector), without_process, "{trigger} after the process is gone");
+            fs::remove_file(&path).unwrap();
+        }
+
+        // Reopening the transcript in a window is not a new turn. The server must not keep an exec turn open.
+        let write = now - Duration::from_secs(150);
+        for (trigger, expected) in [("exec", LiveState::Idle), ("user", LiveState::Working)] {
+            let native = format!("reopened-{trigger}");
+            let path = write_codex_session(&history, &format!("{native}.jsonl"), &native, "/proj", write);
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str(&format!(r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_attribution":{{"turn_trigger":"{trigger}"}}}}}}"#));
+            text.push('\n');
+            fs::write(&path, text).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
+            let mut process = started_process(41, "/proj", now - Duration::from_secs(10));
+            process.binary = "codex".to_string();
+            process.resume = Some(ResumeTarget::Session(native.clone()));
+            let server = codex_server(dir.path(), start);
+            let mut detector = codex_claim_detector(&history, vec![process, server]);
+            let wanted = expected_codex_session_id(&detector, &path, &native);
+            let list = detector.scan(ms(now));
+            let live = list.iter().find(|live| live.session_id == wanted).unwrap_or_else(|| panic!("reopened {trigger} missing: {list:?}"));
+            assert_eq!(
+                (live.state, live.process.as_ref().map(|p| p.pid)),
+                (expected, Some(41)),
+                "reopened {trigger}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
     fn a_codex_turn_that_goes_on_without_its_window_is_not_done() {
         let dir = tempdir().unwrap();
         let history = dir.path().join("sessions");
@@ -6740,6 +6948,96 @@ mod tests {
         let before = OPENED.with(|opened| opened.get());
         look();
         OPENED.with(|opened| opened.get()) - before
+    }
+
+
+    /// Runs itself again with an invented home folder, because the default patterns are built from it.
+    #[test]
+    fn the_default_claude_folder_named_twice_is_read_once_per_look() {
+        const AGAIN: &str = "ARMILLARY_TEST_CLAUDE_DEFAULT_TWICE";
+        const REVERSE: &str = "ARMILLARY_TEST_CLAUDE_REVERSE_PATTERNS";
+        let test_name = "live::tests::the_default_claude_folder_named_twice_is_read_once_per_look";
+        if std::env::var_os(AGAIN).is_none() {
+            let dir = tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let real = home.join(".claude");
+            fs::create_dir_all(&real).unwrap();
+            let mut values = vec![
+                ("plain", real.to_string_lossy().to_string()),
+                ("trailing", format!("{}/", real.to_string_lossy())),
+                ("tilde", "~/.claude".to_string()),
+            ];
+            #[cfg(unix)]
+            {
+                let link = home.join(".aa-link");
+                std::os::unix::fs::symlink(&real, &link).unwrap();
+                values.push(("link", link.to_string_lossy().to_string()));
+            }
+            let mut proofs = Vec::new();
+            for (mode, value) in values {
+                for reverse in ["0", "1"] {
+                    let run = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--nocapture", "--exact", test_name])
+                        .env(AGAIN, "1")
+                        .env(REVERSE, reverse)
+                        .env("HOME", &home)
+                        .env("CLAUDE_CONFIG_DIR", &value)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        run.status.success(),
+                        "{mode} reverse={reverse}\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&run.stdout),
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&run.stdout);
+                    let proof = stdout.lines().find(|line| line.starts_with("PROOF_DEDUP "))
+                        .unwrap_or_else(|| panic!("no proof line for {mode} reverse={reverse}: {stdout}"));
+                    proofs.push(proof.to_string());
+                }
+            }
+            let ids = proofs.iter().map(|line| {
+                line.split(" id=").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().to_string()
+            }).collect::<BTreeSet<_>>();
+            assert_eq!(ids.len(), 1, "the folder form or pattern order changed the session id: {proofs:?}");
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = home.join(".claude");
+        let now = SystemTime::now();
+        let written = claude_folder(&root, &[("chat", 60)], now);
+        assert_eq!(written.len(), 1);
+        let real_file = written[0].canonicalize().unwrap();
+        let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(vec![])));
+        detector.reads_claude_status = true;
+        if std::env::var(REVERSE).ok().as_deref() == Some("1") {
+            let agent = detector.known_agents.iter_mut().find(|agent| agent.agent_id == "claude-code").unwrap();
+            agent.history_patterns.reverse();
+        }
+        let mut first = Vec::new();
+        let first_opens = opened_by(|| {
+            first = detector.scan(ms(now));
+        });
+        let mut second = Vec::new();
+        let second_opens = opened_by(|| {
+            second = detector.scan(ms(now) + 2000);
+        });
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(first[0].session_id, second[0].session_id);
+        let kept = detector.learned.keys().map(|(_, path)| path.clone()).collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0], real_file, "the real path is kept when it is one of the two names");
+        println!(
+            "PROOF_DEDUP order={} id={} first={} second={} path={}",
+            if std::env::var(REVERSE).ok().as_deref() == Some("1") { "reversed" } else { "given" },
+            first[0].session_id,
+            first_opens,
+            second_opens,
+            kept[0].display()
+        );
+        assert_eq!((first_opens, second_opens), (1, 0), "one file may be opened once, then not again while unchanged");
     }
 
     #[test]

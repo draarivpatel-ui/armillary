@@ -408,17 +408,39 @@ export function getMockLiveList(): LiveListResult {
   };
 }
 
+type SessionLookupAnswer =
+  | { id: string; revision: number; outcome: "row"; row: Session }
+  | { id: string; revision: number; outcome: "removed" }
+  | { id: string; outcome: "unknown" };
+
+function isSessionRemoved(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "session_removed";
+}
+
 /** Archive rows can change between observations, even when the session ID stays the same. */
+async function lookupSessions(lives: Live[], revisionOf: (id: string) => number): Promise<SessionLookupAnswer[]> {
+  const ids = new Set(lives.map((live) => live.session_id));
+  return Promise.all(
+    [...ids]
+      .filter((id) => !lives.some((live) => live.session_id === id && isRemovedLive(live)))
+      .map(async (id): Promise<SessionLookupAnswer> => {
+        const revision = revisionOf(id);
+        try {
+          const row = await sessionGet(id);
+          if (row) return { id, revision, outcome: "row", row };
+        } catch (error) {
+          if (isSessionRemoved(error)) return { id, revision, outcome: "removed" };
+        }
+        return { id, outcome: "unknown" };
+      }),
+  );
+}
+
 async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
   const sessions = new Map<string, Session>();
-  const ids = new Set(lives.map((live) => live.session_id));
-  await Promise.all(
-    [...ids].map(async (id) => {
-      if (lives.some((live) => live.session_id === id && isRemovedLive(live))) return;
-      const s = await sessionGet(id).catch(() => null);
-      if (s) sessions.set(id, s);
-    }),
-  );
+  for (const answer of await lookupSessions(lives, () => 0)) {
+    if (answer.outcome === "row") sessions.set(answer.id, answer.row);
+  }
   return sessions;
 }
 
@@ -448,8 +470,9 @@ export async function fetchLiveList(): Promise<LiveListResult> {
 /**
  * Subscribe before reading the initial list. Only the newest list may show the archive join. Its
  * states do not wait for that: when the join is slow they are shown first, with the titles known then.
- * Rows an older lookup learned are kept for chats no later list marked removed. One join runs at a
- * time, and of the lists that come meanwhile only the last is joined.
+ * Rows an older lookup learned are kept through a busy or unreadable archive. A removal mark or a
+ * session_removed answer forgets them until the archive has the chat again. One join runs at a time,
+ * and of the lists that come meanwhile only the last is joined.
  */
 export async function watchLiveModel(
   onModel: (model: LiveListResult) => void,
@@ -457,22 +480,27 @@ export async function watchLiveModel(
 ): Promise<Unsubscribe> {
   let latest = 0;
   let titles = new Map<string, Session>();
-  const removedTitles = new Set<string>();
+  const archiveRevisions = new Map<string, number>();
+  const revisionOf = (id: string) => archiveRevisions.get(id) ?? 0;
+  const forgetArchiveRow = (id: string) => {
+    archiveRevisions.set(id, revisionOf(id) + 1);
+    titles.delete(id);
+  };
   let join: Promise<void> = Promise.resolve();
   const publish = (lives: Live[], scanComplete: boolean) => {
     const generation = ++latest;
     const show = (sessions: Map<string, Session>) => {
       if (generation === latest) onModel({ ...buildLiveModel(lives, sessions, familyCache ?? new Map()), scanComplete });
     };
-    for (const live of lives) if (isRemovedLive(live)) {
-      removedTitles.add(live.session_id);
-      titles.delete(live.session_id);
-    }
+    for (const live of lives) if (isRemovedLive(live)) forgetArchiveRow(live.session_id);
     const early = setTimeout(() => show(titles), STATES_ALONE_MS);
     join = join.then(async () => {
       if (generation !== latest) return;
-      const [sessions] = await Promise.all([sessionsFor(lives), familiesFor()]);
-      for (const [id, session] of sessions) if (!removedTitles.has(id)) titles.set(id, session);
+      const [answers] = await Promise.all([lookupSessions(lives, revisionOf), familiesFor()]);
+      for (const answer of answers) {
+        if (answer.outcome === "removed") forgetArchiveRow(answer.id);
+        else if (answer.outcome === "row" && revisionOf(answer.id) === answer.revision) titles.set(answer.id, answer.row);
+      }
       show(titles);
     }).catch((error) => { if (generation === latest) onError(error); }).finally(() => clearTimeout(early));
   };
