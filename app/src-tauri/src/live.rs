@@ -1455,6 +1455,9 @@ impl LiveDetector {
                         .filter(|p| {
                             let has_write_evidence = p.started_at.is_none_or(|start| {
                                 start.div_euclid(1000) <= session.mtime_ms.div_euclid(1000) + 1
+                                    // A start in the future: the clock was set back since, and a
+                                    // fresh write is all that can be known.
+                                    || (start > now_ms && session.elapsed_secs <= self.config.active_window_secs as i64)
                                     // If the parent process exits, its unchanged transcript
                                     // must not take the process we saw resume in the child.
                                     || self.previous_claims.get(&p.pid).is_some_and(|old|
@@ -6070,6 +6073,31 @@ mod tests {
         fs::write(&path, "{\"type\":\"mode\",\"sessionId\":\"chat\"}\n").unwrap();
         let mut detector = claim_detector(dir.path(), Vec::new());
         assert_eq!(seen(&mut detector, &path, "chat", now), Some((LiveState::Done, None)));
+    }
+
+    #[test]
+    fn an_open_chat_is_not_done_after_the_clock_was_set_back() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(600));
+        window.binary = "codex".to_string();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 3605, &["task_started", "task_complete"]);
+        codex_home(dir.path(), "sessions", "ended", "/other", 9000, &["task_started", "task_complete"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![window]);
+        let wanted = expected_codex_session_id(&detector, &path, "chat");
+        // The chat stays when the clock has caught up with the start of the window.
+        for (at, state) in [(now - hour, LiveState::Working), (now, LiveState::Idle)] {
+            let list = detector.scan(ms(at));
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!((&list[0].session_id, list[0].state), (&wanted, state));
+        }
+        // An old chat of the folder is not woken by it.
+        let old = now - Duration::from_secs(9000);
+        fs::OpenOptions::new().append(true).open(&path).unwrap().set_modified(old).unwrap();
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(600));
+        window.binary = "codex".to_string();
+        assert!(codex_claim_detector(dir.path(), vec![window]).scan(ms(now - hour)).is_empty());
     }
 
     #[test]
