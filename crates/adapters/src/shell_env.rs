@@ -18,7 +18,7 @@ use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Documented variables that move an agent's history folder. Only these names are ever asked for.
-pub const NAMES: [&str; 13] = crate::path_expansion::MOVED_HOME_VARS;
+pub const NAMES: [&str; crate::path_expansion::MOVED_HOME_VARS.len()] = crate::path_expansion::MOVED_HOME_VARS;
 
 const SHELL_LIMIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 1 << 20;

@@ -4,7 +4,7 @@ use thiserror::Error;
 
 /// Documented variables that move an agent's data or history folder. They are additional
 /// locations: the default folders stay supported whether these variables are set or not.
-pub const MOVED_HOME_VARS: [&str; 13] = [
+pub const MOVED_HOME_VARS: [&str; 15] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GEMINI_CLI_HOME",
@@ -16,6 +16,8 @@ pub const MOVED_HOME_VARS: [&str; 13] = [
     "KIMI_CODE_HOME",
     "HERMES_HOME",
     "PI_SESSIONS_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
     "INTERPRETER_HOME",
     "QODER_CONFIG_DIR",
 ];

@@ -395,6 +395,12 @@ fn same_device_as_home(_path: &Path, _home: &Path) -> bool {
     true
 }
 
+#[derive(Default)]
+struct AiderProjects {
+    present: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+}
+
 /// Project folders the archive already knows whose own Aider history file may be read.
 /// This is deliberately not a search: every candidate comes from an archived chat of another
 /// agent, and the Aider reader opens only `.aider.chat.history.md` at that folder. Project
@@ -404,19 +410,25 @@ fn aider_project_dirs(
     archive: &Archive,
     existing: &[PathBuf],
     env: &dyn Environment,
-) -> Result<Vec<PathBuf>, ArchiveError> {
-    let Some(home) = usable_home(env) else { return Ok(Vec::new()) };
+) -> Result<AiderProjects, ArchiveError> {
+    let mut projects = AiderProjects::default();
+    let Some(home) = usable_home(env) else { return Ok(projects) };
     let mut seen: std::collections::HashSet<PathBuf> = existing
         .iter()
         .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
         .collect();
-    let mut out = Vec::new();
     for project in archive.projects()? {
         let path = PathBuf::from(project.root);
         if !path.is_absolute()
             || macos_protected_project_path(&path, env)
             || !same_device_as_home(&path, &home)
         {
+            continue;
+        }
+        // Only an absent folder can be the old end of a rename. An inaccessible
+        // folder or a broken link is not evidence that a project moved.
+        if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            projects.missing.push(path);
             continue;
         }
         let Ok(real) = path.canonicalize() else { continue };
@@ -428,10 +440,10 @@ fn aider_project_dirs(
             continue;
         }
         if seen.insert(real.clone()) {
-            out.push(real);
+            projects.present.push(real);
         }
     }
-    Ok(out)
+    Ok(projects)
 }
 
 /// Discover targets, then make sure an Aider target exists when project-file consent and archived
@@ -738,6 +750,11 @@ fn declared_default_data_dirs(adapter: &AdapterDef, env: &dyn Environment) -> Ve
         .or_else(|| adapter.detection.paths.get("default"))
     {
         for pattern in &paths.data_folders {
+            // Pi detects the agent directory, but its history store is only
+            // the sessions child declared by the history patterns below.
+            if adapter.id == "pi" {
+                continue;
+            }
             if uses_moved_var(pattern, &vars) {
                 continue;
             }
@@ -1679,19 +1696,17 @@ impl Importer {
             };
 
             let mut data_dirs = target.data_dirs.clone();
+            let mut missing_projects = Vec::new();
             if target.adapter.id == "aider" && self.aider_project_files {
-                data_dirs.extend(
-                    aider_project_dirs(&self.archive, &data_dirs, env).map_err(|e| e.to_string())?,
-                );
-                data_dirs.sort();
-                data_dirs.dedup();
+                let projects = aider_project_dirs(&self.archive, &data_dirs, env).map_err(|e| e.to_string())?;
+                data_dirs.extend(projects.present);
+                missing_projects = projects.missing.iter().map(|dir| store_identity(&target.adapter, dir)).collect();
             }
 
             let mut visited_codex = std::collections::HashSet::new();
             let moved_home = MovedHomeContext::new(&target.adapter, env);
-            let mut data_dirs_in_order: Vec<&PathBuf> = data_dirs.iter().collect();
-            data_dirs_in_order.sort_by_key(|dir| moved_home.contains(dir));
-            for data_dir in data_dirs_in_order {
+            data_dirs.sort_by_key(|dir| moved_home.contains(dir));
+            for data_dir in &data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
                 }
@@ -1706,7 +1721,7 @@ impl Importer {
                 // also when those no longer exist: a folder moved away by renaming must still pair
                 // with the store id its chats were archived under. A default that never existed
                 // costs one lookup that finds nothing.
-                let copy_partners: Vec<armillary_model::StoreIdentity> = data_dirs
+                let copy_partners: Vec<armillary_model::StoreIdentity> = target.data_dirs
                     .iter()
                     .chain(moved_home.defaults.iter())
                     .filter_map(|other_dir| {
@@ -1715,6 +1730,8 @@ impl Importer {
                             && (current_moved != moved_home.contains(other_dir));
                         paired.then_some(other_store)
                     })
+                    // Never pair the legacy home or two existing Aider projects.
+                    .chain(missing_projects.iter().filter(|_| !target.data_dirs.contains(data_dir)).cloned())
                     .filter(|other_store| copy_partner_ids.insert(other_store.id.clone()))
                     .collect();
                 let canonical_root = PathBuf::from(&store.canonical_root);
