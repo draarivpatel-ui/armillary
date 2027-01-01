@@ -109,6 +109,8 @@ pub struct ImportOutcome {
     pub reason: Option<String>,
     /// The sessions that did not come in, when the reason is `conflicting_sequence`.
     pub refused: Vec<String>,
+    /// The ids under which the sessions of this reading are really stored, after any copy split.
+    pub stored_sessions: Vec<String>,
 }
 pub struct Archive {
     conn: Mutex<Connection>,
@@ -597,7 +599,8 @@ impl Archive {
                         applied: rest.applied || tried.applied,
                         sessions: rest.sessions + tried.sessions,
                         reason: if refused(&rest) { rest.reason } else { tried.reason },
-                        refused: [rest.refused, tried.refused].concat(),
+                        refused: [rest.refused.clone(), tried.refused.clone()].concat(),
+                        stored_sessions: [rest.stored_sessions, tried.stored_sessions].concat(),
                     });
                 }
                 if !pass.waiting {
@@ -619,7 +622,11 @@ impl Archive {
                             }
                         }
                     }
-                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
+                    return Ok(ImportOutcome {
+                        reason: Some("replay".into()),
+                        stored_sessions: replay_stored_ids(tx, &key, batch)?,
+                        ..Default::default()
+                    });
                 }
                 replay = !pass.waiting;
             }
@@ -717,6 +724,12 @@ impl Archive {
         } else {
             (batch, replay)
         };
+        let removed = removed_in_batch(tx, batch)?;
+        if !removed.is_empty() {
+            let filtered = without_removed(batch, &removed);
+            let listed = pass.listed.unwrap_or(&shared.sessions);
+            return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
+        }
         let pin_copies: HashMap<String, String> = if went_another_way {
             shared
                 .sessions
@@ -1080,6 +1093,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
+                stored_sessions: replay_stored_ids(tx, &key, batch)?,
                 ..Default::default()
             });
         }
@@ -1089,6 +1103,7 @@ impl Archive {
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
+            stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
             ..Default::default()
         })
     }
@@ -1117,6 +1132,14 @@ impl Archive {
                     (SELECT count(*) FROM messages WHERE source_key=?1)",
         )?;
         Ok(s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+    /// The distinct stored documents a source is linked to. Importers use these ids, rather than
+    /// per-source row counts, so one document shared by sources is counted once.
+    pub fn source_session_ids(&self, key: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
+        let ids = s.query_map(params![key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
     }
     /// The project folders of all sessions that came through one importer, also those it files under
     /// another agent.
@@ -2833,14 +2856,34 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    for (row, payload) in rows {
-        let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
-            .ok()
-            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
-                && needles.iter().any(|n| d.message.contains(n)));
-        if mentions {
-            tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
+    let mut delete = BTreeSet::new();
+    let mut technical: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut file_notices = Vec::new();
+    for (row, payload) in &rows {
+        let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
+        match d.code.as_str() {
+            "conflicting_sequence" => {
+                let names_removed = needles.iter().any(|n| d.message.contains(n));
+                let counts = technical.entry(d.source_key.clone()).or_default();
+                counts.0 += 1;
+                if names_removed {
+                    counts.1 += 1;
+                    delete.insert(*row);
+                }
+            }
+            "conflict" => file_notices.push((*row, d.source_key)),
+            _ => {}
         }
+    }
+    // The file notice stands for every technical conflict of that file. It goes only when those
+    // notices are all for removed chats; one conflict that remains belongs in the notice.
+    for (row, source) in file_notices {
+        if technical.get(&source).is_some_and(|counts| counts.1 > 0 && counts.1 == counts.0) {
+            delete.insert(row);
+        }
+    }
+    for row in delete {
+        tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
     }
     Ok(())
 }
@@ -2919,6 +2962,42 @@ struct Pass<'a> {
     waiting: bool,
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
+}
+/// Whether this source already links the document whose durable id is made from its file.
+/// The title is presentation only and is never part of recognition.
+fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> Result<bool> {
+    if session.native_id.is_none() {
+        return Ok(false);
+    }
+    let copy = copy_id(session);
+    if copy == session.id {
+        return Ok(false);
+    }
+    Ok(tx.prepare_cached(
+        "SELECT 1 FROM source_sessions JOIN sessions ON sessions.id=source_sessions.session_id
+         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL",
+    )?.exists(params![key, copy])?)
+}
+/// The stored documents an unchanged reading stands for. A copy that went another way keeps that
+/// identity in a replay of one chat, before the copy split is considered again for a changed reading.
+fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    let one_chat = batch.sessions.len() == 1;
+    for n in &batch.sessions {
+        let copy = copy_id(&n.session);
+        if one_chat && n.session.native_id.is_some() && copy != n.session.id {
+            if removed.exists(params![copy])? {
+                continue;
+            }
+            if source_has_saved_copy(tx, key, &n.session)? {
+                ids.push(copy);
+                continue;
+            }
+        }
+        ids.push(n.session.id.clone());
+    }
+    Ok(ids)
 }
 /// Sessions in this reading whose content-free ids are remembered as removed.
 fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {

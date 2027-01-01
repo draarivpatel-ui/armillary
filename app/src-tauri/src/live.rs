@@ -1215,7 +1215,7 @@ impl LiveDetector {
                 };
 
                 let since = match self.state_tracker.get(&session_id) {
-                    Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since),
+                    Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since.min(now_ms)),
                     _ => Some(now_ms),
                 };
                 next_tracker.insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
@@ -2111,6 +2111,189 @@ mod tests {
 
     fn npm_process_rule(binary: &str, package: &str) -> ProcessMatchRule {
         ProcessMatchRule::new(binary, vec![package.to_string()])
+    }
+
+
+    fn explicit_resume_follows_the_newer_chat(native: &str) {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "old.jsonl", "old", "/proj", false,
+                             now - Duration::from_secs(30));
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", native, "/proj", false,
+                                                 now - Duration::from_secs(5));
+        let process = process_with_resume(
+            41,
+            "/proj",
+            now - Duration::from_secs(600),
+            Some(ResumeTarget::Session("old".into())),
+        );
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower_path, native);
+        let follower = list.iter().find(|live| live.session_id == follower_id).unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn explicit_resume_follows_clear_into_the_running_chat() {
+        explicit_resume_follows_the_newer_chat("new-after-clear");
+    }
+
+    #[test]
+    fn explicit_resume_follows_fork_into_the_running_chat() {
+        explicit_resume_follows_the_newer_chat("fork-of-old");
+    }
+
+    #[test]
+    fn a_resume_target_missing_from_the_scan_can_follow_the_new_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "new-after-clear", "/proj", false,
+                                                 now - Duration::from_secs(5));
+        let process = process_with_resume(41, "/proj", now - Duration::from_secs(600),
+                                          Some(ResumeTarget::Session("missing-old".into())));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower_path, "new-after-clear");
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn missing_resume_target_and_untargeted_process_keep_their_own_chats() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "new-after-clear", "/proj", false,
+                                                 now - Duration::from_secs(20));
+        let other_path = write_claude_session(dir.path(), "other.jsonl", "other", "/proj", false,
+                                              now - Duration::from_secs(5));
+        let targeted = process_with_resume(41, "/proj", now - Duration::from_secs(600),
+                                           Some(ResumeTarget::Session("missing-old".into())));
+        let untargeted = process_with_resume(52, "/proj", now - Duration::from_secs(10), None);
+        let mut detector = claim_detector(dir.path(), vec![targeted, untargeted]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower_path, "new-after-clear");
+        let other_id = expected_session_id(&detector, &other_path, "other");
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        let other = list.iter().find(|live| live.session_id == other_id)
+            .unwrap_or_else(|| panic!("other chat missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+        assert_eq!(other.process.as_ref().map(|p| p.pid), Some(52), "{list:?}");
+        assert_ne!(other.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn a_plain_bystander_does_not_take_a_cleared_follower_from_the_resuming_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let target_path = write_claude_session(dir.path(), "target.jsonl", "target", "/proj", false,
+                                               now - Duration::from_secs(200));
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "follower", "/proj", false,
+                                                 now - Duration::from_secs(50));
+        let plain = process_with_resume(41, "/proj", now - Duration::from_secs(150), None);
+        let resuming = process_with_resume(42, "/proj", now - Duration::from_secs(100),
+                                           Some(ResumeTarget::Session("target".into())));
+        let mut detector = claim_detector(dir.path(), vec![plain, resuming]);
+        let list = detector.scan(ms(now));
+        let target_id = expected_session_id(&detector, &target_path, "target");
+        let follower_id = expected_session_id(&detector, &follower_path, "follower");
+        let target = list.iter().find(|live| live.session_id == target_id)
+            .unwrap_or_else(|| panic!("target missing: {list:?}"));
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(42), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+        assert_eq!(target.process.as_ref().map(|p| p.pid), None, "{list:?}");
+        assert_eq!(target.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn two_processes_resuming_one_chat_keep_their_own_writers() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "follower", "/proj", false,
+                                                 now - Duration::from_secs(80));
+        let target_path = write_claude_session(dir.path(), "target.jsonl", "target", "/proj", false,
+                                               now - Duration::from_secs(70));
+        let first = process_with_resume(41, "/proj", now - Duration::from_secs(100),
+                                        Some(ResumeTarget::Session("target".into())));
+        let second = process_with_resume(42, "/proj", now - Duration::from_secs(90),
+                                         Some(ResumeTarget::Session("target".into())));
+        let mut detector = claim_detector(dir.path(), vec![first, second]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower_path, "follower");
+        let target_id = expected_session_id(&detector, &target_path, "target");
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        let target = list.iter().find(|live| live.session_id == target_id)
+            .unwrap_or_else(|| panic!("target missing: {list:?}"));
+        assert_eq!(target.process.as_ref().map(|p| p.pid), Some(42), "{list:?}");
+        assert_ne!(target.state, LiveState::Done, "{list:?}");
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn continue_and_explicit_resume_keep_their_own_writers() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let target_path = write_claude_session(dir.path(), "target.jsonl", "target", "/proj", false,
+                                               now - Duration::from_secs(70));
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "follower", "/proj", false,
+                                                 now - Duration::from_secs(60));
+        let continuing = process_with_resume(51, "/proj", now - Duration::from_secs(100), Some(ResumeTarget::Any));
+        let explicit = process_with_resume(52, "/proj", now - Duration::from_secs(90),
+                                           Some(ResumeTarget::Session("target".into())));
+        let mut detector = claim_detector(dir.path(), vec![continuing, explicit]);
+        let list = detector.scan(ms(now));
+        let target_id = expected_session_id(&detector, &target_path, "target");
+        let follower_id = expected_session_id(&detector, &follower_path, "follower");
+        let target = list.iter().find(|live| live.session_id == target_id)
+            .unwrap_or_else(|| panic!("target missing: {list:?}"));
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(52), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+        assert_eq!(target.process.as_ref().map(|p| p.pid), Some(51), "{list:?}");
+        assert_ne!(target.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn a_backup_of_the_named_chat_elsewhere_does_not_take_the_followers_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "target.jsonl", "target", "/other-project", false,
+                             now - Duration::from_secs(90));
+        write_claude_session(dir.path(), "target-backup.jsonl", "target", "/other-project", false,
+                             now - Duration::from_secs(60));
+        let follower_path = write_claude_session(dir.path(), "follower.jsonl", "follower", "/proj", false,
+                                                 now - Duration::from_secs(80));
+        let process = process_with_resume(61, "/proj", now - Duration::from_secs(100),
+                                          Some(ResumeTarget::Session("target".into())));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        let follower_id = expected_session_id(&detector, &follower_path, "follower");
+        let follower = list.iter().find(|live| live.session_id == follower_id)
+            .unwrap_or_else(|| panic!("follower missing: {list:?}"));
+        assert_eq!(follower.process.as_ref().map(|p| p.pid), Some(61), "{list:?}");
+        assert_ne!(follower.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn clock_correction_cannot_make_wait_start_in_future() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "A", "/work", true, now);
+        let mut d = claim_detector(dir.path(), vec![started_process(11, "/work",now-Duration::from_secs(7200))]);
+        assert_eq!(d.scan(ms(now))[0].state, LiveState::Waiting);
+        let wait = &d.scan(ms(now)-3600000)[0];
+        assert_eq!(wait.state, LiveState::Waiting);
+        assert!(wait.since.unwrap() <= wait.observed_at, "since minus observed = {}ms", wait.since.unwrap()-wait.observed_at);
     }
 
     #[test]

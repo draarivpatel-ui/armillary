@@ -3,7 +3,7 @@
 //! Debounced notify watcher re-imports on data folder changes.
 //! Emits `import:progress` payloads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,9 +74,9 @@ pub struct ImportPayload {
     pub agent_id: String,
     /// "started" | "progress" | "finished" | "error"
     pub phase: String,
-    /// Sessions accepted into the archive so far (run total on the run-level "finished").
+    /// Distinct stored documents counted so far (run total on the run-level "finished").
     pub sessions_imported: u32,
-    /// Sessions discovered so far (grows while sources are listed).
+    /// Distinct session ids discovered or retained so far.
     pub sessions_known: u32,
     /// First source read error for the agent, or the failure reason for phase "error".
     pub error: Option<String>,
@@ -85,7 +85,7 @@ pub struct ImportPayload {
 }
 
 /// A per-batch observation for one agent, reported by `Importer::run_observed`.
-/// `sessions_known` grows as sources are listed; `sessions_imported` grows as batches are accepted.
+/// `sessions_known` and `sessions_imported` count distinct ids, not file rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchProgress {
     pub agent_id: String,
@@ -687,6 +687,33 @@ pub(crate) fn current_epoch() -> u64 {
     IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Add one stored document to the run counts. When several sources hold or merge into it, the
+/// newest archive count replaces the earlier one instead of adding the document again.
+fn count_stored_session(
+    archive: &Archive,
+    id: &str,
+    run_counted: &mut HashMap<String, u32>,
+    agent_counted: &mut HashSet<String>,
+    total_sessions: &mut u32,
+    total_messages: &mut u32,
+    agent_imported: &mut u32,
+) -> Result<(), String> {
+    let messages = archive.session_message_count(id).map_err(|e| e.to_string())?;
+    if agent_counted.insert(id.to_string()) {
+        *agent_imported += 1;
+    }
+    if let Some(previous) = run_counted.get_mut(id) {
+        *total_messages -= *previous;
+        *previous = messages;
+        *total_messages += messages;
+    } else {
+        *total_sessions += 1;
+        *total_messages += messages;
+        run_counted.insert(id.to_string(), messages);
+    }
+    Ok(())
+}
+
 impl Importer {
     pub fn new(archive: Arc<Archive>) -> Self {
         #[cfg(test)]
@@ -959,6 +986,9 @@ impl Importer {
         let mut total_sessions = 0u32;
         let mut total_messages = 0u32;
         let mut adapters_done = 0u32;
+        // A stored document can occur in several files or agents. The value is the message
+        // count already included in the run total.
+        let mut run_counted = HashMap::<String, u32>::new();
 
         for target in &targets_to_run {
             if self.cancelled() {
@@ -1014,9 +1044,8 @@ impl Importer {
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
-            // A session can occur in several files. None until the first accepted
-            // copy, then the message count already included in the run total.
-            let mut counted = HashMap::<String, Option<u32>>::new();
+            let mut agent_counted = HashSet::new();
+            let mut known_ids = HashSet::new();
             let progress_for = |known: u32, imported: u32, error: Option<String>| BatchProgress {
                 agent_id: target.adapter.id.clone(),
                 sessions_known: known,
@@ -1122,11 +1151,11 @@ impl Importer {
                                     known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
                                 )
                             });
-                            let before = counted.len();
+                            let before = known_ids.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {
-                                counted.entry(session.session.id.clone()).or_default();
+                                known_ids.insert(session.session.id.clone());
                             }
-                            agent_known += (counted.len() - before) as u32;
+                            agent_known += (known_ids.len() - before) as u32;
                         }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
@@ -1219,13 +1248,22 @@ impl Importer {
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
                                 self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
-                                let (sessions, messages) =
-                                    self.archive.source_totals(&key).map_err(|e| e.to_string())?;
+                                let ids = self.archive.source_session_ids(&key).map_err(|e| e.to_string())?;
                                 if !reread {
-                                    agent_known += sessions;
-                                    agent_imported += sessions;
-                                    total_sessions += sessions;
-                                    total_messages += messages;
+                                    for id in ids {
+                                        if known_ids.insert(id.clone()) {
+                                            agent_known += 1;
+                                        }
+                                        count_stored_session(
+                                            &self.archive,
+                                            &id,
+                                            &mut run_counted,
+                                            &mut agent_counted,
+                                            &mut total_sessions,
+                                            &mut total_messages,
+                                            &mut agent_imported,
+                                        )?;
+                                    }
                                 }
                                 skipped = true;
                                 continue;
@@ -1271,26 +1309,16 @@ impl Importer {
                             }
                             let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
                             if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
-                                for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {
-                                    let id = &session.session.id;
-                                    let stored = if partly {
-                                        Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)
-                                    } else {
-                                        None
-                                    };
-                                    let count = counted.get_mut(id).expect("listed session");
-                                    if let Some(previous) = count {
-                                        // The archive may have kept either copy or combined them.
-                                        total_messages -= *previous;
-                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
-                                        total_messages += *previous;
-                                    } else {
-                                        total_sessions += 1;
-                                        agent_imported += 1;
-                                        let messages = stored.unwrap_or(session.messages.len() as u32);
-                                        total_messages += messages;
-                                        *count = Some(messages);
-                                    }
+                                for id in outcome.stored_sessions.iter().filter(|id| !outcome.refused.contains(id)) {
+                                    count_stored_session(
+                                        &self.archive,
+                                        id,
+                                        &mut run_counted,
+                                        &mut agent_counted,
+                                        &mut total_sessions,
+                                        &mut total_messages,
+                                        &mut agent_imported,
+                                    )?;
                                 }
                             }
                             // A source the adapter could not read still yields a Failed batch with a
