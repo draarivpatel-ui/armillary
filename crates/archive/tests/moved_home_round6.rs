@@ -79,6 +79,25 @@ fn part(source: &SourceProvenance, agent_id: &str, main_native: &str, words: &[&
     taken
 }
 
+/// A taken-back part whose messages keep the sequence numbers they had in the chat, so the
+/// archive recognizes them as the same words.
+fn part_seqs(source: &SourceProvenance, agent_id: &str, main_native: &str, words: &[(u32, &str)]) -> NormalizedSession {
+    let id = stable_session_id(&source.store.id, &taken_back_id(main_native));
+    let messages = words
+        .iter()
+        .map(|(seq, text)| message(&id, *seq, text))
+        .collect::<Vec<_>>();
+    let mut taken = normalized(source, agent_id, &taken_back_id(main_native), &[]);
+    taken.session.id = id.clone();
+    taken.messages = messages;
+    for m in &mut taken.messages {
+        m.session_id = id.clone();
+    }
+    taken.session.parent_id = Some(stable_session_id(&source.store.id, main_native));
+    taken.session.native_parent_id = Some(main_native.into());
+    taken
+}
+
 fn batch(source: SourceProvenance, sessions: Vec<NormalizedSession>) -> ImportBatch {
     ImportBatch {
         source,
@@ -233,7 +252,7 @@ fn a_part_of_a_chat_that_lives_on_comes_in_after_the_old_entry_is_removed() {
         moved.clone(),
         vec![
             normalized(&moved, "claude-code", "chat-x", &["a", "b", "e"]),
-            part(&moved, "claude-code", "chat-x", &["f"]),
+            part_seqs(&moved, "claude-code", "chat-x", &[(4, "f")]),
         ],
     );
     advance_read(&mut rewound, 2);
@@ -390,7 +409,7 @@ fn a_chat_of_its_own_whose_last_words_are_taken_back_is_updated_at_once() {
         moved.clone(),
         vec![
             normalized(&moved, "claude-code", "chat-x", &["a", "b"]),
-            part(&moved, "claude-code", "chat-x", &["c"]),
+            part_seqs(&moved, "claude-code", "chat-x", &[(3, "c")]),
         ],
     );
     advance_read(&mut rewound, 2);
