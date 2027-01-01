@@ -20,6 +20,9 @@ pub struct ReadBoundary {
     /// that make up a root are then checked against credential stores only (.ssh, .aws and
     /// similar); every name below the root is checked in full.
     given_roots: Option<Vec<PathBuf>>,
+    /// Whether this root is Aider's legacy home store. This is read-time context, not part of the
+    /// file boundary's persisted identity.
+    aider_legacy_home: bool,
 }
 thread_local! {
     /// The stop check of the import running on this thread (R-1, r2 fix round 2). Set only by
@@ -109,7 +112,7 @@ impl ReadBoundary {
             let handle = open_absolute_directory(&canonical)?;
             roots.push((canonical, handle));
         }
-        Ok(Self { roots, refused: std::sync::Mutex::new(Vec::new()), given_roots: None })
+        Ok(Self { roots, refused: std::sync::Mutex::new(Vec::new()), given_roots: None, aider_legacy_home: false })
     }
     /// A boundary for project folders the user works in (the Switchboard's rules and config scan,
     /// P3-1). A project folder may have any name (keychain-app, notes.pem); it is refused only when
@@ -131,7 +134,17 @@ impl ReadBoundary {
             roots,
             refused: std::sync::Mutex::new(Vec::new()),
             given_roots: Some(approved_roots.to_vec()),
+            aider_legacy_home: false,
         })
+    }
+    /// Mark whether the approved root is Aider's legacy home store. Project folders keep the
+    /// one-file reading even when their own name is `.aider`.
+    pub fn with_aider_legacy_home(mut self, legacy_home: bool) -> Self {
+        self.aider_legacy_home = legacy_home;
+        self
+    }
+    pub(crate) fn aider_legacy_home(&self) -> bool {
+        self.aider_legacy_home
     }
     /// The credential check for one path: in full, or for a project boundary, in full below the
     /// root it belongs to and against credential stores above it.

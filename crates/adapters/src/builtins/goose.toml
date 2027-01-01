@@ -17,7 +17,7 @@ name = "Goose"
 vendor = "Block (Agentic AI Foundation)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "0.3.0-unverified"
+adapter_version = "0.5.1-unverified"
 homepage = "https://goose-docs.ai/"
 docs_url = "https://goose-docs.ai/"
 coverage = "history"
@@ -31,9 +31,11 @@ version_args = ["--version"]
 [detection.paths.macos]
 data_folders = [
     "~/.local/share/goose/sessions",
+    "$GOOSE_PATH_ROOT/data/sessions",
     "~/Library/Application Support/Block/goose/sessions"
 ]
 config_files = [
+    "$GOOSE_PATH_ROOT/config/config.yaml",
     "~/.config/goose/config.yaml"
 ]
 
@@ -43,6 +45,7 @@ data_folders = [
     "$GOOSE_PATH_ROOT/data/sessions"
 ]
 config_files = [
+    "$GOOSE_PATH_ROOT/config/config.yaml",
     "~/.config/goose/config.yaml"
 ]
 
@@ -53,6 +56,7 @@ data_folders = [
     "%GOOSE_PATH_ROOT%\\data\\sessions"
 ]
 config_files = [
+    "%GOOSE_PATH_ROOT%\\config\\config.yaml",
     "%APPDATA%\\Block\\goose\\config\\config.yaml"
 ]
 
@@ -80,6 +84,8 @@ linux = [
     "$GOOSE_PATH_ROOT/data/sessions/sessions.sqlite"
 ]
 windows = [
+    "%GOOSE_PATH_ROOT%\\data\\sessions\\sessions.db",
+    "%GOOSE_PATH_ROOT%\\data\\sessions\\sessions.sqlite",
     "%APPDATA%\\Block\\goose\\data\\sessions\\sessions.db",
     "%APPDATA%\\Block\\goose\\data\\sessions\\sessions.sqlite",
     "%APPDATA%\\Block\\goose\\sessions\\sessions.db",

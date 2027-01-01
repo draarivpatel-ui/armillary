@@ -49,11 +49,34 @@ export interface SessionFilter {
   from?: number;
   to?: number;
   status?: string;
+  /** Exact raw statuses in one displayed status group. */
+  statuses?: string[];
   model?: string;
   /** 1 to 200 (the core rejects anything else). */
   limit?: number;
   offset?: number;
   pinned?: boolean;
+}
+
+
+/** usage_report input: exactly the sessions_query filter, without its paging controls. */
+export type UsageFilter = Omit<SessionFilter, "limit" | "offset">;
+
+/** One exact agent or model sum. Null means unknown, never zero. */
+export interface UsageReportRow {
+  agent_id: string;
+  model: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  sessions: number;
+  approximate: boolean;
+}
+
+/** Token use for all chats that match the filter, independent of list paging. There is no total across agents. */
+export interface UsageReport {
+  rows: UsageReportRow[];
+  sessions_with_usage: number;
+  sessions_total: number;
 }
 
 /** search input filter (the query string is passed separately). */

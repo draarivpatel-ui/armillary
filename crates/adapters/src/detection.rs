@@ -1,6 +1,6 @@
 use crate::adapter_spec::AdapterDef;
 use crate::env::{Environment, FileSystem, TargetOs};
-use crate::path_expansion::expand_path;
+use crate::path_expansion::{absolute_any_os, env_rooted, expand_path};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -93,6 +93,9 @@ pub fn detect_agent(
     if let Some(paths) = platform_paths {
         for folder_pattern in &paths.data_folders {
             if let Ok(expanded) = expand_path(folder_pattern, os, env) {
+                if env_rooted(folder_pattern) && !absolute_any_os(&expanded) {
+                    continue;
+                }
                 if fs.exists(&expanded) && fs.is_dir(&expanded) {
                     // Shared folders stay listed as data the importer may read, but are
                     // never proof of installation; neither is anything cwd-relative.
@@ -108,6 +111,9 @@ pub fn detect_agent(
 
         for file_pattern in &paths.config_files {
             if let Ok(expanded) = expand_path(file_pattern, os, env) {
+                if env_rooted(file_pattern) && !absolute_any_os(&expanded) {
+                    continue;
+                }
                 if fs.exists(&expanded)
                     && fs.is_file(&expanded)
                     && !is_shared(file_pattern)

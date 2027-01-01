@@ -683,6 +683,21 @@
           {
             "family": "open-source-clis",
             "folders": [
+              "$PI_CODING_AGENT_DIR",
+              "$PI_CODING_AGENT_DIR/sessions",
+              "$PI_CODING_AGENT_SESSION_DIR",
+              "~/.pi/agent",
+              "~/.pi/agent/sessions"
+            ],
+            "history": true,
+            "id": "pi",
+            "kind": "cli",
+            "name": "Pi",
+            "vendor": "Earendil Works"
+          },
+          {
+            "family": "open-source-clis",
+            "folders": [
               "~/.config/pi-go"
             ],
             "history": false,
@@ -1613,6 +1628,17 @@
         "found": false,
         "history": false,
         "id": "pearai",
+        "version": null
+      }
+    },
+    {
+      "at": 30,
+      "name": "firstrun:agent",
+      "payload": {
+        "folders": [],
+        "found": false,
+        "history": true,
+        "id": "pi",
         "version": null
       }
     },
@@ -2914,7 +2940,7 @@
       "name": "firstrun:done",
       "payload": {
         "agentsFound": 14,
-        "catalogueSize": 81,
+        "catalogueSize": 82,
         "constellations": [
           {
             "agents": [
@@ -3763,6 +3789,21 @@
       {
         "family": "open-source-clis",
         "folders": [
+          "$PI_CODING_AGENT_DIR",
+          "$PI_CODING_AGENT_DIR/sessions",
+          "$PI_CODING_AGENT_SESSION_DIR",
+          "~/.pi/agent",
+          "~/.pi/agent/sessions"
+        ],
+        "history": true,
+        "id": "pi",
+        "kind": "cli",
+        "name": "Pi",
+        "vendor": "Earendil Works"
+      },
+      {
+        "family": "open-source-clis",
+        "folders": [
           "~/.config/pi-go"
         ],
         "history": false,
@@ -4058,6 +4099,9 @@
       "$GOOSE_PATH_ROOT/data/sessions",
       "$INTERPRETER_HOME/sessions",
       "$KIMI_CODE_HOME/sessions",
+      "$PI_CODING_AGENT_DIR",
+      "$PI_CODING_AGENT_DIR/sessions",
+      "$PI_CODING_AGENT_SESSION_DIR",
       "$QODER_CONFIG_DIR/projects",
       "~/.aider",
       "~/.augment/rules",
@@ -4129,6 +4173,8 @@
       "~/.openhands/conversations",
       "~/.openinterpreter/sessions",
       "~/.pearai",
+      "~/.pi/agent",
+      "~/.pi/agent/sessions",
       "~/.plandex-home-v2",
       "~/.pool",
       "~/.poolside",

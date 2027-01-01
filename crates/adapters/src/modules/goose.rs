@@ -374,10 +374,10 @@ pub fn read_from_snapshot(
                             }
                         }
 
+                        // Goose writes empty user rows for tool approvals it has already shown
+                        // (`operations.tool_approval` in metadata). They are not a message.
                         if blocks.is_empty() {
-                            blocks.push(ContentBlock::Text {
-                                text: String::new(),
-                            });
+                            continue;
                         }
 
                         let seq = (messages.len() + 1) as u32;

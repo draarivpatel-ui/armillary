@@ -31,6 +31,11 @@ describe("Folio presentation (DS)", () => {
     expect(first.textContent?.replace(/\s+/g, " ").trim()).toBe(`Show diff for ${visible}`);
   });
 
+  it("wraps an unbroken title instead of letting it push the find controls away", () => {
+    expect(FOLIO_CSS).toMatch(/\.folio-head > div:first-child \{[^}]*min-width: 0/);
+    expect(FOLIO_CSS).toMatch(/\.folio-head__title \{[^}]*overflow-wrap: anywhere/);
+  });
+
   it("puts the find field below the title when there is too little room beside it", () => {
     const rule = FOLIO_CSS.match(/@media \(max-width: (\d+)px\) \{\s*\.folio-head \{ flex-direction: column;/);
     // the app opens 1280 wide, and there the field stays beside the title

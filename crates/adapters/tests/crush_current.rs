@@ -209,3 +209,25 @@ fn failed_answers_attached_files_hidden_prompts_and_the_model_are_read() {
     assert_eq!(sessions[0].session.turns, 1);
     assert_eq!(sessions[0].session.model.as_deref(), Some("gpt-5"));
 }
+
+/// `<project>/.crush/crush.db` is the database of that project, even though the importer's approved
+/// root is only the `.crush` folder.
+#[test]
+fn the_project_folder_is_read_from_the_database_place() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("real-project");
+    let dir = project.join(".crush");
+    std::fs::create_dir_all(&dir).unwrap();
+    rusqlite::Connection::open(dir.join("crush.db")).unwrap().execute_batch(
+        &(SCHEMA.to_string() + r#"
+            INSERT INTO sessions VALUES ('s1', NULL, 'T', 1, 0, 0, 0.0, 2000, 1000);
+            INSERT INTO messages (id, session_id, role, parts, created_at, updated_at) VALUES
+                ('m1', 's1', 'user', '[{"type":"text","data":{"text":"hello"}}]', 1001, 1001);
+        "#),
+    ).unwrap();
+    // In a fixture the project itself is the approved root; fixture discovery descends to .crush.
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("crush").unwrap(), &project).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let expected = project.canonicalize().unwrap();
+    assert_eq!(sessions[0].session.project_root.as_deref(), Some(expected.to_string_lossy().as_ref()));
+}

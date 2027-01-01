@@ -3,7 +3,7 @@
 //! Debounced notify watcher re-imports on data folder changes.
 //! Emits `import:progress` payloads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +43,8 @@ thread_local! {
 pub struct ImportTarget {
     pub adapter: AdapterDef,
     pub data_dirs: Vec<PathBuf>,
+    /// Discovery problems worth showing with the import notices.
+    pub notes: Vec<String>,
 }
 
 /// A progress event on the `import:progress` stream.
@@ -72,9 +74,9 @@ pub struct ImportPayload {
     pub agent_id: String,
     /// "started" | "progress" | "finished" | "error"
     pub phase: String,
-    /// Sessions accepted into the archive so far (run total on the run-level "finished").
+    /// Distinct stored documents counted so far (run total on the run-level "finished").
     pub sessions_imported: u32,
-    /// Sessions discovered so far (grows while sources are listed).
+    /// Distinct session ids discovered or retained so far.
     pub sessions_known: u32,
     /// First source read error for the agent, or the failure reason for phase "error".
     pub error: Option<String>,
@@ -83,7 +85,7 @@ pub struct ImportPayload {
 }
 
 /// A per-batch observation for one agent, reported by `Importer::run_observed`.
-/// `sessions_known` grows as sources are listed; `sessions_imported` grows as batches are accepted.
+/// `sessions_known` and `sessions_imported` count distinct ids, not file rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchProgress {
     pub agent_id: String,
@@ -121,7 +123,15 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
         if adapter.history_sources.is_empty() {
             continue;
         }
-        let detection = detect_agent(&adapter, env, fs);
+        let hidden: BTreeSet<String> = moved_home_vars_for_adapter(&adapter)
+            .into_iter()
+            .filter(|name| !moved_variable_allowed(*name, &adapter, env, fs))
+            .map(|name| name.to_string())
+            .collect();
+        let hide_any = !hidden.is_empty();
+        let hidden_env = HiddenEnvironment { base: env, hidden };
+        let adapter_env: &dyn Environment = if hide_any { &hidden_env } else { env };
+        let detection = detect_agent(&adapter, adapter_env, fs);
         let mut data_dirs = detection.data_paths;
 
         // Also check if any history source base directory exists
@@ -138,9 +148,26 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
                             .and_then(|p| p.to_str())
                             .unwrap_or(prefix)
                     };
+                    if prefix == pattern && orrery_adapters::path_expansion::env_rooted(pattern) {
+                        // An exact env-rooted path has no wildcard prefix. If one ever names a file,
+                        // its parent is the store root; the file itself must not become a data directory.
+                        if let Ok(expanded_file) = orrery_adapters::path_expansion::expand_path(pattern, os, adapter_env) {
+                            if orrery_adapters::path_expansion::absolute_any_os(&expanded_file) && fs.is_file(&expanded_file) {
+                                if let Some(parent) = expanded_file.parent() {
+                                    let parent = parent.to_path_buf();
+                                    if fs.exists(&parent) && fs.is_dir(&parent) && !data_dirs.contains(&parent) {
+                                        data_dirs.push(parent);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !base_dir_str.is_empty() {
-                        if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(base_dir_str, os, env) {
-                            if fs.exists(&expanded) && fs.is_dir(&expanded) {
+                        if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(base_dir_str, os, adapter_env) {
+                            let invalid_env_root = orrery_adapters::path_expansion::env_rooted(base_dir_str)
+                                && !orrery_adapters::path_expansion::absolute_any_os(&expanded);
+                            if !invalid_env_root && fs.exists(&expanded) && fs.is_dir(&expanded) {
                                 if !data_dirs.contains(&expanded) {
                                     data_dirs.push(expanded);
                                 }
@@ -151,22 +178,292 @@ pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<Impor
             }
         }
 
-        // Deduplicate and filter out nested subdirectories
-        data_dirs.sort();
-        data_dirs.dedup();
-        let mut deduplicated: Vec<PathBuf> = Vec::new();
-        for dir in data_dirs {
-            let is_nested = deduplicated.iter().any(|parent| dir.starts_with(parent));
-            if !is_nested {
-                deduplicated.push(dir);
-            }
+        if adapter.id == "pi" {
+            data_dirs = pi_session_data_dirs(data_dirs, os, adapter_env, fs);
         }
+
+        let mut notes = Vec::new();
+        if adapter.id == "crush" {
+            let listed = crush_projects(&data_dirs, fs);
+            notes = listed.notes;
+            // The list is only a discovery hint. Count its cap after canonical duplicates and
+            // nested entries are gone, so harmless repeats cannot use up the places of real projects.
+            let base = dedupe_nested(data_dirs);
+            let mut projects = Vec::new();
+            for dir in dedupe_nested(listed.dirs) {
+                if base.iter().any(|parent| dir.starts_with(parent)) {
+                    continue;
+                }
+                projects.push(dir);
+            }
+            if projects.len() > 500 {
+                notes.push(format!(
+                    "Crush lists {} projects; the first 500 in sorted path order are read and {} are left out",
+                    projects.len(),
+                    projects.len() - 500
+                ));
+                projects.truncate(500);
+            }
+            data_dirs = base;
+            data_dirs.extend(projects);
+        }
+        let default_dirs = declared_default_data_dirs(&adapter, env);
+        let deduplicated = dedupe_data_dirs(data_dirs, os, &default_dirs);
 
         if detection.installed || !deduplicated.is_empty() {
             targets.push(ImportTarget {
                 adapter,
                 data_dirs: deduplicated,
+                notes,
             });
+        }
+    }
+    targets
+}
+
+fn dedupe_nested(data_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut data_dirs = data_dirs;
+    data_dirs.sort();
+    data_dirs.dedup();
+    let mut deduplicated: Vec<PathBuf> = Vec::new();
+    for dir in data_dirs {
+        let is_nested = deduplicated.iter().any(|parent| dir.starts_with(parent));
+        if !is_nested {
+            deduplicated.push(dir);
+        }
+    }
+    deduplicated
+}
+
+#[derive(Default)]
+struct CrushProjects {
+    dirs: Vec<PathBuf>,
+    notes: Vec<String>,
+}
+
+/// Crush keeps the chats of a project in the project's own folder and lists these folders in a file of its
+/// own. Without the list only the project that Armillary was started in would be read. One missing or
+/// malformed entry never decides about the others.
+fn crush_projects(data_dirs: &[PathBuf], fs: &dyn FileSystem) -> CrushProjects {
+    let mut found = CrushProjects::default();
+    let mut outside = Vec::new();
+    for dir in data_dirs {
+        let list_path = dir.join("projects.json");
+        if !fs.exists(&list_path) {
+            continue;
+        }
+        // The discovery file system is the scope and size boundary here: under ARMILLARY_DETECT_SCOPE=home it
+        // refuses paths outside home, and every implementation reads at most 4 MiB of this metadata file.
+        let bytes = match fs.read_file(&list_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let why = if err.to_string().contains("exceeds 4 MiB") {
+                    "is larger than 4 MiB".to_string()
+                } else {
+                    format!("could not be read: {err}")
+                };
+                found.notes.push(format!("Crush project list {} {why}", list_path.display()));
+                continue;
+            }
+        };
+        let list: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(err) => {
+                found.notes.push(format!("Crush project list {} could not be understood: {err}", list_path.display()));
+                continue;
+            }
+        };
+        let Some(entries) = list["projects"].as_array() else {
+            found.notes.push(format!("Crush project list {} has no projects array", list_path.display()));
+            continue;
+        };
+        for entry in entries {
+            let Some(data_dir) = entry["data_dir"].as_str() else { continue };
+            let dir = PathBuf::from(data_dir);
+            if !dir.is_absolute() {
+                continue;
+            }
+            if !fs.allows(&dir) {
+                if !outside.contains(&dir) {
+                    outside.push(dir);
+                }
+                continue;
+            }
+            if fs.is_file(&dir.join("crush.db")) {
+                found.dirs.push(canonical_or_same(dir));
+            }
+        }
+    }
+    if !outside.is_empty() {
+        found.notes.push(format!("{} Crush projects outside the allowed folders were not read", outside.len()));
+    }
+    found
+}
+
+/// Pi's agent folder also holds settings, extensions and credentials. Imports may use only its
+/// `sessions` folder; a custom session folder from `PI_CODING_AGENT_SESSION_DIR` is already the
+/// exact folder and stays as it is.
+fn pi_session_data_dirs(
+    data_dirs: Vec<PathBuf>,
+    os: orrery_adapters::env::TargetOs,
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+) -> Vec<PathBuf> {
+    let mut agent_roots = Vec::new();
+    for pattern in ["~/.pi/agent", "$PI_CODING_AGENT_DIR"] {
+        if let Ok(path) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
+            agent_roots.push(canonical_or_same(path));
+        }
+    }
+    data_dirs
+        .into_iter()
+        .filter_map(|dir| {
+            if agent_roots.iter().any(|root| root == &canonical_or_same(dir.clone())) {
+                let sessions = dir.join("sessions");
+                fs.is_dir(&sessions).then_some(sessions)
+            } else {
+                Some(dir)
+            }
+        })
+        .collect()
+}
+
+/// Whether a known project folder sits in a place macOS protects with a folder permission.
+/// The check is deliberately lexical and happens before the path is touched. HOME comes from the
+/// same Environment as the rest of discovery; without a usable HOME no project folder is allowed.
+fn macos_protected_project_path(path: &Path, env: &dyn Environment) -> bool {
+    if env.os() != orrery_adapters::env::TargetOs::Macos {
+        return false;
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    let lower = text.to_lowercase();
+    if lower == "/volumes"
+        || lower == "/network"
+        || lower.starts_with("/volumes/")
+        || lower.starts_with("/network/")
+    {
+        return true;
+    }
+    let Some(home) = usable_home(env) else { return true };
+    let home = home.to_string_lossy().replace('\\', "/");
+    let home = home.trim_end_matches('/').to_lowercase();
+    [
+        "desktop",
+        "documents",
+        "downloads",
+        "library",
+        "movies",
+        "music",
+        "pictures",
+    ]
+    .iter()
+    .any(|name| lower.starts_with(&format!("{home}/{name}/")) || lower == format!("{home}/{name}"))
+}
+
+fn usable_home(env: &dyn Environment) -> Option<PathBuf> {
+    env.home_dir().filter(|home| !home.as_os_str().is_empty())
+}
+
+/// The first path itself or one of its parents that exists, without following the last component.
+fn first_existing_parent(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(path) = current {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Some(path.to_path_buf());
+        }
+        current = path.parent();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn same_device_as_home(path: &Path, home: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(path) = first_existing_parent(path) else { return false };
+    let Some(home) = first_existing_parent(home) else { return false };
+    let (Ok(path_meta), Ok(home_meta)) = (
+        std::fs::symlink_metadata(&path),
+        std::fs::symlink_metadata(&home),
+    ) else {
+        return false;
+    };
+    path_meta.dev() == home_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn same_device_as_home(_path: &Path, _home: &Path) -> bool {
+    true
+}
+
+#[derive(Default)]
+struct AiderProjects {
+    present: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+}
+
+/// Project folders the archive already knows whose own Aider history file may be read.
+/// This is deliberately not a search: every candidate comes from an archived chat of another
+/// agent, and the Aider reader opens only `.aider.chat.history.md` at that folder. Project
+/// folders are filtered before they are canonicalised; the device comparison uses lstat of the
+/// first existing parent so a project on another disk than HOME is never touched further.
+fn aider_project_dirs(
+    archive: &Archive,
+    existing: &[PathBuf],
+    env: &dyn Environment,
+) -> Result<AiderProjects, ArchiveError> {
+    let mut projects = AiderProjects::default();
+    let Some(home) = usable_home(env) else { return Ok(projects) };
+    let mut seen: std::collections::HashSet<PathBuf> = existing
+        .iter()
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        .collect();
+    for project in archive.projects()? {
+        let path = PathBuf::from(project.root);
+        if !path.is_absolute()
+            || macos_protected_project_path(&path, env)
+            || !same_device_as_home(&path, &home)
+        {
+            continue;
+        }
+        // Only an absent folder can be the old end of a rename. An inaccessible
+        // folder or a broken link is not evidence that a project moved.
+        if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            projects.missing.push(path);
+            continue;
+        }
+        let Ok(real) = path.canonicalize() else { continue };
+        if macos_protected_project_path(&real, env)
+            || !same_device_as_home(&real, &home)
+            || !real.is_dir()
+            || real.parent().is_none()
+        {
+            continue;
+        }
+        if seen.insert(real.clone()) {
+            projects.present.push(real);
+        }
+    }
+    Ok(projects)
+}
+
+/// Discover targets, then make sure an Aider target exists when project-file consent and archived
+/// project roots make one useful. Project folders are not put in `data_dirs`: the watcher watches
+/// exactly those dirs, and project folders must not be watched. Importer runs that are allowed to
+/// read them derive the current list from the archive themselves.
+pub fn discover_targets_with_archive(
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+    archive: &Archive,
+    aider_project_files: bool,
+) -> Vec<ImportTarget> {
+    let mut targets = discover_targets(env, fs);
+    if !aider_project_files {
+        return targets;
+    }
+    let have_aider = targets.iter().any(|target| target.adapter.id == "aider");
+    if !have_aider && archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false) {
+        if let Some(adapter) = builtin_adapters().into_iter().find(|adapter| adapter.id == "aider") {
+            targets.push(ImportTarget { adapter, data_dirs: Vec::new(), notes: vec![] });
         }
     }
     targets
@@ -204,11 +501,93 @@ struct CanonicalHomeEnvironment<'a> {
 
 /// The canonical form of `path`, or `path` itself when it cannot be canonicalised (it does not
 /// exist, or this is Windows where a canonical path carries the `\\?\` prefix).
+
 fn canonical_or_same(path: PathBuf) -> PathBuf {
     if cfg!(windows) {
         return path;
     }
     path.canonicalize().unwrap_or(path)
+}
+
+fn data_dir_key(path: &Path) -> String {
+    let canonical = canonical_or_same(path.to_path_buf());
+    let mut key = canonical.to_string_lossy().replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') && !(key.len() == 3 && key.as_bytes()[1] == b':') {
+        key.pop();
+    }
+    key
+}
+
+fn same_or_nested_key(child: &str, parent: &str) -> bool {
+    child == parent
+        || (child.len() > parent.len()
+            && child.starts_with(parent)
+            && (parent == "/" || child.as_bytes().get(parent.len()) == Some(&b'/')))
+}
+
+/// Canonicalises data folders and removes exact aliases and folders nested in another root.
+/// Exact aliases are the same file only when their device and file number say so (or, where a
+/// platform cannot answer that, their canonical spelling is exactly the same). Letters alone are
+/// never folded away: two case-only different folders on a case-sensitive filesystem stay two.
+/// When a broad root nests a default root, the default root wins so its store identity cannot move.
+fn dedupe_data_dirs(
+    data_dirs: Vec<PathBuf>,
+    _os: orrery_adapters::env::TargetOs,
+    default_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    struct Entry {
+        dir: PathBuf,
+        key: String,
+        number: Option<(u64, u64)>,
+        default: bool,
+    }
+    let same_entry = |a: &Entry, b: &Entry| match (a.number, b.number) {
+        (Some(one), Some(two)) => one == two,
+        _ => a.key == b.key,
+    };
+    let entries: Vec<Entry> = data_dirs
+        .into_iter()
+        .map(|dir| {
+            let canonical = canonical_or_same(dir);
+            let key = data_dir_key(&canonical);
+            let number = file_number(&canonical);
+            let default = default_dirs
+                .iter()
+                .any(|default| same_file_or_path(default, &canonical));
+            Entry {
+                dir: canonical,
+                key,
+                number,
+                default,
+            }
+        })
+        .collect();
+    let mut keep = vec![true; entries.len()];
+    for i in 0..entries.len() {
+        for j in 0..entries.len() {
+            if i == j {
+                continue;
+            }
+            let child = &entries[i];
+            let parent = &entries[j];
+            if same_entry(child, parent) {
+                if j < i {
+                    keep[i] = false;
+                }
+            } else if same_or_nested_key(&child.key, &parent.key) {
+                if child.default && !parent.default {
+                    keep[j] = false;
+                } else {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(entry, keep)| keep.then_some(entry.dir))
+        .collect()
 }
 
 impl<'a> Environment for CanonicalHomeEnvironment<'a> {
@@ -228,10 +607,335 @@ impl<'a> Environment for CanonicalHomeEnvironment<'a> {
     }
 }
 
+fn pattern_uses_var(pattern: &str, name: &str) -> bool {
+    pattern.contains(&format!("${name}"))
+        || pattern.contains(&format!("${{{name}}}"))
+        || pattern.contains(&format!("%{name}%"))
+}
+
+fn for_each_adapter_pattern(adapter: &AdapterDef, mut each: impl FnMut(&str)) {
+    for paths in adapter.detection.paths.values() {
+        for pattern in paths.data_folders.iter().chain(paths.config_files.iter()) {
+            each(pattern);
+        }
+    }
+    for source in &adapter.history_sources {
+        for patterns in source.paths.values() {
+            for pattern in patterns {
+                each(pattern);
+            }
+        }
+    }
+}
+
+fn for_each_adapter_pattern_at_os(adapter: &AdapterDef, os_key: &str, mut each: impl FnMut(&str)) {
+    if let Some(paths) = adapter
+        .detection
+        .paths
+        .get(os_key)
+        .or_else(|| adapter.detection.paths.get("default"))
+    {
+        for pattern in paths.data_folders.iter().chain(paths.config_files.iter()) {
+            each(pattern);
+        }
+    }
+    for source in &adapter.history_sources {
+        if let Some(patterns) = source.paths.get(os_key).or_else(|| source.paths.get("default")) {
+            for pattern in patterns {
+                each(pattern);
+            }
+        }
+    }
+}
+
+/// The moved-home variables this adapter itself documents, never the variables of another agent.
+fn moved_home_vars_for_adapter(adapter: &AdapterDef) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for_each_adapter_pattern(adapter, |pattern| {
+        for name in orrery_adapters::path_expansion::MOVED_HOME_VARS {
+            if pattern_uses_var(pattern, name) {
+                out.insert(name);
+            }
+        }
+    });
+    out
+}
+
+fn trim_path_end(text: &str) -> &str {
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        text
+    } else {
+        trimmed
+    }
+}
+
+fn variable_root(name: &str, env: &dyn Environment) -> Option<PathBuf> {
+    let value = env.var(name)?;
+    let mut text = trim_path_end(value.trim_end_matches(['\r', '\n'])).to_string();
+    if text.is_empty() {
+        return None;
+    }
+    if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+        let home = env.home_dir()?;
+        let rest = if text == "~" { "" } else { &text[2..] };
+        let home = home.to_string_lossy();
+        text = if rest.is_empty() {
+            home.to_string()
+        } else {
+            format!("{}/{}", home.trim_end_matches(['/', '\\']), rest)
+        };
+    }
+    let root = PathBuf::from(&text);
+    orrery_adapters::path_expansion::absolute_any_os(&root).then(|| canonical_or_same(root))
+}
+
+/// Broad roots are never agent folders. This also covers a variable pointed at the home folder
+/// or one of its parents, where a coincidental `projects` or `sessions` name must not count.
+fn unsafe_variable_root(root: &Path, env: &dyn Environment) -> bool {
+    if root.parent().is_none() {
+        return true;
+    }
+    let Some(home) = env.home_dir() else {
+        return false;
+    };
+    let home = canonical_or_same(home);
+    root == home || home.starts_with(root)
+}
+
+fn file_number(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn same_file_or_path(a: &Path, b: &Path) -> bool {
+    match (file_number(a), file_number(b)) {
+        (Some(one), Some(two)) => one == two,
+        _ => canonical_or_same(a.to_path_buf()) == canonical_or_same(b.to_path_buf()),
+    }
+}
+
+fn uses_moved_var(pattern: &str, vars: &BTreeSet<&'static str>) -> bool {
+    vars.iter().any(|name| pattern_uses_var(pattern, *name))
+}
+
+fn push_absolute_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if orrery_adapters::path_expansion::absolute_any_os(&dir) && !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
+/// Data folders declared by patterns that do not use this agent's moved-home variables. They
+/// need not exist: this is the identity of the default locations, used before any filesystem scan.
+fn declared_default_data_dirs(adapter: &AdapterDef, env: &dyn Environment) -> Vec<PathBuf> {
+    let vars = moved_home_vars_for_adapter(adapter);
+    let os = env.os();
+    let os_key = os.as_str();
+    let mut out = Vec::new();
+
+    if let Some(paths) = adapter
+        .detection
+        .paths
+        .get(os_key)
+        .or_else(|| adapter.detection.paths.get("default"))
+    {
+        for pattern in &paths.data_folders {
+            // Pi detects the agent directory, but its history store is only
+            // the sessions child declared by the history patterns below.
+            if adapter.id == "pi" {
+                continue;
+            }
+            if uses_moved_var(pattern, &vars) {
+                continue;
+            }
+            if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(pattern, os, env) {
+                if !(orrery_adapters::path_expansion::env_rooted(pattern)
+                    && !orrery_adapters::path_expansion::absolute_any_os(&expanded))
+                {
+                    push_absolute_dir(&mut out, expanded);
+                }
+            }
+        }
+    }
+
+    for source in &adapter.history_sources {
+        let Some(patterns) = source
+            .paths
+            .get(os_key)
+            .or_else(|| source.paths.get("default"))
+        else {
+            continue;
+        };
+        for pattern in patterns {
+            if uses_moved_var(pattern, &vars) {
+                continue;
+            }
+            let prefix = pattern.split(['*', '?', '[']).next().unwrap_or(pattern);
+            let base_dir_str = if prefix.ends_with('/') || prefix.ends_with('\\') {
+                prefix.trim_end_matches(['/', '\\'])
+            } else {
+                std::path::Path::new(prefix)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(prefix)
+            };
+            if prefix == pattern && orrery_adapters::path_expansion::env_rooted(pattern) {
+                if let Ok(expanded_file) =
+                    orrery_adapters::path_expansion::expand_path(pattern, os, env)
+                {
+                    if let Some(parent) = expanded_file.parent() {
+                        push_absolute_dir(&mut out, parent.to_path_buf());
+                    }
+                }
+            } else if !base_dir_str.is_empty() {
+                if let Ok(expanded) =
+                    orrery_adapters::path_expansion::expand_path(base_dir_str, os, env)
+                {
+                    push_absolute_dir(&mut out, expanded);
+                }
+            }
+        }
+    }
+    out
+}
+
+struct MovedHomeContext {
+    roots: Vec<PathBuf>,
+    defaults: Vec<PathBuf>,
+}
+
+impl MovedHomeContext {
+    fn new(adapter: &AdapterDef, env: &dyn Environment) -> Self {
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let roots = moved_home_vars_for_adapter(adapter)
+            .into_iter()
+            .filter(|name| moved_variable_allowed(name, adapter, env, &fs))
+            .filter_map(|name| variable_root(name, env))
+            .collect();
+        Self {
+            roots,
+            defaults: declared_default_data_dirs(adapter, env),
+        }
+    }
+
+    fn contains(&self, dir: &Path) -> bool {
+        let dir = canonical_or_same(dir.to_path_buf());
+        if self
+            .defaults
+            .iter()
+            .any(|default| same_file_or_path(default, &dir))
+        {
+            return false;
+        }
+        self.roots.iter().any(|root| dir.starts_with(root))
+    }
+}
+
+/// Whether a target folder is explained by a documented moved-home variable of this agent, and
+/// is not simply that agent's default folder. Such a folder is often outside the real home on
+/// purpose; it must never be mistaken for a test sandbox whose first component is the home folder.
+fn inside_moved_home_value(dir: &Path, base_env: &dyn Environment, adapter: &AdapterDef) -> bool {
+    MovedHomeContext::new(adapter, base_env).contains(dir)
+}
+
+fn bare_variable_pattern(pattern: &str, name: &str) -> bool {
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    let dollar = format!("${name}");
+    let braced = format!("${{{name}}}");
+    let windows = format!("%{name}%");
+    trimmed == dollar.as_str() || trimmed == braced.as_str() || trimmed == windows.as_str()
+}
+
+/// Whether a moved variable points at something with this agent's own shape. A bare variable
+/// that is itself the data root does not count merely because the folder exists; a declared file
+/// or agent-named subfolder of the same agent must exist. This keeps an empty or coincidental
+/// folder from becoming a recursive scan root while leaving the default folder untouched.
+fn moved_variable_has_agent_structure(
+    name: &str,
+    adapter: &AdapterDef,
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+) -> bool {
+    let os = env.os();
+    let mut found = false;
+    for_each_adapter_pattern_at_os(adapter, os.as_str(), |pattern| {
+        if found || !pattern_uses_var(pattern, name) || bare_variable_pattern(pattern, name) {
+            return;
+        }
+        let prefix = pattern.split(['*', '?', '[']).next().unwrap_or(pattern);
+        let candidate = if prefix == pattern {
+            pattern
+        } else if prefix.ends_with('/') || prefix.ends_with('\\') {
+            prefix.trim_end_matches(['/', '\\'])
+        } else {
+            std::path::Path::new(prefix)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or(prefix)
+        };
+        if candidate.is_empty() {
+            return;
+        }
+        if let Ok(expanded) = orrery_adapters::path_expansion::expand_path(candidate, os, env) {
+            if fs.exists(&expanded) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+fn moved_variable_allowed(
+    name: &str,
+    adapter: &AdapterDef,
+    env: &dyn Environment,
+    fs: &dyn FileSystem,
+) -> bool {
+    let Some(root) = variable_root(name, env) else {
+        return false;
+    };
+    !unsafe_variable_root(&root, env) && moved_variable_has_agent_structure(name, adapter, env, fs)
+}
+
+struct HiddenEnvironment<'a> {
+    base: &'a dyn Environment,
+    hidden: BTreeSet<String>,
+}
+
+impl<'a> Environment for HiddenEnvironment<'a> {
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.base.home_dir()
+    }
+    fn var(&self, key: &str) -> Option<String> {
+        if self.hidden.contains(key) {
+            None
+        } else {
+            self.base.var(key)
+        }
+    }
+    fn os(&self) -> orrery_adapters::env::TargetOs {
+        self.base.os()
+    }
+}
+
+
 /// Infer the effective home directory from target data directories if they live in a test sandbox.
 fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Option<PathBuf> {
     for target in targets {
         for dir in &target.data_dirs {
+            if inside_moved_home_value(dir, base_env, &target.adapter) {
+                continue;
+            }
             if let Some(sys_home) = base_env.home_dir() {
                 if let (Ok(can_dir), Ok(can_home)) = (dir.canonicalize(), sys_home.canonicalize()) {
                     if can_dir.starts_with(&can_home) {
@@ -300,6 +1004,11 @@ pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model:
     )
 }
 
+
+fn shell_system_environment() -> orrery_adapters::shell_env::ShellPathEnvironment<orrery_adapters::env::SystemEnvironment> {
+    orrery_adapters::shell_env::ShellPathEnvironment::new(orrery_adapters::env::SystemEnvironment)
+}
+
 fn infer_home_from_file_path(file: &Path) -> Option<PathBuf> {
     let s = file.to_string_lossy();
     let markers = [
@@ -327,13 +1036,31 @@ pub struct StoreFinder {
     adapters: HashMap<String, AdapterDef>,
     /// The targets under each home, `None` for the home of this process.
     targets: HashMap<Option<PathBuf>, Vec<ImportTarget>>,
+    /// The store of the files in one folder, by agent.
+    folders: HashMap<(String, PathBuf), armillary_model::StoreIdentity>,
 }
 
 impl StoreFinder {
     /// Resolve the canonical store identity for a given session file belonging to an agent.
     /// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
     /// falling back to custom roots or the containing directory, and calls `store_identity`.
+    /// The file is no link, so the answer is the same for every file of its folder.
     pub fn resolve(
+        &mut self,
+        agent_id: &str,
+        file_path: &Path,
+        custom_roots: Option<&HashMap<String, PathBuf>>,
+    ) -> armillary_model::StoreIdentity {
+        let folder = (agent_id.to_string(), file_path.parent().unwrap_or(file_path).to_path_buf());
+        if let Some(store) = self.folders.get(&folder) {
+            return store.clone();
+        }
+        let store = self.resolve_file(agent_id, file_path, custom_roots);
+        self.folders.insert(folder, store.clone());
+        store
+    }
+
+    fn resolve_file(
         &mut self,
         agent_id: &str,
         file_path: &Path,
@@ -348,6 +1075,7 @@ impl StoreFinder {
                     family: "Other".into(),
                     kind: "cli".into(),
                     adapter_version: "1.0.0".into(),
+                    children_count_own_usage: false,
                     store_namespace: None,
                     homepage: None,
                     docs_url: None,
@@ -384,7 +1112,7 @@ impl StoreFinder {
 
         // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
         let targets = self.targets.entry(infer_home_from_file_path(&canonical_file)).or_insert_with_key(|home| {
-            let sys_env = orrery_adapters::env::SystemEnvironment;
+            let sys_env = shell_system_environment();
             let fs = orrery_adapters::env::SystemFileSystem;
             match home {
                 Some(home) => discover_targets(&ScopedEnvironment { base: &sys_env, home: home.clone() }, &fs),
@@ -500,7 +1228,7 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
 }
 
 /// Plain file notices retained for the Field Guide until the source is repaired or removed.
-pub(crate) const NOTICES: [&str; 4] = ["limit", "damaged_line", "left_out", "conflict"];
+pub(crate) const NOTICES: [&str; 7] = ["limit", "damaged_line", "left_out", "conflict", "discovery", "damaged_sidecar", "reader_panic"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -528,6 +1256,8 @@ pub struct Importer {
     epoch: u64,
     /// `Archive::emptied` when this importer was made. Its batches do not come into an archive emptied later.
     emptied: usize,
+    /// Whether the consent record allows Aider history files in project folders.
+    aider_project_files: bool,
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
@@ -588,6 +1318,33 @@ pub(crate) fn current_epoch() -> u64 {
     IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Add one stored document to the run counts. When several sources hold or merge into it, the
+/// newest archive count replaces the earlier one instead of adding the document again.
+fn count_stored_session(
+    archive: &Archive,
+    id: &str,
+    run_counted: &mut HashMap<String, u32>,
+    agent_counted: &mut HashSet<String>,
+    total_sessions: &mut u32,
+    total_messages: &mut u32,
+    agent_imported: &mut u32,
+) -> Result<(), String> {
+    let messages = archive.session_message_count(id).map_err(|e| e.to_string())?;
+    if agent_counted.insert(id.to_string()) {
+        *agent_imported += 1;
+    }
+    if let Some(previous) = run_counted.get_mut(id) {
+        *total_messages -= *previous;
+        *previous = messages;
+        *total_messages += messages;
+    } else {
+        *total_sessions += 1;
+        *total_messages += messages;
+        run_counted.insert(id.to_string(), messages);
+    }
+    Ok(())
+}
+
 impl Importer {
     pub fn new(archive: Arc<Archive>) -> Self {
         #[cfg(test)]
@@ -596,9 +1353,21 @@ impl Importer {
             emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
+            aider_project_files: false,
             #[cfg(test)]
             _cancel_guard,
         }
+    }
+
+    /// Allow Aider project-local history files for this run. Production callers set this only
+    /// after reading the consent file; tests and library callers get the safe default.
+    pub fn with_aider_project_files(mut self, allowed: bool) -> Self {
+        self.aider_project_files = allowed;
+        self
+    }
+
+    pub(crate) fn aider_project_files_allowed(&self) -> bool {
+        self.aider_project_files
     }
 
     /// An importer that belongs to an earlier cancel epoch. The watcher takes the epoch when the
@@ -608,6 +1377,7 @@ impl Importer {
             emptied: archive.emptied(),
             archive,
             epoch,
+            aider_project_files: false,
             #[cfg(test)]
             _cancel_guard: cancel_test_guard(),
         }
@@ -633,6 +1403,7 @@ impl Importer {
         self.cancelled()
     }
 
+
     /// Run (a subset of) the targets and write their batches into the archive.
     /// `agent_filter` limits the run to one adapter id when set.
     pub fn run(
@@ -641,7 +1412,7 @@ impl Importer {
         agent_filter: Option<&str>,
         emit: &dyn Fn(ImportProgress),
     ) -> Result<ImportSummary, String> {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
             let scoped = ScopedEnvironment { base: &base_env, home };
             self.run_with_env(targets, agent_filter, &scoped, emit)
@@ -795,7 +1566,7 @@ impl Importer {
         agent_filter: Option<&str>,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         if let Some(home) = infer_home_dir(targets, &base_env) {
             let scoped = ScopedEnvironment { base: &base_env, home };
             self.run_reporting(targets, agent_filter, &scoped, emit)
@@ -806,11 +1577,21 @@ impl Importer {
 
     /// Only clear notices for the agents the watcher currently knows about.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
-        let base_env = orrery_adapters::env::SystemEnvironment;
+        let base_env = shell_system_environment();
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
             Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
             None => self.run_selected(targets, &wanted, &base_env, emit),
+        };
+    }
+
+    /// Run one already discovered agent with the same environment choice as the other watcher imports.
+    fn run_agent_inferred(&self, targets: &[ImportTarget], agent_id: &str, emit: &dyn Fn(ImportPayload)) {
+        let (base_env, _) = crate::archive_api::scope::detection_env();
+        let base = base_env.as_ref();
+        let _ = match infer_home_dir(targets, base) {
+            Some(home) => self.run_reporting(targets, Some(agent_id), &ScopedEnvironment { base, home }, emit),
+            None => self.run_reporting(targets, Some(agent_id), base, emit),
         };
     }
 
@@ -841,11 +1622,16 @@ impl Importer {
     ) -> Result<ImportSummary, String> {
         let canonical = CanonicalHomeEnvironment { base: env };
         let env: &dyn Environment = &canonical;
-        let targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
+        let mut targets_to_run: Vec<&ImportTarget> = if let Some(agent_id) = agent_filter {
             targets.iter().filter(|t| t.adapter.id == agent_id).collect()
         } else {
             targets.iter().collect()
         };
+        if agent_filter.is_none() {
+            // Aider reads only project folders already known from other chats. Let those chats
+            // come in first on a first scan; later scans use the archive as it is then.
+            targets_to_run.sort_by_key(|target| target.adapter.id == "aider");
+        }
 
         let adapters_total = targets_to_run.len() as u32;
 
@@ -860,6 +1646,9 @@ impl Importer {
         let mut total_sessions = 0u32;
         let mut total_messages = 0u32;
         let mut adapters_done = 0u32;
+        // A stored document can occur in several files or agents. The value is the message
+        // count already included in the run total.
+        let mut run_counted = HashMap::<String, u32>::new();
 
         for target in &targets_to_run {
             if self.cancelled() {
@@ -867,14 +1656,56 @@ impl Importer {
             }
             // Register adapter catalogue metadata in archive
             let _ = self.archive.register_agent(&catalogue_agent(&target.adapter));
+            self.archive
+                .register_adapter_usage_rule(
+                    &target.adapter.id,
+                    &target.adapter.adapter_version,
+                    target.adapter.children_count_own_usage,
+                )
+                .map_err(|e| e.to_string())?;
+            if !target.notes.is_empty() {
+                if let Some(root) = target.data_dirs.first() {
+                    let store = store_identity(&target.adapter, root);
+                    let provenance = armillary_model::SourceProvenance {
+                        store,
+                        source_id: "discovery".into(),
+                        adapter_id: target.adapter.id.clone(),
+                        adapter_version: target.adapter.adapter_version.clone(),
+                        source_path: format!("source:{}-discovery", target.adapter.id),
+                        file_identity: "discovery".into(),
+                        generation: 1,
+                        checkpoint: armillary_model::Checkpoint {
+                            revision: 1,
+                            offset: 0,
+                            records: 0,
+                            digest: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                        },
+                    };
+                    let source_key = provenance.key();
+                    seen.push(source_key.clone());
+                    let _ = self.archive.clear_diagnostics(&source_key);
+                    let _ = self.archive.import_batch_since(&ImportBatch {
+                        source: provenance,
+                        mode: armillary_model::ImportMode::Snapshot,
+                        read_status: ReadStatus::Failed,
+                        sessions: vec![],
+                        diagnostics: vec![ImportDiagnostic {
+                            source_key,
+                            code: "discovery".into(),
+                            message: target.notes.join("; "),
+                            retryable: true,
+                        }],
+                        live_updates: vec![],
+                    }, self.emptied);
+                }
+            }
             // The other agents whose sessions came from this one and that are registered.
             let mut named = std::collections::HashSet::new();
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
-            // A session can occur in several files. None until the first accepted
-            // copy, then the message count already included in the run total.
-            let mut counted = HashMap::<String, Option<u32>>::new();
+            let mut agent_counted = HashSet::new();
+            let mut known_ids = HashSet::new();
             let progress_for = |known: u32, imported: u32, error: Option<String>| BatchProgress {
                 agent_id: target.adapter.id.clone(),
                 sessions_known: known,
@@ -882,8 +1713,18 @@ impl Importer {
                 error,
             };
 
+            let mut data_dirs = target.data_dirs.clone();
+            let mut missing_projects = Vec::new();
+            if target.adapter.id == "aider" && self.aider_project_files {
+                let projects = aider_project_dirs(&self.archive, &data_dirs, env).map_err(|e| e.to_string())?;
+                data_dirs.extend(projects.present);
+                missing_projects = projects.missing.iter().map(|dir| store_identity(&target.adapter, dir)).collect();
+            }
+
             let mut visited_codex = std::collections::HashSet::new();
-            for data_dir in &target.data_dirs {
+            let moved_home = MovedHomeContext::new(&target.adapter, env);
+            data_dirs.sort_by_key(|dir| moved_home.contains(dir));
+            for data_dir in &data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
                 }
@@ -892,6 +1733,25 @@ impl Importer {
                 }
 
                 let store = store_identity(&target.adapter, data_dir);
+                let current_moved = moved_home.contains(data_dir);
+                let mut copy_partner_ids = BTreeSet::new();
+                // Partners are the folders found now and the agent's declared default folders,
+                // also when those no longer exist: a folder moved away by renaming must still pair
+                // with the store id its chats were archived under. A default that never existed
+                // costs one lookup that finds nothing.
+                let copy_partners: Vec<armillary_model::StoreIdentity> = target.data_dirs
+                    .iter()
+                    .chain(moved_home.defaults.iter())
+                    .filter_map(|other_dir| {
+                        let other_store = store_identity(&target.adapter, other_dir);
+                        let paired = other_store.id != store.id
+                            && (current_moved != moved_home.contains(other_dir));
+                        paired.then_some(other_store)
+                    })
+                    // Never pair the legacy home or two existing Aider projects.
+                    .chain(missing_projects.iter().filter(|_| !target.data_dirs.contains(data_dir)).cloned())
+                    .filter(|other_store| copy_partner_ids.insert(other_store.id.clone()))
+                    .collect();
                 let canonical_root = PathBuf::from(&store.canonical_root);
                 let codex = keeps_rollouts(&target.adapter.id);
                 let approved_roots = if codex {
@@ -900,7 +1760,7 @@ impl Importer {
                     if !visited_codex.insert(store.id.clone()) {
                         continue;
                     }
-                    target.data_dirs.iter()
+                    data_dirs.iter()
                         .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
                         .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
                         .collect()
@@ -980,11 +1840,11 @@ impl Importer {
                                     known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
                                 )
                             });
-                            let before = counted.len();
+                            let before = known_ids.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {
-                                counted.entry(session.session.id.clone()).or_default();
+                                known_ids.insert(session.session.id.clone());
                             }
-                            agent_known += (counted.len() - before) as u32;
+                            agent_known += (known_ids.len() - before) as u32;
                         }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
@@ -1077,17 +1937,33 @@ impl Importer {
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
                                 self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
-                                let (sessions, messages) =
-                                    self.archive.source_totals(&key).map_err(|e| e.to_string())?;
+                                let ids = self.archive.source_session_ids(&key).map_err(|e| e.to_string())?;
                                 if !reread {
-                                    agent_known += sessions;
-                                    agent_imported += sessions;
-                                    total_sessions += sessions;
-                                    total_messages += messages;
+                                    for id in ids {
+                                        if known_ids.insert(id.clone()) {
+                                            agent_known += 1;
+                                        }
+                                        count_stored_session(
+                                            &self.archive,
+                                            &id,
+                                            &mut run_counted,
+                                            &mut agent_counted,
+                                            &mut total_sessions,
+                                            &mut total_messages,
+                                            &mut agent_imported,
+                                        )?;
+                                    }
                                 }
                                 skipped = true;
                                 continue;
                             }
+
+                            orrery_archive::suppress_moved_home_copies(
+                                self.archive.as_ref(),
+                                &mut batch,
+                                &copy_partners,
+                            )
+                            .map_err(|e| e.to_string())?;
 
                             // A program that runs other agents files their sessions under the real agent.
                             for id in batch.sessions.iter().map(|s| &s.session.agent_id) {
@@ -1106,7 +1982,10 @@ impl Importer {
                                 Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
                                     .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
                             };
-                            let outcome = match self.archive.import_batch_since(&batch, self.emptied) {
+                            let outcome = match self
+                                .archive
+                                .import_batch_since_paired(&batch, self.emptied, &copy_partners)
+                            {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
@@ -1129,26 +2008,16 @@ impl Importer {
                             }
                             let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
                             if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
-                                for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {
-                                    let id = &session.session.id;
-                                    let stored = if partly {
-                                        Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)
-                                    } else {
-                                        None
-                                    };
-                                    let count = counted.get_mut(id).expect("listed session");
-                                    if let Some(previous) = count {
-                                        // The archive may have kept either copy or combined them.
-                                        total_messages -= *previous;
-                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
-                                        total_messages += *previous;
-                                    } else {
-                                        total_sessions += 1;
-                                        agent_imported += 1;
-                                        let messages = stored.unwrap_or(session.messages.len() as u32);
-                                        total_messages += messages;
-                                        *count = Some(messages);
-                                    }
+                                for id in outcome.stored_sessions.iter().filter(|id| !outcome.refused.contains(id)) {
+                                    count_stored_session(
+                                        &self.archive,
+                                        id,
+                                        &mut run_counted,
+                                        &mut agent_counted,
+                                        &mut total_sessions,
+                                        &mut total_messages,
+                                        &mut agent_imported,
+                                    )?;
                                 }
                             }
                             // A source the adapter could not read still yields a Failed batch with a
@@ -1449,7 +2318,7 @@ pub fn spawn_watcher_with_ignores(
     progress_tx: Sender<ImportPayload>,
     extra_ignores: Vec<PathBuf>,
 ) -> Result<ImportWatcher, String> {
-    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new)
+    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new, false)
 }
 
 pub(crate) fn watch_targets(
@@ -1459,6 +2328,7 @@ pub(crate) fn watch_targets(
     extra_ignores: Vec<PathBuf>,
     refresh: crossbeam_channel::Receiver<std::time::Instant>,
     discover: impl Fn() -> Vec<ImportTarget> + Send + 'static,
+    aider_project_files: bool,
 ) -> Result<ImportWatcher, String> {
     use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -1477,20 +2347,31 @@ pub(crate) fn watch_targets(
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
     let thread_ignore_list = ignore_list.clone();
-    let mut watched = std::collections::HashSet::<PathBuf>::new();
+    let mut watched = std::collections::HashMap::<PathBuf, bool>::new();
     let mut update = move |targets: &[ImportTarget]| {
-        let dirs: std::collections::HashSet<_> = targets.iter()
-            .flat_map(|t| &t.data_dirs)
-            .filter_map(|dir| dir.canonicalize().ok())
-            .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
-            .collect();
-        for dir in watched.difference(&dirs) {
-            let _ = watcher.unwatch(dir);
+        let mut watch_items = std::collections::HashMap::<PathBuf, bool>::new();
+        for dir in targets.iter().flat_map(|t| &t.data_dirs) {
+            let Ok(dir) = dir.canonicalize() else { continue };
+            if is_watcher_ignored(&dir, &ignore_list) {
+                continue;
+            }
+            watch_items.insert(dir, true);
         }
-        watched.retain(|dir| dirs.contains(dir));
-        for dir in dirs {
-            if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
-                watched.insert(dir);
+        for dir in watched.keys().filter(|dir| !watch_items.contains_key(*dir)).cloned().collect::<Vec<_>>() {
+            let _ = watcher.unwatch(&dir);
+        }
+        watched.retain(|dir, recursive| watch_items.get(dir).copied() == Some(*recursive));
+        for (dir, recursive) in watch_items {
+            if watched.get(&dir) == Some(&recursive) {
+                continue;
+            }
+            if watched.contains_key(&dir) {
+                let _ = watcher.unwatch(&dir);
+                watched.remove(&dir);
+            }
+            let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            if watcher.watch(&dir, mode).is_ok() {
+                watched.insert(dir, recursive);
             }
         }
         targets.iter().filter(|t| t.adapter.id == T3_CODE)
@@ -1535,9 +2416,23 @@ pub(crate) fn watch_targets(
                             change.agents |= target.adapter.id != T3_CODE;
                         }
                     }
+                    // The regular refresh already wakes here. Aider's unwatched project files are
+                    // read by that import when the archive knows projects; no project folder is watched.
+                    let refresh_aider = aider_project_files
+                        && next.iter().any(|target| target.adapter.id == "aider")
+                        && watcher_archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false);
                     // Subscribe before importing, so edits during the first read are not lost.
                     t3_dirs = update(&next);
                     watcher_targets = next;
+                    if refresh_aider {
+                        let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
+                            .with_aider_project_files(true);
+                        if !importer.cancelled() {
+                            importer.run_agent_inferred(&watcher_targets, "aider", &|p| {
+                                let _ = watcher_progress_tx.send(p);
+                            });
+                        }
+                    }
                     (change, epoch)
                 },
                 recv(notify_rx) -> event => {
@@ -1571,7 +2466,8 @@ pub(crate) fn watch_targets(
                 continue;
             };
             // Re-import
-            let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
+            let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
+                .with_aider_project_files(aider_project_files);
             if importer.cancelled() {
                 continue;
             }
@@ -1714,6 +2610,7 @@ pub(crate) mod testutil {
         targets.push(ImportTarget {
             adapter: claude_adapter,
             data_dirs: vec![claude_dir],
+            notes: vec![],
         });
 
         // 2. Codex CLI: <home>/.codex/sessions/2026/10/12/rollout-*.jsonl
@@ -1727,6 +2624,7 @@ pub(crate) mod testutil {
         targets.push(ImportTarget {
             adapter: codex_adapter,
             data_dirs: vec![codex_dir],
+            notes: vec![],
         });
 
         targets
@@ -1970,7 +2868,7 @@ mod tests {
             .unwrap()
             .set_len(orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024)
             .unwrap();
-        let targets = vec![ImportTarget { adapter: continue_adapter, data_dirs }];
+        let targets = vec![ImportTarget { adapter: continue_adapter, data_dirs, notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let errors = std::sync::Mutex::new(Vec::new());
         Importer::new(archive.clone())
@@ -2007,7 +2905,7 @@ mod tests {
             .filter(|a| !a.history_sources.is_empty())
             .map(|a| a.id.clone())
             .collect();
-        assert_eq!(history_adapters.len(), 23);
+        assert_eq!(history_adapters.len(), 24);
         assert!(history_adapters.contains(&"claude-code".to_string()));
         assert!(history_adapters.contains(&"codex-cli".to_string()));
         assert!(history_adapters.contains(&"t3-code".to_string()));
@@ -2028,6 +2926,199 @@ mod tests {
             .data_dirs
             .contains(&PathBuf::from("/fakehome/.claude/projects")));
     }
+
+
+
+    #[test]
+    fn dedupe_data_dirs_merges_trailing_and_nested_names_without_dropping_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("Root");
+        let child = root.join("child");
+        let other = base.join("other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let root_with_slash = PathBuf::from(format!("{}/", root.to_string_lossy()));
+        let dirs = vec![root_with_slash, root.clone(), child, other.clone()];
+        assert_eq!(
+            dedupe_data_dirs(dirs, orrery_adapters::env::TargetOs::Macos, &[root.clone()]),
+            vec![root.clone(), other]
+        );
+
+        let broad = base.clone();
+        let dirs = dedupe_data_dirs(
+            vec![broad, root.clone()],
+            orrery_adapters::env::TargetOs::Macos,
+            &[root.clone()],
+        );
+        assert_eq!(
+            dirs,
+            vec![root],
+            "a broad parent is dropped before the default root"
+        );
+    }
+
+    #[test]
+    fn discover_targets_finds_claude_config_dir() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("CLAUDE_CONFIG_DIR", "/fakehome/moved-claude");
+        let mut fs = MockFileSystem::new();
+        fs.add_dir("/fakehome/moved-claude/projects");
+        fs.add_binary("claude", PathBuf::from("/usr/local/bin/claude"));
+
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude-code target");
+        assert!(
+            claude.data_dirs.contains(&PathBuf::from("/fakehome/moved-claude/projects")),
+            "the moved Claude config home was not discovered: {:?}",
+            claude.data_dirs
+        );
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn a_documented_moved_home_does_not_become_the_real_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let real_home = base.join("real-home");
+        let moved = base.join("external-claude");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(moved.join("projects")).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, real_home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let targets = vec![ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![moved.join("projects")],
+            notes: vec![],
+        }];
+        assert_eq!(infer_home_dir(&targets, &env), Some(real_home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_targets_merges_aliases_of_one_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let real = home.join("real-codex");
+        std::fs::create_dir_all(real.join("sessions")).unwrap();
+        let link = home.join("linked-codex");
+        std::os::unix::fs::symlink(&real, home.join(".codex")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CODEX_HOME", link.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+
+        let targets = discover_targets(&env, &fs);
+        let codex = targets
+            .iter()
+            .find(|t| t.adapter.id == "codex-cli")
+            .expect("codex-cli target");
+        let mut canonical: Vec<PathBuf> = codex
+            .data_dirs
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        canonical.sort();
+        canonical.dedup();
+        assert_eq!(
+            codex.data_dirs.len(),
+            canonical.len(),
+            "one folder reached by two names must enter the target list once: {:?}",
+            codex.data_dirs
+        );
+    }
+
+    #[test]
+    fn default_and_moved_claude_homes_import_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        let moved = home.join("moved-claude");
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+        let file = moved.join("projects/my-web-app/session-001.jsonl");
+        let text = std::fs::read_to_string(&file).unwrap().replace("claude-sess-alpha-001", "claude-sess-moved-001");
+        std::fs::write(&file, text).unwrap();
+
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude-code target");
+        assert!(
+            claude.data_dirs.iter().any(|p| p.ends_with(".claude/projects")),
+            "default Claude home missing: {:?}",
+            claude.data_dirs
+        );
+        assert!(
+            claude.data_dirs.iter().any(|p| p.starts_with(&moved)),
+            "moved Claude home missing: {:?}",
+            claude.data_dirs
+        );
+
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        let summary = result.expect("import from default and moved Claude homes");
+        assert_eq!(summary.sessions, 2, "both invented sessions come in exactly once");
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+    }
+
+    #[test]
+    fn macos_protected_project_paths_are_refused_before_they_are_touched() {
+        let home = "/Users/test";
+        let env = MockEnvironment::new(TargetOs::Macos, home);
+        assert!(macos_protected_project_path(&PathBuf::from(home).join("Documents/project"), &env));
+        assert!(macos_protected_project_path(&PathBuf::from(home).join("Library/Mobile Documents/project"), &env));
+        assert!(macos_protected_project_path(&PathBuf::from("/Volumes/external/project"), &env));
+        assert!(!macos_protected_project_path(&PathBuf::from(home).join("Projects/project"), &env));
+
+        let linux = MockEnvironment::new(TargetOs::Linux, "/home/user");
+        assert!(!macos_protected_project_path(&PathBuf::from("/home/user/Documents/project"), &linux));
+    }
+
+    #[test]
+    fn joined_pi_pairs_both_moved_settings_with_the_default_session_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let adapter = orrery_adapters::get_builtin_adapter("pi").unwrap();
+        let default = home.join(".pi/agent/sessions");
+        for (name, suffix) in [("PI_CODING_AGENT_DIR", "sessions"), ("PI_CODING_AGENT_SESSION_DIR", "")] {
+            let root = home.join(name);
+            let moved = root.join(suffix);
+            std::fs::create_dir_all(&moved).unwrap();
+            let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+                .with_var(name, root.to_str().unwrap());
+            let context = MovedHomeContext::new(&adapter, &env);
+            assert!(context.contains(&moved), "{name}");
+            assert_eq!(context.defaults.len(), 1);
+            assert_eq!(store_identity(&adapter, &context.defaults[0]).id, store_identity(&adapter, &default).id);
+        }
+    }
+
+    #[test]
+    fn discover_targets_limits_pi_to_session_folders() {
+        let env = MockEnvironment::new(TargetOs::Macos, "/fakehome")
+            .with_var("PI_CODING_AGENT_SESSION_DIR", "/fakehome/pi-custom-sessions");
+        let mut fs = MockFileSystem::new();
+        fs.add_dir("/fakehome/.pi/agent");
+        fs.add_dir("/fakehome/.pi/agent/sessions");
+        fs.add_dir("/fakehome/pi-custom-sessions");
+        fs.add_binary("pi", PathBuf::from("/usr/local/bin/pi"));
+
+        let targets = discover_targets(&env, &fs);
+        let pi = targets.iter().find(|target| target.adapter.id == "pi").unwrap();
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent/sessions")));
+        assert!(pi.data_dirs.contains(&PathBuf::from("/fakehome/pi-custom-sessions")));
+        assert!(!pi.data_dirs.contains(&PathBuf::from("/fakehome/.pi/agent")));
+    }
+
 
     #[test]
     fn importer_run_upserts_and_emits_progress() {
@@ -2158,6 +3249,586 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn the_same_claude_chat_in_default_and_moved_homes_stays_one_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &home.join(".claude/projects"));
+        let moved = home.join("moved-claude");
+        testutil::copy_dir_recursive(&testutil::repo_fixtures().join("claude-code/projects"), &moved.join("projects"));
+
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let (result, _events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        let summary = result.expect("import copied Claude chat");
+        assert_eq!(summary.sessions, 1, "the left-out copy is not counted as imported");
+        assert_eq!(archive.stats().unwrap().sessions, 1, "one native session in both homes is archived once");
+    }
+
+
+    fn claude_copy_pair(home: &Path) -> (Vec<ImportTarget>, MockEnvironment, PathBuf, PathBuf) {
+        let default_projects = home.join(".claude/projects");
+        let moved_config = home.join("moved-claude");
+        let moved_projects = moved_config.join("projects");
+        std::fs::create_dir_all(default_projects.join("app")).unwrap();
+        std::fs::create_dir_all(moved_projects.join("app")).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved_config.to_str().unwrap());
+        let targets = vec![ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![default_projects.clone(), moved_projects.clone()],
+            notes: vec![],
+        }];
+        (targets, env, default_projects, moved_projects)
+    }
+
+    #[test]
+    fn an_exact_copy_stays_one_when_the_moved_root_is_listed_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (mut targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}
+")).unwrap();
+        }
+        targets[0].data_dirs.reverse();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 1, "the default home is read before the moved copy");
+    }
+
+    #[test]
+    fn a_longer_moved_copy_is_stored_whole_beside_the_old_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!((archive.stats().unwrap().sessions, archive.stats().unwrap().messages), (1, 1));
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("continued in the moved home", "two"),
+        );
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        let stats = archive.stats().unwrap();
+        assert_eq!((stats.sessions, stats.messages), (2, 3), "the continued moved copy is its own whole chat beside the old one");
+    }
+
+    #[test]
+    fn unrelated_chats_with_one_native_id_stay_apart_across_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        std::fs::write(
+            default_projects.join("app/session.jsonl"),
+            format!("{}\n", appended_user_record_with_uuid("default home words", "one")),
+        ).unwrap();
+        std::fs::write(
+            moved_projects.join("app/session.jsonl"),
+            format!("{}\n", appended_user_record_with_uuid("different moved home words", "two")),
+        ).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 2, "the shared native id is not enough proof");
+    }
+
+    #[test]
+    fn a_removed_chat_does_not_return_from_a_moved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let id = page.items[0].id.clone();
+        assert!(archive.remove_session(&id).unwrap());
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("must not come back", "two"),
+        );
+        collect_reporting(&importer, &targets, Some("claude-code"), &env).0.unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 0, "the removal is honoured in every home");
+    }
+
+    #[test]
+    fn xdg_at_its_ordinary_value_does_not_make_crush_goose_or_opencode_defaults_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let xdg = home.join(".local/share");
+        std::fs::create_dir_all(home.join("moved-crush")).unwrap();
+        std::fs::write(home.join("moved-crush/crush.db"), b"discovery only").unwrap();
+        std::fs::create_dir_all(home.join("moved-goose/data/sessions")).unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("XDG_DATA_HOME", xdg.to_str().unwrap())
+            .with_var("CRUSH_DATA_DIR", home.join("moved-crush").to_str().unwrap())
+            .with_var(
+                "GOOSE_PATH_ROOT",
+                home.join("moved-goose").to_str().unwrap(),
+            );
+        let crush_adapter = orrery_adapters::get_builtin_adapter("crush").unwrap();
+        let goose_adapter = orrery_adapters::get_builtin_adapter("goose").unwrap();
+        let opencode_adapter = orrery_adapters::get_builtin_adapter("opencode").unwrap();
+        assert!(
+            !inside_moved_home_value(&xdg.join("crush"), &env, &crush_adapter),
+            "crush default is not moved by ordinary XDG"
+        );
+        assert!(
+            !inside_moved_home_value(&xdg.join("goose/sessions"), &env, &goose_adapter),
+            "goose default is not moved by ordinary XDG"
+        );
+        assert!(
+            !inside_moved_home_value(&xdg.join("opencode"), &env, &opencode_adapter),
+            "opencode default is not moved by ordinary XDG"
+        );
+        assert!(inside_moved_home_value(
+            &home.join("moved-crush"),
+            &env,
+            &crush_adapter
+        ));
+        assert!(inside_moved_home_value(
+            &home.join("moved-goose/data/sessions"),
+            &env,
+            &goose_adapter
+        ));
+    }
+
+    #[test]
+    fn broad_or_structureless_moved_variables_are_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default = home.join(".local/share/crush");
+        std::fs::create_dir_all(&default).unwrap();
+        let empty_custom = home.join("empty-crush");
+        std::fs::create_dir_all(&empty_custom).unwrap();
+        let fs = orrery_adapters::env::SystemFileSystem;
+        for value in [
+            "/".to_string(),
+            home.to_string_lossy().to_string(),
+            home.parent().unwrap().to_string_lossy().to_string(),
+            empty_custom.to_string_lossy().to_string(),
+        ] {
+            let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+                .with_var("CRUSH_DATA_DIR", &value);
+            let targets = discover_targets(&env, &fs);
+            let crush = targets.iter().find(|t| t.adapter.id == "crush");
+            if let Some(crush) = crush {
+                assert!(
+                    crush.data_dirs.iter().any(|p| p == &default),
+                    "default crush folder remains: {value}"
+                );
+                assert!(
+                    !crush.data_dirs.iter().any(|p| p == &PathBuf::from(&value)),
+                    "unsafe or structureless value is not a store root: {value}"
+                );
+            }
+        }
+
+        std::fs::write(
+            empty_custom.join("crush.db"),
+            b"not a real db for discovery",
+        )
+        .unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CRUSH_DATA_DIR", empty_custom.to_str().unwrap());
+        let targets = discover_targets(&env, &fs);
+        let crush = targets
+            .iter()
+            .find(|t| t.adapter.id == "crush")
+            .expect("crush target with a real db");
+        assert!(crush.data_dirs.iter().any(|p| p == &empty_custom));
+    }
+
+    #[test]
+    fn case_only_data_dirs_merge_only_when_they_are_the_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upper = tmp.path().join("CaseRoot");
+        let lower = tmp.path().join("caseroot");
+        std::fs::create_dir(&upper).unwrap();
+        let lower_made = std::fs::create_dir(&lower).is_ok();
+        let _ = lower_made;
+        let dirs = dedupe_data_dirs(
+            vec![upper.clone(), lower.clone()],
+            orrery_adapters::env::TargetOs::Macos,
+            &[],
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same = std::fs::metadata(&upper).unwrap().ino()
+                == std::fs::metadata(&lower).unwrap().ino()
+                && std::fs::metadata(&upper).unwrap().dev()
+                    == std::fs::metadata(&lower).unwrap().dev();
+            assert_eq!(
+                dirs.len(),
+                if same { 1 } else { 2 },
+                "upper/lower merge only for the same file"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(!dirs.is_empty());
+            let _ = lower_made;
+        }
+    }
+
+    fn goose_default_home(home: &Path) -> (PathBuf, MockEnvironment) {
+        let default_sessions = home.join(".local/share/goose/sessions");
+        std::fs::create_dir_all(&default_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            default_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let moved_root = home.join("moved-goose");
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("GOOSE_PATH_ROOT", moved_root.to_str().unwrap());
+        (moved_root, env)
+    }
+
+    fn stage_goose_moved_copy(home: &Path, moved_root: &Path) {
+        let moved_sessions = moved_root.join("data/sessions");
+        std::fs::create_dir_all(&moved_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            moved_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let _ = home;
+    }
+
+    #[test]
+    fn a_renamed_default_home_neither_doubles_chats_nor_revives_removals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let default_projects = home.join(".claude/projects");
+        std::fs::create_dir_all(default_projects.join("app")).unwrap();
+        let first = appended_user_record_with_uuid("first words", "one");
+        std::fs::write(
+            default_projects.join("app/session.jsonl"),
+            format!("{first}\n"),
+        )
+        .unwrap();
+        let moved_config = home.join("moved-claude");
+        let env = MockEnvironment::new(TargetOs::Macos, home.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", moved_config.to_str().unwrap());
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("first import");
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+        assert_eq!(archive.stats().unwrap().sessions, 0);
+
+        // The plain way to move a folder: rename it where the variable already points.
+        std::fs::rename(home.join(".claude"), &moved_config).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let claude = targets
+            .iter()
+            .find(|t| t.adapter.id == "claude-code")
+            .expect("claude target");
+        assert!(
+            claude.data_dirs.iter().any(|p| p.starts_with(&moved_config)),
+            "moved home found after the rename: {:?}",
+            claude.data_dirs
+        );
+        let (result, events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        result.expect("import after the rename");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "nothing doubled and the removed chat stayed away"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no source rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn joined_goose_unchanged_moved_database_after_removal_is_a_clean_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let import = || {
+            let targets = discover_targets(&env, &fs);
+            let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+            let errors: Vec<_> = events.into_iter().filter_map(|p| p.error).collect();
+            assert!(errors.is_empty(), "{errors:?}");
+            result.unwrap()
+        };
+        import();
+        let before = archive.sessions_query(&SessionFilter::default()).unwrap();
+        std::fs::create_dir_all(moved_root.join("data")).unwrap();
+        std::fs::rename(home.join(".local/share/goose/sessions"), moved_root.join("data/sessions")).unwrap();
+        import();
+        assert_eq!(archive.stats().unwrap().sessions, before.total);
+        assert!(archive.remove_session(&before.items[0].id).unwrap());
+        assert_eq!(import().sessions, 0);
+        assert_eq!(archive.stats().unwrap().sessions, before.total - 1);
+    }
+
+    #[test]
+    fn a_renamed_goose_database_doubles_nothing_but_pays_the_removal_price() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0, "fixture sessions came in");
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+        let kept = archive.stats().unwrap().sessions;
+
+        std::fs::create_dir_all(moved_root.join("data")).unwrap();
+        std::fs::rename(
+            home.join(".local/share/goose/sessions"),
+            moved_root.join("data/sessions"),
+        )
+        .unwrap();
+        let targets = discover_targets(&env, &fs);
+        let goose = targets
+            .iter()
+            .find(|t| t.adapter.id == "goose")
+            .expect("goose target");
+        assert!(
+            goose.data_dirs.iter().any(|p| p.starts_with(&moved_root)),
+            "moved goose home found after the rename: {:?}",
+            goose.data_dirs
+        );
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import after the rename");
+        // Goose ids are unique only inside one database, so a removal mark counts only in the
+        // folder it was made in: the removed chat returns from the moved copy, by design. Every
+        // other chat must still count exactly once.
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            kept + 1,
+            "no chat doubled; only the removed one returns, the documented Goose price"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no source rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_claude_copy_that_outlives_the_default_home_is_neither_rejected_nor_revived() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (targets, env, default_projects, moved_projects) = claude_copy_pair(&home);
+        let first = appended_user_record_with_uuid("first", "one");
+        for root in [&default_projects, &moved_projects] {
+            std::fs::write(root.join("app/session.jsonl"), format!("{first}\n")).unwrap();
+        }
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let _ = targets;
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("first import");
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].id.clone();
+        assert!(archive.remove_session(&victim).unwrap());
+
+        // The default folder goes away later; the copy in the moved folder is unchanged.
+        std::fs::remove_dir_all(home.join(".claude")).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("claude-code"), &env);
+        result.expect("import with only the moved home");
+        assert_eq!(archive.stats().unwrap().sessions, 0);
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "the unchanged copy is not rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+
+        append_record(
+            &moved_projects.join("app/session.jsonl"),
+            &appended_user_record_with_uuid("the removed chat must not return", "two"),
+        );
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("claude-code"), &env)
+            .0
+            .expect("import after the append");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            0,
+            "the removal holds even when the copy grows"
+        );
+    }
+
+    fn stage_goose_database_with_altered_victim(moved_root: &Path, victim: &str) {
+        let moved_sessions = moved_root.join("data/sessions");
+        std::fs::create_dir_all(&moved_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            moved_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(moved_sessions.join("sessions.db")).unwrap();
+        conn.execute(
+            "UPDATE messages SET content_json = '[{\"type\":\"text\",\"text\":\"other words entirely\"}]' WHERE session_id = ?1",
+            rusqlite::params![victim],
+        )
+        .unwrap();
+        drop(conn);
+    }
+
+    #[test]
+    fn a_different_goose_chat_with_the_same_day_number_is_not_hidden_by_a_removal() {
+        // Goose numbers chats by day and the next free number inside one database, so two
+        // folders can hold different chats under one id. A chat removed in the default folder
+        // must not hide that different chat in the moved folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].clone();
+        let victim_native = victim.native_id.clone().expect("goose native id");
+        assert!(archive.remove_session(&victim.id).unwrap());
+
+        // The default folder is gone; the moved database holds a different chat with the same id.
+        std::fs::remove_dir_all(home.join(".local/share/goose")).unwrap();
+        stage_goose_database_with_altered_victim(&moved_root, &victim_native);
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import of the moved database");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            before,
+            "the different chat with the same day number is archived"
+        );
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        assert!(
+            page.items
+                .iter()
+                .any(|s| s.native_id.as_deref() == Some(victim_native.as_str())),
+            "the moved chat is present under its own store id"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no import error: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_removed_goose_chat_stays_removed_inside_its_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (_moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].clone();
+        assert!(archive.remove_session(&victim.id).unwrap());
+        let kept = archive.stats().unwrap().sessions;
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("reimport of the same folder");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            kept,
+            "the removal holds inside the folder it was made in"
+        );
+    }
+
+    #[test]
+    fn a_goose_copy_that_outlives_the_default_home_is_neither_rejected_nor_revived() {
+        // Without a removal the exact copy in the moved database is simply left out again at
+        // each import. Goose removal marks count only in their own folder; that behaviour has
+        // its own tests beside this one.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (_moved_root, env) = goose_default_home(&home);
+        stage_goose_moved_copy(&home, &_moved_root);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0, "copied database counts once");
+
+        std::fs::remove_dir_all(home.join(".local/share/goose")).unwrap();
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import with only the moved database");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            before,
+            "the exact copy is not stored again"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "the unchanged copy is not rejected: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
     // ---- run_reporting: the import:progress payload stream ----
 
     fn scoped_env(home: &Path) -> MockEnvironment {
@@ -2224,6 +3895,7 @@ mod tests {
         let targets = [ImportTarget {
             adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
             data_dirs: vec![home.join(".claude")],
+            notes: vec![],
         }];
         let first = appended_user_record_with_uuid("first", "one");
         let reply = appended_user_record_with_uuid("later", "two");
@@ -2540,7 +4212,7 @@ mod tests {
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
         };
         let adapter = builtin_adapters().into_iter().find(|a| a.id == "cline").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![cli, ext] }];
+        let targets = vec![ImportTarget { adapter, data_dirs: vec![cli, ext], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -2580,7 +4252,7 @@ mod tests {
             let records = source.mapping.as_mut().and_then(|m| m.records.as_mut()).unwrap();
             records.usage.as_mut().unwrap().event_id_pointer = None;
         }
-        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")] }];
+        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -2629,7 +4301,7 @@ mod tests {
                 let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
                 let archive = Arc::new(Archive::in_memory().unwrap());
                 archive.register_agent(&catalogue_agent(&adapter)).unwrap();
-                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
+                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()], notes: vec![] }];
                 Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
             })
         }
@@ -2913,7 +4585,7 @@ mod tests {
             assert_eq!(stored, 4 + 3, "{agent}");
             assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
 
-            let targets = vec![ImportTarget { adapter, data_dirs: vec![data] }];
+            let targets = vec![ImportTarget { adapter, data_dirs: vec![data], notes: vec![] }];
             let importer = Importer::new(archive.clone());
             // The second run finds nothing new.
             for _ in 0..2 {
@@ -3054,7 +4726,7 @@ mod tests {
             ]"#;
             std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
 
-            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()] }];
+            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()], notes: vec![] }];
             let importer = Importer::new(archive.clone());
             for _ in 0..2 {
                 importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
@@ -3088,7 +4760,7 @@ mod tests {
         };
         let file = project.join("s1.jsonl");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")] }];
+        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let importer = Importer::new(archive.clone());
         let env = scoped_env(&home);
@@ -3320,7 +4992,7 @@ mod skip_notices {
         (errors.into_inner().unwrap(), phases.into_inner().unwrap())
     }
 
-    fn adapter(id: &str) -> AdapterDef {
+    pub(super) fn adapter(id: &str) -> AdapterDef {
         builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
     }
 
@@ -3354,7 +5026,7 @@ mod skip_notices {
         assert!(state.parent().unwrap().join("agents/main/wire.jsonl").is_file(), "control: real two file layout");
         sparse(&state);
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }]);
+        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs, notes: vec![] }]);
         assert!(
             errors.iter().any(|e| e.starts_with("Skipped, too large (over 64 MiB): ") && e.ends_with("state.json")),
             "{errors:?}"
@@ -3373,7 +5045,7 @@ mod skip_notices {
         let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
         sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
              INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
         for _ in 0..2 {
@@ -3415,7 +5087,7 @@ mod skip_notices {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
 
         std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
         run(&archive, &targets);
@@ -3441,7 +5113,7 @@ mod skip_notices {
         let whole = r#"{"id":"s1","title":"One","updatedAt":"2026-10-12T12:00:00Z"}"#;
         std::fs::write(&state, whole).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
         let kept = || {
             let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
             let titles: Vec<_> = page.items.into_iter().map(|s| s.title.unwrap()).collect();
@@ -3474,7 +5146,7 @@ mod skip_notices {
         let log = session.join("agents/main/wire.jsonl");
         let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }];
 
         sparse(&log);
         run(&archive, &targets);
@@ -3496,7 +5168,7 @@ mod skip_notices {
         let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
         let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs, notes: vec![] }];
         let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
 
         run(&archive, &targets);
@@ -3519,7 +5191,7 @@ mod skip_notices {
         let dir = home.path().join(".kimi-code/sessions");
         std::fs::create_dir_all(&dir).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }]);
+        let (errors, phases) = run(&archive, &[ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir], notes: vec![] }]);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(phases.contains(&"kimi-code-cli:finished".to_string()), "{phases:?}");
     }
@@ -3548,7 +5220,7 @@ mod skip_notices {
     fn a_skip_is_kept_once_and_goes_away_when_the_file_is_fixed_or_removed() {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
-        let targets = vec![ImportTarget { adapter: adapter("continue"), data_dirs: data_dirs.clone() }];
+        let targets = vec![ImportTarget { adapter: adapter("continue"), data_dirs: data_dirs.clone(), notes: vec![] }];
         let big = data_dirs[0].join("big-session.json");
         sparse(&big);
         let archive = Arc::new(Archive::in_memory().unwrap());
@@ -3617,7 +5289,7 @@ mod skip_notices {
     fn cline_store(home: &Path) -> (PathBuf, [ImportTarget; 1]) {
         let root = home.join(".cline/data");
         std::fs::create_dir_all(&root).unwrap();
-        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root] }])
+        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root], notes: vec![] }])
     }
 
     #[test]
@@ -3696,7 +5368,7 @@ mod skip_notices {
             let home = crate::archive_api::testkit::tmp();
             let root = home.path().join("store");
             std::fs::create_dir_all(&root).unwrap();
-            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()] }];
+            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()], notes: vec![] }];
             let archive = Arc::new(Archive::in_memory().unwrap());
             let mut files = vec![Vec::<String>::new(); folders.len()];
             let mut cut = vec![false; folders.len()];
@@ -3828,7 +5500,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (early, late) = (project.join("a.jsonl"), project.join("b.jsonl"));
         let record = |word| appended_user_record_with_uuid(word, word);
@@ -3859,7 +5531,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let file = project.join("session.jsonl");
         let original = appended_user_record_with_uuid("original", "one");
@@ -3884,7 +5556,7 @@ mod skip_notices {
     fn a_cline_copy_with_a_changed_native_message_is_kept_apart() {
         let home = crate::archive_api::testkit::tmp();
         let root = home.path().join(".cline/data");
-        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()] }];
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         // The first copy was made while the reply was being written, and has nothing of its own.
         for (folder, text) in [("sessions", "part finished"), ("sessions-old", "part"), ("sessions-older", "other")] {
@@ -3911,7 +5583,7 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let accepted = appended_user_record_with_uuid("original", "one");
         let other = appended_user_record_with_uuid("different", "two");
@@ -3947,8 +5619,9 @@ mod skip_notices {
         let root = home.path().join(".claude");
         let project = root.join("projects/app");
         std::fs::create_dir_all(&project).unwrap();
-        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
-        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root], notes: vec![] }];
+        let database = home.path().join("archive.db");
+        let archive = Arc::new(Archive::open(&database).unwrap());
         let owner = project.join("a.jsonl");
         let record = |word| appended_user_record_with_uuid(word, word);
         let prefix = record("shared");
@@ -3959,11 +5632,14 @@ mod skip_notices {
         std::fs::write(&owner, &first).unwrap();
         std::fs::write(project.join("b.jsonl"), &first).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
+        let sql = rusqlite::Connection::open(&database).unwrap();
+        sql.execute_batch("CREATE TEMP TABLE kept_copy AS SELECT ss.* FROM source_sessions ss JOIN sources s ON s.source_key=ss.source_key WHERE json_extract(s.provenance,'$.source_path')='projects/app/b.jsonl';
+            DELETE FROM source_sessions WHERE source_key IN (SELECT source_key FROM kept_copy);").unwrap();
         std::fs::write(&owner, &second).unwrap();
         let copy = project.join("c.jsonl");
         std::fs::write(&copy, &second).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
-
+        sql.execute_batch("INSERT OR IGNORE INTO source_sessions SELECT * FROM kept_copy; DROP TABLE kept_copy;").unwrap();
         // Replace two messages with metadata without shrinking the file or record count.
         let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(second.len()));
         std::fs::write(&owner, format!("{prefix}\n{metadata}\n{metadata}\n")).unwrap();
@@ -3990,7 +5666,7 @@ mod skip_notices {
         let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
         let (one, two) = (line("one"), line("two"));
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir], notes: vec![] }];
         let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
         let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
 
@@ -4039,7 +5715,7 @@ mod skip_notices {
                 _ => {}
             }
             let archive = Arc::new(Archive::in_memory().unwrap());
-            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
+            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir], notes: vec![] }]);
             assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
             let stored = archive.recent_diagnostics(100).unwrap();
             assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
@@ -4053,7 +5729,7 @@ mod skip_notices {
         let home = crate::archive_api::testkit::tmp();
         let data_dirs = stage_history_adapter_to_home(home.path(), "continue");
         sparse(&data_dirs[0].join("big-session.json"));
-        run(&archive, &[ImportTarget { adapter: adapter("continue"), data_dirs }]);
+        run(&archive, &[ImportTarget { adapter: adapter("continue"), data_dirs, notes: vec![] }]);
         // 150 newer diagnostics of other kinds for other sources.
         for i in 0..150 {
             let key = format!("{:064x}", i + 1);
@@ -4080,6 +5756,400 @@ mod skip_notices {
         }
         let listed = crate::archive_api::import_diagnostics_core(&archive, None).unwrap();
         assert!(listed.iter().any(|d| d.code == "limit"), "the skip fell out of the list");
+    }
+}
+
+
+/// End-to-end checks for the project-local Aider file and pi's append-only session tree.
+#[cfg(test)]
+mod aider_pi_project_import {
+    use super::testutil::*;
+    use super::*;
+    use orrery_archive::SessionFilter;
+
+    pub(super) fn adapter(id: &str) -> AdapterDef {
+        builtin_adapters().into_iter().find(|a| a.id == id).unwrap()
+    }
+
+    /// Put one otherwise unrelated chat into the archive, so the archive knows `root` as a project.
+    pub(super) fn seed_project_root(archive: &Archive, root: &Path) {
+        archive.register_agent(&catalogue_agent(&adapter("claude-code"))).unwrap();
+        let root = root.canonicalize().unwrap();
+        let store = orrery_adapters::StoreIdentity::new("seed-history", &root.to_string_lossy(), "synthetic");
+        let source_path = "seed.jsonl";
+        let native_id = "seed-session";
+        let session_id = armillary_model::normalized_session_id(&store.id, Some(native_id), source_path);
+        let provenance = armillary_model::SourceProvenance {
+            store,
+            source_id: "seed-source".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: source_path.into(),
+            file_identity: "seed-file".into(),
+            generation: 1,
+            checkpoint: armillary_model::Checkpoint {
+                revision: 1,
+                offset: 1,
+                records: 1,
+                digest: "0".repeat(64),
+            },
+        };
+        let message_id = armillary_model::normalized_message_id(&session_id, None, &provenance.key(), 1, 1);
+        let session = armillary_model::Session {
+            id: session_id.clone(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some(native_id.into()),
+            provenance: provenance.clone(),
+            project_root: Some(root.to_string_lossy().to_string()),
+            title: None,
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: armillary_model::Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let message = Message {
+            id: message_id,
+            session_id,
+            native_id: None,
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "seed".into() }],
+        };
+        let outcome = archive
+            .import_batch(&ImportBatch {
+                source: provenance,
+                mode: armillary_model::ImportMode::Snapshot,
+                read_status: ReadStatus::Complete,
+                sessions: vec![NormalizedSession { session, messages: vec![message] }],
+                diagnostics: vec![],
+                live_updates: vec![],
+            })
+            .unwrap();
+        assert!(outcome.applied);
+    }
+
+    #[test]
+    fn archive_projects_create_an_aider_target_when_aider_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("gone-aider-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let archive = Archive::in_memory().unwrap();
+        seed_project_root(&archive, &project);
+        let env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            "/fakehome",
+        );
+        let fs = orrery_adapters::env::MockFileSystem::new();
+
+        let targets = discover_targets_with_archive(&env, &fs, &archive, true);
+        let aider = targets
+            .iter()
+            .find(|target| target.adapter.id == "aider")
+            .expect("known project history should make an Aider target");
+        assert!(
+            aider.data_dirs.is_empty(),
+            "project folders are derived during an import, never added as watched data dirs"
+        );
+
+        let without_consent = discover_targets_with_archive(&env, &fs, &archive, false);
+        assert!(
+            without_consent.iter().all(|target| target.adapter.id != "aider"),
+            "an older consent file has no project-file choice, so no Aider project target is made"
+        );
+    }
+
+    pub(super) fn write_aider_start(path: &Path) {
+        std::fs::write(
+            path,
+            "\n# aider chat started at 2026-12-30 10:00:00\n\n#### first prompt  \n\nfirst answer\n\n",
+        )
+        .unwrap();
+    }
+
+    fn append_aider_turn(path: &Path) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"\n#### second prompt  \n\nsecond answer\n\n").unwrap();
+    }
+
+    fn aider_page(archive: &Archive) -> orrery_archive::Page<armillary_model::Session> {
+        archive
+            .sessions_query(&SessionFilter { agent: Some("aider".into()), ..SessionFilter::default() })
+            .unwrap()
+    }
+
+    #[test]
+    fn joined_aider_rename_and_live_copy_have_different_rules() {
+        for (rename, removed, expected) in [(true, false, 1), (true, true, 0), (false, false, 2), (false, true, 1)] {
+            let home = crate::archive_api::testkit::tmp();
+            let old = home.path().join("old");
+            let new = home.path().join("new");
+            std::fs::create_dir(&old).unwrap();
+            let file = ".aider.chat.history.md";
+            write_aider_start(&old.join(file));
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            seed_project_root(&archive, &old);
+            let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![], notes: vec![] }];
+            let importer = Importer::new(archive.clone()).with_aider_project_files(true);
+            let import = || importer.run_reporting_inferred(&targets, None, &|p| assert!(p.error.is_none(), "{p:?}")).unwrap();
+            import();
+            let id = aider_page(&archive).items[0].id.clone();
+            if removed {
+                assert!(archive.remove_session(&id).unwrap());
+            }
+            if rename {
+                std::fs::rename(&old, &new).unwrap();
+            } else {
+                std::fs::create_dir(&new).unwrap();
+                std::fs::copy(old.join(file), new.join(file)).unwrap();
+            }
+            seed_project_root(&archive, &new);
+            for _ in 0..2 {
+                import();
+                assert_eq!(aider_page(&archive).items.len(), expected, "rename={rename} removed={removed}");
+            }
+            assert_eq!(archive.get_session(&id).unwrap().is_none(), removed);
+        }
+    }
+
+    #[test]
+    fn aider_reads_only_the_known_projects_own_history_and_growth_once() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("aider-project");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let history = project.join(".aider.chat.history.md");
+        write_aider_start(&history);
+        std::fs::write(
+            nested.join(".aider.chat.history.md"),
+            "\n# aider chat started at 2026-12-30 11:00:00\n\n#### nested-only-prompt  \n\nnested answer\n\n",
+        )
+        .unwrap();
+
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![], notes: vec![] }];
+        let importer = Importer::new(archive.clone()).with_aider_project_files(true);
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let first = aider_page(&archive);
+        assert_eq!(first.items.len(), 1, "only the project root's own history file may be read");
+        let session = &first.items[0];
+        let project = project.canonicalize().unwrap().to_string_lossy().to_string();
+        assert_eq!(session.project_root.as_deref(), Some(project.as_str()));
+        let session_id = session.id.clone();
+        let first_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(first_count, 2);
+        assert!(archive.search("nested-only-prompt", &orrery_archive::SearchFilter::default()).unwrap().is_empty());
+
+        append_aider_turn(&history);
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let grown = aider_page(&archive);
+        assert_eq!(grown.items.len(), 1, "growth must not add a copy of the session");
+        assert_eq!(grown.items[0].id, session_id);
+        let grown_count = archive.session_message_count(&session_id).unwrap();
+        assert_eq!(grown_count, first_count + 2);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = aider_page(&archive);
+        assert_eq!(again.items.len(), 1, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&session_id).unwrap(), grown_count);
+    }
+
+    #[test]
+    fn aider_project_files_need_the_new_consent_choice() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("private-project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![], notes: vec![] }];
+
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        assert!(aider_page(&archive).items.is_empty(), "the safe default reads no project folder");
+
+        Importer::new(archive.clone())
+            .with_aider_project_files(true)
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        assert_eq!(aider_page(&archive).items.len(), 1, "the explicit choice lets the same import read it");
+    }
+
+    #[test]
+    fn aider_project_files_need_a_known_nonempty_home() {
+        let tmp = crate::archive_api::testkit::tmp();
+        let project = tmp.path().join("private-project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        seed_project_root(&archive, &project);
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![], notes: vec![] }];
+        let mut env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            tmp.path().to_str().unwrap(),
+        );
+        env.home = None;
+        env.env_vars.remove("HOME");
+
+        Importer::new(archive.clone())
+            .with_aider_project_files(true)
+            .run_with_env(&targets, None, &env, &|_| {})
+            .unwrap();
+        assert!(aider_page(&archive).items.is_empty(), "unknown HOME fails closed");
+    }
+
+    #[test]
+    fn aider_protected_project_names_include_the_exact_roots() {
+        let env = orrery_adapters::env::MockEnvironment::new(
+            orrery_adapters::env::TargetOs::Macos,
+            "/Users/test",
+        );
+        for path in [
+            "/Volumes",
+            "/Volumes/backup/project",
+            "/Network",
+            "/Network/server/project",
+            "/Users/test/Library",
+            "/Users/test/Library/Mobile Documents/project",
+            "/Users/test/Documents/project",
+        ] {
+            assert!(macos_protected_project_path(Path::new(path), &env), "{path}");
+        }
+        assert!(!macos_protected_project_path(Path::new("/Users/test/code/project"), &env));
+    }
+
+    #[test]
+    fn aider_0111_archive_upgrade_reads_every_shape_keeps_ids_and_growth() {
+        let home = crate::archive_api::testkit::tmp();
+        let aider_home = home.path().join(".aider");
+        let nested = aider_home.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_aider_start(&aider_home.join(".aider.chat.history.md"));
+        write_aider_start(&aider_home.join("backup.aider.chat.history.md"));
+        write_aider_start(&nested.join("x.aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+
+        // Released 0.1.11 shipped adapter version 1.2.0. These three legacy shapes and this plain
+        // content parse to the same records in that reader; the versioned first pass writes the
+        // upgrade archive this test then opens with the current adapter.
+        let mut released_adapter = adapter("aider");
+        released_adapter.adapter_version = "1.2.0".into();
+        let released_targets = [ImportTarget { adapter: released_adapter, data_dirs: vec![aider_home.clone()], notes: vec![] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&released_targets, None, &|_| {})
+            .unwrap();
+        let first = aider_page(&archive);
+        assert_eq!(first.items.len(), 3, "the exact, prefixed and nested legacy files are all read");
+        assert!(first.items.iter().all(|session| session.project_root.is_none()));
+        assert!(first.items.iter().all(|session| session.provenance.adapter_version == "1.2.0"));
+        let mut first_ids: Vec<String> = first.items.iter().map(|session| session.id.clone()).collect();
+        first_ids.sort();
+        let first_counts: std::collections::HashMap<String, u32> = first
+            .items
+            .iter()
+            .map(|session| (session.id.clone(), archive.session_message_count(&session.id).unwrap()))
+            .collect();
+        let nested_session = first
+            .items
+            .iter()
+            .find(|session| session.native_id.as_deref().is_some_and(|id| id.starts_with("nested/x.aider.chat.history.md#")))
+            .expect("nested legacy session");
+        let nested_id = nested_session.id.clone();
+        let before = archive.session_message_count(&nested_id).unwrap();
+
+        append_aider_turn(&home.path().join(".aider/nested/x.aider.chat.history.md"));
+        let current_targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![aider_home], notes: vec![] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&current_targets, None, &|_| {})
+            .unwrap();
+        let after = aider_page(&archive);
+        let mut after_ids: Vec<String> = after.items.iter().map(|session| session.id.clone()).collect();
+        after_ids.sort();
+        assert_eq!(after_ids, first_ids, "the upgrade must not double or lose the 0.1.11 sessions");
+        assert_eq!(archive.session_message_count(&nested_id).unwrap(), before + 2, "nested growth comes in once");
+        for (id, count) in first_counts {
+            let expected = if id == nested_id { count + 2 } else { count };
+            assert_eq!(archive.session_message_count(&id).unwrap(), expected, "nothing was lost from {id}");
+        }
+
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&current_targets, None, &|_| {})
+            .unwrap();
+        let again = aider_page(&archive);
+        assert_eq!(again.items.len(), 3, "a repeated upgraded import must not double the sessions");
+        assert_eq!(archive.session_message_count(&nested_id).unwrap(), before + 2);
+    }
+
+    #[test]
+    fn aider_legacy_home_history_has_no_invented_project_root() {
+        let home = crate::archive_api::testkit::tmp();
+        let aider_home = home.path().join(".aider");
+        std::fs::create_dir_all(&aider_home).unwrap();
+        write_aider_start(&aider_home.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("aider"), data_dirs: vec![aider_home], notes: vec![] }];
+        Importer::new(archive.clone())
+            .run_reporting_inferred(&targets, None, &|_| {})
+            .unwrap();
+        let page = aider_page(&archive);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].project_root, None);
+    }
+
+    #[test]
+    fn pi_sessions_import_once_then_grow_without_doubling() {
+        let home = crate::archive_api::testkit::tmp();
+        let pi_home = home.path().join(".pi/agent");
+        copy_dir_recursive(&repo_fixtures().join("pi/sessions"), &pi_home.join("sessions"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("pi"), data_dirs: vec![pi_home.join("sessions")], notes: vec![] }];
+        let importer = Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let page = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(page.items.len(), 4);
+        let main = page
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session");
+        let first_count = archive.session_message_count(&main.id).unwrap();
+        let ids: Vec<String> = page.items.iter().map(|s| s.id.clone()).collect();
+
+        let file = pi_home.join("sessions/--tmp-project--/2026-12-30T15-00-00-000Z_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl");
+        let row = serde_json::json!({"type":"message","id":"u5000001","parentId":"b3000001","timestamp":"2026-12-30T15:00:17.000Z","message":{"role":"user","content":"one more step","timestamp":1798642817000i64}});
+        append_record(&file, &serde_json::to_string(&row).unwrap());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+
+        let grown = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(grown.items.len(), 4, "growth inside a leaf must not add a copy of the tree");
+        let mut grown_ids: Vec<String> = grown.items.iter().map(|s| s.id.clone()).collect();
+        let mut first_ids = ids;
+        grown_ids.sort();
+        first_ids.sort();
+        assert_eq!(grown_ids, first_ids);
+        let main = grown
+            .items
+            .iter()
+            .find(|s| s.native_id.as_deref() == Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            .expect("main pi session after growth");
+        let grown_count = archive.session_message_count(&main.id).unwrap();
+        assert_eq!(grown_count, first_count + 1);
+
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let again = archive.sessions_query(&SessionFilter { agent: Some("pi".into()), ..SessionFilter::default() }).unwrap();
+        assert_eq!(again.items.len(), 4, "a second import of the same file must not double it");
+        assert_eq!(archive.session_message_count(&main.id).unwrap(), grown_count);
     }
 }
 
@@ -4129,7 +6199,7 @@ mod t3_watching {
         let discovered = targets.clone();
         let _watcher = watch_targets(archive.clone(), vec![], tx, vec![], refresh, move || {
             discovered.lock().unwrap().clone()
-        }).unwrap();
+        }, false).unwrap();
         let target = staged_targets(home.path()).remove(0);
         let file = target.data_dirs[0].join("projects/my-web-app/session-001.jsonl");
         targets.lock().unwrap().push(target);
@@ -4145,6 +6215,39 @@ mod t3_watching {
         append_record(&file, &appended_user_record("late change"));
         wait();
         assert_eq!(archive.stats().unwrap().messages, before + 1);
+    }
+
+    #[test]
+    fn regular_refresh_reads_project_aider_without_a_project_watch() {
+        let home = crate::archive_api::testkit::tmp();
+        let project = home.path().join("refresh-project");
+        std::fs::create_dir_all(&project).unwrap();
+        super::aider_pi_project_import::write_aider_start(&project.join(".aider.chat.history.md"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        super::aider_pi_project_import::seed_project_root(&archive, &project);
+        let target = ImportTarget {
+            adapter: super::aider_pi_project_import::adapter("aider"),
+            data_dirs: vec![],
+            notes: vec![],
+        };
+        let discovered = target.clone();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let refresh = crossbeam_channel::tick(Duration::from_millis(60));
+        let _watcher = watch_targets(archive.clone(), vec![target], tx, vec![], refresh, move || {
+            vec![discovered.clone()]
+        }, true).unwrap();
+
+        let start = Instant::now();
+        loop {
+            let page = archive
+                .sessions_query(&orrery_archive::SessionFilter { agent: Some("aider".into()), ..Default::default() })
+                .unwrap();
+            if page.items.len() == 1 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "the regular refresh did not import Aider");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -4168,7 +6271,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
         let archive = Arc::new(Archive::in_memory().unwrap());
-        let targets = [ImportTarget { adapter, data_dirs }];
+        let targets = [ImportTarget { adapter, data_dirs, notes: vec![] }];
         Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
         let session = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items.remove(0);
         let messages = messages
@@ -4237,7 +6340,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        let targets = vec![ImportTarget { adapter, data_dirs }];
+        let targets = vec![ImportTarget { adapter, data_dirs, notes: vec![] }];
         let archive = Arc::new(Archive::in_memory().unwrap());
         let run = || Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
         run();
@@ -4276,6 +6379,7 @@ mod t3_watching {
         let target = |id: &str| ImportTarget {
             adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
             data_dirs: stage_history_adapter_to_home(home.path(), id),
+            notes: vec![],
         };
         let targets = vec![target("continue"), target(T3_CODE)];
         let big = targets[0].data_dirs[0].join("big-session.json");
@@ -4315,6 +6419,7 @@ mod t3_watching {
         let target = |id: &str| ImportTarget {
             adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
             data_dirs: stage_history_adapter_to_home(home.path(), id),
+            notes: vec![],
         };
         let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
         let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
@@ -4347,7 +6452,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let noisy = data_dirs[0].join("statev2.sqlite-noise");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        targets.push(ImportTarget { adapter, data_dirs });
+        targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(Arc::new(Archive::in_memory().unwrap()), targets, tx).unwrap();
         std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
@@ -4381,7 +6486,7 @@ mod t3_watching {
         let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
         let db = data_dirs[0].join("statev2.sqlite");
         let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
-        targets.push(ImportTarget { adapter, data_dirs });
+        targets.push(ImportTarget { adapter, data_dirs, notes: vec![] });
         let archive = Arc::new(Archive::in_memory().unwrap());
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();

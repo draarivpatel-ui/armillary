@@ -86,6 +86,8 @@ const RULES = `
   padding: 28px 40px 16px;
 }
 
+.folio-head > div:first-child { min-width: 0; }
+
 .folio-head__eyebrow {
   margin: 0 0 8px;
   font-size: 12px;
@@ -103,6 +105,7 @@ const RULES = `
   letter-spacing: 0.005em;
   margin: 0;
   color: var(--star);
+  overflow-wrap: anywhere;
 }
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }

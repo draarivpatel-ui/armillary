@@ -242,11 +242,95 @@ fn opencode_2_keeps_what_its_migration_leaves_out() {
     assert_eq!(sessions.len(), 1);
     let new = &sessions[0];
     let mut expected = transcript(&before);
-    assert_eq!(expected.len(), 4);
+    assert_eq!(expected.len(), 3);
     expected.push(("user".into(), Some(START + 5000), json!(["go on"])));
     expected.push(("assistant".into(), Some(START + 6000), json!(["second summary"])));
     assert_eq!(transcript(new), expected);
-    assert_eq!(new.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(new.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     assert_eq!(new.session.turns, before.session.turns + 1);
     assert_eq!(new.session.title.as_deref(), Some("New"));
+}
+
+/// Goose writes empty user rows for tool approvals it has already shown. They carry no words and are not turns.
+#[test]
+fn goose_empty_approval_rows_are_not_blank_messages() {
+    let sessions = read("goose", "sessions/sessions.sqlite", r#"
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', session_type TEXT NOT NULL DEFAULT 'user',
+            working_dir TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, metadata_json TEXT);
+        INSERT INTO sessions (id, working_dir) VALUES ('1', '/w');
+        INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES
+            ('m1', '1', 'user', '[{"type":"text","text":"go on"}]', 1798124401, '{"userVisible":true,"agentVisible":true}'),
+            ('m2', '1', 'user', '[]', 1798124402, '{"userVisible":false,"agentVisible":false}'),
+            ('m3', '1', 'assistant', '[{"type":"text","text":"Done."}]', 1798124403, '{"userVisible":true,"agentVisible":true}');
+    "#);
+    assert_eq!(transcript(&sessions[0]), [
+        ("user".into(), Some(START + 1000), json!(["go on"])),
+        ("assistant".into(), Some(START + 3000), json!(["Done."])),
+    ]);
+    assert_eq!(sessions[0].session.turns, 1);
+}
+
+/// OpenCode 1.19 writes an API failure in the message row itself and often writes no part for it.
+#[test]
+fn opencode_1_failed_answers_say_why() {
+    let sessions = read("opencode", "opencode.db", r#"
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_1', '/work/app', 'Old', 1798124400000, 1798124400000);
+        INSERT INTO message VALUES ('msg_1', 'ses_1', 1798124401000, 0, '{"role":"user"}'),
+            ('msg_2', 'ses_1', 1798124402000, 0, '{"role":"assistant","error":{"name":"APIError","data":{"message":"X-131 scripted error","statusCode":400}}}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 1, 1, '{"type":"text","text":"U-err1 will fail"}');
+    "#);
+    assert_eq!(transcript(&sessions[0]), [
+        ("user".into(), Some(START + 1000), json!(["U-err1 will fail"])),
+        ("assistant".into(), Some(START + 2000), json!([{"error": "X-131 scripted error", "code": "APIError"}])),
+    ]);
+}
+
+/// A synthetic note about a tool the person ran is for the model. The empty user row before a
+/// compaction is only a marker; neither is a prompt.
+#[test]
+fn opencode_machine_notes_and_compaction_markers_are_not_prompts() {
+    let sessions = read("opencode", "opencode.db", r#"
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_1', '/work/app', 'Old', 1798124400000, 1798124400000);
+        INSERT INTO message VALUES ('msg_1', 'ses_1', 1798124401000, 0, '{"role":"user"}'),
+            ('msg_2', 'ses_1', 1798124402000, 0, '{"role":"assistant","summary":true}'),
+            ('msg_3', 'ses_1', 1798124403000, 0, '{"role":"user"}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 1, 1, '{"type":"text","text":"go on"}'),
+            ('prt_2', 'msg_2', 'ses_1', 2, 2, '{"type":"text","text":"summary"}'),
+            ('prt_3', 'msg_3', 'ses_1', 3, 3, '{"type":"text","text":"The following tool was executed by the user","synthetic":true}');
+    "#);
+    assert_eq!(transcript(&sessions[0]), [
+        ("user".into(), Some(START + 1000), json!(["go on"])),
+        ("assistant".into(), Some(START + 2000), json!(["summary"])),
+        ("system".into(), Some(START + 3000), json!(["The following tool was executed by the user"])),
+    ]);
+    assert_eq!(sessions[0].session.turns, 1);
+}
+
+/// OpenCode 1.19 has no fork column. A generated title like "title (fork #1)" is only a hint:
+/// it does not say the origin for certain, so no parent is invented from it.
+#[test]
+fn opencode_fork_title_alone_does_not_invent_a_parent() {
+    let sessions = read("opencode", "opencode.db", r#"
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_parent', '/work/app', 'T-141 A small title', 1798124400000, 1798124400000),
+            ('ses_fork', '/work/app', 'T-141 A small title (fork #1)', 1798124405000, 1798124405000);
+        INSERT INTO message VALUES ('msg_1', 'ses_parent', 1798124401000, 0, '{"role":"user"}'),
+            ('msg_2', 'ses_parent', 1798124402000, 0, '{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_parent', 1, 1, '{"type":"text","text":"before the fork"}'),
+            ('prt_2', 'msg_2', 'ses_parent', 2, 2, '{"type":"text","text":"answer"}');
+    "#);
+    let fork = sessions.iter().find(|s| s.session.native_id.as_deref() == Some("ses_fork")).unwrap();
+    assert_eq!(fork.session.native_parent_id, None);
+    assert_eq!(fork.session.parent_id, None);
+    assert!(fork.messages.is_empty());
 }

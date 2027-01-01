@@ -24,6 +24,7 @@ export {
 export {
   exportMarkdown,
   exportHtml,
+  exportHtmlAsync,
   formatDuration,
   type ExportFormat,
   type ExportOptions,

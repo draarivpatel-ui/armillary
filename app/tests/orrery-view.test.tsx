@@ -51,6 +51,8 @@ describe("Orrery Live View & Client Integration", () => {
     const view = render(<OrreryView />);
     try {
       const canvas = await screen.findByLabelText(/Orrery celestial/);
+      // The canvas is in the page a moment before it has the list and listens to keys.
+      await waitFor(() => expect((window as W).__armillaryLocators?.planet?.(waiting.session_id)).toBeTruthy());
       fireEvent.keyDown(canvas, { key: "ArrowRight" });
       fireEvent.keyDown(canvas, { key: "Enter" });
       expect(screen.getByText("Needs you")).toBeInTheDocument();

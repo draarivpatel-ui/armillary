@@ -14,7 +14,7 @@
         },
         "source_id": "antigravity-conversations",
         "adapter_id": "antigravity-cli",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.1",
         "source_path": "brain/f8e7d6c5-b4a3-4210-9876-543210fedcba/.system_generated/logs/transcript.jsonl",
         "file_identity": "synthetic:brain/f8e7d6c5-b4a3-4210-9876-543210fedcba/.system_generated/logs/transcript.jsonl",
         "generation": 1,
