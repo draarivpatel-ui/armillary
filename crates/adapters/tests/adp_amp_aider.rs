@@ -167,6 +167,28 @@ fn write_history(root: &Path, rel: &str, body: &str) {
 }
 
 #[test]
+fn aider_waits_for_an_unfinished_session_header_only_at_eof() {
+    let d = tempdir().unwrap();
+    let first = "# aider chat started at 2026-12-30 10:00:00\n\n#### first  \n\nanswer\n\n";
+    let header = "# aider chat started at 2026-12-30 10:00:01";
+    let read = |tail: &str| {
+        write_history(d.path(), ".aider.chat.history.md", &format!("{first}{tail}"));
+        batches("aider", d.path()).pop().unwrap().sessions
+    };
+    for end in 1..header.len() {
+        let one = read(&header[..end]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(text_of(&one[0].messages[1].blocks), "answer", "cut at byte {end}");
+    }
+    for prose in ["# aider chat started at 2026-12-30\n", "# aider chat started at noon", "# advice"] {
+        assert!(text_of(&read(prose)[0].messages[1].blocks).contains(prose.trim()));
+    }
+    let two = read(&format!("{header}\n\n#### next  \n\nreply\n"));
+    assert_eq!(two.len(), 2);
+    assert_eq!(text_of(&two[1].messages[0].blocks), "next");
+}
+
+#[test]
 fn aider_user_input_is_the_hash_lines_and_greater_than_lines_are_tool_output() {
     let d = tempdir().unwrap();
     write_history(d.path(), "repo/.aider.chat.history.md", REAL_HISTORY);

@@ -163,19 +163,17 @@ pub fn parse_batches(
     Ok(batches)
 }
 
+const STAMP: &[u8] = b"0000-00-00 00:00:00";
+
+fn timestamp_prefix(text: &str) -> bool {
+    text.len() <= STAMP.len() && text.bytes().zip(STAMP).all(|(byte, &slot)| {
+        if slot == b'0' { byte.is_ascii_digit() } else { byte == slot }
+    })
+}
+
 fn session_header_rest(line: &str) -> Option<&str> {
     let rest = line.strip_prefix(HEADER)?;
-    let bytes = rest.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b' '
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || !bytes.iter().enumerate().all(|(index, byte)| {
-            matches!(index, 4 | 7 | 10 | 13 | 16) || byte.is_ascii_digit()
-        })
-    {
+    if rest.len() != STAMP.len() || !timestamp_prefix(rest) {
         return None;
     }
     NaiveDateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S").ok()?;
@@ -199,6 +197,13 @@ fn parse_history(
             }
         }
         body.clear();
+    };
+    // A write can stop inside the next heading. Only defer an unterminated
+    // prefix at EOF; once newline-terminated, a partial date is ordinary prose.
+    let content = match content.rsplit_once('\n') {
+        Some((body, last)) if !last.is_empty() && (HEADER.starts_with(last)
+            || last.strip_prefix(HEADER).is_some_and(|s| s.len() < STAMP.len() && timestamp_prefix(s))) => body,
+        _ => content,
     };
     for line in content.lines() {
         let line = line.trim_end_matches('\r');
