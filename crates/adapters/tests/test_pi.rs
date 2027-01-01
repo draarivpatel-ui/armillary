@@ -285,3 +285,43 @@ fn test_pi_malformed_files_fail_loudly() {
         assert!(!batches[0].diagnostics.is_empty(), "{name}");
     }
 }
+
+
+#[test]
+fn test_pi_fork_parent_comes_from_a_renamed_parent_files_own_header() {
+    let dir = tempdir().unwrap();
+    let parent_path = dir.path().join("notes.jsonl");
+    let child_path = dir.path().join("2026-12-30T01-00-00-000Z_child-session.jsonl");
+    let parent_rows = [
+        serde_json::json!({"type":"session","version":3,"id":"real-parent-id","timestamp":"2026-12-30T00:00:00.000Z","cwd":"/tmp"}),
+        serde_json::json!({"type":"message","id":"p1000001","parentId":null,"timestamp":"2026-12-30T00:00:01.000Z","message":{"role":"user","content":"parent","timestamp":1798642801000i64}}),
+    ];
+    let child_rows = [
+        serde_json::json!({"type":"session","version":3,"id":"child-session","parentSession":parent_path.to_string_lossy(),"timestamp":"2026-12-30T01:00:00.000Z","cwd":"/tmp"}),
+        serde_json::json!({"type":"message","id":"c1000001","parentId":null,"timestamp":"2026-12-30T01:00:01.000Z","message":{"role":"user","content":"child","timestamp":1798646401000i64}}),
+    ];
+    for (path, rows) in [(&parent_path, &parent_rows), (&child_path, &child_rows)] {
+        let text = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(path, text).unwrap();
+    }
+
+    let batches = dispatch_pi_dir(dir.path());
+    assert_eq!(batches.len(), 2);
+    assert!(batches.iter().all(|b| b.read_status == ReadStatus::Complete));
+    let sessions: Vec<_> = batches.iter().flat_map(|b| b.sessions.iter()).collect();
+    let parent = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("real-parent-id"))
+        .expect("parent session");
+    let child = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("child-session"))
+        .expect("child session");
+    assert_eq!(child.session.native_parent_id.as_deref(), Some("real-parent-id"));
+    assert_eq!(child.session.parent_id.as_deref(), Some(parent.session.id.as_str()));
+}
