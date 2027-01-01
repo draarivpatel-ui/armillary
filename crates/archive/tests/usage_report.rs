@@ -543,3 +543,56 @@ fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
         "the scan pinned the archive rewrite log: {wal_size} bytes"
     );
 }
+#[test]
+fn stored_claude_fork_counts_a_copied_answer_once() {
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("claude-code")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "stored-fork");
+    let make = |native: &str, model: &str, observations: Value, messages: Value| {
+        serde_json::json!({
+            "native_id": native,
+            "agent_id": "claude-code",
+            "adapter_id": "claude-code",
+            "adapter_version": "1.4.0",
+            "status": "done",
+            "ended_at": 4,
+            "model": model,
+            "observations": observations,
+            "messages": messages
+        })
+    };
+    let parent_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2}
+    ]);
+    let fork_messages = serde_json::json!([
+        {"id":"q1","role":"user","text":"question","at":1},
+        {"id":"a1","role":"assistant","text":"answer","at":2},
+        {"id":"q2","role":"user","text":"own question","at":3},
+        {"id":"a2","role":"assistant","text":"own answer","at":4}
+    ]);
+    let parent = make(
+        "parent",
+        "sonnet",
+        serde_json::json!([{"id":"p-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2}]),
+        parent_messages,
+    );
+    let fork = make(
+        "fork",
+        "opus",
+        serde_json::json!([
+            {"id":"f-a1","semantics":"delta","input_tokens":100,"output_tokens":12,"at":2},
+            {"id":"f-a2","semantics":"delta","input_tokens":40,"output_tokens":6,"at":4}
+        ]),
+        fork_messages,
+    );
+    // Import the copy first too: the rule must come from the stored conversation, not file order.
+    for session in [fork, parent] {
+        assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
+    }
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (2, 2));
+    assert_eq!(report.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
+    assert_eq!(report.rows.iter().map(|r| r.output_tokens.unwrap()).sum::<u64>(), 18);
+    assert_eq!(report.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
+}
