@@ -6486,6 +6486,29 @@ mod tests {
         assert!(candidates[2].0.may_exec);
     }
 
+    /// A window in folder A runs an npm-installed `codex exec` for folder B. The node row in B takes
+    /// the mark, because the exec is its dropped child. The window in A never does: it stands on the
+    /// other side of a link the filter does not drop, so no killed exec of A counts it as an exec.
+    #[test]
+    fn may_exec_never_climbs_into_a_window_in_another_folder() {
+        let mut window = claude_proc(1, "/folder-a");
+        window.binary = "codex".to_string();
+        let mut node = claude_proc(2, "/folder-b");
+        node.binary = "codex".to_string();
+        let mut leaf = claude_proc(3, "/folder-b");
+        leaf.binary = "codex".to_string();
+        leaf.may_exec = true;
+        let mut candidates = vec![(window, None), (node, Some(1)), (leaf, Some(2))];
+        let by_pid: HashMap<u32, (String, Option<PathBuf>)> = candidates
+            .iter()
+            .map(|(info, _)| (info.pid, (info.binary.clone(), info.cwd.clone())))
+            .collect();
+        pass_may_exec_to_same_binary_ancestors(&mut candidates, &by_pid);
+        assert!(!candidates[0].0.may_exec, "the window in folder A is never marked");
+        assert!(candidates[1].0.may_exec, "the node in folder B is marked");
+        assert!(candidates[2].0.may_exec);
+    }
+
     #[cfg(unix)]
     #[test]
     fn sysinfo_scanner_moves_exec_evidence_to_same_agent_ancestors() {
@@ -7030,11 +7053,13 @@ mod tests {
         codex_home(dir.path(), "sessions", "ended", "/other", 9000, &["task_started", "task_complete"]);
         let mut detector = codex_claim_detector(dir.path(), vec![window]);
         let wanted = expected_codex_session_id(&detector, &path, "chat");
-        // The chat stays when the clock has caught up with the start of the window.
-        for (at, state) in [(now - hour, LiveState::Working), (now, LiveState::Idle)] {
+        // The chat stays when the clock has caught up with the start of the window. Its turn has an
+        // end, so it is idle as soon as the end is written, the clock wrong or right. What counts
+        // here is that it is in the list, never done by the setback.
+        for at in [now - hour, now] {
             let list = detector.scan(ms(at));
             assert_eq!(list.len(), 1, "{list:?}");
-            assert_eq!((&list[0].session_id, list[0].state), (&wanted, state));
+            assert_eq!((&list[0].session_id, list[0].state), (&wanted, LiveState::Idle));
         }
         // An old chat of the folder is not woken by it.
         let old = now - Duration::from_secs(9000);
@@ -7100,6 +7125,156 @@ mod tests {
 
     fn codex_call(kind: &str, id: &str) -> String {
         format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"{kind}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    /// Codex's own question with choices, as the rollout of openai/codex writes it (tag rust-v0.180.0,
+    /// core/src/tools/handlers/request_user_input.rs): a function call in the namespace `message_user`,
+    /// written before the question is shown, answered only when the person answers.
+    fn codex_question(id: &str) -> String {
+        format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"namespace\":\"message_user\",\"name\":\"request_user_input\",\"arguments\":\"{{}}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    /// The question that does not wait (same tag, core/src/tools/handlers/request_user_input_async.rs):
+    /// it is accepted at once, so its output follows its call at once, and it is meant to close a turn.
+    fn codex_async_question(id: &str) -> String {
+        format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"request_user_input_async\",\"arguments\":\"{{}}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    fn codex_output(id: &str) -> String {
+        format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"{id}\",\"output\":\"{{}}\"}}}}\n")
+    }
+
+    fn codex_message() -> String {
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n".to_string()
+    }
+
+    /// A question Codex asks with choices needs the person at once, not after two quiet minutes, and
+    /// the answer lets the turn go on. Written just now, so before the repair it read working.
+    #[test]
+    fn a_codex_question_with_choices_needs_the_person_within_one_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question("q1"), now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        // The answer is written, and the turn goes on: working again, within one look.
+        add_text(&path, &codex_output("q1"), now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// The question that does not wait is answered by the next thing the person sends. A turn that
+    /// closed on it needs the person; the new turn after an answer works.
+    #[test]
+    fn a_codex_question_that_closed_its_turn_needs_the_person_until_the_answer() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &(codex_async_question("q1") + &codex_output("q1")), now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        // This first look sees the turn still open, so the end of it is all that is new when it comes:
+        // what stood right before the end is known only from this look.
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        add_codex_events(&path, &["task_complete"], now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        add_codex_events(&path, &["task_started"], now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// The same question is no longer open when the turn went past it, and never when the person
+    /// broke the turn off. An open call of it in a crashed turn of another window is dead, not waiting.
+    #[test]
+    fn a_codex_question_is_not_waiting_when_the_turn_went_past_it_or_died_with_it() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &(codex_async_question("q1") + &codex_output("q1") + &codex_message()), now);
+        add_codex_events(&path, &["task_complete"], now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle, "the turn went past the question");
+        // Broken off while the question stood open: nothing waits any more.
+        let dir = tempdir().unwrap();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question("q2"), now);
+        add_codex_events(&path, &["turn_aborted"], now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle, "broken off");
+        // A window that began after the question was written cannot have it: it died with the old one.
+        let dir = tempdir().unwrap();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 30, &["task_started"]);
+        add_text(&path, &codex_question("q3"), before(now, 30));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 10))]);
+        assert_ne!(detector.scan(ms(now))[0].state, LiveState::Waiting, "a dead question is never waiting");
+    }
+
+    /// A finished chat in an open window reads idle within one look, not working for two minutes.
+    /// A turn broken off by the person is the same. Before the repair both read working here.
+    #[test]
+    fn a_finished_codex_chat_in_an_open_window_is_idle_within_one_look() {
+        for events in [&["task_started", "task_complete"][..], &["task_started", "turn_aborted"][..]] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            codex_home(dir.path(), "sessions", "chat", "/proj", 0, events);
+            let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+            assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle, "{events:?}");
+        }
+    }
+
+    /// What must never read idle: a turn that goes on, a new turn that began after one ended, a
+    /// compaction, and a helper chat still at work beside a finished one.
+    #[test]
+    fn a_codex_chat_at_work_never_reads_idle() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        // A turn that goes on, written just now.
+        codex_home(dir.path(), "sessions", "open", "/proj", 0, &["task_started"]);
+        // A turn that ended, and a new turn that began: a compaction after an answer looks the same.
+        codex_home(dir.path(), "sessions", "again", "/proj", 0, &["task_started", "task_complete", "task_started"]);
+        let window = codex_window("/proj", before(now, 600));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), window]);
+        let list = detector.scan(ms(now));
+        let id_of = |name: &str| format!("{name}");
+        let by_name = |name: &str| {
+            let path = dir.path().join("sessions").join(format!("rollout-{name}.jsonl"));
+            let wanted = expected_codex_session_id(&detector, &path, id_of(name).as_str());
+            list.iter().find(|live| live.session_id == wanted).map(|live| live.state)
+        };
+        assert_eq!(by_name("open"), Some(LiveState::Working), "a turn that goes on");
+        assert_eq!(by_name("again"), Some(LiveState::Working), "a new turn after one ended, as a compaction is");
+    }
+
+
+    /// The two-second look with 300 invented chats: how long the first look and the next ones take.
+    /// The numbers are printed for the report of the repair; the bound is a wide one so a slow machine
+    /// is not a failure. Half the chats are open turns the server can have, half are finished.
+    #[test]
+    fn three_hundred_codex_chats_are_looked_at_cheaply() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        for i in 0..300 {
+            let events: &[&str] = if i % 2 == 0 { &["task_started"] } else { &["task_started", "task_complete"] };
+            codex_home(dir.path(), "sessions", &format!("chat{i}"), "/proj", 0, events);
+        }
+        let server = codex_server(dir.path(), before(now, 600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server]);
+        let first_start = std::time::Instant::now();
+        let first = detector.scan(ms(now));
+        let first_took = first_start.elapsed();
+        let second_start = std::time::Instant::now();
+        let second = detector.scan(ms(now));
+        let second_took = second_start.elapsed();
+        // One chat of the 300 grows, the others are unchanged.
+        let one = dir.path().join("sessions").join("rollout-chat0.jsonl");
+        add_codex_events(&one, &["token_count"], now);
+        let third_start = std::time::Instant::now();
+        detector.scan(ms(now));
+        let third_took = third_start.elapsed();
+        eprintln!(
+            "scan of 300 invented chats: first {first_took:?}, unchanged {second_took:?}, one grown {third_took:?}, rows {}",
+            first.len()
+        );
+        assert_eq!(first.len(), second.len());
+        assert!(second_took < Duration::from_secs(2), "a look that reads nothing new took {second_took:?}");
     }
 
     fn add_text(path: &Path, text: &str, mtime: SystemTime) {
@@ -7262,8 +7437,7 @@ mod tests {
     fn an_archived_codex_chat_has_no_window_and_hides_none() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
-        let ended: &[&str] = &["task_started", "task_complete"];
-        let open = codex_home(dir.path(), "sessions", "open", "/proj", 50, ended);
+        let open = codex_home(dir.path(), "sessions", "open", "/proj", 50, &["task_started"]);
         let archived = codex_home(dir.path(), "archived_sessions", "archived", "/proj", 10, &["task_started"]);
         let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), codex_window("/proj", before(now, 300))]);
         let (open, archived) = (expected_codex_session_id(&detector, &open, "open"), expected_codex_session_id(&detector, &archived, "archived"));
