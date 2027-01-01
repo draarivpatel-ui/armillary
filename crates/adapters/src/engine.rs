@@ -992,12 +992,35 @@ fn normalize_one(
             title: string(get(s.and_then(|s| s.title.as_ref()))),
             started_at,
             ended_at,
-            model: string(get(s.and_then(|s| s.model.as_ref()))).or_else(|| {
-                let (s, r) = (s?, r?);
-                let kind = s.model_match_type.as_ref()?;
-                let named = records.iter().filter(|v| record_matches(v, Some(r), Some(kind)));
-                named.into_iter().find_map(|v| string(pointer(v, s.model.as_ref())))
-            }),
+            model: {
+                // A copied answer in a fork still names the model that wrote it in the parent.
+                // Credit the first answer that belongs to this chat itself; when there is none,
+                // keep the older first-model reading rather than inventing uncertainty.
+                let copied_pointer = r
+                    .and_then(|r| r.usage.as_ref())
+                    .and_then(|u| u.copied_record_pointer.as_ref());
+                let direct_own = metadata
+                    .iter()
+                    .filter(|v| not_a_copy(v, copied_pointer))
+                    .find_map(|v| string(pointer(v, s.and_then(|s| s.model.as_ref()))));
+                let direct = metadata
+                    .iter()
+                    .find_map(|v| string(pointer(v, s.and_then(|s| s.model.as_ref()))));
+                direct_own.or(direct).or_else(|| {
+                    let (s, r) = (s?, r?);
+                    let kind = s.model_match_type.as_ref()?;
+                    records
+                        .iter()
+                        .filter(|v| record_matches(v, Some(r), Some(kind)) && not_a_copy(v, copied_pointer))
+                        .find_map(|v| string(pointer(v, s.model.as_ref())))
+                        .or_else(|| {
+                            records
+                                .iter()
+                                .filter(|v| record_matches(v, Some(r), Some(kind)))
+                                .find_map(|v| string(pointer(v, s.model.as_ref())))
+                        })
+                })
+            },
             status,
             completion,
             turns,

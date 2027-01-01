@@ -107,6 +107,7 @@ fn fuller_archived_continuation_copy_is_used() {
     read(&a, "codex-cli", p, 1);
     assert!(display(&a).iter().any(|s| s == "newanswer"));
 }
+
 #[test]
 fn repeated_prompt_after_rewind_stays_live() {
     let tmp = tempfile::tempdir().unwrap();
@@ -120,6 +121,7 @@ fn repeated_prompt_after_rewind_stays_live() {
     assert_eq!(display(&a), ["start", "ready", "retry", "newanswer"]);
     assert_eq!(a.stats().unwrap().messages, 6);
 }
+
 #[test]
 fn unrelated_claude_chat_survives_a_damaged_meta_row() {
     use orrery_adapters::{engine::SourceContext, MockEnvironment, TargetOs};
@@ -169,4 +171,15 @@ fn fork(root: &Path) {
 
 fn report(a: &Archive, id: &str) -> UsageReport {
     a.usage_report(&SessionFilter { agent: Some(id.into()), ..Default::default() }).unwrap()
+}
+
+#[test]
+fn fresh_claude_fork_credits_its_own_model() {
+    let a = Archive::in_memory().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    fork(tmp.path());
+    read(&a, "claude-code", tmp.path(), 1);
+    let c = report(&a, "claude-code");
+    assert_eq!(c.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
+    assert_eq!(c.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
 }
