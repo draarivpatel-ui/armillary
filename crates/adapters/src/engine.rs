@@ -324,13 +324,20 @@ impl AdapterEngine {
                 Raw::Rows(rows)
             } else {
                 let mut bytes = boundary.read(file)?;
-                if codex::keeps_rollouts(&adapter.id) && relative.ends_with(".jsonl.zst") {
-                    bytes.bytes = codex::decompress(&bytes.bytes)?;
-                }
                 if codex::keeps_rollouts(&adapter.id) {
+                    bytes.bytes = codex::rollout_bytes(file, bytes.bytes)?;
                     let shortened;
                     if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary, prefix_shadowed) {
-                        (bytes.bytes, taken_back, shortened) = whole;
+                        let whole = whole?;
+                        (bytes.bytes, taken_back, shortened) = (whole.bytes, whole.taken_back, whole.shortened);
+                        for name in whole.damaged {
+                            notices.push(ImportDiagnostic {
+                                source_key: provenance.key(),
+                                code: "damaged_line".into(),
+                                message: format!("Read up to a damaged line in {name}"),
+                                retryable: true,
+                            });
+                        }
                     } else {
                         (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
                     }

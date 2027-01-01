@@ -1,7 +1,7 @@
 //! A rollout has plain and compressed representations. Both are copies: only a readable
 //! true byte extension may hide a shorter one.
 use crate::boundary::{ReadBoundary, MAX_SOURCE_BYTES};
-use crate::readers::jsonl::{parse_jsonl, ReaderError};
+use crate::readers::jsonl::{is_cut_off, parse_jsonl, ReaderError};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -36,6 +36,30 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
     (thread.len() == 36 && id.len() == 36).then_some((thread, id))
 }
 
+fn header(bytes: &[u8], thread: &str) -> Option<Value> {
+    let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
+    let first: Value = serde_json::from_slice(line).ok()?;
+    (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
+}
+
+/// Unselected continuations are delivered on their own. Report an unreadable one under
+/// its own path, even when there was no first line for the JSONL reader to reject.
+pub(crate) fn rollout_bytes(file: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, ReaderError> {
+    let continuation = rollout(file).filter(|(thread, id)| thread != id);
+    let plain = if file.extension().is_some_and(|e| e == "zst") {
+        decompress(&bytes).map_err(|error| match error {
+            ReaderError::Io(_) if continuation.is_some() => ReaderError::DamagedLine("invalid rollout stream".into()),
+            other => other,
+        })?
+    } else {
+        bytes
+    };
+    if continuation.is_some_and(|(thread, _)| header(&plain, thread).is_none()) {
+        return Err(ReaderError::DamagedLine("missing or invalid continuation header".into()));
+    }
+    Ok(plain)
+}
+
 /// The readable copy chosen for a continuation, preferring the live folder and a plain file.
 type ChosenCopy<'a> = (&'a PathBuf, Vec<u8>, Value);
 
@@ -58,23 +82,39 @@ fn continuation_copies<'a>(
     if later.is_empty() {
         return None;
     }
-    let header = |bytes: &[u8]| -> Option<Value> {
-        let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
-        let first: Value = serde_json::from_slice(line).ok()?;
-        (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
-    };
     let mut chosen = BTreeMap::new();
     for (id, mut copies) in later {
         copies.sort_by_key(|file| {
             (file.to_string_lossy().contains("archived_sessions"), file.extension().is_some_and(|e| e == "zst"))
         });
-        chosen.insert(id, copies.iter().find_map(|file| {
+        if let Some(copy) = copies.iter().find_map(|file| {
             let plain = plain_file(file, boundary).ok()?;
-            let first = header(&plain)?;
+            let first = header(&plain, thread)?;
             Some((*file, plain, first))
-        })?);
+        }) {
+            chosen.insert(id, copy);
+        }
     }
-    Some(chosen)
+    (!chosen.is_empty()).then_some(chosen)
+}
+
+pub(crate) struct Joined {
+    pub bytes: Vec<u8>,
+    pub taken_back: Vec<bool>,
+    pub shortened: bool,
+    pub damaged: Vec<String>,
+}
+
+/// A partial final record can still grow. A broken record followed by more data cannot.
+fn damaged_at(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if !line.trim_ascii().is_empty() && serde_json::from_slice::<Value>(line).is_err() && !is_cut_off(line) {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
@@ -87,16 +127,21 @@ pub(crate) fn with_reverts(
     files: &[PathBuf],
     boundary: &ReadBoundary,
     shadowed: &HashSet<PathBuf>,
-) -> Option<(Vec<u8>, Vec<bool>, bool)> {
+) -> Option<Result<Joined, ReaderError>> {
     let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
     let continuations = continuation_copies(thread, files, boundary, shadowed)?;
-    let header = |bytes: &[u8]| -> Option<Value> {
-        let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
-        let first: Value = serde_json::from_slice(line).ok()?;
-        (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
-    };
-    let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
-    for (id, (_, plain, first)) in continuations {
+    let mut parts = vec![(thread, bytes.to_vec(), header(bytes, thread)?)];
+    let mut damaged = Vec::new();
+    let mut size = bytes.len();
+    for (id, (path, mut plain, first)) in continuations {
+        size += plain.len();
+        if size > MAX_SOURCE_BYTES as usize {
+            return Some(Err(ReaderError::Limit("Codex rewind exceeds the source size limit".into())));
+        }
+        if let Some(end) = damaged_at(&plain) {
+            plain.truncate(end);
+            damaged.push(path.file_name()?.to_string_lossy().into_owned());
+        }
         parts.push((id, plain, first));
     }
     // The last one is the conversation. Follow it back to see how much of the others is still in it.
@@ -125,7 +170,11 @@ pub(crate) fn with_reverts(
         }
         if i == 0 {
             let own = part.len();
-            (part, shortened) = with_history(part, files, boundary).ok()?;
+            (part, shortened) = match with_history(part, files, boundary) {
+                Ok(history) => history,
+                Err(e @ ReaderError::Limit(_)) => return Some(Err(e)),
+                Err(_) => return None,
+            };
             if counts > 0 {
                 counts += part.len() - own;
             }
@@ -134,12 +183,12 @@ pub(crate) fn with_reverts(
             let (kept, all) = (parse_jsonl(&part[..counts]).ok()?.len(), parse_jsonl(&part[..]).ok()?.len());
             taken_back.extend((0..all).map(|record| record >= kept));
         }
-        joined.append(&mut part);
-        if joined.len() > MAX_SOURCE_BYTES as usize {
-            return None;
+        if joined.len() + part.len() > MAX_SOURCE_BYTES as usize {
+            return Some(Err(ReaderError::Limit("Codex rewind exceeds the source size limit".into())));
         }
+        joined.append(&mut part);
     }
-    Some((joined, taken_back, shortened))
+    Some(Ok(Joined { bytes: joined, taken_back, shortened, damaged }))
 }
 
 /// Whether this rollout is read with the first one of its thread.
@@ -158,7 +207,9 @@ pub(crate) fn read_with_the_first(
         let Ok(bytes) = plain_file(first, boundary) else { return false };
         continuation_copies(thread, files, boundary, shadowed)
             .is_some_and(|copies| {
-                copies.get(id).is_some_and(|chosen| chosen.0.as_path() == file)
+                copies.get(id).is_some_and(|chosen| {
+                    chosen.0.as_path() == file || plain_file(file, boundary).is_ok_and(|plain| plain == chosen.1)
+                })
                     && with_reverts(first, &bytes, files, boundary, shadowed).is_some()
             })
     })
@@ -171,8 +222,8 @@ fn plain_file(file: &Path, boundary: &ReadBoundary) -> Result<Vec<u8>, ReaderErr
 }
 
 /// Copies of one rollout whose whole bytes are the beginning of another readable copy. The
-/// comparison happens once for a manifest, before independent delivery. Exact duplicates and
-/// divergent copies are not hidden: both reach the archive, which compares their messages.
+/// comparison happens once for a manifest. Equal continuations are handled by read_with_the_first;
+/// divergent copies reach the archive, which compares their messages.
 pub(crate) fn prefix_shadowed(agent: &str, files: &[PathBuf], boundary: &ReadBoundary) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
     if !keeps_rollouts(agent) {
