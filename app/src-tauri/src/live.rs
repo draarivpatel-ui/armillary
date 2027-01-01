@@ -391,7 +391,65 @@ fn is_codex_background_run(args: &[OsString]) -> bool {
     let positional = codex_positionals(args);
     let word = |at: usize| positional.get(at).map(|index| args[*index].to_string_lossy());
     word(0).as_deref() == Some("app-server")
-        && (word(1).as_deref() == Some("daemon") || args.iter().any(|arg| arg == "--managed-daemon"))
+        && (word(1).as_deref() == Some("daemon") || is_codex_server(args))
+}
+
+fn is_codex_server(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--managed-daemon")
+}
+
+/// How a scan lists Codex's shared server. This is the name of no agent, so the server is never the
+/// process of a chat by its folder. Its `cwd` is the Codex home whose chats it runs.
+const CODEX_SERVER: &str = "codex app-server";
+
+/// Codex runs its server from a copy in `<Codex home>/packages/app-server-daemon/`.
+fn codex_server_home(exe: Option<&Path>) -> Option<PathBuf> {
+    exe?.ancestors()
+        .find(|dir| dir.ends_with("packages/app-server-daemon"))
+        .and_then(|dir| dir.parent()?.parent())
+        .map(Path::to_path_buf)
+}
+
+/// A turn goes on in the server when its window is closed. The chat is running there when it is in
+/// the server's home, its last turn has no end yet, and the server is older than the last write:
+/// a turn that an earlier server left open is not running any more.
+fn codex_server_runs(server: &ProcessInfo, file_path: &Path, mtime_ms: i64) -> bool {
+    server.binary == CODEX_SERVER
+        && server.started_at.is_some_and(|start| start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1)
+        && server.cwd.as_ref().is_some_and(|home| {
+            file_path.canonicalize().is_ok_and(|real| real.starts_with(home))
+        })
+        && codex_turn_is_open(file_path)
+}
+
+/// Whether the last start of a turn in a rollout has no end after it. Long output can lie between
+/// the two, so a larger part of the file is read when the end of it names neither.
+fn codex_turn_is_open(path: &Path) -> bool {
+    use std::io::Read;
+    for window in [64 << 10, 1 << 20, 16 << 20] {
+        let Some(mut file) = open_history_file(path) else { return false };
+        let Ok(len) = file.metadata().map(|meta| meta.len()) else { return false };
+        let from = len.saturating_sub(window);
+        let mut tail = Vec::new();
+        if file.seek(SeekFrom::Start(from)).is_err() || file.take(window).read_to_end(&mut tail).is_err() {
+            return false;
+        }
+        for line in tail.rsplit(|byte| *byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<RecordTypeProbe>(line) else { continue };
+            if record.record_type.as_deref() != Some("event_msg") {
+                continue;
+            }
+            match record.payload.and_then(|payload| payload.payload_type).as_deref() {
+                Some("task_started" | "turn_started") => return true,
+                Some("task_complete" | "turn_complete" | "turn_aborted") => return false,
+                _ => {}
+            }
+        }
+        if from == 0 {
+            break;
+        }
+    }
+    false
 }
 
 /// The script argument index of a supported interpreter. Later positional arguments belong to
@@ -663,10 +721,6 @@ impl ProcessScanner for SysinfoProcessScanner {
                         1
                     };
                     let agent_args = process.cmd().get(agent_args_start..).unwrap_or(&[]);
-                    if known_lower == "codex" && is_codex_background_run(agent_args) {
-                        break;
-                    }
-                    let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     let started_at = {
                         let st = process.start_time();
                         if st > 0 {
@@ -675,6 +729,20 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
+                    if known_lower == "codex" && is_codex_background_run(agent_args) {
+                        if let Some(home) = codex_server_home(process.exe()).filter(|_| is_codex_server(agent_args)) {
+                            let server = ProcessInfo {
+                                pid: pid.as_u32(),
+                                binary: CODEX_SERVER.to_string(),
+                                cwd: Some(home),
+                                started_at,
+                                resume: None,
+                            };
+                            candidates.push((server, None));
+                        }
+                        break;
+                    }
+                    let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
                     if matches_npm_exec {
                         npm_titles.insert(pid.as_u32(), known.binary.clone());
                     }
@@ -1130,6 +1198,13 @@ impl LiveDetector {
             for (_, session, _) in safety_blocked {
                 if session.elapsed_secs <= self.config.active_window_secs as i64 {
                     sessions.push((session, None));
+                }
+            }
+
+            if agent.agent_id == "codex-cli" {
+                for (session, process) in sessions.iter_mut().filter(|(_, process)| process.is_none()) {
+                    *process = running_processes.iter()
+                        .find(|server| codex_server_runs(server, &session.file_path, session.mtime_ms));
                 }
             }
 
@@ -5163,6 +5238,100 @@ mod tests {
         for child in [server, updater, window] {
             child.end();
         }
+    }
+
+    /// Adds records of a turn to a chat, and sets the time of its last write.
+    fn add_codex_events(path: &Path, events: &[&str], mtime: SystemTime) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for event in events {
+            writeln!(file, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{event}\"}}}}").unwrap();
+        }
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn codex_server(home: &Path, start: SystemTime) -> ProcessInfo {
+        let mut server = started_process(77, home.canonicalize().unwrap().to_str().unwrap(), start);
+        server.binary = CODEX_SERVER.to_string();
+        server
+    }
+
+    #[test]
+    fn a_codex_turn_that_goes_on_without_its_window_is_not_done() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let write = now - Duration::from_secs(20);
+        let chats: [(&str, &[&str]); 5] = [
+            ("open", &["task_started", "item_completed"]),
+            ("second-turn", &["task_started", "task_complete", "task_started"]),
+            ("finished", &["task_started", "task_complete", "token_count"]),
+            ("stopped", &["task_started", "turn_aborted"]),
+            ("no-turn", &[]),
+        ];
+        let mut paths = Vec::new();
+        for (id, events) in chats {
+            let path = write_codex_session(dir.path(), &format!("{id}.jsonl"), id, "/proj", write);
+            add_codex_events(&path, events, write);
+            paths.push((id, path));
+        }
+        let state_of = |detector: &mut LiveDetector, id: &str| {
+            let path = &paths.iter().find(|(name, _)| *name == id).unwrap().1;
+            let wanted = expected_codex_session_id(detector, path, id);
+            let list = detector.scan(ms(now));
+            let live = list.iter().find(|live| live.session_id == wanted).unwrap();
+            (live.state, live.process.as_ref().map(|p| p.pid))
+        };
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), now - Duration::from_secs(600))]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Working, Some(77)));
+        assert_eq!(state_of(&mut detector, "second-turn"), (LiveState::Working, Some(77)));
+        for id in ["finished", "stopped", "no-turn"] {
+            assert_eq!(state_of(&mut detector, id), (LiveState::Done, None), "{id}");
+        }
+        // A server that started after the last write cannot be the one that had this turn.
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), now)]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Done, None));
+        // The server of another Codex home runs other chats.
+        let other = tempdir().unwrap();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(other.path(), now - Duration::from_secs(600))]);
+        assert_eq!(state_of(&mut detector, "open"), (LiveState::Done, None));
+        // The window comes first where there is one.
+        let mut window = started_process(78, "/proj", now - Duration::from_secs(300));
+        window.binary = "codex".to_string();
+        let server = codex_server(dir.path(), now - Duration::from_secs(600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server, window]);
+        let list = detector.scan(ms(now));
+        assert!(list.iter().any(|live| live.process.as_ref().is_some_and(|p| p.pid == 78)), "{list:?}");
+    }
+
+    #[test]
+    fn a_long_output_does_not_hide_that_a_codex_turn_is_open() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_codex_session(dir.path(), "long.jsonl", "long", "/proj", now);
+        add_codex_events(&path, &["task_complete", "task_started"], now);
+        let long = "x".repeat(3 << 20);
+        add_codex_events(&path, &["item_completed", &long], now);
+        assert!(codex_turn_is_open(&path));
+        add_codex_events(&path, &["task_complete", &long], now);
+        assert!(!codex_turn_is_open(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scanner_names_the_home_of_the_codex_server() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("codex-home/packages/app-server-daemon/releases/0.180.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = compile_sleep_program(&bin, "codex");
+        let server = spawn_codex(&program, &root, &["app-server", "--listen", "unix://", "--managed-daemon"]);
+        let updater = spawn_codex(&program, &root, &["app-server", "daemon", "pid-update-loop"]);
+        let scanner = SysinfoProcessScanner::new();
+        let found = scan_for_pid(&scanner, "codex", server.id()).expect("the server is listed");
+        assert_eq!((found.binary.as_str(), found.cwd), (CODEX_SERVER, Some(root.join("codex-home"))));
+        assert!(scanner.scan(&process_rules(&["codex"])).iter().all(|p| p.pid != updater.id()));
+        server.end();
+        updater.end();
     }
 
     #[cfg(unix)]
