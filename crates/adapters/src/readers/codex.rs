@@ -529,34 +529,101 @@ pub(crate) fn project(rows: &mut [Value]) {
                     .map(str::to_owned)
             });
             if let Some(parent) = parent {
-                row["payload"]["forked_from_id"] = parent.into();
+                if row.get("payload").is_none_or(Value::is_null) {
+                    row["payload"] = serde_json::json!({});
+                }
+                if let Some(payload) = row.get_mut("payload").and_then(Value::as_object_mut) {
+                    payload.insert("forked_from_id".into(), parent.into());
+                }
             }
         }
     }
-    let visible_message = |row: &Value| -> Option<(String, String)> {
+    #[derive(Clone)]
+    struct VisibleMessage {
+        role: String,
+        text: String,
+        id: String,
+        turn: String,
+        part: usize,
+        matched: bool,
+    }
+    // A session_meta row begins another part of a joined history. In a fork whose parent prefix
+    // was placed behind the child's header, the return to the child's own thread is a boundary too.
+    // Word-only matching never crosses either boundary: an undone or inherited prompt must not
+    // suppress a new one after it.
+    let mut part_of = vec![0; rows.len()];
+    let mut part = 0;
+    let mut current_thread: Option<String> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let row_thread = if row["type"] == "session_meta" {
+            row.pointer("/payload/session_id")
+                .or_else(|| row.pointer("/payload/id"))
+                .and_then(Value::as_str)
+        } else {
+            row.pointer("/payload/thread_id").and_then(Value::as_str)
+        };
+        if index > 0 && row["type"] == "session_meta" {
+            part += 1;
+        } else if let (Some(before), Some(now)) = (current_thread.as_deref(), row_thread) {
+            if before != now {
+                part += 1;
+            }
+        }
+        if let Some(now) = row_thread {
+            current_thread = Some(now.to_string());
+        }
+        part_of[index] = part;
+    }
+    let visible_message = |row: &Value, part: usize| -> Option<VisibleMessage> {
         if row["type"] != "event_msg" {
             return None;
         }
         let payload = &row["payload"];
-        let (role, text) = match payload["type"].as_str() {
-            Some("user_message") => ("user", payload["message"].as_str().unwrap_or_default().to_string()),
-            Some("agent_message") => ("assistant", payload["message"].as_str().unwrap_or_default().to_string()),
+        let (role, text, id) = match payload["type"].as_str() {
+            Some("user_message") => (
+                "user",
+                payload["message"].as_str().unwrap_or_default().to_string(),
+                payload["id"].as_str().unwrap_or_default().to_string(),
+            ),
+            Some("agent_message") => (
+                "assistant",
+                payload["message"].as_str().unwrap_or_default().to_string(),
+                payload["id"].as_str().unwrap_or_default().to_string(),
+            ),
             Some("item_completed") => {
                 let item = &payload["item"];
                 match item["type"].as_str() {
-                    Some("UserMessage") => ("user", text_of(&item["content"])),
-                    Some("AgentMessage") => ("assistant", text_of(&item["content"])),
+                    Some("UserMessage") => (
+                        "user",
+                        text_of(&item["content"]),
+                        item["id"].as_str().unwrap_or_default().to_string(),
+                    ),
+                    Some("AgentMessage") => (
+                        "assistant",
+                        text_of(&item["content"]),
+                        item["id"].as_str().unwrap_or_default().to_string(),
+                    ),
                     _ => return None,
                 }
             }
             _ => return None,
         };
-        (!text.trim().is_empty()).then(|| (role.to_string(), text))
+        (!text.trim().is_empty()).then(|| VisibleMessage {
+            role: role.to_string(),
+            text,
+            id,
+            turn: payload["turn_id"].as_str().unwrap_or_default().to_string(),
+            part,
+            matched: false,
+        })
     };
-    // When the same words stand in both lists more than once, position decides first: a response
-    // item directly behind a visible message is the provider copy of that one. Only the remaining
-    // visible messages are counted for response items elsewhere in the file.
-    let mut paired_visible = vec![false; rows.len()];
+    let mut visibles: Vec<Option<VisibleMessage>> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| visible_message(row, part_of[index]))
+        .collect();
+    // Position decides first: a response item directly behind a visible message is the provider
+    // copy of that one. Only the remaining visible messages can match response items elsewhere.
     let mut paired_response = vec![false; rows.len()];
     for i in 1..rows.len() {
         if rows[i]["type"] != "response_item" || rows[i]["payload"]["type"] != "message" {
@@ -568,20 +635,15 @@ pub(crate) fn project(rows: &mut [Value]) {
             continue;
         }
         let text = text_of(&payload["content"]);
-        if visible_message(&rows[i - 1]).is_some_and(|(visible_role, visible_text)| {
-            visible_role == role && visible_text.trim() == text.trim()
+        if visibles.get_mut(i - 1).and_then(Option::as_mut).is_some_and(|visible| {
+            let same = visible.role == role && visible.text.trim() == text.trim();
+            if same {
+                visible.matched = true;
+            }
+            same
         }) {
-            paired_visible[i - 1] = true;
             paired_response[i] = true;
         }
-    }
-    let mut visible: HashMap<(String, String), usize> = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        if paired_visible[i] {
-            continue;
-        }
-        let Some((role, text)) = visible_message(row) else { continue };
-        *visible.entry((role, text.trim().to_string())).or_insert(0) += 1;
     }
     for index in 0..rows.len() {
         let row = &mut rows[index];
@@ -597,15 +659,47 @@ pub(crate) fn project(rows: &mut [Value]) {
         if text.trim().is_empty() {
             continue;
         }
-        // Turn ids are provenance, not part of the visible message's identity: either side can
-        // omit them or name another compacted turn. Compare the words trimmed at both ends, with
-        // a count so two real equal prompts remain two and only the unmatched rest fills in.
-        let key = (role.to_string(), text.trim().to_string());
-        if let Some(count) = visible.get_mut(&key) {
-            *count -= 1;
-            if *count == 0 {
-                visible.remove(&key);
+        // Match the provider row by its own identity first, then by its turn. Words are the last
+        // resort, and then only inside the same part of a joined history. Each visible message is
+        // spent once, so two real equal prompts remain two.
+        let id = payload["id"].as_str().unwrap_or_default();
+        let turn = payload["turn_id"]
+            .as_str()
+            .or_else(|| payload.pointer("/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str))
+            .unwrap_or_default();
+        let mut matched = false;
+        if !id.is_empty() {
+            for visible in visibles.iter_mut().flatten() {
+                if !visible.matched && visible.role == role && visible.id == id {
+                    visible.matched = true;
+                    matched = true;
+                    break;
+                }
             }
+        }
+        if !matched && !turn.is_empty() {
+            for visible in visibles.iter_mut().flatten() {
+                if !visible.matched && visible.role == role && visible.turn == turn {
+                    visible.matched = true;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            for visible in visibles.iter_mut().flatten() {
+                if !visible.matched
+                    && visible.role == role
+                    && visible.part == part_of[index]
+                    && visible.text.trim() == text.trim()
+                {
+                    visible.matched = true;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
             continue;
         }
         let turn_aborted = role == "user" && text.starts_with("<turn_aborted>");

@@ -108,6 +108,19 @@ fn fuller_archived_continuation_copy_is_used() {
     assert!(display(&a).iter().any(|s| s == "newanswer"));
 }
 #[test]
+fn repeated_prompt_after_rewind_stays_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let new_prompt = line(5, "response_item", json!({"type":"message","role":"user","id":"q-new","turn_id":"new","content":[{"type":"input_text","text":"retry"}],
+      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}));
+    continuation(p, "sessions/2026/12/01", &[h, new_prompt, reply(6, "new", "newanswer"), meter(7, 2)]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    assert_eq!(display(&a), ["start", "ready", "retry", "newanswer"]);
+    assert_eq!(a.stats().unwrap().messages, 6);
+}
+#[test]
 fn unrelated_claude_chat_survives_a_damaged_meta_row() {
     use orrery_adapters::{engine::SourceContext, MockEnvironment, TargetOs};
     let tmp = tempfile::tempdir().unwrap();
