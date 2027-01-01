@@ -3547,9 +3547,9 @@ mod tests {
         let import = || {
             let targets = discover_targets(&env, &fs);
             let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
-            result.unwrap();
             let errors: Vec<_> = events.into_iter().filter_map(|p| p.error).collect();
             assert!(errors.is_empty(), "{errors:?}");
+            result.unwrap()
         };
         import();
         let before = archive.sessions_query(&SessionFilter::default()).unwrap();
@@ -3558,7 +3558,7 @@ mod tests {
         import();
         assert_eq!(archive.stats().unwrap().sessions, before.total);
         assert!(archive.remove_session(&before.items[0].id).unwrap());
-        import();
+        assert_eq!(import().sessions, 0);
         assert_eq!(archive.stats().unwrap().sessions, before.total - 1);
     }
 

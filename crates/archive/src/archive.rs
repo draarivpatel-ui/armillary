@@ -617,9 +617,11 @@ impl Archive {
                         stored_sessions: [rest.stored_sessions, tried.stored_sessions].concat(),
                     });
                 }
-                if !pass.waiting {
-                    verify_replay(tx, batch)?;
-                }
+                let omitted = if pass.waiting {
+                    BTreeSet::new()
+                } else {
+                    verify_replay(tx, batch, !again && !pass.partners.is_empty())?
+                };
                 if !again && !pass.waiting {
                     // A requested read can be refused at an already accepted checkpoint.
                     // Recheck conflicts with restored rows until the copies agree. A replay
@@ -636,9 +638,11 @@ impl Archive {
                             }
                         }
                     }
+                    let mut stored_sessions = replay_stored_ids(tx, &key, batch)?;
+                    stored_sessions.retain(|id| !omitted.contains(id));
                     return Ok(ImportOutcome {
                         reason: Some("replay".into()),
-                        stored_sessions: replay_stored_ids(tx, &key, batch)?,
+                        stored_sessions,
                         ..Default::default()
                     });
                 }
@@ -4090,10 +4094,17 @@ fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
         .optional()?;
     Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
 }
-fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
+fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch, paired_replay: bool) -> Result<BTreeSet<String>> {
+    let mut omitted = BTreeSet::new();
     for n in &b.sessions {
         let Some(current) = stored_session(tx, &n.session.id)? else {
             if keeps_branches(&b.source) && stored_session(tx, &copy_id(&n.session))?.is_some() {
+                continue;
+            }
+            // A copy left out at this checkpoint can outlive its partner. A read-only
+            // replay neither imports it nor counts it as an archived session.
+            if paired_replay {
+                omitted.insert(n.session.id.clone());
                 continue;
             }
             return invalid("checkpoint replay contains an unknown session");
@@ -4139,7 +4150,7 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         }
     }
     // Identical update/remove actions are harmless; replay does not apply them.
-    Ok(())
+    Ok(omitted)
 }
 /// Whether something newer is known about a live session. A reading that is tried again can have been made before it.
 fn is_older_than_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<bool> {
