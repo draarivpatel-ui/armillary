@@ -1,5 +1,5 @@
 //! Claude Code JSONL helpers. One pass gives harness rows their role without rewriting typed
-//! words; another recognizes a resume-copy head so token usage is not counted twice.
+//! words, lifts titles, and keeps copied rows from proving the fork's model.
 use serde_json::Value;
 
 /// True for a row Claude Code wrote itself as context or command output, not something the person typed.

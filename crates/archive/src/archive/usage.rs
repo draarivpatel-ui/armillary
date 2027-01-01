@@ -218,29 +218,8 @@ fn usage_rules(conn: &Connection) -> Result<UsageRules> {
 /// First take the matching row ids without their payloads. The payload reads then end every few
 /// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
 /// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
-fn read_usage_summaries(
-    conn: &Connection,
-    filter: &UsageFilter,
-    where_sql: &str,
-) -> Result<Vec<SessionUsage>> {
+fn read_usage_chunks(conn: &Connection, rowids: &[i64], pause: bool) -> Result<Vec<SessionUsage>> {
     const CHUNK: usize = 500;
-    let id_sql = format!("SELECT sessions.rowid FROM sessions {where_sql} ORDER BY sessions.rowid");
-    let mut id_stmt = conn.prepare(&id_sql)?;
-    let rowids = id_stmt.query_map(
-        rusqlite::params![
-            filter.agent,
-            filter.project,
-            filter.from,
-            filter.to,
-            filter.status,
-            filter.model,
-            statuses_json(filter)
-        ],
-        |r| r.get::<_, i64>(0),
-    )?;
-    let rowids = rowids.collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(id_stmt);
-
     let mut out = Vec::with_capacity(rowids.len());
     for (index, ids) in rowids.chunks(CHUNK).enumerate() {
         let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
@@ -285,15 +264,42 @@ fn read_usage_summaries(
         };
         read_stored_messages(conn, &mut chunk)?;
         out.extend(chunk);
-        if (index + 1) * CHUNK < rowids.len() {
+        if pause && (index + 1) * CHUNK < rowids.len() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
     Ok(out)
 }
 
+/// The few fields the report needs, read only for rows selected by the session filter itself.
+/// First take the matching row ids without their payloads. The payload reads then end every few
+/// hundred rows, so a large scan cannot pin the WAL for long while a removal writes the archive
+/// file anew. The row ids are fixed first; a session that arrives later belongs to the next report.
+fn read_usage_summaries(
+    conn: &Connection,
+    filter: &UsageFilter,
+    where_sql: &str,
+) -> Result<Vec<SessionUsage>> {
+    let id_sql = format!("SELECT sessions.rowid FROM sessions {where_sql} ORDER BY sessions.rowid");
+    let mut id_stmt = conn.prepare(&id_sql)?;
+    let rowids = id_stmt.query_map(
+        rusqlite::params![
+            filter.agent,
+            filter.project,
+            filter.from,
+            filter.to,
+            filter.status,
+            filter.model,
+            statuses_json(filter)
+        ],
+        |r| r.get::<_, i64>(0),
+    )?;
+    let rowids = rowids.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(id_stmt);
+    read_usage_chunks(conn, &rowids, true)
+}
+
 fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
-    const CHUNK: usize = 500;
     let mut id_stmt = conn.prepare_cached(
         "SELECT sessions.rowid FROM sessions WHERE sessions.agent_id='claude-code' ORDER BY sessions.rowid",
     )?;
@@ -301,53 +307,7 @@ fn read_claude_usage_summaries(conn: &Connection) -> Result<Vec<SessionUsage>> {
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(id_stmt);
-
-    let mut out = Vec::with_capacity(rowids.len());
-    for ids in rowids.chunks(CHUNK) {
-        let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT sessions.rowid, sessions.id, sessions.agent_id, sessions.model,
-                    json_extract(sessions.payload,'$.parent_id'),
-                    json_extract(sessions.payload,'$.provenance.adapter_id'),
-                    json_extract(sessions.payload,'$.provenance.adapter_version'),
-                    json_extract(sessions.payload,'$.usage.semantics'),
-                    json_extract(sessions.payload,'$.usage.input_tokens'),
-                    json_extract(sessions.payload,'$.usage.output_tokens'),
-                    json_extract(sessions.payload,'$.usage.observations')
-             FROM sessions WHERE sessions.rowid IN ({marks})"
-        );
-        let mut chunk = {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-                let observations_json = r.get::<_, Option<String>>(10)?;
-                let (observations, malformed) = match observations_json {
-                    Some(json) => match serde_json::from_str::<Vec<UsageObservation>>(&json) {
-                        Ok(observations) => (observations, false),
-                        Err(_) => (vec![], true),
-                    },
-                    None => (vec![], false),
-                };
-                Ok(SessionUsage {
-                    session_id: r.get(1)?,
-                    agent_id: r.get(2)?,
-                    model: r.get(3)?,
-                    parent_id: r.get(4)?,
-                    adapter_id: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    adapter_version: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                    semantics: parse_semantics(r.get::<_, Option<String>>(7)?.as_deref()),
-                    input_tokens: r.get::<_, Option<i64>>(8)?.and_then(nonnegative_u64),
-                    output_tokens: r.get::<_, Option<i64>>(9)?.and_then(nonnegative_u64),
-                    observations,
-                    messages: vec![],
-                    uncountable: malformed,
-                })
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        read_stored_messages(conn, &mut chunk)?;
-        out.extend(chunk);
-    }
-    Ok(out)
+    read_usage_chunks(conn, &rowids, false)
 }
 
 fn read_stored_messages(
