@@ -775,7 +775,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                           <div className="fg-entry__note">
                             <p>
                               {aiderProjectFiles
-                                ? "Reads only `.aider.chat.history.md` in projects already named by other imported chats; projects in macOS protected document folders are not read."
+                                ? "Reads only .aider.chat.history.md in projects already named by other imported chats. Skips projects in protected macOS document folders."
                                 : "Aider's chat files in project folders are not read. Chats already copied stay in the archive."}
                             </p>
                             <Button
@@ -792,7 +792,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
 
                         {agent.id === "pi" && (
                           <p className="fg-entry__note">
-                            Reads only `~/.pi/agent/sessions`, the sessions folder of `PI_CODING_AGENT_DIR`, or `PI_CODING_AGENT_SESSION_DIR`. Pi is not in the live Orrery. Folders chosen only with flags or project settings are not found. Thinking and pictures are not copied.
+                            Reads only ~/.pi/agent/sessions, the sessions folder of PI_CODING_AGENT_DIR, or PI_CODING_AGENT_SESSION_DIR. Pi is not in the live Orrery. Folders chosen only with flags or project settings are not found. Thinking and pictures are not copied.
                           </p>
                         )}
 
