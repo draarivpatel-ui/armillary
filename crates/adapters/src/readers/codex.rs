@@ -1,22 +1,16 @@
-//! A rollout has a plain and a cold representation. Only the plain one is
-//! authoritative if both exist (codex-rs/rollout/src/compression.rs).
+//! A rollout has plain and compressed representations. Both are copies: only a readable
+//! true byte extension may hide a shorter one.
 use crate::boundary::{ReadBoundary, MAX_SOURCE_BYTES};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 /// The agents that keep Codex rollouts. Open Interpreter is a fork with a home folder of its own.
 pub fn keeps_rollouts(agent: &str) -> bool {
     matches!(agent, "codex-cli" | "open-interpreter")
-}
-
-pub(crate) fn shadowed(agent: &str, file: &Path) -> bool {
-    keeps_rollouts(agent) && file.extension().is_some_and(|e| e == "zst")
-        && file.with_extension("").is_file()
 }
 
 /// Called only on bytes already obtained through ReadBoundary. Bound both the
@@ -43,317 +37,50 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
 }
 
 
-/// Every rollout in the manifest, indexed once for an import. Planning must never scan the whole
-/// list again for each file of a large store.
-struct RolloutIndex {
-    /// Copies by rollout id, best first: active before archived, plain before compressed.
-    by_rollout: HashMap<String, Vec<PathBuf>>,
-    /// Rollout ids by thread id, in rollout-id (and therefore start-time) order.
-    threads: HashMap<String, BTreeMap<String, Vec<PathBuf>>>,
-}
-
-thread_local! {
-    static ROLLOUT_INDEX: RefCell<Option<(usize, usize, Rc<RolloutIndex>)>> = const { RefCell::new(None) };
-}
-
-fn copy_rank(file: &Path) -> (bool, bool) {
-    (
-        file.to_string_lossy().contains("archived_sessions"),
-        file.extension().is_some_and(|e| e == "zst"),
-    )
-}
-
-fn index_for(files: &[PathBuf]) -> Rc<RolloutIndex> {
-    let key = (files.as_ptr() as usize, files.len());
-    if let Some(found) = ROLLOUT_INDEX.with(|cell| {
-        cell.borrow().as_ref().filter(|(ptr, len, _)| (*ptr, *len) == key).map(|(_, _, index)| index.clone())
-    }) {
-        return found;
-    }
-    let mut by_rollout: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut threads: HashMap<String, BTreeMap<String, Vec<PathBuf>>> = HashMap::new();
-    for file in files {
-        let Some((thread, id)) = rollout(file) else { continue };
-        by_rollout.entry(id.to_string()).or_default().push(file.clone());
-        threads
-            .entry(thread.to_string())
-            .or_default()
-            .entry(id.to_string())
-            .or_default()
-            .push(file.clone());
-    }
-    for copies in by_rollout.values_mut() {
-        copies.sort_by_key(|file| copy_rank(file));
-    }
-    for rollouts in threads.values_mut() {
-        for copies in rollouts.values_mut() {
-            copies.sort_by_key(|file| copy_rank(file));
-        }
-    }
-    let index = Rc::new(RolloutIndex { by_rollout, threads });
-    ROLLOUT_INDEX.with(|cell| *cell.borrow_mut() = Some((key.0, key.1, index.clone())));
-    index
-}
-
-fn first_copies<'a>(thread: &str, index: &'a RolloutIndex) -> &'a [PathBuf] {
-    index.by_rollout.get(thread).map(Vec::as_slice).unwrap_or(&[])
-}
-
-fn has_continuations(thread: &str, index: &RolloutIndex) -> bool {
-    index.threads.get(thread).is_some_and(|rollouts| rollouts.keys().any(|id| id.as_str() != thread))
-}
-
 fn plain_file(file: &Path, boundary: &ReadBoundary) -> Result<Vec<u8>, ReaderError> {
     let raw = boundary.read(file)?.bytes;
     if file.extension().is_some_and(|e| e == "zst") { decompress(&raw) } else { Ok(raw) }
 }
 
-/// Choose between readable copies of one rollout. A copy that is only the beginning of another
-/// is never the reading when the fuller one is there. Copies that go different ways keep the
-/// search order Codex itself uses: the first readable one wins. The answer is every copy that is
-/// not shadowed by a fuller byte extension, still in search order; callers that can try another
-/// divergent copy take them in that order.
-fn fullest_prefix_copies(copies: Vec<(PathBuf, Vec<u8>, Value)>) -> Vec<(PathBuf, Vec<u8>, Value)> {
-    let mut keep = vec![true; copies.len()];
-    for i in 0..copies.len() {
-        for j in 0..copies.len() {
-            if i == j {
-                continue;
-            }
-            let shorter = &copies[i].1;
-            let longer = &copies[j].1;
-            let byte_extension = longer.len() > shorter.len() && longer.starts_with(shorter);
-            let same_bytes_later = longer.len() == shorter.len() && longer == shorter && j < i;
-            if byte_extension || same_bytes_later {
-                keep[i] = false;
-                break;
-            }
+/// Copies of one rollout whose whole bytes are the beginning of another readable copy. The
+/// comparison happens once for a manifest, before independent delivery. Exact duplicates and
+/// divergent copies are not hidden: both reach the archive, which compares their messages.
+pub(crate) fn prefix_shadowed(agent: &str, files: &[PathBuf], boundary: &ReadBoundary) -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    if !keeps_rollouts(agent) {
+        return out;
+    }
+    let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for file in files {
+        if let Some((_, id)) = rollout(file) {
+            groups.entry(id.to_string()).or_default().push(file.clone());
         }
     }
-    copies
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(copy, keep)| keep.then_some(copy))
-        .collect()
-}
-
-/// When turns are taken back, Codex goes on in another rollout of the same thread, whose header says up to which
-/// record of an earlier one the conversation still counts. Puts these rollouts behind the first one of the thread,
-/// in the order they were started, so that no record changes its place. The flags say which records were taken back.
-/// `None`: this is not the first rollout, there is no other one, or they do not fit together.
-pub(crate) fn with_reverts(
-    file: &Path,
-    bytes: &[u8],
-    files: &[PathBuf],
-    boundary: &ReadBoundary,
-) -> Option<(Vec<u8>, Vec<bool>, bool)> {
-    let index = index_for(files);
-    with_reverts_indexed(file, bytes, &index, boundary).map(|joined| (joined.bytes, joined.taken_back, joined.shortened))
-}
-
-struct JoinedRollout {
-    bytes: Vec<u8>,
-    taken_back: Vec<bool>,
-    shortened: bool,
-    /// The continuation copies whose plaintext became part of `bytes`, with the length and digest
-    /// of exactly the bytes that were used. Rollouts grow only at the end; later bytes belong to
-    /// the next import.
-    continuation_reads: Vec<(PathBuf, usize, String)>,
-    /// The parent-history prefixes that became part of the first rollout, in the same form.
-    history_reads: Vec<(PathBuf, usize, String)>,
-}
-
-fn with_reverts_indexed(
-    file: &Path,
-    bytes: &[u8],
-    index: &RolloutIndex,
-    boundary: &ReadBoundary,
-) -> Option<JoinedRollout> {
-    let (thread, _) = rollout(file).filter(|(thread, id)| thread == id)?;
-    let rollouts = index.threads.get(thread)?;
-    if !rollouts.keys().any(|id| id.as_str() != thread) {
-        return None;
-    }
-    let header = |bytes: &[u8]| -> Option<Value> {
-        let line = bytes.split_inclusive(|b| *b == b'\n').next()?;
-        let first: Value = serde_json::from_slice(line).ok()?;
-        (first["type"] == "session_meta" && first["payload"]["id"] == *thread).then_some(first)
-    };
-    let mut parts = vec![(thread, bytes.to_vec(), header(bytes)?)];
-    let mut continuation_reads = Vec::new();
-    for (id, copies) in rollouts.iter().filter(|(id, _)| id.as_str() != thread) {
+    for copies in groups.into_values().filter(|copies| copies.len() > 1) {
         let mut readable = Vec::new();
         for file in copies {
-            let Ok(plain) = plain_file(file, boundary) else { continue };
-            let Some(first) = header(&plain) else { continue };
-            readable.push((file.clone(), plain, first));
-        }
-        let (file, plain, first) = fullest_prefix_copies(readable).into_iter().next()?;
-        continuation_reads.push((file.clone(), plain.len(), crate::boundary::digest(&plain)));
-        parts.push((id.as_str(), plain, first));
-    }
-    // The last one is the conversation. Follow it back to see how much of the others is still in it.
-    let last = parts.len() - 1;
-    let mut counts = vec![0; parts.len()];
-    counts[last] = parts[last].1.len();
-    let mut at = last;
-    while let Some(base) = parts[at].2.pointer("/payload/history_base").filter(|b| !b.is_null()) {
-        let Some(before) = parts[..at].iter().position(|(id, ..)| base["thread_id"] == *id) else {
-            // The first rollout can be a fork of another thread. That is read below.
-            if at == 0 { break } else { return None }
-        };
-        let end = usize::try_from(base["end_byte_offset"].as_u64()?).ok()?;
-        if end == 0 || parts[before].1.get(end - 1) != Some(&b'\n') {
-            return None;
-        }
-        counts[before] = end;
-        at = before;
-    }
-    let (mut joined, mut taken_back, mut shortened) = (Vec::new(), Vec::new(), false);
-    let mut history_reads = Vec::new();
-    for (i, (_, mut part, _)) in parts.into_iter().enumerate() {
-        let mut counts = counts[i];
-        if i < last {
-            // Nothing is written there any more, so half a line stays one.
-            part.truncate(part.iter().rposition(|b| *b == b'\n')? + 1);
-        }
-        if i == 0 {
-            let own = part.len();
-            let history = with_history_indexed(part, index, boundary).ok()?;
-            part = history.0;
-            shortened = history.1;
-            history_reads = history.2;
-            if counts > 0 {
-                counts += part.len() - own;
+            // This scan is itself a file read. A panic in decompression or parsing must not stop
+            // the pass; the file simply cannot suppress another copy and is delivered on its own.
+            let read = catch_unwind(AssertUnwindSafe(|| {
+                plain_file(&file, boundary).and_then(|bytes| {
+                    parse_jsonl(&bytes[..])?;
+                    Ok(bytes)
+                })
+            }));
+            if let Ok(Ok(bytes)) = read {
+                readable.push((file, bytes));
             }
         }
-        if i < last {
-            let (kept, all) = (parse_jsonl(&part[..counts]).ok()?.len(), parse_jsonl(&part[..]).ok()?.len());
-            taken_back.extend((0..all).map(|record| record >= kept));
-        }
-        joined.append(&mut part);
-        if joined.len() > MAX_SOURCE_BYTES as usize {
-            return None;
-        }
-    }
-    Some(JoinedRollout { bytes: joined, taken_back, shortened, continuation_reads, history_reads })
-}
-
-struct RolloutPlan {
-    first_len: usize,
-    first_digest: String,
-    continuation_reads: Vec<(PathBuf, usize, String)>,
-    history_reads: Vec<(PathBuf, usize, String)>,
-    joined: Option<Rc<JoinedRollout>>,
-}
-
-thread_local! {
-    // One import first decides which rollouts are continuations, then reads the first rollout of
-    // each thread. Keep that decision and its joined bytes for exactly this import: a long thread
-    // is joined once, and the reading cannot reach a different answer from a second evaluation.
-    static ROLLOUT_PLANS: RefCell<HashMap<String, Rc<RolloutPlan>>> = RefCell::new(HashMap::new());
-}
-
-/// Start a new import decision. The caller discovers a manifest, decides it, and reads it without
-/// interleaving another manifest; plans must never leak from one such pass into the next.
-pub(crate) fn begin_import() {
-    ROLLOUT_PLANS.with(|plans| plans.borrow_mut().clear());
-    ROLLOUT_INDEX.with(|index| *index.borrow_mut() = None);
-}
-
-fn plan_for(thread: &str, files: &[PathBuf], boundary: &ReadBoundary) -> Option<Rc<RolloutPlan>> {
-    if let Some(plan) = ROLLOUT_PLANS.with(|plans| plans.borrow().get(thread).cloned()) {
-        return Some(plan);
-    }
-    let index = index_for(files);
-    let mut plan: Option<RolloutPlan> = None;
-    let mut readable = Vec::new();
-    for first in first_copies(thread, &index) {
-        if let Ok(bytes) = plain_file(first, boundary) {
-            readable.push((first.clone(), bytes, Value::Null));
-        }
-    }
-    for (first, bytes, _) in fullest_prefix_copies(readable) {
-        let first_len = bytes.len();
-        let first_digest = crate::boundary::digest(&bytes);
-        let joined = with_reverts_indexed(&first, &bytes, &index, boundary);
-        // A copy that cannot make the join may be damaged; try the next copy before deciding.
-        if joined.is_some() || plan.is_none() {
-            plan = Some(RolloutPlan {
-                first_len,
-                first_digest,
-                continuation_reads: joined.as_ref().map_or_else(Vec::new, |j| j.continuation_reads.clone()),
-                history_reads: joined.as_ref().map_or_else(Vec::new, |j| j.history_reads.clone()),
-                joined: joined.map(Rc::new),
+        for (shorter_file, shorter) in &readable {
+            let hidden = readable.iter().any(|(longer_file, longer)| {
+                longer_file != shorter_file && longer.len() > shorter.len() && longer.starts_with(shorter)
             });
-        }
-        if plan.as_ref().is_some_and(|plan| plan.joined.is_some()) {
-            break;
-        }
-    }
-    let plan = Rc::new(plan?);
-    ROLLOUT_PLANS.with(|plans| plans.borrow_mut().insert(thread.to_string(), plan.clone()));
-    Some(plan)
-}
-
-/// Whether the bytes that went into the plan are still the beginning of the file now. Anything
-/// behind them is newer writing and belongs to the next import, never to this checkpoint.
-fn planned_prefix(file: &Path, len: usize, digest: &str, boundary: &ReadBoundary) -> Result<bool, ReaderError> {
-    let bytes = plain_file(file, boundary)?;
-    Ok(bytes.len() >= len && crate::boundary::digest(&bytes[..len]) == digest)
-}
-
-/// The joined rollout decided for this import. A change in any file of the thread since the
-/// decision is an import error, not a silent one-scan skip; the next import decides again.
-pub(crate) fn planned_with_reverts(
-    file: &Path,
-    bytes: &[u8],
-    files: &[PathBuf],
-    boundary: &ReadBoundary,
-) -> Result<Option<(Vec<u8>, Vec<bool>, bool)>, ReaderError> {
-    let Some((thread, _)) = rollout(file).filter(|(thread, id)| thread == id) else { return Ok(None) };
-    let index = index_for(files);
-    // An ordinary rollout has no join to plan. The bytes the source read just made are the only
-    // read it needs; do not open it again or scan the manifest for it.
-    if !has_continuations(thread, &index) {
-        return Ok(None);
-    }
-    let Some(plan) = plan_for(thread, files, boundary) else { return Ok(None) };
-    let changed = || ReaderError::Changed(format!(
-        "Codex rollout thread {thread} changed while its import was being planned"
-    ));
-    // Copies of one rollout are alternate representations of the same bytes. Whatever copy the
-    // source reader opened, compare its plaintext with the one validated plan instead of making a
-    // second independent join decision for an active, archived or compressed copy.
-    if bytes.len() < plan.first_len || crate::boundary::digest(&bytes[..plan.first_len]) != plan.first_digest {
-        return Err(changed());
-    }
-    // Length and time are not evidence of the same content. Re-read every input of the plan and
-    // compare the exact prefix that was used. Appended bytes are fine: the cached join ends before
-    // them, and the next import plans again with them.
-    for (file, len, digest) in plan.continuation_reads.iter().chain(&plan.history_reads) {
-        if !planned_prefix(file, *len, digest, boundary).map_err(|_| changed())? {
-            return Err(changed());
+            if hidden {
+                out.insert(shorter_file.clone());
+            }
         }
     }
-    Ok(plan.joined.as_ref().map(|joined| (
-        joined.bytes.clone(),
-        joined.taken_back.clone(),
-        joined.shortened,
-    )))
-}
-
-/// Whether this rollout is read with the first one of its thread. The answer comes from the
-/// thread's one plan for this import, never from a second independent read of changing files.
-pub(crate) fn read_with_the_first(agent: &str, file: &Path, files: &[PathBuf], boundary: &ReadBoundary) -> bool {
-    if !keeps_rollouts(agent) {
-        return false;
-    }
-    let Some((thread, _)) = rollout(file).filter(|(thread, id)| thread != id) else { return false };
-    let index = index_for(files);
-    has_continuations(thread, &index)
-        && !first_copies(thread, &index).is_empty()
-        && plan_for(thread, files, boundary).is_some_and(|plan| plan.joined.is_some())
+    out
 }
 
 /// Only a visible fork inherits messages. An attached worker's prefix is
@@ -373,19 +100,9 @@ pub(crate) fn with_history(
     files: &[PathBuf],
     boundary: &ReadBoundary,
 ) -> Result<(Vec<u8>, bool), ReaderError> {
-    let index = index_for(files);
-    with_history_indexed(bytes, &index, boundary).map(|(bytes, shortened, _)| (bytes, shortened))
-}
-
-fn with_history_indexed(
-    bytes: Vec<u8>,
-    index: &RolloutIndex,
-    boundary: &ReadBoundary,
-) -> Result<(Vec<u8>, bool, Vec<(PathBuf, usize, String)>), ReaderError> {
     let header = bytes.split_inclusive(|b| *b == b'\n').next().unwrap_or_default();
     let mut current = serde_json::from_slice::<Value>(header).unwrap_or_default();
     let mut prefixes = Vec::new();
-    let mut reads = Vec::new();
     let mut seen = HashSet::new();
     let mut size = bytes.len();
     let mut shortened = false;
@@ -411,13 +128,18 @@ fn with_history_indexed(
         // tree before archived_sessions, a plain file before its .zst sibling.
         // Shadowed copies are still candidates here: the plain file may be
         // corrupt while its compressed sibling is readable.
-        let candidates: Vec<(&PathBuf, &str)> = index
-            .by_rollout
-            .get(id)
-            .into_iter()
-            .flatten()
-            .filter_map(|file| rollout(file).map(|(thread, _)| (file, thread)))
+        let mut candidates: Vec<(&PathBuf, &str)> = files
+            .iter()
+            .filter_map(|file| {
+                let (thread, rollout) = rollout(file)?;
+                (rollout == id).then_some((file, thread))
+            })
             .collect();
+        candidates.sort_by_key(|(file, _)| {
+            let archived = file.to_string_lossy().contains("archived_sessions");
+            let compressed = file.extension().is_some_and(|e| e == "zst");
+            (archived, compressed)
+        });
         let mut resolved = None;
         for (file, thread) in &candidates {
             let Ok(raw) = boundary.read(file) else { continue };
@@ -448,10 +170,10 @@ fn with_history_indexed(
             {
                 continue;
             }
-            resolved = Some((parent, first.clone(), file.to_path_buf()));
+            resolved = Some((parent, first.clone()));
             break;
         }
-        let Some((parent, first, file)) = resolved else {
+        let Some((parent, first)) = resolved else {
             // No copy of the parent can be used right now. Read the child
             // alone; a later scan retries and repairs when the parent appears.
             shortened = true;
@@ -459,20 +181,24 @@ fn with_history_indexed(
         };
         size += parent.len();
         current = first;
-        reads.push((file, parent.len(), crate::boundary::digest(&parent)));
         prefixes.push(parent);
     }
     if prefixes.is_empty() {
-        return Ok((bytes, shortened, reads));
+        return Ok((bytes, shortened));
     }
     // The child's metadata must still be the first header, as for copied forks.
     let mut joined = Vec::with_capacity(size);
     joined.extend_from_slice(header);
+    let boundary = b"{\"type\":\"armillary_join_boundary\"}\n";
     for prefix in prefixes.iter().rev() {
         joined.extend_from_slice(prefix);
+        joined.extend_from_slice(boundary);
     }
     joined.extend_from_slice(&bytes[header.len()..]);
-    Ok((joined, shortened, reads))
+    if joined.len() > MAX_SOURCE_BYTES as usize {
+        return Err(ReaderError::Limit("Codex fork history exceeds the source size limit".into()));
+    }
+    Ok((joined, shortened))
 }
 
 /// Paginated history also stores completed turn items. Prefer the original
@@ -562,7 +288,7 @@ pub(crate) fn project(rows: &mut [Value]) {
         } else {
             row.pointer("/payload/thread_id").and_then(Value::as_str)
         };
-        if index > 0 && row["type"] == "session_meta" {
+        if index > 0 && matches!(row["type"].as_str(), Some("session_meta" | "armillary_join_boundary")) {
             part += 1;
         } else if let (Some(before), Some(now)) = (current_thread.as_deref(), row_thread) {
             if before != now {
@@ -622,35 +348,22 @@ pub(crate) fn project(rows: &mut [Value]) {
         .enumerate()
         .map(|(index, row)| visible_message(row, part_of[index]))
         .collect();
-    // Position decides first: a response item directly behind a visible message is the provider
-    // copy of that one. Only the remaining visible messages can match response items elsewhere.
-    let mut paired_response = vec![false; rows.len()];
-    for i in 1..rows.len() {
-        if rows[i]["type"] != "response_item" || rows[i]["payload"]["type"] != "message" {
-            continue;
-        }
-        let payload = &rows[i]["payload"];
-        let role = payload["role"].as_str().unwrap_or_default();
-        if !matches!(role, "user" | "assistant") {
-            continue;
-        }
-        let text = text_of(&payload["content"]);
-        if visibles.get_mut(i - 1).and_then(Option::as_mut).is_some_and(|visible| {
-            let same = visible.role == role && visible.text.trim() == text.trim();
-            if same {
-                visible.matched = true;
-            }
-            same
-        }) {
-            paired_response[i] = true;
-        }
+    struct ResponseMessage {
+        index: usize,
+        role: String,
+        text: String,
+        id: String,
+        turn: String,
+        part: usize,
+        provenance: Option<bool>,
+        matched: bool,
     }
-    for index in 0..rows.len() {
-        let row = &mut rows[index];
-        if paired_response[index] || row["type"] != "response_item" || row["payload"]["type"] != "message" {
+    let mut responses = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if row["type"] != "response_item" || row["payload"]["type"] != "message" {
             continue;
         }
-        let payload = row["payload"].clone();
+        let payload = &row["payload"];
         let role = payload["role"].as_str().unwrap_or_default();
         if !matches!(role, "user" | "assistant") {
             continue;
@@ -659,68 +372,144 @@ pub(crate) fn project(rows: &mut [Value]) {
         if text.trim().is_empty() {
             continue;
         }
-        // Match the provider row by its own identity first, then by its turn. Words are the last
-        // resort, and then only inside the same part of a joined history. Each visible message is
-        // spent once, so two real equal prompts remain two.
-        let id = payload["id"].as_str().unwrap_or_default();
+        let metadata = payload.pointer("/internal_chat_message_metadata_passthrough/content_item_metadata");
+        let provenance = metadata.and_then(Value::as_array).map(|items| {
+            items.iter().any(|item| item.pointer("/provenance/type").and_then(Value::as_str) == Some("user"))
+        });
         let turn = payload["turn_id"]
             .as_str()
             .or_else(|| payload.pointer("/internal_chat_message_metadata_passthrough/turn_id").and_then(Value::as_str))
             .unwrap_or_default();
-        let mut matched = false;
-        if !id.is_empty() {
-            for visible in visibles.iter_mut().flatten() {
-                if !visible.matched && visible.role == role && visible.id == id {
-                    visible.matched = true;
-                    matched = true;
-                    break;
-                }
+        responses.push(ResponseMessage {
+            index,
+            role: role.to_string(),
+            text,
+            id: payload["id"].as_str().unwrap_or_default().to_string(),
+            turn: turn.to_string(),
+            part: part_of[index],
+            provenance,
+            matched: false,
+        });
+    }
+
+    // Identity is the only certain copy proof. Every exact id pair is spent before any weaker
+    // evidence is considered, so a weak match cannot consume the visible half of a later exact pair.
+    let mut by_id: HashMap<(String, String), VecDeque<usize>> = HashMap::new();
+    for (index, visible) in visibles.iter().enumerate() {
+        if let Some(visible) = visible {
+            if !visible.id.is_empty() {
+                by_id.entry((visible.role.clone(), visible.id.clone())).or_default().push_back(index);
             }
         }
-        if !matched && !turn.is_empty() {
-            for visible in visibles.iter_mut().flatten() {
-                if !visible.matched && visible.role == role && visible.turn == turn {
-                    visible.matched = true;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched {
-            for visible in visibles.iter_mut().flatten() {
-                if !visible.matched
-                    && visible.role == role
-                    && visible.part == part_of[index]
-                    && visible.text.trim() == text.trim()
-                {
-                    visible.matched = true;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if matched {
+    }
+    for response in &mut responses {
+        if response.id.is_empty() {
             continue;
         }
-        let turn_aborted = role == "user" && text.starts_with("<turn_aborted>");
-        if role == "user" && !turn_aborted {
-            let metadata = payload.pointer("/internal_chat_message_metadata_passthrough/content_item_metadata");
-            let provenance = metadata.and_then(Value::as_array).map(|items| {
-                items.iter().any(|item| item.pointer("/provenance/type").and_then(Value::as_str) == Some("user"))
+        let key = (response.role.clone(), response.id.clone());
+        if let Some(candidates) = by_id.get_mut(&key) {
+            while let Some(index) = candidates.pop_front() {
+                if let Some(visible) = visibles[index].as_mut().filter(|visible| !visible.matched) {
+                    visible.matched = true;
+                    response.matched = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // A turn is strong evidence only when the words are the same too. Two different messages of
+    // one turn never consume one another.
+    let mut by_turn_words: HashMap<(String, String, String), VecDeque<usize>> = HashMap::new();
+    for (index, visible) in visibles.iter().enumerate() {
+        if let Some(visible) = visible {
+            if !visible.turn.is_empty() {
+                by_turn_words
+                    .entry((visible.role.clone(), visible.turn.clone(), visible.text.trim().to_string()))
+                    .or_default()
+                    .push_back(index);
+            }
+        }
+    }
+    for response in &mut responses {
+        if response.matched || response.turn.is_empty() {
+            continue;
+        }
+        let key = (response.role.clone(), response.turn.clone(), response.text.trim().to_string());
+        if let Some(candidates) = by_turn_words.get_mut(&key) {
+            while let Some(index) = candidates.pop_front() {
+                if let Some(visible) = visibles[index].as_mut().filter(|visible| !visible.matched) {
+                    visible.matched = true;
+                    response.matched = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Words are the last resort. They stay inside one joined-history part, and two known different
+    // turns are never collapsed. When a turn is missing on either side there is no contrary evidence.
+    let mut by_words: HashMap<(String, usize, String), Vec<usize>> = HashMap::new();
+    for (index, visible) in visibles.iter().enumerate() {
+        if let Some(visible) = visible {
+            by_words
+                .entry((visible.role.clone(), visible.part, visible.text.trim().to_string()))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut pairs = Vec::new();
+    for (response_index, response) in responses.iter().enumerate().filter(|(_, response)| !response.matched) {
+        let key = (response.role.clone(), response.part, response.text.trim().to_string());
+        let Some(candidates) = by_words.get(&key) else { continue };
+        for (candidate_index, index) in candidates.iter().enumerate() {
+            let compatible = visibles[*index].as_ref().is_some_and(|visible| {
+                !visible.matched
+                    && (response.turn.is_empty() || visible.turn.is_empty() || visible.turn == response.turn)
             });
+            if compatible {
+                // Equal word evidence does not say which copy belongs to which visible message.
+                // Take the closest pairs first; a provider row after its visible message wins a tie.
+                pairs.push((
+                    response.index.abs_diff(*index),
+                    response.index <= *index,
+                    response_index,
+                    candidate_index,
+                    *index,
+                ));
+            }
+        }
+    }
+    pairs.sort();
+    for (_, _, response_index, _, visible_index) in pairs {
+        if responses[response_index].matched {
+            continue;
+        }
+        if let Some(visible) = visibles[visible_index].as_mut().filter(|visible| !visible.matched) {
+            visible.matched = true;
+            responses[response_index].matched = true;
+        }
+    }
+
+    // What found no visible partner is a message of its own. It is never dropped only because the
+    // turn or the words looked close.
+    for response in responses.iter().filter(|response| !response.matched) {
+        let turn_aborted = response.role == "user" && response.text.starts_with("<turn_aborted>");
+        if response.role == "user" && !turn_aborted {
             // New files say which input is the person's. In an old file without that provenance,
             // XML harness blocks are still not a prompt. Other user input is kept.
-            if provenance == Some(false)
-                || (provenance.is_none() && (text.starts_with('<') || text.contains("<environment_context>")))
+            if response.provenance == Some(false)
+                || (response.provenance.is_none()
+                    && (response.text.starts_with('<') || response.text.contains("<environment_context>")))
             {
                 continue;
             }
         }
-        let kind = if turn_aborted { "SystemMessage" } else if role == "user" { "UserMessage" } else { "AgentMessage" };
-        let part_type = if role == "user" { "text" } else { "Text" };
-        let id = payload["id"].as_str().unwrap_or_default().to_string();
-        row["payload"] = serde_json::json!({"type":"item_completed","item":{"type":kind,"id":id,
-            "content":[{"type":part_type,"text":text}]}});
+        let kind = if turn_aborted { "SystemMessage" } else if response.role == "user" { "UserMessage" } else { "AgentMessage" };
+        let part_type = if response.role == "user" { "text" } else { "Text" };
+        let row = &mut rows[response.index];
+        row["payload"] = serde_json::json!({"type":"item_completed","item":{"type":kind,"id":response.id,
+            "content":[{"type":part_type,"text":response.text}]}});
         row["type"] = "event_msg".into();
     }
 
@@ -793,141 +582,60 @@ mod tests {
     use super::*;
 
     const THREAD: &str = "01a2ccd1-0000-7000-8000-000000000001";
-    const SECOND: &str = "01a2ccd2-0000-7000-8000-000000000002";
 
-    fn first_rollout() -> String {
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({"type":"session_meta","payload":{"id":THREAD,"session_id":THREAD,"history_mode":"paginated"}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"first"}}),
-        )
+    fn rollout_text(words: &[&str]) -> String {
+        let mut rows = vec![serde_json::json!({"type":"session_meta","payload":{"id":THREAD,"session_id":THREAD,"history_mode":"paginated"}}).to_string()];
+        rows.extend(words.iter().map(|word| serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":word}}).to_string()));
+        rows.join("\n") + "\n"
     }
 
-    fn second_rollout(first: &str) -> String {
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({"type":"session_meta","payload":{"id":THREAD,"session_id":THREAD,"history_mode":"paginated",
-                "history_base":{"thread_id":THREAD,"end_ordinal_exclusive":2,"end_byte_offset":first.len()}}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"second"}}),
-        )
+    fn append_rollout_line(bytes: &str, word: &str) -> String {
+        format!("{}{}\n", bytes, serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":word}}))
     }
 
     #[test]
-    fn a_rollout_changed_since_the_import_decision_is_an_error() {
+    fn only_a_readable_true_byte_extension_hides_a_copy() {
         let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
-        let first_text = first_rollout();
-        std::fs::write(&first, &first_text).unwrap();
-        std::fs::write(&second, second_rollout(&first_text)).unwrap();
-        let files = vec![first.clone(), second.clone()];
+        let short_path = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        let long_path = temp.path().join("archived_sessions").join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        std::fs::create_dir_all(long_path.parent().unwrap()).unwrap();
+        let short = rollout_text(&["short"]);
+        let long = append_rollout_line(&short, "long");
+        std::fs::write(&short_path, &short).unwrap();
+        std::fs::write(&long_path, &long).unwrap();
+        let files = vec![short_path.clone(), long_path.clone()];
         let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        // A continuation that loses a byte after the manifest decision no longer begins with the
-        // bytes that were planned. The import must say so, never skip the difference silently.
-        let mut shrunk = second_rollout(&first_text);
-        shrunk.pop();
-        std::fs::write(&second, shrunk).unwrap();
-        let err = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap_err();
-        assert!(matches!(err, ReaderError::Changed(_)), "{err}");
+        let hidden = prefix_shadowed("codex-cli", &files, &boundary);
+        assert_eq!(hidden, HashSet::from([short_path.clone()]));
+
+        // A compressed copy can be the readable extension, too. The shorter plain copy is the one left out.
+        let zst_path = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl.zst"));
+        std::fs::write(&zst_path, zstd::encode_all(long.as_bytes(), 3).unwrap()).unwrap();
+        let files = vec![short_path.clone(), zst_path.clone()];
+        assert_eq!(prefix_shadowed("codex-cli", &files, &boundary), HashSet::from([short_path.clone()]));
+
+        // A damaged extension is not proof: the intact shorter copy is still delivered.
+        let files = vec![short_path.clone(), long_path.clone()];
+        std::fs::write(&long_path, format!("{short}{{not json}}\n")).unwrap();
+        assert!(prefix_shadowed("codex-cli", &files, &boundary).is_empty());
+
+        // Equal bytes are not a true beginning. Both copies reach the archive.
+        std::fs::write(&long_path, &short).unwrap();
+        assert!(prefix_shadowed("codex-cli", &files, &boundary).is_empty());
     }
 
     #[test]
-    fn every_copy_of_the_first_rollout_uses_the_validated_plan() {
+    fn divergent_copies_are_both_delivered() {
         let temp = tempfile::tempdir().unwrap();
-        let archive = temp.path().join("archived_sessions");
-        std::fs::create_dir_all(&archive).unwrap();
-        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let copy = archive.join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
-        let first_text = first_rollout();
-        std::fs::write(&first, &first_text).unwrap();
-        std::fs::write(&copy, &first_text).unwrap();
-        std::fs::write(&second, second_rollout(&first_text)).unwrap();
-        let files = vec![first.clone(), copy.clone(), second.clone()];
+        let one_path = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        let two_path = temp.path().join("archived_sessions").join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+        std::fs::create_dir_all(two_path.parent().unwrap()).unwrap();
+        let one = rollout_text(&["one"]);
+        let two = one.replacen("one", "two", 1);
+        std::fs::write(&one_path, one).unwrap();
+        std::fs::write(&two_path, two).unwrap();
+        let files = vec![one_path, two_path];
         let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        // A valid-looking but different archived copy is not allowed to make a second join decision.
-        let altered = first_text.replace("first", "other");
-        assert_eq!(altered.len(), first_text.len());
-        let err = planned_with_reverts(&copy, altered.as_bytes(), &files, &boundary).unwrap_err();
-        assert!(matches!(err, ReaderError::Changed(_)), "{err}");
+        assert!(prefix_shadowed("codex-cli", &files, &boundary).is_empty());
     }
-
-    #[test]
-    fn a_same_size_same_time_continuation_change_is_an_error() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
-        let first_text = first_rollout();
-        std::fs::write(&first, &first_text).unwrap();
-        std::fs::write(&second, second_rollout(&first_text)).unwrap();
-        let modified = std::fs::metadata(&second).unwrap().modified().unwrap();
-        let files = vec![first.clone(), second.clone()];
-        let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        let changed = second_rollout(&first_text).replace("second", "sec0nd");
-        assert_eq!(changed.len(), second_rollout(&first_text).len());
-        std::fs::write(&second, changed).unwrap();
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(&second).unwrap();
-        file.set_modified(modified).unwrap();
-        drop(file);
-        let err = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap_err();
-        assert!(matches!(err, ReaderError::Changed(_)), "{err}");
-    }
-
-    #[test]
-    fn a_continuation_that_grows_after_the_import_decision_uses_the_planned_end() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
-        let first_text = first_rollout();
-        std::fs::write(&first, &first_text).unwrap();
-        std::fs::write(&second, second_rollout(&first_text)).unwrap();
-        let files = vec![first.clone(), second.clone()];
-        let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        let extra = format!("{}\n", serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"after the plan"}}));
-        std::fs::write(&second, format!("{}{extra}", second_rollout(&first_text))).unwrap();
-        let planned = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap().unwrap();
-        let joined = String::from_utf8(planned.0).unwrap();
-        assert!(!joined.contains("after the plan"), "{joined}");
-
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        let next = planned_with_reverts(&first, first_text.as_bytes(), &files, &boundary).unwrap().unwrap();
-        let joined = String::from_utf8(next.0).unwrap();
-        assert_eq!(joined.matches("after the plan").count(), 1, "{joined}");
-    }
-
-    #[test]
-    fn the_first_rollout_can_grow_after_the_import_decision() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
-        let second = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}_{SECOND}.jsonl"));
-        let first_text = first_rollout();
-        std::fs::write(&first, &first_text).unwrap();
-        std::fs::write(&second, second_rollout(&first_text)).unwrap();
-        let files = vec![first.clone(), second.clone()];
-        let boundary = ReadBoundary::new(&[temp.path().to_path_buf()]).unwrap();
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        let extra = format!("{}\n", serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"first grew"}}));
-        let grown = format!("{first_text}{extra}");
-        std::fs::write(&first, &grown).unwrap();
-        let planned = planned_with_reverts(&first, grown.as_bytes(), &files, &boundary).unwrap().unwrap();
-        let joined = String::from_utf8(planned.0).unwrap();
-        assert!(!joined.contains("first grew"), "{joined}");
-
-        begin_import();
-        assert!(read_with_the_first("codex-cli", &second, &files, &boundary));
-        let next = planned_with_reverts(&first, grown.as_bytes(), &files, &boundary).unwrap().unwrap();
-        let joined = String::from_utf8(next.0).unwrap();
-        assert_eq!(joined.matches("first grew").count(), 1, "{joined}");
-    }
-
 }

@@ -1,6 +1,5 @@
 //! Claude Code JSONL helpers. One pass gives harness rows their role without rewriting typed
-//! words; another recognizes a resume-copy head so token usage is not counted twice.
-use crate::mapping::parse_timestamp;
+//! words, lifts titles, and keeps copied rows from proving the fork's model.
 use serde_json::Value;
 
 /// True for a row Claude Code wrote itself as context or command output, not something the person typed.
@@ -84,7 +83,10 @@ pub(crate) fn project(rows: &mut [Value]) {
     }
     let real_model = attached_model.or(answering_model);
     for row in rows.iter_mut() {
-        if row["type"] == "assistant" && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
+        if row["type"] == "assistant"
+            && row.get("forkedFrom").is_none_or(Value::is_null)
+            && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
+        {
             if let (Some(model), Some(message)) = (&real_model, row.get_mut("message").and_then(Value::as_object_mut)) {
                 message.insert("model".into(), model.clone().into());
             }
@@ -108,46 +110,4 @@ pub(crate) fn project(rows: &mut [Value]) {
             object.insert("sessionTitle".into(), title.into());
         }
     }
-}
-
-fn at(v: &Value) -> Option<i64> {
-    v.get("timestamp")
-        .and_then(|v| parse_timestamp(v, Some("iso8601")))
-}
-
-/// Yes or no: does this file's head look like a Claude Code resume copy? In that copy the
-/// queue records of the new process can precede older copied messages, or the copied part can
-/// begin with a root compact boundary. The answer is only about the file as a whole; no row is
-/// changed or marked here.
-pub(crate) fn copy_looking_head(rows: &[Value]) -> bool {
-    let mut newest_before_user: Option<i64> = None;
-    let mut first_uuid_seen = false;
-    for row in rows {
-        let has_uuid = row.get("uuid").and_then(Value::as_str).is_some();
-        if has_uuid && !first_uuid_seen {
-            first_uuid_seen = true;
-            if row.get("type").and_then(Value::as_str) == Some("system")
-                && row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-                && row.get("parentUuid").is_none_or(Value::is_null)
-            {
-                return true;
-            }
-        }
-        if row.get("type").and_then(Value::as_str) == Some("user")
-            && row
-                .get("message")
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("user")
-        {
-            return match (at(row), newest_before_user) {
-                (Some(user_at), Some(before)) => user_at < before,
-                _ => false,
-            };
-        }
-        if let Some(at) = at(row) {
-            newest_before_user = Some(newest_before_user.map_or(at, |newest| newest.max(at)));
-        }
-    }
-    false
 }

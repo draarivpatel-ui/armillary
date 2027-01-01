@@ -39,10 +39,13 @@ pub fn parse_batches(
             continue;
         }
 
-        if let Some(batch) =
+        let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        match super::shared::guarded(|| {
             parse_continue_session_file(adapter, source, context, boundary, root, path)
-        {
-            batches.push(batch);
+        }) {
+            Ok(Some(batch)) => batches.push(batch),
+            Ok(None) => {}
+            Err(_) => batches.push(super::shared::panic_file_batch(adapter, source, context, &relative)),
         }
     }
 

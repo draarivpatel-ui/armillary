@@ -22,6 +22,9 @@ pub enum ReaderError {
     Limit(String),
     #[error("Retry source read: {0}")]
     Changed(String),
+    /// A reader panic carries no payload: diagnostics name the path and this fixed kind only.
+    #[error("reader failed unexpectedly")]
+    Panic,
 }
 pub fn read_jsonl(boundary: &ReadBoundary, path: &Path) -> Result<Vec<Value>, ReaderError> {
     let bytes = boundary.read(path)?;
