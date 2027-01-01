@@ -6,7 +6,7 @@ mod common;
 use orrery_adapters::{engine::AdapterEngine, get_builtin_adapter};
 use orrery_archive::*;
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 
 fn write(root: &Path, file: &str, rows: &[Value]) {
     let path = root.join(file);
@@ -33,15 +33,22 @@ fn counts(i: u64, o: u64) -> Value {
 }
 
 fn read(a: &Archive, id: &str, root: &Path, rev: u64) {
+    read_with_notes(a, id, root, rev);
+}
+
+fn read_with_notes(a: &Archive, id: &str, root: &Path, rev: u64) -> Vec<ImportDiagnostic> {
     a.register_agent(&common::agent(id)).unwrap();
     let adapter = get_builtin_adapter(id).unwrap();
+    let mut notes = Vec::new();
     for mut b in AdapterEngine::fixture_batches(&adapter, root).unwrap() {
         b.source.checkpoint.revision = rev;
         for n in &mut b.sessions {
             n.session.provenance = b.source.clone();
         }
         a.import_batch(&b).unwrap();
+        notes.extend(b.diagnostics);
     }
+    notes
 }
 
 const THREAD: &str = "01a2ccd1-0000-7000-8000-000000000001";
@@ -125,6 +132,157 @@ fn fuller_archived_continuation_copy_is_used() {
     let a = Archive::in_memory().unwrap();
     read(&a, "codex-cli", p, 1);
     assert!(display(&a).iter().any(|s| s == "newanswer"));
+}
+
+const LIVE: &str = "sessions/2026/12/01";
+
+fn second_file() -> String {
+    format!("{LIVE}/rollout-2026-12-01T12-01-00-{THREAD}_{SECOND}.jsonl")
+}
+
+#[test]
+fn damaged_continuation_keeps_the_readable_prefix_and_names_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let h = first(p);
+    let next = visible(5, "new", "next");
+    let after = reply(6, "new", "after damage");
+    write_text(p, &second_file(), &format!("{h}\n{next}\n{{broken\n{after}\n"));
+    let a = Archive::in_memory().unwrap();
+    let notes = read_with_notes(&a, "codex-cli", p, 1);
+    assert_eq!(display(&a), ["start", "ready", "next"], "{notes:?}");
+    assert!(notes.iter().any(|n| n.code == "damaged_line" && n.message.contains(SECOND)), "{notes:?}");
+    assert!(all_display(&a).iter().any(|s| s == "oldanswer"));
+}
+
+#[test]
+fn unreadable_continuation_does_not_undo_a_previous_rewind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    continuation(p, LIVE, &[first(p), visible(5, "new", "next"), reply(6, "new", "newanswer")]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    let expected = ["start", "ready", "next", "newanswer"];
+    assert_eq!(display(&a), expected);
+    let third = "01a2ccd3-0000-7000-8000-000000000003";
+    let file = format!("{LIVE}/rollout-2026-12-01T12-02-00-{THREAD}_{third}.jsonl");
+    write_text(p, &file, "");
+    let notes = read_with_notes(&a, "codex-cli", p, 2);
+    assert_eq!(display(&a), expected, "{notes:?}");
+    assert_eq!(a.stats().unwrap().messages, 6);
+    assert!(all_display(&a).iter().any(|s| s == "oldanswer"));
+    assert!(notes.iter().any(|n| n.message.contains(third)), "{notes:?}");
+}
+
+#[test]
+fn oversized_join_does_not_replace_the_stored_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    continuation(p, LIVE, &[first(p), visible(5, "new", "next")]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    let path = p.join(second_file());
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let remaining = orrery_adapters::boundary::MAX_SOURCE_BYTES - file.metadata().unwrap().len();
+    std::io::copy(&mut std::io::repeat(b' ').take(remaining), &mut file).unwrap();
+    let notes = read_with_notes(&a, "codex-cli", p, 2);
+    assert!(notes.iter().any(|n| n.code == "limit" && n.message.contains("too large")), "{notes:?}");
+    assert_eq!(display(&a), ["start", "ready", "next"]);
+    assert_eq!(a.stats().unwrap().messages, 5);
+}
+
+#[test]
+fn identical_compressed_continuation_is_not_a_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    continuation(p, LIVE, &[first(p), visible(5, "new", "next")]);
+    let bytes = fs::read(p.join(second_file())).unwrap();
+    fs::write(p.join(format!("{}.zst", second_file())), zstd::encode_all(&bytes[..], 3).unwrap()).unwrap();
+    let batches = AdapterEngine::fixture_batches(&get_builtin_adapter("codex-cli").unwrap(), p).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].diagnostics.is_empty());
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    assert_eq!(display(&a), ["start", "ready", "next"]);
+    assert!(a.recent_diagnostics(10).unwrap().is_empty());
+}
+
+fn codex_words(rows: &[Value]) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = format!("{LIVE}/rollout-2026-12-01T12-00-00-{THREAD}.jsonl");
+    write(tmp.path(), &file, &[&[header()][..], rows].concat());
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", tmp.path(), 1);
+    display(&a)
+}
+
+fn provider(role: &str, text: &str) -> Value {
+    let kind = if role == "user" { "input_text" } else { "output_text" };
+    line(2, "response_item", json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]}))
+}
+
+const PLAN: &str = "<proposed_plan>\n- step\n</proposed_plan>";
+
+#[test]
+fn default_mode_shows_a_literal_plan_once() {
+    let text = format!("Here is the block\n{PLAN}");
+    let event = line(1, "event_msg", json!({"type":"agent_message","message":text}));
+    assert_eq!(codex_words(&[event, provider("assistant", &text)]), [text]);
+}
+
+#[test]
+fn a_pasted_plan_is_one_prompt() {
+    let text = format!("Do this\n{PLAN}");
+    let event = line(1, "event_msg", json!({"type":"user_message","message":text}));
+    assert_eq!(codex_words(&[event, provider("user", &text)]), [text]);
+}
+
+#[test]
+fn a_question_about_a_citation_is_one_prompt() {
+    let text = "What is <oai-mem-citation> for?";
+    let event = line(1, "event_msg", json!({"type":"user_message","message":text}));
+    assert_eq!(codex_words(&[event, provider("user", text)]), [text]);
+}
+
+#[test]
+fn plan_mode_keeps_the_visible_answer_and_plan_once() {
+    let event = line(1, "event_msg", json!({"type":"agent_message","message":"Ready"}));
+    let plan = line(3, "event_msg", json!({"type":"item_completed","item":{"type":"Plan","text":"- step"}}));
+    assert_eq!(codex_words(&[event, provider("assistant", &format!("Ready\n{PLAN}")), plan.clone()]), ["Ready", "- step"]);
+    assert_eq!(codex_words(&[provider("assistant", PLAN), plan]), ["- step"]);
+}
+
+#[test]
+fn a_plan_only_answer_survives_without_a_plan_row() {
+    assert_eq!(codex_words(&[provider("assistant", PLAN)]), [PLAN]);
+}
+
+#[test]
+fn interrupted_rollout_read_by_1_3_0_then_moved_to_archived_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let name = format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl");
+    let live = format!("{LIVE}/{name}");
+    let warning = "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>";
+    write(p, &live, &[header(), visible(1, "first", "start"), meter(2, 1), provider("user", warning)]);
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&common::agent("codex-cli")).unwrap();
+    let mut adapter = get_builtin_adapter("codex-cli").unwrap();
+    adapter.adapter_version = "1.3.0".into();
+    let mut old = AdapterEngine::fixture_batches(&adapter, p).unwrap().remove(0);
+    // 1.3.0 did not project the provider's interruption warning as a system message.
+    old.sessions[0].messages.retain(|m| m.role != "system");
+    assert!(a.import_batch(&old).unwrap().applied);
+    assert_eq!(display(&a), ["start"]);
+    fs::create_dir(p.join("archived_sessions")).unwrap();
+    fs::rename(p.join(live), p.join("archived_sessions").join(name)).unwrap();
+    read(&a, "codex-cli", p, 2);
+    let sessions = a.sessions_query(&Default::default()).unwrap().items;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, old.sessions[0].session.id);
+    assert_eq!(sessions[0].usage.input_tokens, Some(100));
+    let words = display(&a);
+    assert!(words == ["start"] || words == ["start", warning], "{words:?}");
 }
 
 
@@ -290,4 +448,26 @@ fn fresh_claude_fork_credits_its_own_model() {
     let c = report(&a, "claude-code");
     assert_eq!(c.rows.iter().map(|r| r.input_tokens.unwrap()).sum::<u64>(), 140);
     assert_eq!(c.rows.iter().find(|r| r.model.as_deref() == Some("opus")).and_then(|r| r.input_tokens), Some(40));
+}
+
+#[test]
+fn unmarked_resume_does_not_credit_its_own_tokens_to_the_copied_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let mut q = ask("parent");
+    let mut c = answer("parent", "original", "sonnet", counts(100, 12));
+    write(p, "projects/app/parent.jsonl", &[q.clone(), c.clone()]);
+    q["sessionId"] = json!("resume");
+    c["sessionId"] = json!("resume");
+    let mut own = answer("resume", "own", "opus", counts(40, 6));
+    own["timestamp"] = json!("2027-01-01T00:00:05.000Z");
+    write(p, "projects/app/resume.jsonl", &[q, c, own]);
+    let a = Archive::in_memory().unwrap();
+    read(&a, "claude-code", p, 1);
+    let usage = report(&a, "claude-code");
+    assert_eq!(usage.sessions_with_usage, 2);
+    let totals = |model| usage.rows.iter().find(|r| r.model.as_deref() == model)
+        .map(|r| (r.input_tokens, r.output_tokens));
+    assert_eq!(totals(Some("sonnet")), Some((Some(100), Some(12))), "{usage:?}");
+    assert_eq!(totals(None), Some((Some(40), Some(6))));
 }

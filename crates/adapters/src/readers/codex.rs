@@ -780,16 +780,12 @@ mod tests {
     }
 
     #[test]
-    fn a_response_with_only_hidden_markup_is_not_a_message_of_its_own() {
-        for text in [
-            "<oai-mem-citation>memory source</oai-mem-citation>",
-            "<proposed_plan>\n- step\n</proposed_plan>",
-        ] {
-            let mut rows = vec![serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
-                "content":[{"type":"output_text","text":text}]}})];
-            project(&mut rows);
-            assert_eq!(rows[0]["type"], "response_item", "{text}: {rows:?}");
-        }
+    fn a_response_with_only_a_citation_is_not_a_message_of_its_own() {
+        let text = "<oai-mem-citation>memory source</oai-mem-citation>";
+        let mut rows = vec![serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":text}]}})];
+        project(&mut rows);
+        assert_eq!(rows[0]["type"], "response_item", "{text}: {rows:?}");
     }
 
     #[test]

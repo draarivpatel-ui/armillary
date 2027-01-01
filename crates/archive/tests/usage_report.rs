@@ -1013,7 +1013,9 @@ fn a_fresh_fork_that_names_the_same_model_keeps_it() {
     let archive = Archive::in_memory().unwrap();
     archive.register_agent(&agent("claude-code")).unwrap();
     let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "fresh-same-model");
-    let (parent, fork) = strict_fork_sessions("1.9.2", "sonnet");
+    let (parent, mut fork) = strict_fork_sessions("1.9.2", "sonnet");
+    // The reader keeps a forkedFrom answer's text but not its count.
+    fork["observations"].as_array_mut().unwrap().remove(0);
     for session in [parent, fork] {
         assert!(archive.import_batch(&batch_for(&session, &store, None, None, 1)).unwrap().applied);
     }
