@@ -907,16 +907,28 @@ fn a_second_restore_repairs_a_missing_source_link() {
 
 #[test]
 fn two_requested_copies_cannot_mix_different_messages_at_one_position() {
-    let archive = archive();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("test")).unwrap();
     let b = first(4, 4, 1, "b.jsonl", false);
     archive.import_batch(&first(4, 4, 1, "a.jsonl", false)).unwrap();
     archive.import_batch(&b).unwrap();
+    let conn = || rusqlite::Connection::open(&path).unwrap();
+    conn().execute(
+        "DELETE FROM source_sessions WHERE source_key=?1 AND session_id=?2",
+        rusqlite::params![b.source.key(), b.sessions[0].session.id],
+    ).unwrap();
     let mut revised = first(5, 5, 2, "a.jsonl", false);
     say(&mut revised, 3, "otherfour");
     archive.import_batch(&revised).unwrap();
     let mut c = first(5, 5, 1, "c.jsonl", false);
     say(&mut c, 3, "otherfour");
     archive.import_batch(&c).unwrap();
+    conn().execute(
+        "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+        rusqlite::params![b.source.key(), b.sessions[0].session.id],
+    ).unwrap();
     let short = first(2, 6, 3, "a.jsonl", false);
     archive.import_batch(&short).unwrap();
     archive.import_batch(&b).unwrap();
