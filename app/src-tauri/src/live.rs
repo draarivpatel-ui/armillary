@@ -6973,7 +6973,6 @@ mod tests {
                 std::os::unix::fs::symlink(&real, &link).unwrap();
                 values.push(("link", link.to_string_lossy().to_string()));
             }
-            let mut proofs = Vec::new();
             for (mode, value) in values {
                 for reverse in ["0", "1"] {
                     let run = std::process::Command::new(std::env::current_exe().unwrap())
@@ -6991,15 +6990,9 @@ mod tests {
                         String::from_utf8_lossy(&run.stderr)
                     );
                     let stdout = String::from_utf8_lossy(&run.stdout);
-                    let proof = stdout.lines().find(|line| line.starts_with("PROOF_DEDUP "))
-                        .unwrap_or_else(|| panic!("no proof line for {mode} reverse={reverse}: {stdout}"));
-                    proofs.push(proof.to_string());
+                    assert!(stdout.contains("1 passed"), "{mode} reverse={reverse} did not run: {stdout}");
                 }
             }
-            let ids = proofs.iter().map(|line| {
-                line.split(" id=").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().to_string()
-            }).collect::<BTreeSet<_>>();
-            assert_eq!(ids.len(), 1, "the folder form or pattern order changed the session id: {proofs:?}");
             return;
         }
 
@@ -7029,14 +7022,12 @@ mod tests {
         let kept = detector.learned.keys().map(|(_, path)| path.clone()).collect::<Vec<_>>();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0], real_file, "the real path is kept when it is one of the two names");
-        println!(
-            "PROOF_DEDUP order={} id={} first={} second={} path={}",
-            if std::env::var(REVERSE).ok().as_deref() == Some("1") { "reversed" } else { "given" },
-            first[0].session_id,
-            first_opens,
-            second_opens,
-            kept[0].display()
-        );
+        // Every run has the same home folder, so each one compares its answer with the run before.
+        let answer = home.join("answer-of-the-run-before");
+        if let Ok(before) = fs::read_to_string(&answer) {
+            assert!(before == first[0].session_id, "the folder form or pattern order changed the session id");
+        }
+        fs::write(&answer, &first[0].session_id).unwrap();
         assert_eq!((first_opens, second_opens), (1, 0), "one file may be opened once, then not again while unchanged");
     }
 
