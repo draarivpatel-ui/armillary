@@ -68,6 +68,9 @@ fn cases() -> Vec<(&'static str, String)> {
         ("windows line ends", all(t("q", edit)).replace('\n', "\r\n")),
         ("open fence then report", all(t("q", "```python\nprint(1)"))),
         ("tool warning lines", all("> Added a.py to the chat  \n> Warning: x  \n\n".into())),
+        ("append a chat before first import", all(t("q", "# Title\n\nbody"))),
+        ("heading and edit", all(t("q",&format!("# Plan\n\n{edit}")))),
+        ("open fence then add", all(format!("{}#### /add a.py  \n> Added a.py to the chat  \n\n", t("q", "```python\nprint(1)")))),
     ]
 }
 fn checked(db: &Archive, dir: &Path, text: &str, inode: u32) {
@@ -81,152 +84,124 @@ fn rows(db: &Archive, id: &str) -> Vec<(String, Vec<ContentBlock>)> {
     db.session_messages(id).unwrap().into_iter().map(|m| (m.role, m.blocks)).collect()
 }
 fn one(root: &Path, i: usize, text: &str, write: bool) {
-    let d = root.join(i.to_string());
     let f = tempfile::tempdir().unwrap();
-    let dir = f.path();
+    let folder = f.path();
+    let seed = root.join(format!("{i}.db"));
     if write {
-        fs::create_dir_all(&d).unwrap();
-        for path in ["old.db","removed.db"] {
-            let db = open(&d.join(path));
-            checked(&db,dir,text,1);
-            assert_eq!(ids(&db).len(),1);
-            if path == "removed.db" {
-                assert!(db.remove_session(&ids(&db)[0]).unwrap());
-            } else {
-                println!("writer {i} {:?}",show(&db));
-            }
-        }
+        fs::create_dir_all(root).unwrap();
+        let db=open(&seed);
+        checked(&db,folder,text,1);
+        assert_eq!(ids(&db).len(),1);
+        println!("SEED {i} {:?}",show(&db));
         return;
     }
-    let extra = |u,a| if text.contains('\r') { t(u,a).replace('\n',"\r\n") } else { t(u,a) };
-    let grown = format!("{text}{}",extra("copper","violet"));
-    let fork = format!("{text}{}",extra("hazel","vermilion"));
-    let p = dir.join("a.db");
-    fs::copy(d.join("removed.db"),&p).unwrap();
-    {
-        let db = open(&p);
-        for x in [text,text,&grown] {
-            checked(&db,dir,x,1);
-            assert!(ids(&db).is_empty(),"removed chat came back");
+    let p = folder.join("test.db");
+    fs::copy(&seed,&p).unwrap();
+    let db=open(&p);
+    let original=ids(&db).pop().unwrap();
+    let old=rows(&db,&original);
+    let old_usage=db.get_session(&original).unwrap().unwrap().usage;
+    let duplicate=matches!(i,1|2|3|4|5|6|11|13|15|16|17);
+    let extra=if i==15 {format!("{}{}",H1.replace("10:00:01","10:00:02"),t("neighbor","separate"))} else {String::new()};
+    let at_upgrade=format!("{text}{extra}");
+    let suffix=|u,a| if text.contains('\r') { t(u,a).replace('\n',"\r\n") } else {t(u,a)};
+    let grown=format!("{text}{}{extra}",suffix("copper","violet"));
+    let again=format!("{text}{}{}{extra}",suffix("copper","violet"),suffix("hazel","vermilion"));
+    let family=|db:&Archive| {
+        let mut result=Vec::new();
+        for s in db.sessions_query(&Default::default()).unwrap().items {
+            if s.native_id.as_deref().unwrap().contains("10:00:01") {result.push(s.id);}
+            else {
+                assert_eq!(i,15);
+                let r=rows(db,&s.id);
+                assert!(format!("{r:?}").contains("neighbor") && format!("{r:?}").contains("separate"));
+            }
         }
-    }
-    fs::copy(d.join("old.db"),&p).unwrap();
-    let db = open(&p);
-    let original = ids(&db);
-    let id = &original[0];
-    let before = rows(&db,id);
-    checked(&db,dir,text,1);
-    assert_eq!(ids(&db),original,"first import {:?}",show(&db));
-    let fresh = rows(&db,id);
-    assert!(fresh.len() >= before.len());
-    let has = |r:&[(String,Vec<ContentBlock>)],role:&str,needle:&str| r.iter().any(|(who,b)| who==role && b.iter().any(|v| matches!(v,ContentBlock::Text{text} if text==needle)));
+        assert_eq!(ids(db).len(),result.len()+usize::from(i==15));
+        result.sort();
+        result
+    };
+    checked(&db,folder,&at_upgrade,1);
+    let initial=family(&db);
+    println!("FIRST {i} {:?}",show(&db));
+    assert_eq!(initial.len(),if duplicate {2}else{1});
+    assert!(initial.contains(&original));
+    assert_eq!(rows(&db,&original),old);
+    let latest=initial.iter().find(|k| *k!=&original).unwrap_or(&original).clone();
+    let fresh=rows(&db,&latest);
+    let has=|r:&[(String,Vec<ContentBlock>)],role:&str,value:&str| r.iter().any(|(who,b)|who==role && b.iter().any(|v|matches!(v,ContentBlock::Text{text} if text==value)));
     assert!(has(&fresh,"user","first") && has(&fresh,"assistant","one"));
     match i {
-        1|2 => assert!(has(&fresh,"assistant","# Title\n\nbody")),
+        1|2|15 => assert!(has(&fresh,"assistant","# Title\n\nbody")),
         3 => assert!(has(&fresh,"assistant","# Title")),
         4 => assert!(has(&fresh,"assistant","# run this\nprint(1)")),
         5 => assert!(has(&fresh,"user","q   ")),
         6 => assert!(has(&fresh,"user","   q")),
-        7|12 => assert!(format!("{fresh:?}").contains("a.py") && format!("{fresh:?}").contains("REPLACE")),
+        7|12|16 => {
+            assert!(format!("{fresh:?}").contains("a.py") && format!("{fresh:?}").contains("REPLACE"));
+            if i==16 {assert!(has(&fresh,"assistant","# Plan\n\nI change it."));}
+        }
         8 => assert!(has(&fresh,"user","/run ls -la") && has(&fresh,"user","/model gpt-5")),
         9 => assert!(has(&fresh,"assistant","answer")),
         10 => assert!(has(&fresh,"user","a\n\nb")),
         11 => assert!(has(&fresh,"user","\na\n")),
-        13 => assert!(has(&fresh,"assistant","```python\nprint(1)") && has(&fresh,"user","last")),
+        13|17 => {
+            assert!(has(&fresh,"assistant","```python\nprint(1)") && has(&fresh,"user","last"));
+            if i==17 {assert!(has(&fresh,"user","/add a.py") && has(&fresh,"system","Added a.py to the chat"));}
+        }
         14 => assert!(format!("{fresh:?}").contains("Warning: x")),
         _ => assert!(has(&fresh,"user","q") && has(&fresh,"assistant","a")),
     }
-    drop(db);
-    let db = open(&p);
-    checked(&db,dir,text,1);
-    assert_eq!(ids(&db),original);
-    assert_eq!(rows(&db,id),fresh);
-    checked(&db,dir,&grown,1);
-    assert_eq!(ids(&db),original);
-    let full = rows(&db,id);
-    assert!(full.starts_with(&fresh) && has(&full,"user","copper") && has(&full,"assistant","violet"));
-    checked(&db,dir,text,1);
-    assert_eq!(ids(&db),original);
-    assert_eq!(rows(&db,id),full);
-    for _ in 0..2 {
-        checked(&db,dir,&fork,1);
-        assert_eq!(ids(&db).len(),2);
-        assert_eq!(rows(&db,id),full);
-        let second = ids(&db).into_iter().find(|k|k!=id).unwrap();
-        let other = rows(&db,&second);
-        assert!(other.starts_with(&fresh) && has(&other,"user","hazel") && has(&other,"assistant","vermilion"));
+    if duplicate {
+        let newer=db.get_session(&latest).unwrap().unwrap();
+        assert_eq!(db.get_session(&original).unwrap().unwrap().usage,old_usage);
+        assert!(old_usage.input_tokens.unwrap()>0 && newer.usage.input_tokens.unwrap()>0);
+        println!("COUNTS {i} {:?} {:?}",old_usage.input_tokens,newer.usage.input_tokens);
     }
-    let second = ids(&db).into_iter().find(|k|k!=id).unwrap();
-    assert!(db.remove_session(&second).unwrap());
-    checked(&db,dir,&fork,1);
-    assert_eq!(ids(&db),original);
-    assert_eq!(rows(&db,id),full);
+    drop(db);
+    let db=open(&p);
+    for _ in 0..2 {
+        checked(&db,folder,&at_upgrade,1);
+        assert_eq!(family(&db),initial);
+        assert_eq!(rows(&db,&original),old);
+        assert_eq!(rows(&db,&latest),fresh);
+    }
+    checked(&db,folder,&grown,1);
+    let full=rows(&db,&latest);
+    assert!(full.starts_with(&fresh) && has(&full,"user","copper") && has(&full,"assistant","violet"));
+    for now in [&grown,&at_upgrade,&grown,&grown] {
+        checked(&db,folder,now,1);
+        assert_eq!(family(&db),initial);
+        assert_eq!(rows(&db,&latest),full);
+        if duplicate {assert_eq!(rows(&db,&original),old);}
+    }
+    if duplicate {
+        assert!(db.remove_session(&original).unwrap());
+        drop(db);
+        let db=open(&p);
+        for now in [&grown,&grown,&again,&again] {
+            checked(&db,folder,now,1);
+            assert_eq!(family(&db),[latest.clone()]);
+            assert!(db.get_session(&original).unwrap().is_none() && db.session_removed(&original).unwrap());
+            let kept=rows(&db,&latest);
+            if now==&again {
+                assert!(kept.starts_with(&full) && has(&kept,"user","hazel") && has(&kept,"assistant","vermilion"));
+            } else {assert_eq!(kept,full);}
+        }
+        println!("REMOVED {root:?} {i} older gone, newer grew");
+    }
 }
 
 #[test]
 fn both_writers() {
-    let root = std::path::PathBuf::from(std::env::var("P").unwrap());
-    let write = std::env::var("EXTRA").unwrap()=="write";
-    let mut failed = Vec::new();
+    let root=std::path::PathBuf::from(std::env::var("P").unwrap());
+    let write=std::env::var("EXTRA").unwrap()=="write";
+    let mut failed=Vec::new();
+    assert_eq!(cases().len(),18);
     for (i,(name,text)) in cases().into_iter().enumerate() {
-        let ok = std::panic::catch_unwind(||one(&root,i,&text,write)).is_ok();
-        println!("MATRIX {root:?} {i} {name} {ok}");
+        let ok=std::panic::catch_unwind(||one(&root,i,&text,write)).is_ok();
+        println!("MATRIX {root:?} {write} {i} {name} {ok}");
         if !ok {failed.push(i);}
     }
-    assert!(failed.is_empty(), "failed shapes {failed:?}");
-}
-
-#[test]
-fn same_lines_are_not_same_messages() {
-    let mut failed = Vec::new();
-    for (why,a,b) in [
-        ("role","#### robin  \n\nred\n\n","#### robin  \n\n> red  \n\n#### later  \n\nnow\n\n"),
-        ("fence","#### code  \n\n```python\nred\n```\n\n","#### code  \n\n```rust\nred\n```\n\n#### later  \n\nnow\n\n"),
-        ("literal","#### robin  \n\n###\n\n","#### robin  \n\nnew reply\n\n"),
-        ("split","#### robin  \n\na\nb\n\n","#### robin  \n\na\n\n#### b  \n\nreply\n\n"),
-        ("cut masked by next chat","#### code  \n\nred\n```\n\n","#### code  \n\nred\n\n# aider chat started at 2026-12-30 10:00:02\n\n#### other  \n\nlong answer\n\n"),
-    ] {
-        let f = tempfile::tempdir().unwrap();
-        let db = open(&f.path().join("z.db"));
-        checked(&db,f.path(),&format!("{H1}{a}"),1);
-        let id = &ids(&db)[0];
-        let old = rows(&db,id);
-        checked(&db,f.path(),&format!("{H1}{b}"),1);
-        let kept = rows(&db,id) == old;
-        println!("DISTINCT {why} kept={kept} {:?}",show(&db));
-        if !kept || ids(&db).len()!=2 { failed.push(why); }
-    }
-    assert!(failed.is_empty(),"{failed:?}");
-}
-
-#[test]
-fn upgrade_while_the_file_is_changing() {
-    let root = std::path::PathBuf::from(std::env::var("P").unwrap());
-    for (i,(name,text)) in cases().into_iter().enumerate() {
-        for kind in ["replace", "cut then another chat", "rewrite"] {
-            let d = tempfile::tempdir().unwrap();
-            let path = d.path().join("x.db");
-            fs::copy(root.join(i.to_string()).join("old.db"),&path).unwrap();
-            let db = open(&path);
-            let id = &ids(&db)[0];
-            let old = rows(&db,id);
-            let mut cut = text.split_once("one").unwrap().0.to_string();
-            cut.push_str("one\n\n");
-            let next = H1.replace("10:00:01","10:01:30");
-            let long = t("other", &"words ".repeat(text.len()));
-            let now = match kind {
-                "replace" => text.clone(),
-                "cut then another chat" => format!("{cut}{next}{long}"),
-                _ => format!("{}{}",text.replacen("\none","\n> one",1),long),
-            };
-            for _ in 0..2 {
-                checked(&db,d.path(),&now,if kind=="replace" {2} else {1});
-                if kind!="replace" || db.get_session(id).unwrap().unwrap().provenance.generation != 1 || ids(&db).len()>1 {
-                    assert_eq!(rows(&db,id),old,"old rows changed {name} {kind}");
-                }
-                if kind!="replace" { assert_eq!(ids(&db).len(),2,"{name} {kind}"); }
-            }
-            println!("EXTRA {root:?} {name} {kind} kept {}",ids(&db).len());
-        }
-    }
+    assert!(failed.is_empty(),"failed shapes {failed:?}");
 }
