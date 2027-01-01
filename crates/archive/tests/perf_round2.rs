@@ -210,7 +210,7 @@ fn report_two_hundred_thousand_two_kb_messages_measurement() {
                     project_root: Some("/perf".into()),
                     title: Some(native),
                     started_at: Some(1_700_000_000_000 + session_index as i64),
-                    ended_at: Some(1_700_000_001_000),
+                    ended_at: None,
                     model: Some("perf-model".into()),
                     status: "unknown".into(),
                     completion: None,
