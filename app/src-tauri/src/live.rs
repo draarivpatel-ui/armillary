@@ -452,6 +452,32 @@ fn codex_turn_is_open(path: &Path) -> bool {
     false
 }
 
+/// What Claude Code says about one of its own processes, in `<its folder>/sessions/<pid>.json`.
+/// The chat there is exact, where folder and time are only a guess, and a permission prompt is
+/// named nowhere else: the transcript is silent while Claude waits for an answer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeSays {
+    pid: u32,
+    session_id: String,
+    started_at: i64,
+    status: Option<String>,
+}
+
+/// Claude Code's folder for a transcript: what holds `projects`.
+fn claude_home(transcript: &Path) -> Option<&Path> {
+    transcript.ancestors().find(|dir| dir.ends_with("projects"))?.parent()
+}
+
+fn claude_says(home: &Path, process: &ProcessInfo) -> Option<ClaudeSays> {
+    use std::io::Read;
+    let file = open_history_file(&home.join("sessions").join(format!("{}.json", process.pid)))?;
+    let says: ClaudeSays = serde_json::from_reader(file.take(64 << 10)).ok()?;
+    // A killed process leaves its file behind, and its number can be given to a new one.
+    let of_this_run = process.started_at.is_some_and(|start| says.started_at >= start);
+    (says.pid == process.pid && of_this_run).then_some(says)
+}
+
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
 fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
@@ -1062,6 +1088,16 @@ impl LiveDetector {
             // Newest first, ties broken by path, so the assignment below is deterministic.
             files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+            let mut says: HashMap<u32, ClaudeSays> = HashMap::new();
+            if agent.agent_id == "claude-code" {
+                let homes: BTreeSet<&Path> = files.iter().filter_map(|(path, _)| claude_home(path)).collect();
+                for process in running_processes.iter().filter(|p| agent.binaries.contains(&p.binary)) {
+                    if let Some(own) = homes.iter().find_map(|home| claude_says(home, process)) {
+                        says.insert(process.pid, own);
+                    }
+                }
+            }
+
             let mut sessions = Vec::new();
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
@@ -1092,13 +1128,18 @@ impl LiveDetector {
                 }
                 seen_sessions.insert(session_id.clone(), ());
 
-                let candidates = matching_processes_cached(
+                let mut candidates = matching_processes_cached(
                     agent,
                     project_root.as_deref(),
                     &running_processes,
                     now_ms,
                     &self.path_cache,
                 );
+                if let Some(own) = running_processes.iter()
+                    .find(|p| says.get(&p.pid).is_some_and(|own| own.session_id == native_id))
+                {
+                    candidates = vec![own];
+                }
                 let elapsed_secs = (now_ms - mtime_ms).max(0) / 1000;
                 let session = SessionFile {
                     index,
@@ -1143,8 +1184,9 @@ impl LiveDetector {
                     }
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
+                        .filter(|p| says.get(&p.pid).is_none_or(|own| own.session_id == session.native_id))
                         .filter(|p| {
-                            !exact_owner_pids.contains(&p.pid)
+                            says.contains_key(&p.pid) || !exact_owner_pids.contains(&p.pid)
                                 || process_exactly_in_root(
                                     p,
                                     session.project_root.as_deref(),
@@ -1163,7 +1205,7 @@ impl LiveDetector {
                                         old.started_at == start && old.session_id == session.session_id
                                             && old.newest_write == newest_write[&p.pid])
                             });
-                            has_write_evidence || (allow_resume && resume_target_matches_session(
+                            has_write_evidence || says.contains_key(&p.pid) || (allow_resume && resume_target_matches_session(
                                 p.resume.as_ref(),
                                 &session.native_id,
                                 &session.file_path,
@@ -1222,6 +1264,7 @@ impl LiveDetector {
                 }
                 let is_alive = matching_process.is_some();
                 let pid = matching_process.map(|p| p.pid);
+                let own_status = pid.and_then(|pid| says.get(&pid)).and_then(|own| own.status.as_deref());
                 let process = matching_process.map(|p| ProcessIdentity {
                     pid: p.pid,
                     started_at: p.started_at,
@@ -1257,7 +1300,7 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    is_waiting_record(&agent.agent_id, &file_path)
+                    own_status == Some("waiting") || is_waiting_record(&agent.agent_id, &file_path)
                 } {
                     (
                         LiveState::Waiting,
@@ -1265,14 +1308,19 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "native_waiting_signal".to_string(),
                             detail: format!(
-                                "Native waiting event observed in session log for {}",
+                                "Native waiting event observed in {} for {}",
+                                if own_status == Some("waiting") { "the agent's own status" } else { "session log" },
                                 agent.agent_id
                             ),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
                     )
-                } else if (now_ms - mtime_ms).max(0) >= idle_threshold_ms {
+                } else if match own_status {
+                    Some("busy") => false,
+                    Some("idle") => true,
+                    _ => (now_ms - mtime_ms).max(0) >= idle_threshold_ms,
+                } {
                     (
                         LiveState::Idle,
                         Confidence::Medium,
@@ -5189,6 +5237,78 @@ mod tests {
             .expect("the real codex resume process must be found");
         assert_eq!(found.resume, Some(ResumeTarget::Session("codex-target".to_string())));
         child.end();
+    }
+
+    /// A Claude Code folder with chats in one project, each written so many seconds ago.
+    fn claude_folder(dir: &Path, chats: &[(&str, u64)], now: SystemTime) -> Vec<PathBuf> {
+        let project = dir.join("projects/-proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        chats.iter().map(|(id, ago)| {
+            write_claude_session(&project, &format!("{id}.jsonl"), id, "/proj", false, now - Duration::from_secs(*ago))
+        }).collect()
+    }
+
+    /// The file of Claude Code 2.1.358 for one of its processes, with the fields that are read.
+    fn claude_status(dir: &Path, pid: u32, session: &str, started: SystemTime, status: &str) {
+        fs::write(
+            dir.join(format!("sessions/{pid}.json")),
+            format!("{{\"pid\":{pid},\"sessionId\":\"{session}\",\"cwd\":\"/proj\",\"startedAt\":{},\"kind\":\"interactive\",\"status\":\"{status}\"}}", ms(started)),
+        ).unwrap();
+    }
+
+    fn seen(detector: &mut LiveDetector, path: &Path, id: &str, now: SystemTime) -> Option<(LiveState, Option<u32>)> {
+        let wanted = expected_session_id(detector, path, id);
+        detector.scan(ms(now)).iter().find(|live| live.session_id == wanted)
+            .map(|live| (live.state, live.process.as_ref().map(|p| p.pid)))
+    }
+
+    #[test]
+    fn claude_waits_when_its_own_status_says_so() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("chat", 200)], now);
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        for (status, state) in [
+            ("waiting", LiveState::Waiting),
+            ("busy", LiveState::Working),
+            ("idle", LiveState::Idle),
+            ("something new", LiveState::Idle),
+        ] {
+            claude_status(dir.path(), 41, "chat", start, status);
+            assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((state, Some(41))), "{status}");
+        }
+        // An answer that is finished is not work, however fresh the last write is.
+        claude_folder(dir.path(), &[("chat", 1)], now);
+        claude_status(dir.path(), 41, "chat", start, "idle");
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Idle, Some(41))));
+    }
+
+    #[test]
+    fn of_two_claudes_in_one_folder_the_one_that_ended_is_not_shown_as_running() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        // The chat of 41 was written last, and then 41 was killed. Its file stays.
+        let paths = claude_folder(dir.path(), &[("ended", 5), ("open", 20)], now);
+        claude_status(dir.path(), 41, "ended", start, "idle");
+        claude_status(dir.path(), 42, "open", start, "busy");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(42, "/proj", start)]);
+        assert_eq!(seen(&mut detector, &paths[1], "open", now), Some((LiveState::Working, Some(42))));
+        assert!(!matches!(seen(&mut detector, &paths[0], "ended", now), Some((_, Some(_)))), "nothing runs it");
+    }
+
+    #[test]
+    fn the_status_an_earlier_process_left_behind_says_nothing() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let paths = claude_folder(dir.path(), &[("chat", 5)], now);
+        claude_status(dir.path(), 41, "another", now - Duration::from_secs(9000), "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", now - Duration::from_secs(300))]);
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
+        fs::write(dir.path().join("sessions/41.json"), "{\"pid\":41").unwrap();
+        assert_eq!(seen(&mut detector, &paths[0], "chat", now), Some((LiveState::Working, Some(41))));
     }
 
     /// A real process called codex in `cwd`, with these arguments.
