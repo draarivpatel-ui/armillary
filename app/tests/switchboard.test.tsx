@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { SwitchboardView } from "../src/views/SwitchboardView";
@@ -10,6 +10,10 @@ import { configList } from "../src/api/config";
 describe("Switchboard Acceptance Tests", () => {
   beforeEach(() => {
     document.documentElement.removeAttribute("data-theme");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   describe("Typed config client (app/src/api/config.ts)", () => {
@@ -153,10 +157,36 @@ describe("Switchboard Acceptance Tests", () => {
       expect(total).toBeLessThanOrEqual(1440 - 232 - 80);
     });
 
-    it("keeps extra agents reachable when the matrix is wider than the content", () => {
+    it("keeps sideways scrolling off while the matrix fits and on when extra agents make it wider", async () => {
+      const widths = { client: 968, scroll: 968 };
+      vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("sb-mx") ? widths.client : 0;
+      });
+      vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("sb-mx") ? widths.scroll : 0;
+      });
+
+      render(<SwitchboardView />);
+      const matrix = document.querySelector(".sb-mx") as HTMLElement;
+      expect(matrix).not.toBeNull();
+      expect(matrix).toHaveAttribute("data-scrollable", "false");
+      expect(matrix).not.toHaveAttribute("role");
+
+      widths.scroll = 1280;
+      await act(async () => window.dispatchEvent(new Event("resize")));
+      expect(matrix).toHaveAttribute("data-scrollable", "true");
+      expect(matrix).toHaveAttribute("role", "region");
+      expect(matrix).toHaveAttribute("aria-label", "Server matrix");
+      expect(matrix).toHaveAttribute("tabindex", "0");
+
+      widths.client = 1400;
+      await act(async () => window.dispatchEvent(new Event("resize")));
+      expect(matrix).toHaveAttribute("data-scrollable", "false");
+      expect(matrix).not.toHaveAttribute("role");
+
       const css = readFileSync(path.resolve(__dirname, "../src/views/Switchboard/Switchboard.css"), "utf8");
-      expect(css).toMatch(/\.sb-mx \{[^}]*overflow-x: auto/);
-      expect(css).not.toMatch(/@media \(max-width: 1279px\)[\s\S]*?\.sb-mx[\s\S]*?overflow-x: auto/);
+      expect(css).toMatch(/\.sb-mx \{[^}]*overflow-x: visible/);
+      expect(css).toMatch(/\.sb-mx\[data-scrollable="true"\] \{[^}]*overflow-x: auto/);
     });
 
     it("filters by name and by differences only", async () => {

@@ -56,6 +56,7 @@ export const ServerMatrix: React.FC<ServerMatrixProps> = ({ snapshot, agents, qu
   return (
     <div
       className="sb-mx"
+      data-scrollable={edges.scrollable ? "true" : "false"}
       ref={ref}
       {...(edges.scrollable ? { role: "region", "aria-label": "Server matrix", tabIndex: 0 } : {})}
     >

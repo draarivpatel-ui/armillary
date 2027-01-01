@@ -76,6 +76,10 @@
 /* ---------- Matrix ---------- */
 .sb-mx {
   position: relative;
+  overflow-x: visible;
+}
+
+.sb-mx[data-scrollable="true"] {
   overflow-x: auto;
 }
 
