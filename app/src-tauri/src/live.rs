@@ -413,43 +413,76 @@ fn codex_server_home(exe: Option<&Path>) -> Option<PathBuf> {
 /// A turn goes on in the server when its window is closed. The chat is running there when it is in
 /// the server's home, its last turn has no end yet, and the server is older than the last write:
 /// a turn that an earlier server left open is not running any more.
-fn codex_server_runs(server: &ProcessInfo, file_path: &Path, mtime_ms: i64) -> bool {
+fn codex_server_runs(server: &ProcessInfo, file_path: &Path, mtime_ms: i64, seen: &mut Learned) -> bool {
     server.binary == CODEX_SERVER
         && server.started_at.is_some_and(|start| start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1)
         && server.cwd.as_ref().is_some_and(|home| {
             file_path.canonicalize().is_ok_and(|real| real.starts_with(home))
         })
-        && codex_turn_is_open(file_path)
+        && seen.codex_turn_is_open(file_path)
 }
 
-/// Whether the last start of a turn in a rollout has no end after it. Long output can lie between
-/// the two, so a larger part of the file is read when the end of it names neither.
-fn codex_turn_is_open(path: &Path) -> bool {
-    use std::io::Read;
-    for window in [64 << 10, 1 << 20, 16 << 20] {
-        let Some(mut file) = open_history_file(path) else { return false };
-        let Ok(len) = file.metadata().map(|meta| meta.len()) else { return false };
-        let from = len.saturating_sub(window);
+/// Whether the last start of a turn in a rollout has no end after it.
+struct CodexTurn {
+    open: bool,
+    /// All whole lines up to here are read, and `mark` is what stands right before it.
+    read_to: u64,
+    mark: Vec<u8>,
+}
+
+impl CodexTurn {
+    /// Long output can lie between the start and now, so a larger part of the file is read when the
+    /// end of it names neither. A file that only grew is read from where the last look ended.
+    fn read(path: &Path, before: Option<Self>) -> Option<Self> {
+        let mut file = open_history_file(path)?;
+        let len = file.metadata().ok()?.len();
+        let (floor, known) = before
+            .filter(|before| {
+                read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
+                    .is_some_and(|bytes| bytes == before.mark)
+            })
+            .map_or((0, false), |before| (before.read_to, before.open));
+        let mut from = len;
         let mut tail = Vec::new();
-        if file.seek(SeekFrom::Start(from)).is_err() || file.take(window).read_to_end(&mut tail).is_err() {
-            return false;
-        }
-        for line in tail.rsplit(|byte| *byte == b'\n') {
-            let Ok(record) = serde_json::from_slice::<RecordTypeProbe>(line) else { continue };
-            if record.record_type.as_deref() != Some("event_msg") {
-                continue;
-            }
-            match record.payload.and_then(|payload| payload.payload_type).as_deref() {
-                Some("task_started" | "turn_started") => return true,
-                Some("task_complete" | "turn_complete" | "turn_aborted") => return false,
-                _ => {}
+        let mut open = None;
+        for window in [64 << 10, 1 << 20, 16 << 20] {
+            from = len.saturating_sub(window).max(floor);
+            tail = read_part(&mut file, from, len)?;
+            open = last_turn_event(&tail).or((from == floor).then_some(known));
+            if open.is_some() {
+                break;
             }
         }
-        if from == 0 {
-            break;
-        }
+        let whole = tail.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        Some(Self {
+            open: open.unwrap_or(false),
+            read_to: from + whole as u64,
+            mark: tail[whole.saturating_sub(64)..whole].to_vec(),
+        })
     }
-    false
+}
+
+fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(from)).ok()?;
+    file.take(to.checked_sub(from)?).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Whether the last turn named in these lines is open. `None` when they name no turn.
+fn last_turn_event(lines: &[u8]) -> Option<bool> {
+    lines.rsplit(|byte| *byte == b'\n').find_map(|line| {
+        let record = serde_json::from_slice::<RecordTypeProbe>(line).ok()?;
+        if record.record_type.as_deref() != Some("event_msg") {
+            return None;
+        }
+        match record.payload?.payload_type?.as_str() {
+            "task_started" | "turn_started" => Some(true),
+            "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
+            _ => None,
+        }
+    })
 }
 
 /// What Claude Code says about one of its own processes, in `<its folder>/sessions/<pid>.json`.
@@ -856,6 +889,84 @@ struct PreviousClaim {
     newest_write: i64,
 }
 
+/// Which state of a file was seen: when two looks find the same stamp, the file did not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    mtime_ms: i64,
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, file number, and the time of the last change of any kind, which no program can set back.
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let modified = meta.modified().ok();
+        let since_1970 = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        Self {
+            mtime_ms: since_1970.unwrap_or_default().as_millis() as i64,
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// What a look learned of one history file. The next look uses it again when the stamp is the same,
+/// so that old chats are listed every two seconds but not read.
+struct Learned {
+    stamp: Stamp,
+    /// The file was written so lately that a clock with coarse steps could hide another write.
+    fresh: bool,
+    header: SessionHeader,
+    waiting: Option<bool>,
+    /// The last turn of a Codex chat, and whether it was read for this stamp.
+    turn: Option<CodexTurn>,
+    turn_is_read: bool,
+}
+
+/// Files beyond this number are read at every look. One takes about 1.4 KB here, so all 28 MB.
+const MAX_LEARNED: usize = 20_000;
+/// A longer id or folder name is no usual one and is not kept.
+const MAX_LEARNED_TEXT: usize = 1024;
+const COARSE_CLOCK_MS: i64 = 3_000;
+
+impl Learned {
+    fn look(agent_id: &str, path: &Path, stamp: &Stamp, now_ms: i64, before: Option<Learned>) -> Self {
+        match before {
+            Some(known) if known.stamp == *stamp && !known.fresh => known,
+            before => Self {
+                stamp: stamp.clone(),
+                fresh: now_ms - stamp.mtime_ms < COARSE_CLOCK_MS,
+                header: parse_session_header(agent_id, path),
+                waiting: None,
+                turn: before.and_then(|known| known.turn),
+                turn_is_read: false,
+            },
+        }
+    }
+
+    fn is_short(&self) -> bool {
+        [&self.header.session_id, &self.header.cwd].into_iter().flatten().all(|text| text.len() <= MAX_LEARNED_TEXT)
+    }
+
+    fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
+        *self.waiting.get_or_insert_with(|| is_waiting_record(agent_id, path))
+    }
+
+    fn codex_turn_is_open(&mut self, path: &Path) -> bool {
+        if !self.turn_is_read {
+            self.turn = CodexTurn::read(path, self.turn.take());
+            self.turn_is_read = true;
+        }
+        self.turn.as_ref().is_some_and(|turn| turn.open)
+    }
+}
+
 struct SessionFile {
     index: usize,
     file_path: PathBuf,
@@ -1000,6 +1111,8 @@ pub struct LiveDetector {
     /// False when process scanning is switched off: nobody looked at processes.
     pub process_scan: bool,
     path_cache: RefCell<CanonicalPathCache>,
+    /// By agent and file, and only for files the last look found.
+    learned: HashMap<(usize, PathBuf), Learned>,
 }
 
 impl LiveDetector {
@@ -1014,6 +1127,7 @@ impl LiveDetector {
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
             path_cache: RefCell::new(CanonicalPathCache::default()),
+            learned: HashMap::new(),
         };
         detector.load_builtins();
         detector
@@ -1072,6 +1186,9 @@ impl LiveDetector {
             return None;
         }
 
+        // Taken out, so a look that is stopped forgets what it knew: then nothing may be read any more.
+        let mut learned = std::mem::take(&mut self.learned);
+        let clock_ms = now_unix_ms();
         let mut results = Vec::new();
         let mut next_tracker = HashMap::new();
         let mut next_claims = HashMap::new();
@@ -1080,13 +1197,13 @@ impl LiveDetector {
         // A process is evidence for at most one session across all agents.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
 
-        for agent in &self.known_agents {
+        for (agent_index, agent) in self.known_agents.iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
                 return None;
             }
             let mut files = self.collect_agent_session_files(agent);
             // Newest first, ties broken by path, so the assignment below is deterministic.
-            files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            files.sort_by(|a, b| b.1.mtime_ms.cmp(&a.1.mtime_ms).then_with(|| a.0.cmp(&b.0)));
 
             let mut says: HashMap<u32, ClaudeSays> = HashMap::new();
             if agent.agent_id == "claude-code" {
@@ -1098,11 +1215,12 @@ impl LiveDetector {
                 }
             }
 
+            let mut files_seen: Vec<(PathBuf, Learned)> = Vec::with_capacity(files.len());
             let mut sessions = Vec::new();
             let mut claims = Vec::new();
             let mut newest_write = HashMap::new();
             let mut exact_owner_pids = HashSet::new();
-            for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
+            for (file_path, stamp) in files {
                 if stop.load(Ordering::SeqCst) {
                     return None;
                 }
@@ -1110,9 +1228,14 @@ impl LiveDetector {
                     continue;
                 }
 
-                let header_info = parse_session_header(&agent.agent_id, &file_path);
-                let native_id = header_info
+                let mtime_ms = stamp.mtime_ms;
+                let index = files_seen.len();
+                let before = learned.remove(&(agent_index, file_path.clone()));
+                let seen = Learned::look(&agent.agent_id, &file_path, &stamp, clock_ms, before);
+                let native_id = seen
+                    .header
                     .session_id
+                    .clone()
                     .unwrap_or_else(|| file_path.to_string_lossy().to_string());
                 let session_id = contract_session_id(
                     agent,
@@ -1121,7 +1244,8 @@ impl LiveDetector {
                     Some(&self.config.history_roots),
                     &mut stores,
                 );
-                let project_root = header_info.cwd;
+                let project_root = seen.header.cwd.clone();
+                files_seen.push((file_path.clone(), seen));
 
                 if seen_sessions.contains_key(&session_id) {
                     continue;
@@ -1246,13 +1370,14 @@ impl LiveDetector {
             if agent.agent_id == "codex-cli" {
                 for (session, process) in sessions.iter_mut().filter(|(_, process)| process.is_none()) {
                     *process = running_processes.iter()
-                        .find(|server| codex_server_runs(server, &session.file_path, session.mtime_ms));
+                        .find(|server| codex_server_runs(server, &session.file_path, session.mtime_ms, &mut files_seen[session.index].1));
                 }
             }
 
             sessions.sort_unstable_by_key(|(session, _)| session.index);
             for (session, matching_process) in sessions {
                 let SessionFile {
+                    index,
                     file_path,
                     mtime_ms,
                     session_id,
@@ -1300,7 +1425,7 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    own_status == Some("waiting") || is_waiting_record(&agent.agent_id, &file_path)
+                    own_status == Some("waiting") || files_seen[index].1.is_waiting(&agent.agent_id, &file_path)
                 } {
                     (
                         LiveState::Waiting,
@@ -1368,6 +1493,12 @@ impl LiveDetector {
                     expires_at,
                 });
             }
+            // Newest first, so beyond the limit it is the oldest that are read again.
+            let room = MAX_LEARNED.saturating_sub(self.learned.len());
+            self.learned.extend(files_seen.into_iter()
+                .filter(|(_, seen)| seen.is_short())
+                .take(room)
+                .map(|(path, seen)| ((agent_index, path), seen)));
         }
 
         if stop.load(Ordering::SeqCst) {
@@ -1380,7 +1511,7 @@ impl LiveDetector {
         Some(results)
     }
 
-    fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, i64)> {
+    fn collect_agent_session_files(&self, agent: &KnownAgentConfig) -> Vec<(PathBuf, Stamp)> {
         let mut out = Vec::new();
 
         if !self.config.history_roots.is_empty() {
@@ -1409,22 +1540,21 @@ impl LiveDetector {
             // Every match must really sit under the pattern's fixed folder, must not be a link,
             // and no part of its resolved path may name a credential file (R2-RC-2).
             let base = glob_base(&expanded_pattern).canonicalize().ok();
+            let mut real_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
             if let Ok(entries) = glob::glob(&expanded_pattern) {
                 for entry in entries.flatten() {
-                    let plain_file = fs::symlink_metadata(&entry).map(|m| m.is_file()).unwrap_or(false);
-                    let contained = match (&base, entry.canonicalize()) {
-                        (Some(base), Ok(real)) => real.starts_with(base) && !credential_path(&real),
-                        _ => false,
-                    };
-                    if plain_file && contained && !credential_path(&entry) {
-                        let mtime = fs::metadata(&entry)
-                            .and_then(|m| m.modified())
-                            .unwrap_or(UNIX_EPOCH);
-                        let mtime_ms = mtime
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64;
-                        out.push((entry, mtime_ms));
+                    let Ok(meta) = fs::symlink_metadata(&entry) else { continue };
+                    let (Some(base), Some(dir), Some(name)) = (&base, entry.parent(), entry.file_name()) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    // The entry itself is no link, so its real place is its folder's real place.
+                    if !real_dirs.contains_key(dir) {
+                        real_dirs.insert(dir.to_path_buf(), dir.canonicalize().ok());
+                    }
+                    let Some(real) = real_dirs[dir].as_ref().map(|dir| dir.join(name)) else { continue };
+                    if real.starts_with(base) && !credential_path(&real) && !credential_path(&entry) {
+                        out.push((entry, Stamp::of(&meta)));
                     }
                 }
             }
@@ -1528,6 +1658,8 @@ fn glob_base(pattern: &str) -> PathBuf {
 /// last component is opened with O_NOFOLLOW, the result must be a regular file, and no part of
 /// the declared or resolved path may name a credential file.
 fn open_history_file(path: &Path) -> Option<fs::File> {
+    #[cfg(test)]
+    tests::OPENED.with(|opened| opened.set(opened.get() + 1));
     if credential_path(path) {
         return None;
     }
@@ -1553,7 +1685,7 @@ fn open_history_file(path: &Path) -> Option<fs::File> {
 }
 
 /// Collect session files under a history root. Links (to files or folders) are never followed.
-fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
+fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, Stamp)>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1576,14 +1708,9 @@ fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
                 }
                 if let Some(ext) = path.extension() {
                     if ext == "jsonl" || ext == "json" {
-                        let mtime = fs::symlink_metadata(&path)
-                            .and_then(|m| m.modified())
-                            .unwrap_or(UNIX_EPOCH);
-                        let mtime_ms = mtime
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64;
-                        out.push((path, mtime_ms));
+                        if let Ok(meta) = fs::symlink_metadata(&path) {
+                            out.push((path, Stamp::of(&meta)));
+                        }
                     }
                 }
             }
@@ -5431,9 +5558,112 @@ mod tests {
         add_codex_events(&path, &["task_complete", "task_started"], now);
         let long = "x".repeat(3 << 20);
         add_codex_events(&path, &["item_completed", &long], now);
-        assert!(codex_turn_is_open(&path));
+        let first = CodexTurn::read(&path, None).unwrap();
+        assert!(first.open);
         add_codex_events(&path, &["task_complete", &long], now);
-        assert!(!codex_turn_is_open(&path));
+        assert!(!CodexTurn::read(&path, None).unwrap().open);
+        assert!(!CodexTurn::read(&path, Some(first)).unwrap().open);
+    }
+
+    thread_local! {
+        /// How many history files this test opened.
+        pub(super) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn opened_by(look: impl FnOnce()) -> usize {
+        let before = OPENED.with(|opened| opened.get());
+        look();
+        OPENED.with(|opened| opened.get()) - before
+    }
+
+    #[test]
+    fn a_look_reads_only_new_and_changed_files() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(9000);
+        for i in 0..30 {
+            write_claude_session(dir.path(), &format!("{i}.jsonl"), &format!("chat-{i}"), "/old", false, old);
+        }
+        let open = write_claude_session(dir.path(), "open.jsonl", "open", "/proj", false, now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(41, "/proj")]);
+        let states = |list: Vec<Live>| list.into_iter().map(|live| (live.session_id, live.state)).collect::<Vec<_>>();
+        let first = states(detector.scan(ms(now)));
+        assert_eq!(first.len(), 1);
+        assert_eq!(opened_by(|| assert_eq!(states(detector.scan(ms(now))), first)), 0, "nothing changed");
+        write_claude_session(dir.path(), "new.jsonl", "new", "/old", false, old);
+        assert_eq!(opened_by(|| assert_eq!(states(detector.scan(ms(now))), first)), 1, "one file is new");
+        // What was read while the last write is only a moment old is read once more.
+        let file = fs::OpenOptions::new().append(true).open(&open).unwrap();
+        file.set_modified(SystemTime::now()).unwrap();
+        assert!(opened_by(|| { detector.scan(now_unix_ms()); }) > 0);
+        assert!(opened_by(|| { detector.scan(now_unix_ms()); }) > 0);
+        // A file that is gone is forgotten.
+        fs::remove_file(dir.path().join("0.jsonl")).unwrap();
+        detector.scan(ms(now));
+        assert_eq!(detector.learned.len(), 31);
+    }
+
+    /// Each change leaves the time of the last write, and most of them the size, as they were.
+    #[test]
+    fn a_changed_file_never_gets_the_old_answer() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let wrote = now - Duration::from_secs(60);
+        let path = write_claude_session(dir.path(), "chat.jsonl", "chat-a", "/proj-a", false, wrote);
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(41, "/proj-a"), claude_proc(42, "/proj-b")]);
+        let pid = |detector: &mut LiveDetector, id: &str| seen(detector, &path, id, now).and_then(|(_, pid)| pid);
+        assert_eq!(pid(&mut detector, "chat-a"), Some(41));
+        // Written over in place.
+        write_claude_session(dir.path(), "chat.jsonl", "chat-b", "/proj-b", false, wrote);
+        assert_eq!(pid(&mut detector, "chat-b"), Some(42));
+        // Another file under the same name.
+        let other = write_claude_session(dir.path(), "other.txt", "chat-c", "/proj-a", false, wrote);
+        fs::rename(other, &path).unwrap();
+        assert_eq!(pid(&mut detector, "chat-c"), Some(41));
+        // A waiting signal at the end, and then an answer.
+        let add = |line: &str| {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{line}").unwrap();
+            file.set_modified(wrote).unwrap();
+        };
+        add("{\"type\":\"permission_prompt\"}");
+        assert_eq!(seen(&mut detector, &path, "chat-c", now).unwrap().0, LiveState::Waiting);
+        add("{\"type\":\"user\"}");
+        assert_eq!(seen(&mut detector, &path, "chat-c", now).unwrap().0, LiveState::Working);
+    }
+
+    #[test]
+    fn a_codex_turn_read_in_parts_is_the_same_as_read_at_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        fs::write(&path, "").unwrap();
+        let event = |kind: &str| format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}\n");
+        let mut text = String::new();
+        let mut known = None;
+        let mut seed = 7u32;
+        for step in 0..400 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            match (seed >> 16) % 8 {
+                0 => text += &event("task_started"),
+                1 => text += &event("task_complete"),
+                // Half of a line now, the other half at the next step.
+                2 => {
+                    let line = event("task_started");
+                    fs::write(&path, format!("{text}{}", &line[..line.len() / 2])).unwrap();
+                    known = CodexTurn::read(&path, known);
+                    text += &line;
+                }
+                3 => text += &event(&"x".repeat(70_000)),
+                // The chat is taken back, so the file is shorter, and then other text follows.
+                4 => text.truncate(text[..text.len() / 2].rfind('\n').map_or(0, |at| at + 1)),
+                _ => text += &event(&format!("token_count {step}")),
+            }
+            fs::write(&path, &text).unwrap();
+            known = CodexTurn::read(&path, known);
+            let at_once = CodexTurn::read(&path, None).unwrap().open;
+            assert_eq!(known.as_ref().unwrap().open, at_once, "step {step}");
+        }
     }
 
     #[cfg(unix)]

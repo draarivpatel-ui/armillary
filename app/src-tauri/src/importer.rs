@@ -1036,13 +1036,31 @@ pub struct StoreFinder {
     adapters: HashMap<String, AdapterDef>,
     /// The targets under each home, `None` for the home of this process.
     targets: HashMap<Option<PathBuf>, Vec<ImportTarget>>,
+    /// The store of the files in one folder, by agent.
+    folders: HashMap<(String, PathBuf), armillary_model::StoreIdentity>,
 }
 
 impl StoreFinder {
     /// Resolve the canonical store identity for a given session file belonging to an agent.
     /// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
     /// falling back to custom roots or the containing directory, and calls `store_identity`.
+    /// The file is no link, so the answer is the same for every file of its folder.
     pub fn resolve(
+        &mut self,
+        agent_id: &str,
+        file_path: &Path,
+        custom_roots: Option<&HashMap<String, PathBuf>>,
+    ) -> armillary_model::StoreIdentity {
+        let folder = (agent_id.to_string(), file_path.parent().unwrap_or(file_path).to_path_buf());
+        if let Some(store) = self.folders.get(&folder) {
+            return store.clone();
+        }
+        let store = self.resolve_file(agent_id, file_path, custom_roots);
+        self.folders.insert(folder, store.clone());
+        store
+    }
+
+    fn resolve_file(
         &mut self,
         agent_id: &str,
         file_path: &Path,
