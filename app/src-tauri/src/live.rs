@@ -26,6 +26,8 @@ pub enum ResumeTarget {
     Session(String),
     /// A resume command naming the transcript file path.
     TranscriptPath(String),
+    /// Not a resume: `codex exec` and `codex review` run one new chat and never the turn of a window.
+    NewExec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -756,7 +758,12 @@ fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
         Some(positional[1])
     } else {
         None
-    }?;
+    };
+    let Some(resume_at) = resume_at else {
+        return positional.first()
+            .is_some_and(|index| matches!(&*args[*index].to_string_lossy(), "exec" | "e" | "review"))
+            .then_some(ResumeTarget::NewExec);
+    };
     let mut index = resume_at + 1;
     let mut automatic_choice = false;
     while index < args.len() {
@@ -1115,6 +1122,11 @@ impl Learned {
     /// Whether the last turn can go on in Codex's server when no window has the chat.
     fn may_run_in_server(&mut self, path: &Path) -> bool {
         self.codex_turn(path) != Turn::Ended && !self.turn.as_ref().is_some_and(|read| read.exec)
+    }
+
+    /// Whether the last turn is one of `codex exec` and has no end.
+    fn has_open_exec_turn(&mut self, path: &Path) -> bool {
+        matches!(self.codex_turn(path), Turn::Open | Turn::InCall) && self.turn.as_ref().is_some_and(|read| read.exec)
     }
 
     fn codex_turn(&mut self, path: &Path) -> Turn {
@@ -1622,11 +1634,12 @@ impl LiveDetector {
                     index,
                     file_path,
                     mtime_ms,
+                    native_id,
                     session_id,
                     elapsed_secs,
+                    project_root,
                     own_processes,
                     shares_parent_process,
-                    ..
                 } = session;
                 if stop() {
                     return None;
@@ -1662,8 +1675,16 @@ impl LiveDetector {
                 let expires_at = Some(mtime_ms + active_window_ms);
 
                 // After two minutes without a write, what the chat says of its last turn. A turn that was
-                // left open before this window and this server began is not running any more.
-                let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
+                // left open before this window and this server began is not running any more, and one of
+                // `codex exec` runs only while such a process is there. A window beside it never had it.
+                let is_quiet = agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms;
+                let exec_is_gone = is_quiet
+                    && files_seen[index].1.has_open_exec_turn(&file_path)
+                    && !matching_processes_cached(agent, project_root.as_deref(), &running_processes, now_ms, &self.path_cache)
+                        .iter()
+                        .any(|p| p.resume == Some(ResumeTarget::NewExec)
+                            || resume_target_matches_session(p.resume.as_ref(), &native_id, &file_path, now_ms, &self.path_cache));
+                let quiet_turn = (is_quiet && !exec_is_gone
                     && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
                         || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
                             && files_seen[index].1.may_run_in_server(&file_path))))
@@ -2219,7 +2240,7 @@ fn resume_target_matches_session(
             now_ms,
             cache,
         ),
-        None => false,
+        Some(ResumeTarget::NewExec) | None => false,
     }
 }
 
@@ -5114,6 +5135,8 @@ mod tests {
         assert_eq!(codex_resume_target(&cmd(&["resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(codex_resume_target(&cmd(&["exec", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(codex_resume_target(&cmd(&["e", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
+        assert_eq!(codex_resume_target(&cmd(&["-m", "x", "exec", "resume this"])), Some(ResumeTarget::NewExec));
+        assert_eq!(codex_resume_target(&cmd(&["exec the plan"])), None);
         assert_eq!(
             codex_resume_target(&cmd(&["-c", "model=x", "resume", "abc"])),
             Some(ResumeTarget::Session("abc".to_string())),
@@ -6367,6 +6390,46 @@ mod tests {
         let mut server = started_process(77, home.canonicalize().unwrap().to_str().unwrap(), start);
         server.binary = CODEX_SERVER.to_string();
         server
+    }
+
+    /// A window that stays open in the folder of a killed `codex exec` never ran its turn.
+    #[test]
+    fn a_killed_codex_exec_does_not_work_on_in_another_window_of_its_folder() {
+        let dir = tempdir().unwrap();
+        let history = dir.path().join("sessions");
+        fs::create_dir(&history).unwrap();
+        let now = SystemTime::now();
+        let open = now - Duration::from_secs(600);
+        let codex = |pid, args: &[&str], start| {
+            let mut process = codex_window("/proj", start);
+            process.pid = pid;
+            process.resume = codex_resume_target(&args.iter().map(OsString::from).collect::<Vec<_>>());
+            process
+        };
+        let window = codex(41, &[], open);
+        let exec = |args: &[&str]| codex(42, args, now - Duration::from_secs(200));
+        let working = |pid| (LiveState::Working, Some(pid));
+        for (case, trigger, processes, expected) in [
+            ("killed", "exec", vec![window.clone()], (LiveState::Idle, Some(41))),
+            ("at work", "exec", vec![window.clone(), exec(&["-C", "/proj", "exec", "a prompt"])], working(42)),
+            ("resumed", "exec", vec![window.clone(), exec(&["exec", "resume", "resumed"])], working(42)),
+            // The newer window takes the chat, but the exec is still there.
+            ("newer window", "exec", vec![codex(43, &[], now - Duration::from_secs(160)), exec(&["e", "a prompt"])], working(43)),
+            ("own turn", "user", vec![window.clone()], working(41)),
+        ] {
+            let path = write_codex_session(&history, &format!("{case}.jsonl"), case, "/proj", now);
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str(&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_attribution\":{{\"turn_trigger\":\"{trigger}\"}}}}}}\n"));
+            fs::write(&path, text).unwrap();
+            let write = now - Duration::from_secs(150);
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
+            let mut detector = codex_claim_detector(&history, processes);
+            let wanted = expected_codex_session_id(&detector, &path, case);
+            let list = detector.scan(ms(now));
+            let live = list.iter().find(|live| live.session_id == wanted).unwrap_or_else(|| panic!("{case} missing: {list:?}"));
+            assert_eq!((live.state, live.process.as_ref().map(|p| p.pid)), expected, "{case}");
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
