@@ -1,6 +1,7 @@
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -13,6 +14,9 @@ pub const BUILTIN_CLAUDE_CODE: &str = include_str!("../../../crates/adapters/src
 pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/builtins/codex-cli.toml");
 
 pub use orrery_adapters::{Confidence, Evidence, Live, LiveState, ProcessIdentity};
+
+/// Evidence kind for a live chat whose archive copy was removed. It carries no archived content.
+pub const REMOVED_FROM_ARCHIVE: &str = "removed_from_archive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeTarget {
@@ -33,8 +37,25 @@ pub struct ProcessInfo {
     pub resume: Option<ResumeTarget>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessMatchRule {
+    pub binary: String,
+    pub npm_packages: Vec<String>,
+    pub install_paths: Vec<String>,
+}
+
+impl ProcessMatchRule {
+    pub fn new(binary: impl Into<String>, npm_packages: Vec<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            npm_packages,
+            install_paths: Vec::new(),
+        }
+    }
+}
+
 pub trait ProcessScanner: Send + Sync {
-    fn scan(&self, known_binaries: &[&str]) -> Vec<ProcessInfo>;
+    fn scan(&self, known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo>;
 }
 
 pub struct FakeProcessScanner {
@@ -48,7 +69,7 @@ impl FakeProcessScanner {
 }
 
 impl ProcessScanner for FakeProcessScanner {
-    fn scan(&self, _known_binaries: &[&str]) -> Vec<ProcessInfo> {
+    fn scan(&self, _known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
         self.processes.clone()
     }
 }
@@ -57,7 +78,7 @@ impl ProcessScanner for FakeProcessScanner {
 pub struct DisabledProcessScanner;
 
 impl ProcessScanner for DisabledProcessScanner {
-    fn scan(&self, _known_binaries: &[&str]) -> Vec<ProcessInfo> {
+    fn scan(&self, _known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
         Vec::new()
     }
 }
@@ -133,10 +154,13 @@ fn is_python_interpreter_name(name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_digit())
 }
 
-fn is_interpreter_name(name: &str) -> bool {
+fn is_javascript_interpreter_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    let name = strip_exe_suffix(&lower);
-    matches!(name, "node" | "nodejs" | "bun" | "deno") || is_python_interpreter_name(name)
+    matches!(strip_exe_suffix(&lower), "node" | "nodejs" | "bun" | "deno")
+}
+
+fn is_interpreter_name(name: &str) -> bool {
+    is_javascript_interpreter_name(name) || is_python_interpreter_name(name)
 }
 
 fn path_tail_lower(arg: &OsStr) -> String {
@@ -147,6 +171,182 @@ fn path_tail_lower(arg: &OsStr) -> String {
 fn path_tail_matches_agent(arg: &OsStr, known_lower: &str) -> bool {
     let tail = path_tail_lower(arg);
     tail == known_lower || tail == format!("{known_lower}.exe")
+}
+
+fn path_tail_matches_packaged_agent(arg: &OsStr, known_lower: &str) -> bool {
+    let tail = path_tail_lower(arg);
+    path_tail_matches_agent(arg, known_lower)
+        || tail.starts_with(&format!("{known_lower}."))
+        || tail.starts_with(&format!("{known_lower}-"))
+        || tail.starts_with(&format!("{known_lower}_"))
+}
+
+fn path_tail_matches_native_install(arg: &OsStr, known_lower: &str) -> bool {
+    if path_tail_matches_packaged_agent(arg, known_lower) {
+        return true;
+    }
+    let tail = path_tail_lower(arg);
+    let tail = strip_exe_suffix(&tail).strip_prefix('v').unwrap_or(strip_exe_suffix(&tail));
+    let parts = tail.split('.').collect::<Vec<_>>();
+    parts.len() >= 2 && parts.iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn normalized_path_parts(path: &OsStr) -> Vec<String> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let absolute = text.starts_with('/') || (text.len() > 2 && text.as_bytes()[1] == b':');
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|last| last != "..") {
+                    out.pop();
+                } else if !absolute {
+                    out.push(part.to_string());
+                }
+            }
+            _ => out.push(part.to_string()),
+        }
+    }
+    out
+}
+
+fn path_has_node_modules_part(path: &OsStr) -> bool {
+    Path::new(path)
+        .components()
+        .any(|part| part.as_os_str() == OsStr::new("node_modules"))
+}
+
+fn normalized_parts_inside_npm_package(parts: &[String], package: &str) -> bool {
+    let package_parts = package
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if package_parts.is_empty() {
+        return false;
+    }
+    if parts.iter().any(|part| part == "..") || parts.len() <= package_parts.len() + 1 {
+        return false;
+    }
+    let width = package_parts.len() + 1;
+    (0..=parts.len() - width).any(|start| {
+        parts[start] == "node_modules"
+            && parts[start + 1..start + width]
+                .iter()
+                .map(String::as_str)
+                .eq(package_parts.iter().copied())
+            && start + width < parts.len()
+    })
+}
+
+fn normalized_parts_inside_any_npm_package(parts: &[String], packages: &[String]) -> bool {
+    packages.iter().any(|package| normalized_parts_inside_npm_package(parts, package))
+}
+
+fn path_inside_npm_package(path: &OsStr, package: &str) -> bool {
+    normalized_parts_inside_npm_package(&normalized_path_parts(path), package)
+}
+
+fn path_inside_any_npm_package(path: &OsStr, packages: &[String]) -> bool {
+    packages.iter().any(|package| path_inside_npm_package(path, package))
+}
+
+fn path_inside_install_path(path: &OsStr, install_path: &str) -> bool {
+    let install_text = install_path.replace('\\', "/");
+    let install_parts = install_text
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if install_parts.is_empty() {
+        return false;
+    }
+    let parts = normalized_path_parts(path);
+    if parts.iter().any(|part| part == "..") || parts.len() <= install_parts.len() {
+        return false;
+    }
+    (0..=parts.len() - install_parts.len()).any(|start| {
+        parts[start..start + install_parts.len()]
+            .iter()
+            .map(String::as_str)
+            .eq(install_parts.iter().copied())
+            && start + install_parts.len() < parts.len()
+    })
+}
+
+fn path_inside_any_install_path(path: &OsStr, install_paths: &[String]) -> bool {
+    install_paths.iter().any(|install_path| path_inside_install_path(path, install_path))
+}
+
+fn npm_exec_title_matches(arg0: &OsStr, package: &str) -> bool {
+    let text = arg0.to_string_lossy();
+    let Some(rest) = text.strip_prefix("npm exec ").or_else(|| text.strip_prefix("npm x ")) else {
+        return false;
+    };
+    rest == package || rest.strip_prefix(package).is_some_and(|tail| tail.starts_with(' '))
+}
+
+/// npm writes its command line over argv[0], so `npm install @openai/codex` ends like a path to the
+/// agent. Only `npm exec` is evidence, and npm_exec_title_matches looks at it.
+fn is_package_manager_title(arg0: &OsStr) -> bool {
+    let text = arg0.to_string_lossy();
+    text.split_once(' ').is_some_and(|(program, _)| matches!(program, "npm" | "pnpm" | "yarn" | "bun"))
+}
+
+fn joined_npm_script_path<'a>(
+    script: &'a OsStr,
+    process_cwd: Option<&Path>,
+) -> Option<Cow<'a, Path>> {
+    let typed = Path::new(script);
+    if typed.is_absolute() {
+        Some(Cow::Borrowed(typed))
+    } else {
+        process_cwd.map(|cwd| Cow::Owned(cwd.join(typed)))
+    }
+}
+
+fn resolve_npm_script_link(path: Cow<'_, Path>) -> Cow<'_, Path> {
+    let is_link = fs::symlink_metadata(path.as_ref())
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_link {
+        return path;
+    }
+    match fs::canonicalize(path.as_ref()) {
+        Ok(real) => Cow::Owned(real),
+        Err(_) => path,
+    }
+}
+
+fn tail_matches_binary_name(tail: &str, binary: &str) -> bool {
+    tail.eq_ignore_ascii_case(binary)
+        || tail.strip_suffix(".exe").is_some_and(|stem| stem.eq_ignore_ascii_case(binary))
+}
+
+fn path_tail_matches_binary_name(path: &OsStr, binary: &str) -> bool {
+    let text = path.to_string_lossy();
+    let tail = text.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    tail_matches_binary_name(tail, binary)
+}
+
+fn npm_script_evidence_path<'a>(
+    script: &'a OsStr,
+    process_cwd: Option<&Path>,
+    known_agents: &[ProcessMatchRule],
+) -> Option<Cow<'a, Path>> {
+    let path = joined_npm_script_path(script, process_cwd)?;
+    let already_inside_package = path_has_node_modules_part(path.as_os_str())
+        && known_agents.iter().any(|known| path_inside_any_npm_package(path.as_os_str(), &known.npm_packages));
+    if already_inside_package {
+        return Some(path);
+    }
+    let may_be_npm_bin = known_agents
+        .iter()
+        .any(|known| path_tail_matches_binary_name(path.as_os_str(), &known.binary));
+    if may_be_npm_bin {
+        Some(resolve_npm_script_link(path))
+    } else {
+        Some(path)
+    }
 }
 
 fn option_is_eval_or_module(text: &str) -> bool {
@@ -168,9 +368,8 @@ fn option_takes_separate_value(text: &str) -> bool {
             | "--import"
             | "--loader"
             | "--experimental-loader"
-            | "--inspect"
-            | "--inspect-brk"
             | "--inspect-port"
+            | "--inspect-publish-uid"
             | "--cpu-prof-name"
             | "--cpu-prof-dir"
             | "--heapsnapshot-name"
@@ -179,10 +378,22 @@ fn option_takes_separate_value(text: &str) -> bool {
     )
 }
 
+/// Claude's own binary is also its bfs, ugrep and rg, and it starts itself under those names for
+/// each search. Such a run is a search, not a second chat, and its options are no resume command.
+fn is_search_tool_run(cmd: &[OsString]) -> bool {
+    cmd.first().is_some_and(|arg0| matches!(path_tail_lower(arg0).as_str(), "bfs" | "ugrep" | "rg"))
+}
+
 /// The script argument index of a supported interpreter. Later positional arguments belong to
 /// the script and are never evidence. Eval and module forms have no script path.
-fn interpreter_script_index(cmd: &[OsString]) -> Option<usize> {
+fn interpreter_script_index(cmd: &[OsString], runtime: &str) -> Option<usize> {
     let mut index = 1;
+    let runtime = strip_exe_suffix(runtime);
+    if matches!(runtime, "bun" | "deno")
+        && cmd.get(1).is_some_and(|arg| arg.to_string_lossy() == "run")
+    {
+        index = 2;
+    }
     while index < cmd.len() {
         let text = cmd[index].to_string_lossy();
         if text == "--" {
@@ -203,8 +414,8 @@ fn interpreter_script_index(cmd: &[OsString]) -> Option<usize> {
     None
 }
 
-fn interpreter_script(cmd: &[OsString]) -> Option<&OsStr> {
-    interpreter_script_index(cmd).map(|index| cmd[index].as_os_str())
+fn interpreter_script<'a>(cmd: &'a [OsString], runtime: &str) -> Option<&'a OsStr> {
+    interpreter_script_index(cmd, runtime).map(|index| cmd[index].as_os_str())
 }
 
 fn resume_target(text: &str) -> ResumeTarget {
@@ -346,7 +557,7 @@ fn inside_app_bundle(path: Option<&Path>) -> bool {
 }
 
 impl ProcessScanner for SysinfoProcessScanner {
-    fn scan(&self, known_binaries: &[&str]) -> Vec<ProcessInfo> {
+    fn scan(&self, known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
         let mut sys = self.system.lock().unwrap_or_else(|e| e.into_inner());
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
@@ -355,6 +566,7 @@ impl ProcessScanner for SysinfoProcessScanner {
         );
 
         let mut candidates = Vec::new();
+        let mut npm_titles = HashMap::new();
         for (pid, process) in sys.processes() {
             let proc_name = process.name().to_string_lossy().to_lowercase();
             let exe_name = process
@@ -366,9 +578,29 @@ impl ProcessScanner for SysinfoProcessScanner {
             if (inside_app_bundle(process.exe()) && !interpreter) || !process_belongs_to_current_user(process) {
                 continue;
             }
+            if is_search_tool_run(process.cmd()) {
+                continue;
+            }
+            let javascript_interpreter = is_javascript_interpreter_name(&proc_name)
+                || is_javascript_interpreter_name(&exe_name);
+            let interpreter_runtime = if is_interpreter_name(&proc_name) {
+                proc_name.as_str()
+            } else {
+                exe_name.as_str()
+            };
+            let script_evidence_path = if javascript_interpreter {
+                interpreter_script(process.cmd(), interpreter_runtime)
+                    .and_then(|script| npm_script_evidence_path(script, process.cwd(), known_agents))
+            } else {
+                None
+            };
+            let script_evidence_parts = script_evidence_path
+                .as_ref()
+                .filter(|path| path_has_node_modules_part(path.as_os_str()))
+                .map(|path| normalized_path_parts(path.as_os_str()));
 
-            for &known in known_binaries {
-                let known_lower = known.to_lowercase();
+            for known in known_agents {
+                let known_lower = known.binary.to_lowercase();
                 let matches_name = proc_name == known_lower
                     || proc_name.starts_with(&format!("{}.", known_lower));
                 let matches_exe = exe_name == known_lower
@@ -376,16 +608,45 @@ impl ProcessScanner for SysinfoProcessScanner {
                 let matches_argv0 = process
                     .cmd()
                     .first()
-                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower));
+                    .is_some_and(|arg0| path_tail_matches_agent(arg0, &known_lower) && !is_package_manager_title(arg0));
                 // Only an interpreter may use its script path as evidence, and only the script
-                // itself counts. Later positional arguments can be ordinary data.
+                // itself counts. For node, bun and deno that script must be inside the agent's
+                // own npm package; a bare cli.js or codex.js in someone's project never counts.
                 let matches_script = interpreter
-                    && interpreter_script(process.cmd())
-                        .is_some_and(|script| path_tail_matches_agent(script, &known_lower));
+                    && (if javascript_interpreter {
+                        script_evidence_parts.as_ref().is_some_and(|parts| {
+                            normalized_parts_inside_any_npm_package(parts, &known.npm_packages)
+                        })
+                    } else {
+                        interpreter_script(process.cmd(), interpreter_runtime)
+                            .is_some_and(|script| path_tail_matches_agent(script, &known_lower))
+                    });
+                let matches_npm_exec = javascript_interpreter
+                    && process.cmd().first().is_some_and(|arg0| {
+                        known.npm_packages.iter().any(|package| npm_exec_title_matches(arg0, package))
+                    });
+                let matches_packaged_executable = !interpreter
+                    && !known.npm_packages.is_empty()
+                    && (process.exe().is_some_and(|exe| {
+                        path_tail_matches_packaged_agent(exe.as_os_str(), &known_lower)
+                            && path_inside_any_npm_package(exe.as_os_str(), &known.npm_packages)
+                    }) || process.cmd().first().is_some_and(|arg0| {
+                        path_tail_matches_packaged_agent(arg0, &known_lower)
+                            && path_inside_any_npm_package(arg0, &known.npm_packages)
+                    }));
+                let matches_install_executable = !interpreter
+                    && !known.install_paths.is_empty()
+                    && (process.exe().is_some_and(|exe| {
+                        path_tail_matches_native_install(exe.as_os_str(), &known_lower)
+                            && path_inside_any_install_path(exe.as_os_str(), &known.install_paths)
+                    }) || process.cmd().first().is_some_and(|arg0| {
+                        path_tail_matches_native_install(arg0, &known_lower)
+                            && path_inside_any_install_path(arg0, &known.install_paths)
+                    }));
 
-                if matches_name || matches_exe || matches_argv0 || matches_script {
+                if matches_name || matches_exe || matches_argv0 || matches_script || matches_npm_exec || matches_packaged_executable || matches_install_executable {
                     let cwd = process.cwd().map(|p| p.to_path_buf());
-                    let script_index = interpreter.then(|| interpreter_script_index(process.cmd())).flatten();
+                    let script_index = interpreter.then(|| interpreter_script_index(process.cmd(), interpreter_runtime)).flatten();
                     let agent_args_start = if interpreter {
                         script_index.map(|index| index + 1).unwrap_or(1)
                     } else {
@@ -400,10 +661,13 @@ impl ProcessScanner for SysinfoProcessScanner {
                             None
                         }
                     };
+                    if matches_npm_exec {
+                        npm_titles.insert(pid.as_u32(), known.binary.clone());
+                    }
                     candidates.push((
                         ProcessInfo {
                             pid: pid.as_u32(),
-                            binary: known.to_string(),
+                            binary: known.binary.clone(),
                             cwd,
                             started_at,
                             resume,
@@ -414,6 +678,14 @@ impl ProcessScanner for SysinfoProcessScanner {
                 }
             }
         }
+
+        // npm writes its title over its own arguments. Once the agent it started is there, that
+        // process alone counts: only it still has the whole resume command and its own start.
+        let started_by_npm: HashSet<u32> = candidates
+            .iter()
+            .filter_map(|(info, parent)| parent.filter(|parent| npm_titles.get(parent) == Some(&info.binary)))
+            .collect();
+        candidates.retain(|(info, _)| !started_by_npm.contains(&info.pid));
 
         // A helper or wrapper child of the same agent in the same folder is evidence only
         // through its parent. In another folder it can be a real second chat and counts on its own.
@@ -465,6 +737,8 @@ impl Default for LiveDetectorConfig {
 pub struct KnownAgentConfig {
     pub agent_id: String,
     pub binaries: Vec<String>,
+    pub process_npm_packages: Vec<String>,
+    pub process_install_paths: Vec<String>,
     pub history_patterns: Vec<String>,
 }
 
@@ -650,6 +924,8 @@ impl LiveDetector {
                 self.known_agents.push(KnownAgentConfig {
                     agent_id: spec.id,
                     binaries: spec.detection.binaries,
+                    process_npm_packages: spec.detection.process_npm_packages,
+                    process_install_paths: spec.detection.process_install_paths,
                     history_patterns: patterns,
                 });
             }
@@ -666,15 +942,21 @@ impl LiveDetector {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        let all_binaries: Vec<&str> = self
+        let process_rules: Vec<ProcessMatchRule> = self
             .known_agents
             .iter()
-            .flat_map(|a| a.binaries.iter().map(|b| b.as_str()))
+            .flat_map(|agent| {
+                agent.binaries.iter().map(|binary| {
+                    let mut rule = ProcessMatchRule::new(binary.clone(), agent.process_npm_packages.clone());
+                    rule.install_paths = agent.process_install_paths.clone();
+                    rule
+                })
+            })
             .collect();
 
         // With the scan switched off nobody reads the process table at all.
         let running_processes = if self.process_scan {
-            self.scanner.scan(&all_binaries)
+            self.scanner.scan(&process_rules)
         } else {
             Vec::new()
         };
@@ -1017,13 +1299,15 @@ impl LiveDetector {
         &mut self,
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
+        removed: &[String],
     ) -> Result<bool, String> {
         let now = Instant::now();
         if !self.rate_limiter.can_emit(now) {
             return Ok(false);
         }
 
-        let list = self.scan(now_ms);
+        let mut list = self.scan(now_ms);
+        mark_removed_sessions(&mut list, removed);
         app_handle
             .emit("live:update", &list)
             .map_err(|e| e.to_string())?;
@@ -1038,9 +1322,10 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        removed: &[String],
     ) -> Result<bool, String> {
         let never = std::sync::atomic::AtomicBool::new(false);
-        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, &never)
+        self.maybe_emit_if_changed_until(app_handle, now_ms, gate, removed, &never)
     }
 
     pub fn maybe_emit_if_changed_until<R: tauri::Runtime>(
@@ -1048,6 +1333,7 @@ impl LiveDetector {
         app_handle: &tauri::AppHandle<R>,
         now_ms: i64,
         gate: &mut EmitGate,
+        removed: &[String],
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, String> {
         let now = Instant::now();
@@ -1055,9 +1341,10 @@ impl LiveDetector {
             return Ok(false);
         }
 
-        let Some(list) = self.scan_until(now_ms, stop) else {
+        let Some(mut list) = self.scan_until(now_ms, stop) else {
             return Ok(false);
         };
+        mark_removed_sessions(&mut list, removed);
         if !gate.should_emit(&list) {
             return Ok(false);
         }
@@ -1726,16 +2013,45 @@ impl EmitGate {
     }
 }
 
+/// Add content-free removal evidence to a scan. The caller reads the marker snapshot outside the
+/// detector lock, so archive work can never hold up process detection.
+fn mark_removed_sessions(list: &mut [Live], removed_ids: &[String]) {
+    let removed: BTreeSet<&str> = removed_ids.iter().map(String::as_str).collect();
+    for live in list {
+        if removed.contains(live.session_id.as_str()) {
+            live.evidence.push(Evidence {
+                kind: REMOVED_FROM_ARCHIVE.into(),
+                detail: "Session was removed from the archive".into(),
+                native_event_id: None,
+                at: None,
+            });
+        }
+    }
+}
+
+fn live_list_from_reading(
+    detector: &Mutex<LiveDetector>,
+    removed: &[String],
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+    let mut list = {
+        let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
+            code: "live_failed".to_string(),
+            message: format!("Detector lock error: {}", e),
+        })?;
+        d.get_live_list()
+    };
+    mark_removed_sessions(&mut list, removed);
+    Ok(list)
+}
+
 /// Runs the list command against a given detector; a poisoned lock is the typed
 /// `live_failed` error.
 pub fn live_list_from(
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
-    let mut d = detector.lock().map_err(|e| crate::archive_api::ApiError {
-        code: "live_failed".to_string(),
-        message: format!("Detector lock error: {}", e),
-    })?;
-    Ok(d.get_live_list())
+    let removed = archive.removed_sessions_nonblocking();
+    live_list_from_reading(detector, &removed)
 }
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
@@ -1743,6 +2059,7 @@ pub fn live_list_from(
 pub fn start_background_detector<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    archive: std::sync::Arc<orrery_archive::Archive>,
 ) {
     std::thread::spawn(move || {
         let mut gate = EmitGate::new();
@@ -1752,8 +2069,9 @@ pub fn start_background_detector<R: tauri::Runtime>(
                 break;
             }
             let now_ms = now_unix_ms();
+            let removed = archive.removed_sessions_nonblocking();
             if let Ok(mut detector) = get_global_detector().lock() {
-                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &stop);
+                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
             }
         }
     });
@@ -1764,21 +2082,36 @@ pub fn start_background_detector<R: tauri::Runtime>(
 pub fn live_list_in(
     data_dir: &Path,
     detector: &Mutex<LiveDetector>,
+    archive: &orrery_archive::Archive,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    live_list_from(detector)
+    live_list_from(detector, archive)
 }
 
 #[tauri::command]
-pub fn live_list(app: tauri::AppHandle) -> Result<Vec<Live>, crate::archive_api::ApiError> {
+pub fn live_list(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::archive_api::CoreState>,
+) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let data_dir = crate::archive_api::app_data_dir_of(&app)?;
-    live_list_in(&data_dir, get_global_detector())
+    live_list_in(&data_dir, get_global_detector(), &state.archive)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn process_rules(binaries: &[&str]) -> Vec<ProcessMatchRule> {
+        binaries
+            .iter()
+            .map(|binary| ProcessMatchRule::new(*binary, Vec::new()))
+            .collect()
+    }
+
+    fn npm_process_rule(binary: &str, package: &str) -> ProcessMatchRule {
+        ProcessMatchRule::new(binary, vec![package.to_string()])
+    }
 
     #[test]
     fn test_state_working() {
@@ -1976,7 +2309,7 @@ mod tests {
 
     struct CountingScanner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
     impl ProcessScanner for CountingScanner {
-        fn scan(&self, _known: &[&str]) -> Vec<ProcessInfo> {
+        fn scan(&self, _known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Vec::new()
         }
@@ -2003,12 +2336,14 @@ mod tests {
             if declined {
                 write_declined(data.path());
             }
-            let err = live_list_in(data.path(), &detector).unwrap_err();
+            let archive = orrery_archive::Archive::in_memory().unwrap();
+            let err = live_list_in(data.path(), &detector, &archive).unwrap_err();
             assert_eq!(err.code, "consent_required");
             assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0, "no process scan");
         }
         write_consented(data.path());
-        let list = live_list_in(data.path(), &detector).unwrap();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
         assert_eq!(list.len(), 1, "control: consent reads the fake history");
         assert!(scans.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
@@ -2321,8 +2656,278 @@ mod tests {
 
     #[test]
     fn test_live_list_command() {
-        let list = live_list_from(get_global_detector());
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let list = live_list_from(get_global_detector(), &archive);
         assert!(list.is_ok());
+    }
+
+    fn put_archived_session(
+        archive: &orrery_archive::Archive,
+        root: &Path,
+        native_id: &str,
+        expected_id: &str,
+    ) {
+        use armillary_model::{
+            Agent, Checkpoint, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession,
+            ReadStatus, Session, SourceProvenance, StoreIdentity, Usage,
+        };
+        let canonical = root.canonicalize().unwrap();
+        let store = StoreIdentity::new("claude-history", &canonical.to_string_lossy(), "default");
+        let id = armillary_model::stable_session_id(&store.id, native_id);
+        assert_eq!(id, expected_id, "the test archive must use the live detector's store identity");
+        archive
+            .register_agent(&Agent {
+                id: "claude-code".into(),
+                name: "Claude Code".into(),
+                vendor: "Anthropic".into(),
+                family: "anthropic".into(),
+                kind: "cli".into(),
+            })
+            .unwrap();
+        let source = SourceProvenance {
+            store,
+            source_id: "history".into(),
+            adapter_id: "claude-code".into(),
+            adapter_version: "1".into(),
+            source_path: "removed.jsonl".into(),
+            file_identity: "synthetic:removed-live".into(),
+            generation: 1,
+            checkpoint: Checkpoint { revision: 1, offset: 1, records: 1, digest: "0".repeat(64) },
+        };
+        let message = Message {
+            id: armillary_model::stable_message_id(&id, "m1"),
+            session_id: id.clone(),
+            native_id: Some("m1".into()),
+            seq: 1,
+            role: "user".into(),
+            at: Some(1),
+            blocks: vec![ContentBlock::Text { text: "removed words".into() }],
+        };
+        let session = Session {
+            id: id.clone(),
+            agent_id: "claude-code".into(),
+            installation_id: None,
+            native_id: Some(native_id.into()),
+            provenance: source.clone(),
+            project_root: Some("/proj".into()),
+            title: Some("removed words".into()),
+            started_at: Some(1),
+            ended_at: None,
+            model: None,
+            status: "unknown".into(),
+            completion: None,
+            turns: 1,
+            usage: Usage::default(),
+            parent_id: None,
+            native_parent_id: None,
+        };
+        let batch = ImportBatch {
+            source,
+            mode: ImportMode::Snapshot,
+            read_status: ReadStatus::Complete,
+            sessions: vec![NormalizedSession { session, messages: vec![message] }],
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        assert!(archive.import_batch(&batch).unwrap().applied);
+    }
+
+    fn archive_with_removed_session(root: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        assert!(archive.remove_session(expected_id).unwrap());
+        archive
+    }
+
+    #[test]
+    fn live_list_marks_only_a_removed_running_chat() {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let removed_path = write_claude_session(
+            dir.path(),
+            "removed.jsonl",
+            "removed-live",
+            "/proj",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let kept_path = write_claude_session(
+            dir.path(),
+            "kept.jsonl",
+            "kept-live",
+            "/other",
+            false,
+            now - Duration::from_secs(30),
+        );
+        let detector = claim_detector(
+            dir.path(),
+            vec![claude_proc(6100, "/proj"), claude_proc(6101, "/other")],
+        );
+        let removed_id = expected_session_id(&detector, &removed_path, "removed-live");
+        let kept_id = expected_session_id(&detector, &kept_path, "kept-live");
+        let archive = archive_with_removed_session(dir.path(), "removed-live", &removed_id);
+        let detector = Mutex::new(detector);
+
+        let list = live_list_in(data.path(), &detector, &archive).unwrap();
+
+        let removed = list.iter().find(|live| live.session_id == removed_id).expect("removed chat stays live");
+        assert_eq!(removed.state, LiveState::Working);
+        assert!(removed.process.is_some(), "the running agent is not hidden");
+        assert!(removed.evidence.iter().any(|e| e.kind == "process_and_activity"));
+        assert!(
+            removed.evidence.iter().any(|e| e.kind == "removed_from_archive"),
+            "the live answer must say that this chat was removed: {removed:?}"
+        );
+        let kept = list.iter().find(|live| live.session_id == kept_id).expect("kept chat stays live");
+        assert!(!kept.evidence.iter().any(|e| e.kind == "removed_from_archive"));
+    }
+
+    #[test]
+    fn live_list_marks_a_supplied_removed_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "one.jsonl", "one", "/proj", false, now - Duration::from_secs(30));
+        let detector = scan_disabled_detector(dir.path(), 600);
+        let id = expected_session_id(&detector, &path, "one");
+        let detector = Mutex::new(detector);
+        let list = live_list_from_reading(&detector, &[id]).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+    }
+
+    fn file_archive_with_session(root: &Path, path: &Path, native_id: &str, expected_id: &str) -> orrery_archive::Archive {
+        let archive = orrery_archive::Archive::open(path).unwrap();
+        put_archived_session(&archive, root, native_id, expected_id);
+        archive
+    }
+
+    struct RemovedLiveFixture {
+        data: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        detector: Mutex<LiveDetector>,
+        archive: orrery_archive::Archive,
+        removed_id: String,
+        archive_path: PathBuf,
+    }
+
+    fn one_removed_live_fixture() -> RemovedLiveFixture {
+        use crate::archive_api::testkit::{tmp, write_consented};
+        let data = tmp();
+        write_consented(data.path());
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "removed.jsonl", "removed-live", "/proj", false, now - Duration::from_secs(30));
+        let detector = claim_detector(dir.path(), vec![claude_proc(6100, "/proj")]);
+        let removed_id = expected_session_id(&detector, &path, "removed-live");
+        let archive_path = dir.path().join("archive.sqlite");
+        let archive = file_archive_with_session(dir.path(), &archive_path, "removed-live", &removed_id);
+        RemovedLiveFixture {
+            data,
+            _dir: dir,
+            detector: Mutex::new(detector),
+            archive,
+            removed_id,
+            archive_path,
+        }
+    }
+
+    #[test]
+    fn live_list_keeps_last_marks_when_marker_read_fails() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let first = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+        assert!(first[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+
+        rusqlite::Connection::open(&fixture.archive_path)
+            .unwrap()
+            .execute_batch("DROP TABLE removed_sessions")
+            .unwrap();
+
+        let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+            .expect("a marker read failure must not hide running agents");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, LiveState::Working);
+        assert!(list[0].process.is_some());
+        assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "the last good marks remain in use");
+    }
+
+    #[test]
+    fn busy_archive_does_not_delay_live_list_and_mark_follows_when_free() {
+        let fixture = one_removed_live_fixture();
+        let outside = rusqlite::Connection::open(&fixture.archive_path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| fixture.archive.remove_session(&fixture.removed_id));
+            std::thread::sleep(Duration::from_millis(250));
+            let started = Instant::now();
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive)
+                .expect("a busy archive must not hide running agents");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "the live list waited for the archive: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(list.len(), 1);
+            assert!(list[0].process.is_some());
+            assert!(!list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "no mark has been read yet");
+
+            outside.execute_batch("ROLLBACK").unwrap();
+            assert!(removal.join().unwrap().unwrap(), "the synthetic chat is removed once the archive is free");
+            let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive).unwrap();
+            assert!(list[0].evidence.iter().any(|e| e.kind == "removed_from_archive"), "a later scan reads the mark");
+        });
+    }
+
+    /// The clean-up after a removal rewrites the archive file, for a large one in many seconds. It is held in the
+    /// middle of that here: a write waits, the live view does not.
+    #[test]
+    fn a_running_clean_up_does_not_delay_live_list() {
+        let fixture = one_removed_live_fixture();
+        assert!(fixture.archive.remove_session(&fixture.removed_id).unwrap());
+        let path = fixture.archive_path.clone();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE filler AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+                 SELECT i FROM n",
+            )
+            .unwrap();
+        let (paused, ready) = crossbeam_channel::bounded(1);
+        let (go, wait) = crossbeam_channel::bounded::<()>(0);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| {
+                fixture.archive.sweep_removed(move || {
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    other.busy_timeout(Duration::ZERO).unwrap();
+                    if other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() && paused.try_send(()).is_ok() {
+                        // Not for ever: if the live list waited for the archive, it has to fail here and not hang.
+                        let _ = wait.recv_timeout(Duration::from_secs(10));
+                    }
+                    false
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(20)).expect("the clean-up never held the archive");
+            let write = scope.spawn(|| fixture.archive.clear_diagnostics("synthetic"));
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..5 {
+                let started = Instant::now();
+                let list = live_list_in(fixture.data.path(), &fixture.detector, &fixture.archive);
+                let took = started.elapsed();
+                let still_held = !write.is_finished();
+                if took > Duration::from_secs(1) || !still_held {
+                    drop(go);
+                    panic!("the live list took {took:?}, the archive was still held: {still_held}");
+                }
+                assert!(list.unwrap()[0].evidence.iter().any(|e| e.kind == "removed_from_archive"));
+            }
+            drop(go);
+            write.join().unwrap().unwrap();
+            sweep.join().unwrap().unwrap();
+        });
     }
 
     #[test]
@@ -2366,6 +2971,8 @@ mod tests {
         KnownAgentConfig {
             agent_id: "claude-code".to_string(),
             binaries: vec!["claude".to_string()],
+            process_npm_packages: vec!["@anthropic-ai/claude-code".to_string()],
+            process_install_paths: vec![".local/share/claude/versions".to_string()],
             history_patterns: Vec::new(),
         }
     }
@@ -2445,7 +3052,7 @@ mod tests {
     #[test]
     fn test_disabled_scanner_returns_nothing() {
         let scanner = DisabledProcessScanner;
-        assert!(scanner.scan(&["claude", "codex"]).is_empty());
+        assert!(scanner.scan(&process_rules(&["claude", "codex"])).is_empty());
     }
 
     fn scan_disabled_detector(dir: &Path, active_window_secs: u64) -> LiveDetector {
@@ -2600,7 +3207,8 @@ mod tests {
                 })
                 .join();
         });
-        let err = live_list_from(&detector).unwrap_err();
+        let archive = orrery_archive::Archive::in_memory().unwrap();
+        let err = live_list_from(&detector, &archive).unwrap_err();
         assert_eq!(err.code, "live_failed");
         assert!(!err.message.is_empty());
     }
@@ -2992,7 +3600,7 @@ mod tests {
             procs: Vec<ProcessInfo>,
         }
         impl ProcessScanner for StoppingScanner {
-            fn scan(&self, _known_binaries: &[&str]) -> Vec<ProcessInfo> {
+            fn scan(&self, _known_agents: &[ProcessMatchRule]) -> Vec<ProcessInfo> {
                 self.stop.store(true, Ordering::SeqCst);
                 self.procs.clone()
             }
@@ -3612,22 +4220,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn copy_first_binary(dir: &Path, name: &str, candidates: &[&str]) -> PathBuf {
-        let source = candidates
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("none of these system binaries exists: {candidates:?}"));
-        let target = dir.join(name);
-        fs::copy(&source, &target).unwrap();
-        target
-    }
-
-    #[cfg(unix)]
-    fn scan_for_pid(scanner: &SysinfoProcessScanner, binary: &str, pid: u32) -> Option<ProcessInfo> {
+    fn scan_for_pid_with_rule(
+        scanner: &SysinfoProcessScanner,
+        rule: &ProcessMatchRule,
+        pid: u32,
+    ) -> Option<ProcessInfo> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(found) = scanner.scan(&[binary]).into_iter().find(|p| p.pid == pid) {
+            if let Some(found) = scanner.scan(std::slice::from_ref(rule)).into_iter().find(|p| p.pid == pid) {
                 return Some(found);
             }
             if Instant::now() >= deadline {
@@ -3638,8 +4238,21 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn spawn_copied_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
-        let binary = copy_first_binary(dir, binary_name, &["/bin/sleep", "/usr/bin/sleep"]);
+    fn scan_for_pid(scanner: &SysinfoProcessScanner, binary: &str, pid: u32) -> Option<ProcessInfo> {
+        scan_for_pid_with_rule(scanner, &ProcessMatchRule::new(binary, Vec::new()), pid)
+    }
+
+    #[cfg(unix)]
+    fn write_npm_script(root: &Path, package: &str, script_relative: &str) -> PathBuf {
+        let script = root.join("node_modules").join(package).join(script_relative);
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"").unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn spawn_compiled_sleep(dir: &Path, binary_name: &str, cwd: &Path) -> ChildGuard {
+        let binary = compile_sleep_program(dir, binary_name);
         let child = std::process::Command::new(binary)
             .arg("30")
             .current_dir(cwd)
@@ -3655,16 +4268,27 @@ mod tests {
     #[cfg(unix)]
     fn compile_sleep_program(dir: &Path, binary_name: &str) -> PathBuf {
         let source = dir.join(format!("{binary_name}.rs"));
+        let built = dir.join(format!("{binary_name}.build"));
         let binary = dir.join(binary_name);
         fs::write(
             &source,
-            "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+            r#"fn main() {
+                // ARM_RUN: a program and its arguments, one per line, to start as a child first.
+                if let Ok(run) = std::env::var("ARM_RUN") {
+                    let mut words = run.lines();
+                    let mut child = std::process::Command::new(words.next().unwrap());
+                    let _ = child.args(words).env_remove("ARM_RUN").status();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }"#,
         ).unwrap();
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let output = std::process::Command::new(rustc)
             .arg("--edition=2021")
+            .arg("--crate-name")
+            .arg("arm_next_sleeper")
             .arg("-o")
-            .arg(&binary)
+            .arg(&built)
             .arg(&source)
             .output()
             .unwrap();
@@ -3673,6 +4297,7 @@ mod tests {
             "test sleeper did not compile: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::rename(built, &binary).unwrap();
         binary
     }
 
@@ -3727,7 +4352,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
         fs::create_dir(&project).unwrap();
-        let child = spawn_copied_sleep(dir.path(), "claude", &project);
+        let child = spawn_compiled_sleep(dir.path(), "claude", &project);
         let scanner = SysinfoProcessScanner::new();
         let found = scan_for_pid(&scanner, "claude", child.id())
             .expect("the copied agent process must appear in the scan");
@@ -3741,17 +4366,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sysinfo_scanner_reads_a_real_command_line_for_node_wrapped_agents() {
+    fn sysinfo_scanner_reads_real_node_package_command_lines() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
-        let entry_dir = dir.path().join("entry");
         fs::create_dir(&project).unwrap();
-        fs::create_dir(&entry_dir).unwrap();
-        let entry = entry_dir.join("claude");
-        fs::write(&entry, b"").unwrap();
+        let cases = [
+            ("claude", "@anthropic-ai/claude-code", "cli-wrapper.cjs"),
+            ("codex", "@openai/codex", "bin/codex.js"),
+            ("gemini", "@google/gemini-cli", "bundle/gemini.js"),
+        ];
+        let node = compile_sleep_program(dir.path(), "node");
+        for (binary, package, script_relative) in cases {
+            let entry = write_npm_script(dir.path(), package, script_relative);
+            let child = std::process::Command::new(&node)
+                .arg(&entry)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = ChildGuard(child);
+            print_real_process_shape("node-package-positive", child.id());
+            let scanner = SysinfoProcessScanner::new();
+            let rule = npm_process_rule(binary, package);
+            let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+                .unwrap_or_else(|| panic!("node running {package}/{script_relative} must match {binary}"));
+            assert!(found.cwd.is_some(), "the matching process must carry its working folder");
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_resolves_an_npm_entrypoint_symlink() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let package_root = dir.path().join("npm-global/lib");
+        let entry = write_npm_script(&package_root, "@anthropic-ai/claude-code", "cli.js");
+        let bin_dir = dir.path().join("npm-global/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let link = bin_dir.join("claude");
+        std::os::unix::fs::symlink(&entry, &link).unwrap();
         let node = compile_sleep_program(dir.path(), "node");
         let child = std::process::Command::new(node)
-            .arg(&entry)
+            .arg(&link)
             .current_dir(&project)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -3759,11 +4419,392 @@ mod tests {
             .spawn()
             .unwrap();
         let child = ChildGuard(child);
-        print_real_process_shape("node-positive", child.id());
+        print_real_process_shape("node-npm-entrypoint", child.id());
         let scanner = SysinfoProcessScanner::new();
-        let found = scan_for_pid(&scanner, "claude", child.id())
-            .expect("a node process whose script path names claude must match");
-        assert!(found.cwd.is_some(), "the matching process must carry its working folder");
+        let rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("an npm bin symlink into the agent package must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_an_npm_exec_process_title() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg0("npm exec @openai/codex")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("node-npm-exec-title", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("npm's own exec process title for the exact package must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_keeps_the_resume_of_an_agent_started_by_npm_exec() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let script = write_npm_script(dir.path(), "@openai/codex", "bin/codex.js");
+        let node = compile_sleep_program(dir.path(), "node");
+        // npm writes its title over its own arguments, so only the child still has them whole.
+        let npm = std::process::Command::new(&node)
+            .arg0("npm exec @openai/codex resume abc")
+            .env("ARM_RUN", format!("{}\n{}\nresume\nabc", node.display(), script.display()))
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let npm = ChildGuard(npm);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let real = fs::canonicalize(&project).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = Vec::new();
+        while Instant::now() < deadline {
+            found = scanner.scan(std::slice::from_ref(&rule));
+            found.retain(|p| p.cwd.as_deref() == Some(real.as_path()));
+            if found.iter().any(|p| p.pid != npm.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for p in found.iter().filter(|p| p.pid != npm.id()) {
+            unsafe { libc::kill(p.pid as i32, libc::SIGKILL) };
+        }
+        assert_eq!(found.len(), 1, "npm and the agent it started are one agent: {found:?}");
+        assert_eq!(found[0].resume, Some(ResumeTarget::Session("abc".into())), "{found:?}");
+        npm.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_the_search_tools_inside_claude() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir_all(&versions).unwrap();
+        let versioned = versions.join("2.1.358");
+        fs::rename(compile_sleep_program(dir.path(), "versioned-claude"), &versioned).unwrap();
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink(&versioned, &link).unwrap();
+        let mut children = Vec::new();
+        for program in [&versioned, &link] {
+            for tool in ["ugrep", "bfs", "rg"] {
+                let child = std::process::Command::new(program)
+                    .arg0(tool)
+                    .args(["-c", "word"])
+                    .current_dir(dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                children.push(ChildGuard(child));
+            }
+        }
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let found = scanner.scan(std::slice::from_ref(&rule));
+            assert!(
+                found.iter().all(|p| children.iter().all(|c| c.id() != p.pid)),
+                "a search that Claude runs from its own binary is not a second Claude: {found:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for child in &mut children {
+            assert!(child.0.try_wait().unwrap().is_none(), "every search ran during the whole look");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_npm_exec_package() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let child = std::process::Command::new(node)
+            .arg0("npm exec @openai/codex-cli")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "another npm package with the same first letters is not this agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_npm_exec_titles_are_a_running_agent() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let cases = [
+            ("npm install @openai/codex", false),
+            ("npm i @openai/codex", false),
+            ("npm view @openai/codex", false),
+            ("pnpm add @openai/codex", false),
+            ("yarn add @openai/codex", false),
+            ("bun add @openai/codex", false),
+            ("npm exec cowsay @openai/codex", false),
+            ("npm exec @openai/codex", true),
+            ("npm x @openai/codex", true),
+        ];
+        let mut children = Vec::new();
+        for (title, runs_package) in cases {
+            let child = std::process::Command::new(&node)
+                .arg0(title)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            children.push((ChildGuard(child), title, runs_package));
+        }
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let found: Vec<u32> = scanner.scan(std::slice::from_ref(&rule)).into_iter().map(|p| p.pid).collect();
+            for (child, title, runs_package) in &children {
+                assert_eq!(
+                    found.contains(&child.0.id()),
+                    *runs_package,
+                    "process title {title:?} has the wrong live-agent meaning"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (child, title, _) in &mut children {
+            assert!(child.0.try_wait().unwrap().is_none(), "process title {title:?} ended during the look");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_bun_and_deno_run_package_command_lines() {
+        for runtime in ["bun", "deno"] {
+            let dir = tempdir().unwrap();
+            let project = dir.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli-wrapper.cjs");
+            let program = compile_sleep_program(dir.path(), runtime);
+            let child = std::process::Command::new(program)
+                .arg("run")
+                .arg(&entry)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = ChildGuard(child);
+            print_real_process_shape(&format!("{runtime}-run-package-positive"), child.id());
+            let scanner = SysinfoProcessScanner::new();
+            let rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+            scan_for_pid_with_rule(&scanner, &rule, child.id())
+                .unwrap_or_else(|| panic!("{runtime} run inside @anthropic-ai/claude-code must match claude"));
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_a_bare_javascript_script_name() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let entry_dir = dir.path().join("entry");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&entry_dir).unwrap();
+        let cases = [
+            ("claude", "@anthropic-ai/claude-code", "cli.js"),
+            ("codex", "@openai/codex", "codex.js"),
+            ("claude", "@anthropic-ai/claude-code", "claude"),
+        ];
+        let node = compile_sleep_program(dir.path(), "node");
+        for (binary, package, script_name) in cases {
+            let entry = entry_dir.join(script_name);
+            fs::write(&entry, b"").unwrap();
+            let child = std::process::Command::new(&node)
+                .arg(&entry)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = ChildGuard(child);
+            print_real_process_shape("node-bare-script-negative", child.id());
+            let scanner = SysinfoProcessScanner::new();
+            let rule = npm_process_rule(binary, package);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                assert!(
+                    scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                    "a script only named {script_name} outside {package} is not the agent"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_executable_in_the_native_install_folder() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&versions).unwrap();
+        let helper = compile_sleep_program(&versions, "helper");
+        let child = std::process::Command::new(helper)
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "an executable in the install folder without a Claude or version name is not the agent"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_a_platform_binary_inside_the_agent_package() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let bin_dir = dir.path().join(
+            "node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin",
+        );
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let platform_binary = compile_sleep_program(&bin_dir, "codex-aarch64-apple-darwin");
+        let child = std::process::Command::new(platform_binary)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("packaged-platform-binary", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("a platform-named executable inside the agent package must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_reads_a_versioned_native_install_binary() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let versions = dir.path().join("home/.local/share/claude/versions");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&versions).unwrap();
+        let built = compile_sleep_program(dir.path(), "versioned-claude");
+        let versioned = versions.join("2.1.358");
+        fs::rename(built, &versioned).unwrap();
+        let child = std::process::Command::new(versioned)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        print_real_process_shape("versioned-native-install", child.id());
+        let scanner = SysinfoProcessScanner::new();
+        let mut rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        rule.install_paths = vec![".local/share/claude/versions".to_string()];
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
+            .expect("a numeric version executable in the native install folder must match");
+        assert!(found.cwd.is_some());
+        child.end();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_never_counts_another_tool_inside_the_agent_package() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let bin_dir = dir.path().join("node_modules/@openai/codex/vendor/bin");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let tool = compile_sleep_program(&bin_dir, "rg");
+        let child = std::process::Command::new(tool)
+            .arg("30")
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = ChildGuard(child);
+        let scanner = SysinfoProcessScanner::new();
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert!(
+                scanner.scan(std::slice::from_ref(&rule)).into_iter().all(|p| p.pid != child.id()),
+                "another tool only packaged with the agent is not the agent itself"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         child.end();
     }
 
@@ -3772,9 +4813,7 @@ mod tests {
     fn sysinfo_scanner_reads_real_resume_arguments() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
-        let entry_dir = dir.path().join("entry");
         fs::create_dir(&project).unwrap();
-        fs::create_dir(&entry_dir).unwrap();
 
         let claude = compile_sleep_program(dir.path(), "claude");
         let child = std::process::Command::new(claude)
@@ -3794,8 +4833,7 @@ mod tests {
         assert_eq!(found.resume, Some(ResumeTarget::Session("target-id".to_string())));
         child.end();
 
-        let entry = entry_dir.join("claude");
-        fs::write(&entry, b"").unwrap();
+        let entry = write_npm_script(dir.path(), "@anthropic-ai/claude-code", "cli-wrapper.cjs");
         let node = compile_sleep_program(dir.path(), "node");
         let child = std::process::Command::new(node)
             .arg(&entry)
@@ -3809,7 +4847,8 @@ mod tests {
         let child = ChildGuard(child);
         print_real_process_shape("node-claude-continue", child.id());
         let scanner = SysinfoProcessScanner::new();
-        let found = scan_for_pid(&scanner, "claude", child.id())
+        let rule = npm_process_rule("claude", "@anthropic-ai/claude-code");
+        let found = scan_for_pid_with_rule(&scanner, &rule, child.id())
             .expect("the node wrapped claude continue process must be found");
         assert_eq!(found.resume, Some(ResumeTarget::Any));
         child.end();
@@ -3841,7 +4880,7 @@ mod tests {
         let versions = dir.path().join("versions");
         fs::create_dir(&project).unwrap();
         fs::create_dir(&versions).unwrap();
-        let versioned = copy_first_binary(&versions, "2.1.358", &["/bin/sleep", "/usr/bin/sleep"]);
+        let versioned = compile_sleep_program(&versions, "2.1.358");
         let link = dir.path().join("claude");
         std::os::unix::fs::symlink(&versioned, &link).unwrap();
         let child = std::process::Command::new(&link)
@@ -3923,7 +4962,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             assert!(
-                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                scanner.scan(&process_rules(&["claude"])).into_iter().all(|p| p.pid != child.id()),
                 "a path ending in claude later in Python's arguments is not the script"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -3959,7 +4998,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             assert!(
-                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                scanner.scan(&process_rules(&["claude"])).into_iter().all(|p| p.pid != child.id()),
                 "a path ending in claude later in node's arguments is not the script"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -3992,7 +5031,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             assert!(
-                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                scanner.scan(&process_rules(&["claude"])).into_iter().all(|p| p.pid != child.id()),
                 "a file named claude in another command's arguments is not the agent"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -4026,7 +5065,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             assert!(
-                scanner.scan(&["claude"]).into_iter().all(|p| p.pid != child.id()),
+                scanner.scan(&process_rules(&["claude"])).into_iter().all(|p| p.pid != child.id()),
                 "a desktop app bundle is not the command line agent"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -4041,7 +5080,7 @@ mod tests {
     fn sysinfo_scanner_never_counts_a_process_of_another_user() {
         let scanner = SysinfoProcessScanner::new();
         assert!(
-            scanner.scan(&["launchd"]).into_iter().all(|p| p.pid != 1),
+            scanner.scan(&process_rules(&["launchd"])).into_iter().all(|p| p.pid != 1),
             "launchd belongs to root and must not be evidence for this person's agent"
         );
     }
@@ -4166,6 +5205,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "spawns 800 processes; run explicitly for scan timing"]
+    fn sysinfo_scanner_measurement_800_processes() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let script_dir = dir.path().join("scripts");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&script_dir).unwrap();
+        let script = script_dir.join("cli.js");
+        fs::write(&script, b"").unwrap();
+        let node = compile_sleep_program(dir.path(), "node");
+        let mut children = Vec::new();
+        for _ in 0..800 {
+            let child = std::process::Command::new(&node)
+                .arg(&script)
+                .current_dir(&project)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("an invented scan benchmark process must start");
+            children.push(ChildGuard(child));
+        }
+
+        let scanner = SysinfoProcessScanner::new();
+        let rules = vec![
+            npm_process_rule("claude", "@anthropic-ai/claude-code"),
+            npm_process_rule("codex", "@openai/codex"),
+        ];
+        let _ = scanner.scan(&rules);
+        let scans = 5;
+        let started = Instant::now();
+        for _ in 0..scans {
+            let _ = scanner.scan(&rules);
+        }
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "process_scan_benchmark processes=800 scans={scans} total_ms={total_ms:.3} average_ms={:.3}",
+            total_ms / scans as f64,
+        );
+        for child in children {
+            child.end();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sysinfo_scanner_treats_a_same_name_child_as_a_helper() {
         let dir = tempdir().unwrap();
         let project = dir.path().join("project");
@@ -4174,7 +5259,7 @@ mod tests {
         fs::create_dir(&project).unwrap();
         fs::create_dir(&parent_dir).unwrap();
         fs::create_dir(&child_dir).unwrap();
-        let child_bin = copy_first_binary(&child_dir, "claude", &["/bin/sleep", "/usr/bin/sleep"]);
+        let child_bin = compile_sleep_program(&child_dir, "claude");
         let parent_bin = parent_dir.join("claude");
         let parent_source = dir.path().join("parent.rs");
         let pid_file = dir.path().join("helper.pid");
@@ -4237,7 +5322,7 @@ fn main() {
             .expect("the parent agent process must appear in the scan");
         assert!(found.cwd.is_some());
         assert!(
-            scanner.scan(&["claude"]).into_iter().all(|p| p.pid != helper_pid as u32),
+            scanner.scan(&process_rules(&["claude"])).into_iter().all(|p| p.pid != helper_pid as u32),
             "a same-name child must not become independent evidence for another chat"
         );
 
@@ -4289,18 +5374,96 @@ fn main() {
     }
 
     #[test]
+    fn npm_package_paths_match_whole_package_segments() {
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/work/_temp/arm-next-codex/npm-global/lib/node_modules/@openai/codex/bin/codex.js"),
+            "@openai/codex",
+        ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/work/_temp/arm-next-gemini/npm-global/lib/node_modules/@google/gemini-cli/bundle/gemini.js"),
+            "@google/gemini-cli",
+        ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/work/_temp/arm-next-opencode/npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe"),
+            "@opencode/cli",
+        ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/work/_temp/arm-next-codex/npm-global/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"),
+            "@openai/codex",
+        ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/work/_temp/arm-next-claude/npm-global/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs"),
+            "@anthropic-ai/claude-code",
+        ));
+
+        assert!(!path_inside_npm_package(OsStr::new("/Users/runner/project/cli.js"), "@anthropic-ai/claude-code"));
+        assert!(!path_inside_npm_package(OsStr::new("/Users/runner/project/codex.js"), "@openai/codex"));
+        assert!(!path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex-cli/bin/codex.js"),
+            "@openai/codex",
+        ));
+        assert!(!path_inside_npm_package(
+            OsStr::new("/Users/runner/project/other_modules/@openai/codex/bin/codex.js"),
+            "@openai/codex",
+        ));
+        assert!(!path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex"),
+            "@openai/codex",
+        ));
+        assert!(path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex/../codex/bin/codex.js"),
+            "@openai/codex",
+        ));
+        assert!(!path_inside_npm_package(
+            OsStr::new("/Users/runner/project/node_modules/@openai/codex/../../codex/bin/codex.js"),
+            "@openai/codex",
+        ));
+
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex"), "@openai/codex"));
+        assert!(npm_exec_title_matches(OsStr::new("npm exec @openai/codex -- resume"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("npm exec @openai/codex-cli"), "@openai/codex"));
+        assert!(!npm_exec_title_matches(OsStr::new("node npm exec @openai/codex"), "@openai/codex"));
+        assert!(path_tail_matches_packaged_agent(OsStr::new("/x/bin/codex-aarch64-apple-darwin"), "codex"));
+        assert!(!path_tail_matches_packaged_agent(OsStr::new("/x/bin/rg"), "codex"));
+        assert!(path_inside_install_path(
+            OsStr::new("/Users/runner/.local/share/claude/versions/2.1.358"),
+            ".local/share/claude/versions",
+        ));
+        assert!(!path_inside_install_path(
+            OsStr::new("/Users/runner/project/versions/2.1.358"),
+            ".local/share/claude/versions",
+        ));
+    }
+
+    #[test]
     fn interpreter_script_uses_only_the_script_position() {
         let cmd = |parts: &[&str]| parts.iter().map(|part| OsString::from(*part)).collect::<Vec<_>>();
         assert_eq!(
-            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"])),
+            interpreter_script(&cmd(&["node", "server.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("server.js")),
         );
         assert_eq!(
-            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"])),
+            interpreter_script(&cmd(&["node", "--require", "setup.js", "/tmp/claude"]), "node"),
             Some(OsStr::new("/tmp/claude")),
         );
-        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"])), None);
-        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"])), None);
+        for options in [&["--inspect"][..], &["--inspect-brk"], &["--inspect-port", "9229"], &["--inspect-publish-uid", "http"]] {
+            let line = [&["node"][..], options, &["/tmp/claude"]].concat();
+            assert_eq!(interpreter_script(&cmd(&line), "node"), Some(OsStr::new("/tmp/claude")), "{line:?}");
+        }
+        assert_eq!(
+            interpreter_script(&cmd(&["deno", "run", "/tmp/claude"]), "deno"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["bun", "run", "/tmp/claude"]), "bun"),
+            Some(OsStr::new("/tmp/claude")),
+        );
+        assert_eq!(
+            interpreter_script(&cmd(&["node", "run", "/tmp/claude"]), "node"),
+            Some(OsStr::new("run")),
+        );
+        assert_eq!(interpreter_script(&cmd(&["python3", "-m", "claude"]), "python3"), None);
+        assert_eq!(interpreter_script(&cmd(&["python3", "-c", "pass", "claude"]), "python3"), None);
         assert!(is_interpreter_name("node"));
         assert!(is_interpreter_name("bun"));
         assert!(is_interpreter_name("deno"));

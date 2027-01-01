@@ -24,6 +24,7 @@ adapter_version = "0.8.0-unverified"
 
 [detection]
 binaries = ["gemini"]
+process_npm_packages = ["@google/gemini-cli"]
 app_bundles = []
 version_args = ["--version"]
 

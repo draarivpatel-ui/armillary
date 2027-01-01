@@ -4238,9 +4238,10 @@ mod masking_round_5 {
             let t_large = best_of(5, || once(&large));
             let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
             // Linear growth is about 4x for 4x the input, quadratic about 16x. The limit sits between
-            // them, with more room above the linear one for a busy machine.
+            // them, with more room above the linear one for a busy machine. A time below 20 ms says nothing
+            // about growth: one pause of the machine is as long, and quadratic work on these sizes takes longer.
             assert!(
-                growth < 10.0,
+                growth < 10.0 || t_large < std::time::Duration::from_millis(20),
                 "{shape}: growth {growth:.1}x from {small_n} to {large_n} repeats ({t_small:?} -> {t_large:?})"
             );
             // Absolute net: even a loaded machine finishes the large input well within this.

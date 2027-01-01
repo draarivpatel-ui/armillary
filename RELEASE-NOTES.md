@@ -1,3 +1,30 @@
+# Armillary 0.1.12: release notes
+
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.12, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.12.dmg` and `Armillary-0.1.12.app.zip` from the [v0.1.12 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.12).
+
+macOS only. The build produces an unsigned `Armillary.app` (about 19 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
+
+## What changed since 0.1.11
+
+### Live view
+
+- **Agents started through npm are recognized by their package, not by a script name.** A Node, Bun or Deno process counts as Claude Code or Codex CLI when its script is inside the agent's own npm package, npm's exec process names that exact package, or a packaged native helper is inside it. A numeric versioned Claude binary in its native install folder counts, too. A file in your own project only called `cli.js` or `codex.js` never counts.
+- **A chat resumed through npx is shown as idle, not as done.** npm's own process no longer hides the agent that it started.
+- **A search that Claude runs from its own program is not a second Claude.** It could show a finished chat as running, even one from days ago.
+- **An agent started through `node --inspect` or `node --inspect-brk` is recognized.**
+- **Installing, updating or viewing an agent's npm package is not shown as a running agent.**
+- **A removed chat that still runs stays in the Orrery as "Removed chat".** Its old title, project and counts are not shown.
+
+### Removed chats
+
+- **A removed chat leaves the archive file, too.** Remove from archive took the chat out of every list and out of search, but words of it could stay in unused parts of the file and in old parts of the search index. Now Armillary writes the file anew in the background after a removal. You can go on reading meanwhile. Chats that 0.1.11 removed are cleaned out at the first start. It needs free disk space of a bit more than twice the archive's size; with less, it tries again at a later start. The session id and the path of the agent's file are kept.
+- **A link to a removed chat says that it was removed.** It no longer says that the session is not in the archive yet.
+
+### Updating
+
+- An archive written by 0.1.9, 0.1.10 or 0.1.11 opens in place and stays at archive version 5. Quit Armillary, replace the app in Applications and open it.
+- Known limit: an agent that you run with node from a folder of its own source code, not from an installed package, is not recognized.
+
 # Armillary 0.1.11: release notes
 
 Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.11, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.11.dmg` and `Armillary-0.1.11.app.zip` from the [v0.1.11 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.11).
@@ -260,7 +287,7 @@ An archive from 0.1.3 or later opens as it is and stays at version 5. Quit Armil
 - **Tasks taken back during the update.** This is about a Roo Code, Kilo Code or Cline task that you took back to an earlier point after 0.1.2 or older last read it, and before a newer version first does. The messages after that point can be missing from the archive, or the archive keeps the old messages and leaves out the newer ones. To avoid it, let the old version run once more right before you update.
 - **Verified on sample data.** The built app was run end to end on a synthetic home folder (an invented developer and five invented projects). It has had little exercise against real agent folders.
 - **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time; Kimi Code's thinking and the logs of its subagents are not imported, only the answer of a subagent; chats that very old versions of Gemini CLI saved as one JSON file are not read. Full list: `demo/dataset/README.md`.
-- **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown. Agents running as `codex.js` or `cli.js` are not recognized by that name. After `/clear`, the old chat stays listed as idle until the new one has its first message. A resume list without a choice says nothing, so the resumed chat appears with its first new message. With one project inside another, a waiting session can still be hidden when another session of the outer project was written since the last look, or when Armillary starts before a resumed session has written anything.
+- **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown. After `/clear`, the old chat stays listed as idle until the new one has its first message. A resume list without a choice says nothing, so the resumed chat appears with its first new message. With one project inside another, a waiting session can still be hidden when another session of the outer project was written since the last look, or when Armillary starts before a resumed session has written anything.
 - **Windows and Linux are not supported in 0.1.** Windows history reads fail closed by design.
 - **Switchboard is read-only.** Copying a server or rule between agents (with a diff preview and backup) is planned for 0.2. Chorus and Relay are not built.
 - **The archive is not encrypted** and holds a copy of the imported transcripts. A secret that was typed into a transcript is copied with it.

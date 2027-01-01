@@ -84,7 +84,12 @@ export const FolioView: React.FC = () => {
         setLoad({ status: "ready", session: opened, messages: result.messages, total: result.total, finished: true });
       }
     })().catch((err: unknown) => {
-      if (current()) setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) });
+      if (!current()) return;
+      if ((err as { code?: unknown })?.code === "session_removed") {
+        setLoad({ status: "removed", asideCopies: 0 });
+        return;
+      }
+      setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) });
     });
     return () => {
       active = false;

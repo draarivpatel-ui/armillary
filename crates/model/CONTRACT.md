@@ -268,7 +268,13 @@ Live state includes `unknown`, `working`, `waiting`, `idle`, `done`, observed ti
 optional state start, evidence, confidence, process identity including start time,
 and optional expiry. A non-unknown state needs evidence and confidence. Integration
 must use a reliable native waiting signal before presenting "needs you" and expire
-stale observations without inferring completion.
+stale observations without inferring completion. When the archive copy of a session
+was removed but the chat is still live and that removal is in the detector's latest
+successful marker read, the observation keeps its detector state and adds evidence
+with kind `removed_from_archive`. That evidence is content-free, and presentation
+must not join the archived title, project, counts or message words back into that
+live chat. A busy or failed marker read uses the last successful read, so missing
+evidence is never proof that a chat is still archived.
 
 Every LiveMutation has `session_id` and an `action` object:
 

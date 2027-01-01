@@ -232,6 +232,32 @@ describe("Orrery data", () => {
     expect(figures()).toHaveTextContent("3sessions");
   });
 
+  it("shows a removed running chat by its honest name and opens it", async () => {
+    const removedLive: Live = {
+      ...live(A, "working"),
+      evidence: [{ kind: "removed_from_archive", detail: "Session was removed from the archive" }],
+    };
+    core((command) => {
+      if (command === "live_list") return [removedLive];
+      if (command === "session_get") return Promise.reject({ code: "session_removed", message: "removed" });
+      if (command === "agents_list") return [];
+      return null;
+    });
+
+    render(
+      <StandaloneNavigation>
+        <Probe />
+        <OrreryView />
+      </StandaloneNavigation>,
+    );
+
+    fireEvent.click(await screen.findByText(`planet ${A}`));
+    expect(await screen.findByText("Removed chat")).toBeInTheDocument();
+    expect(screen.queryByText("Untitled session")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open in Folio" }));
+    await waitFor(() => expect(screen.getByTestId("nav")).toHaveTextContent(`folio:${A}`));
+  });
+
   it("unsubscribes from live:update when it unmounts", async () => {
     const s = orreryCore([live(A, "idle")]);
     const view = render(<OrreryView />);

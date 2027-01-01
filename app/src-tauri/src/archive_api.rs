@@ -741,8 +741,16 @@ pub fn session_get_core(archive: &Archive, id: &str) -> Result<SessionRow, ApiEr
     validate_hex_id(id)?;
     let session = archive
         .get_session(id)
-        .map_err(|e| ApiError::archive_failed(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("session not found: {id}")))?;
+        .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let Some(session) = session else {
+        let removed = archive
+            .session_removed(id)
+            .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+        if removed {
+            return Err(ApiError { code: "session_removed".into(), message: format!("session removed from archive: {id}") });
+        }
+        return Err(ApiError::not_found(format!("session not found: {id}")));
+    };
     Ok(enrich(archive, vec![session])?.remove(0))
 }
 
@@ -1305,6 +1313,9 @@ pub fn app_data_dir_of<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<P
         .map_err(|e| ApiError::archive_failed(format!("no app data dir: {e}")))
 }
 
+/// Held while Import now checks the consent and starts, and by the whole of "Delete archive and reset".
+pub static START_OR_DELETE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Consent-gated Import now: without recorded consent nothing is discovered or read.
 pub fn import_now_in(
     data_dir: &Path,
@@ -1313,15 +1324,20 @@ pub fn import_now_in(
     agent_id: Option<&str>,
     emit: &dyn Fn(ImportPayload),
 ) -> Result<ImportSummary, ApiError> {
-    consent::require(data_dir)?;
-    let importer = Importer::new(state.archive.clone());
+    // Never in the middle of "Delete archive and reset": that either ends this import, or this finds no consent.
+    let importer = {
+        let _start = START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
+        consent::require(data_dir)?;
+        Importer::new(state.archive.clone())
+    };
     // Discover on every Import now: an agent installed, or a history folder created, since launch
     // is imported without a restart (and after consent discovery may never have run at all).
     state.set_targets(discover());
     import_now_core_with_importer(state, importer, agent_id, emit)
 }
 
-#[tauri::command]
+// Not on the main thread: an import waits until a sweep after a removal has written the archive anew.
+#[tauri::command(async)]
 pub fn import_now(
     app: tauri::AppHandle,
     state: tauri::State<'_, CoreState>,
@@ -1375,7 +1391,8 @@ pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<Ses
     result
 }
 
-#[tauri::command]
+// Not on the main thread: the last part of a sweep after a removal can hold up a write for seconds.
+#[tauri::command(async)]
 pub fn session_pin_set(state: tauri::State<'_, CoreState>, id: String, pinned: bool) -> Result<(), ApiError> {
     let result = session_pin_set_core(&state.archive, &id, pinned);
     trace_result("session_pin_set", &result, |_| "items=1".to_string());
@@ -1390,6 +1407,12 @@ pub async fn session_remove(state: tauri::State<'_, CoreState>, id: String) -> R
         .await
         .unwrap_or_else(|e| Err(ApiError::archive_failed(e.to_string())));
     trace_result("session_remove", &result, |r| format!("removed=1 aside_copies={}", r.aside_copies));
+    if result.is_ok() {
+        // The chat is gone from every table. Writing the file anew takes seconds for a large archive, so the page
+        // does not wait. If the app is closed first, the next start goes on.
+        let archive = state.archive.clone();
+        std::thread::spawn(move || archive.sweep_removed(|| false));
+    }
     result
 }
 
@@ -2885,6 +2908,8 @@ mod tests {
         let id = &batch.sessions[0].session.id;
         session_remove_core(&archive, id).unwrap();
         assert!(archive.get_session(id).unwrap().is_none());
+        let err = session_get_core(&archive, id).unwrap_err();
+        assert_eq!(err.code, "session_removed");
         let err = session_remove_core(&archive, id).unwrap_err();
         assert_eq!(err.code, "not_found");
         for bad in ["", "zz not hex", "../etc"] {

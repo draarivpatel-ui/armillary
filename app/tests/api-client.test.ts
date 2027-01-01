@@ -388,4 +388,25 @@ describe("live client", () => {
     expect(a.archived).toBe(true);
     expect(model.telemetry).toEqual({ activePlanets: 3, needsYou: 1, working: 1, idle: 1, done: 0, unknown: 1 });
   });
+
+  it("names only a removed live chat without using its archived words", () => {
+    const removedLive = live("gone", "working", {
+      evidence: [{ kind: "removed_from_archive", detail: "Session was removed from the archive" }],
+    });
+    const siblingLive = live("sibling", "working");
+    const sessions = new Map<string, Session>([
+      ["gone", session("gone", { title: "private words", project_root: "/work/shared" })],
+      ["sibling", session("sibling", { title: "shared file copy", project_root: "/work/shared" })],
+    ]);
+
+    const model = buildLiveModel([removedLive, siblingLive], sessions, new Map());
+
+    const removed = model.sessions.find((s) => s.id === "gone")!;
+    expect(removed.title).toBe("Removed chat");
+    expect(removed.project_root).toBe("");
+    expect(removed.turns).toBe(0);
+    const sibling = model.sessions.find((s) => s.id === "sibling")!;
+    expect(sibling.title).toBe("shared file copy");
+    expect(sibling.project_root).toBe("/work/shared");
+  });
 });

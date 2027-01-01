@@ -1,8 +1,11 @@
 # OpenCode adapter specification
 # Sources:
 # - https://opencode.ai
+# - https://opencode.ai/docs/
 # - https://github.com/anomalyco/opencode
 # - https://github.com/anomalyco/opencode/releases
+# - https://registry.npmjs.org/opencode-ai (OpenCode 1)
+# - https://registry.npmjs.org/@opencode/cli (OpenCode 2)
 #
 # Storage note:
 # OpenCode uses an Electron SQLite key-value blob store (drafts.sqlite: state, document, blob tables)
@@ -42,6 +45,7 @@ windows = [
 
 [detection]
 binaries = ["opencode"]
+process_npm_packages = ["opencode-ai", "@opencode/cli"]
 app_bundles = ["ai.opencode.desktop", "OpenCode"]
 version_args = ["--version"]
 

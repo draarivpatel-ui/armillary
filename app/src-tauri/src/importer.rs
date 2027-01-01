@@ -526,6 +526,8 @@ pub struct Importer {
     archive: Arc<Archive>,
     /// The cancel epoch this run started in; a later `cancel_running_imports` ends it.
     epoch: u64,
+    /// `Archive::emptied` when this importer was made. Its batches do not come into an archive emptied later.
+    emptied: usize,
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
@@ -591,6 +593,7 @@ impl Importer {
         #[cfg(test)]
         let _cancel_guard = cancel_test_guard();
         Self {
+            emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
             #[cfg(test)]
@@ -602,6 +605,7 @@ impl Importer {
     /// first file event arrives, so a stop during its debounce wait still cancels the run.
     pub(crate) fn with_epoch(archive: Arc<Archive>, epoch: u64) -> Self {
         Self {
+            emptied: archive.emptied(),
             archive,
             epoch,
             #[cfg(test)]
@@ -1102,7 +1106,7 @@ impl Importer {
                                 Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
                                     .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
                             };
-                            let outcome = match self.archive.import_batch(&batch) {
+                            let outcome = match self.archive.import_batch_since(&batch, self.emptied) {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
@@ -1216,7 +1220,7 @@ impl Importer {
                         seen.push(source_key.clone());
                         // The rows for a source describe its latest read only (R-3).
                         let _ = self.archive.clear_diagnostics(&source_key);
-                        let _ = self.archive.import_batch(&ImportBatch {
+                        let _ = self.archive.import_batch_since(&ImportBatch {
                             source: provenance,
                             mode: armillary_model::ImportMode::Snapshot,
                             read_status: ReadStatus::Failed,
@@ -1228,7 +1232,7 @@ impl Importer {
                                 retryable: false,
                             }],
                             live_updates: vec![],
-                        });
+                        }, self.emptied);
                         observe(progress_for(agent_known, agent_imported, Some(e.to_string())));
                     }
                 }

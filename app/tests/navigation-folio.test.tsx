@@ -404,6 +404,24 @@ describe("FolioView on the contract", () => {
     expect(screen.queryByText(/Prompt number/)).toBeNull();
   });
 
+  it("says a linked session was removed instead of not imported yet", async () => {
+    shim = installIpcShim((command) => {
+      if (command === "session_get") {
+        return Promise.reject({ code: "session_removed", message: "session removed from archive" });
+      }
+      return null;
+    });
+    render(
+      <StandaloneNavigation initialView="search">
+        <Opener id={SID} />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: /open a/ }).click());
+    await screen.findByText("This session was removed from the archive.");
+    expect(screen.queryByText("This session is not in the archive yet.")).toBeNull();
+  });
+
   it("says nothing about moved-aside copies when none still name the session", async () => {
     const opened = session(SID, "Private sorting");
     const messages = conversation(SID, 3);

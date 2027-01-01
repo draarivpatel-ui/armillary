@@ -9,7 +9,7 @@ Every AI agent you use, in one observatory.
 
 Armillary is a Mac app that finds the AI coding agents on your computer, gathers the session history each one already keeps into one private archive on that Mac, and shows it back to you: what is running now, what happened on any day, any past session read as a document, and one search across all of them.
 
-Armillary is a working name. This is an early release (version 0.1.11): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
+Armillary is a working name. This is an early release (version 0.1.12): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
 
 ![The Orrery: projects as suns, live sessions as planets, two sessions that need you](docs/screenshots/orrery-dark.png)
 
@@ -57,7 +57,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ### Removing your data
 
-- **One chat:** open it in the Folio and choose **Remove from archive**. After you confirm, Armillary removes the session, its messages, title, search entries, statistics, pin and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, and Armillary does not read that chat in again. Copies of the archive moved aside earlier can still have it.
+- **One chat:** open it in the Folio and choose **Remove from archive**. After you confirm, Armillary removes the session, its messages, title, search entries, statistics, pin and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, and Armillary does not read that chat in again. Right after that it writes the archive file anew in the background, because words of the chat can still be in unused parts of the file. That needs free disk space of a bit more than twice the archive's size. Without it, or when you quit before it is done, words can stay in the file until a later start finishes the work; **Delete archive and reset** removes everything at once. The session id and the path of the agent's file, which can name the project, are kept. Copies of the archive moved aside earlier can still have the chat.
 - **In the app:** **Delete archive and reset** in the rail. After you confirm, it stops background reading, deletes the archive (`armillary-archive.sqlite3` with its `-wal` and `-shm` files, and any `.bak-<time>` copies that "Move it aside" kept), the first-run choice and leftover import snapshots, clears the app's local storage and shows the first-run screen again. Your agents' own files are not touched.
 - **By hand:** quit the app and delete `~/Library/Application Support/com.armillary.app` (the bundle identifier is `com.armillary.app`). macOS may also keep web storage and caches under `~/Library/WebKit/com.armillary.app` and `~/Library/Caches/com.armillary.app`.
 
@@ -68,7 +68,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ## Install
 
-Download `Armillary-0.1.11.dmg` or `Armillary-0.1.11.app.zip` from the [v0.1.11 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.11) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
+Download `Armillary-0.1.12.dmg` or `Armillary-0.1.12.app.zip` from the [v0.1.12 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.12) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
 
 Either way the app is **unsigned**: not signed with an Apple Developer ID and not notarized, so macOS will refuse to open it on the first try. These are the standard macOS steps for an unsigned app you downloaded or built and trust:
 
@@ -118,7 +118,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.11, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. Version 0.1.12, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 

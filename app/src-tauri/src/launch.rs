@@ -115,6 +115,22 @@ impl Default for ServiceSlot {
 
 static SERVICES: ServiceSlot = ServiceSlot::new();
 
+/// The slow work on the archive file, off the launch and import paths. Failure is local to it, and what is left
+/// is tried again at the next launch.
+fn search_upkeep(
+    archive: Arc<orrery_archive::Archive>,
+    stopped: impl Fn() -> bool + Clone + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let _ = archive.refresh_search(&stopped);
+    // What a removal could not finish before the app was closed, or what 0.1.11 left of a removed chat. On a thread
+    // that nobody joins: the last part of it, the copy back and the cut of the log, does not look at `stopped`, and
+    // took 14 seconds in an archive of 1 GB. A quit must not wait for that. The end of the app does the archive no
+    // harm, and a reset waits for the sweep inside `reset_to_empty`.
+    std::thread::spawn(move || {
+        let _ = archive.sweep_removed(stopped);
+    })
+}
+
 /// Start everything that reads the user's agent folders: discovery, the file watcher, the live
 /// detector and one initial import. Idempotent: a second call does nothing until a stop. Must only
 /// be called after consent (the caller checks `consent_recorded` or `services_allowed_at_launch`).
@@ -158,10 +174,8 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let launch_priority = archive.prioritize_import();
     let search_archive = archive.clone();
     let Some(stop) = SERVICES.install(watcher, epoch, move |stop| {
-        // Failure is local to search maintenance. Pending rows retry next launch.
-        let _ = search_archive.refresh_search(|| {
-            stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch
-        });
+        let stopped = move || stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch;
+        search_upkeep(search_archive, stopped);
     }) else {
         return;
     };
@@ -175,7 +189,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         });
     }
 
-    crate::live::start_background_detector(app.clone(), stop);
+    crate::live::start_background_detector(app.clone(), stop, archive.clone());
 
     // One initial import of everything discovered. A stop cancels it before its next file read.
     // The importer uses the epoch read when the services started (above), so a stop that comes
@@ -243,6 +257,7 @@ pub fn services_start(
 #[tauri::command]
 pub fn archive_delete(app: tauri::AppHandle, state: tauri::State<'_, CoreState>) -> Result<(), ApiError> {
     let result = crate::archive_api::app_data_dir_of(&app).and_then(|data_dir| {
+        let _start = crate::archive_api::START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
         stop_background_services(&app);
         crate::archive_api::delete_data_in(&data_dir, &std::env::temp_dir(), &state.archive)
     });
@@ -470,6 +485,69 @@ mod tests {
         }).unwrap();
         assert!(imported);
         assert!(archive.search("oldword", &Default::default()).unwrap().is_empty());
+    }
+
+    /// The app was closed right after a removal: the next launch takes the words out of the file.
+    #[test]
+    fn the_launch_worker_finishes_what_a_removal_left_in_the_file() {
+        let (home, data) = (crate::archive_api::testkit::tmp(), crate::archive_api::testkit::tmp());
+        let targets = staged_targets(home.path());
+        let file = targets[0].data_dirs[0].join("projects/my-web-app/session-001.jsonl");
+        let path = data.path().join("archive.db");
+        let archive = Archive::open(&path).unwrap();
+        let archive = Arc::new(archive);
+        let importer = crate::importer::Importer::new(archive.clone());
+        for i in 0..12 {
+            let record = serde_json::json!({
+                "type":"user", "uuid":format!("grown{i}"), "sessionId":"claude-sess-alpha-001",
+                "timestamp":"2026-10-12T14:11:00.000Z", "cwd":"/Users/developer/code/my-web-app",
+                "message":{"role":"user","content":format!("vexillology{i} {}", "and more ".repeat(200))}
+            });
+            crate::importer::testutil::append_record(&file, &record.to_string());
+            importer.run_reporting_inferred(&targets[..1], None, &|_| {}).unwrap();
+        }
+        let id = archive.search("vexillology0", &Default::default()).unwrap()[0].session_id.clone();
+        assert!(archive.remove_session(&id).unwrap());
+        let words = || std::fs::read(&path).unwrap().windows(11).filter(|w| w == b"vexillology").count();
+        assert!(words() > 0, "the removal alone does not reach every part of the file");
+        drop((importer, archive));
+
+        search_upkeep(Arc::new(Archive::open(&path).unwrap()), || false).join().unwrap();
+
+        assert_eq!(words(), 0);
+    }
+
+    /// The last part of a sweep does not look at the stop flag. Here another writer holds it up in the same way.
+    #[test]
+    fn a_stop_does_not_wait_for_a_sweep_that_cannot_stop() {
+        let (home, data) = (crate::archive_api::testkit::tmp(), crate::archive_api::testkit::tmp());
+        let path = data.path().join("archive.db");
+        let archive = Arc::new(Archive::open(&path).unwrap());
+        crate::importer::Importer::new(archive.clone())
+            .run_reporting_inferred(&staged_targets(home.path())[..1], None, &|_| {})
+            .unwrap();
+        let id = archive.sessions_query(&Default::default()).unwrap().items[0].id.clone();
+        archive.refresh_search(|| false).unwrap();
+        assert!(archive.remove_session(&id).unwrap());
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let slot = ServiceSlot::new();
+        assert!(slot.claim());
+        let worker = archive.clone();
+        slot.install(None, crate::importer::current_epoch(), move |stop| {
+            search_upkeep(worker, move || stop.load(Ordering::SeqCst));
+        })
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let asked = std::time::Instant::now();
+        assert!(slot.stop());
+        let waited = asked.elapsed();
+
+        assert!(waited < std::time::Duration::from_secs(2), "the stop waited {waited:?}");
+        other.execute_batch("ROLLBACK").unwrap();
+        archive.reset_to_empty(&path).unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 0);
     }
 
     #[test]
