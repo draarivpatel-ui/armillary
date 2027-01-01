@@ -186,6 +186,30 @@ describe("watchLiveModel while the archive is busy", () => {
     expect(titles()).toEqual(["Title of three"]);
   });
 
+  it("keeps titles from a slow older lookup when no later list removed the chat", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([live("one", "working")]);
+    await answer("one");
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Title of one"]);
+  });
+
+  it("never brings back a removed title from an older lookup", async () => {
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(titles()).toEqual(["Title of one"]);
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([removed("one")]);
+    await answer("one");
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session"]);
+  });
+
   it("forgets the title of a removed chat at once", async () => {
     update([live("gone", "idle"), live("kept", "idle")]);
     await vi.advanceTimersByTimeAsync(1);

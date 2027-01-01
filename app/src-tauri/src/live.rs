@@ -543,6 +543,15 @@ fn claude_home(path: &Path) -> Option<&Path> {
     path.ancestors().find(|dir| dir.ends_with("projects"))?.parent()
 }
 
+/// The parent chat id in `<parent id>/subagents/agent-*.jsonl`.
+fn claude_subagent_parent(path: &Path) -> Option<&str> {
+    let subagents = path.parent()?;
+    if !subagents.ends_with("subagents") {
+        return None;
+    }
+    subagents.parent()?.file_name()?.to_str()
+}
+
 /// The status files are read through the boundary of the whole folder, so a link at `sessions` to
 /// another place is refused and a link at the folder itself is not.
 struct ClaudeHome {
@@ -574,14 +583,14 @@ impl ClaudeSays {
         (says.pid == process.pid && of_this_run).then_some(says)
     }
 
-    /// Of two processes with one chat the one at work counts, and only when no other says something
-    /// else does the chat wait for the person.
+    /// Of two processes with one chat the one waiting for the person counts first, then one at work,
+    /// then an idle one. A state this version does not know comes last.
     fn rank(&self) -> u8 {
         match self.status.as_deref() {
-            Some("busy") => 0,
-            Some("idle") => 1,
-            Some("waiting") => 3,
-            _ => 2,
+            Some("waiting") => 0,
+            Some("busy") => 1,
+            Some("idle") => 2,
+            _ => 3,
         }
     }
 
@@ -1110,6 +1119,8 @@ struct SessionFile {
     project_root: Option<String>,
     /// The processes that say of themselves that they have this chat.
     own_processes: HashSet<u32>,
+    /// A subagent transcript whose parent process is named exactly may share it with the parent chat.
+    shares_parent_process: bool,
 }
 
 type CanonicalResolver = fn(&str) -> Option<String>;
@@ -1430,13 +1441,18 @@ impl LiveDetector {
                         &self.path_cache,
                     )
                 };
+                let subagent_parent = (agent.agent_id == "claude-code")
+                    .then(|| claude_subagent_parent(&file_path))
+                    .flatten();
                 let own_processes: HashSet<u32> = if says.is_empty() {
                     HashSet::new()
                 } else {
                     let home = claude_home(&file_path).and_then(|name| home_of.get(name).copied().flatten());
                     let id = files_seen[index].1.header.as_ref().and_then(|header| header.session_id.as_deref());
-                    says.iter().filter(|(_, own)| own.is_about(home, id, &file_path)).map(|(pid, _)| *pid).collect()
+                    let status_id = subagent_parent.or(id);
+                    says.iter().filter(|(_, own)| own.is_about(home, status_id, &file_path)).map(|(pid, _)| *pid).collect()
                 };
+                let shares_parent_process = subagent_parent.is_some() && !own_processes.is_empty();
                 if let Some(own) = running_processes.iter()
                     .filter(|p| own_processes.contains(&p.pid))
                     .min_by_key(|p| (says[&p.pid].rank(), p.pid))
@@ -1453,6 +1469,7 @@ impl LiveDetector {
                     elapsed_secs,
                     project_root: project_root.clone(),
                     own_processes,
+                    shares_parent_process,
                 };
                 // The first lines of a chat can come without its folder. While a process is open whose chat
                 // is not known, this can be that chat, so nobody can say that it is done.
@@ -1493,7 +1510,7 @@ impl LiveDetector {
                         return None;
                     }
                     let process = candidates.iter().copied()
-                        .filter(|p| !claimed_pids.contains(&p.pid))
+                        .filter(|p| !claimed_pids.contains(&p.pid) || session.shares_parent_process)
                         .filter(|p| !says.contains_key(&p.pid) || session.own_processes.contains(&p.pid))
                         .filter(|p| {
                             says.contains_key(&p.pid) || !exact_owner_pids.contains(&p.pid)
@@ -1530,13 +1547,15 @@ impl LiveDetector {
                             std::cmp::Reverse(p.started_at),
                         ));
                     if let Some(p) = process {
-                        claimed_pids.insert(p.pid);
-                        if let Some(started_at) = p.started_at {
-                            next_claims.insert(p.pid, PreviousClaim {
-                                started_at,
-                                session_id: session.session_id.clone(),
-                                newest_write: newest_write[&p.pid],
-                            });
+                        if !session.shares_parent_process {
+                            claimed_pids.insert(p.pid);
+                            if let Some(started_at) = p.started_at {
+                                next_claims.insert(p.pid, PreviousClaim {
+                                    started_at,
+                                    session_id: session.session_id.clone(),
+                                    newest_write: newest_write[&p.pid],
+                                });
+                            }
                         }
                         sessions.push((session, Some(p)));
                     } else if candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
@@ -1585,6 +1604,7 @@ impl LiveDetector {
                     session_id,
                     elapsed_secs,
                     own_processes,
+                    shares_parent_process,
                     ..
                 } = session;
                 if stop() {
@@ -1617,6 +1637,8 @@ impl LiveDetector {
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
                         && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
+                // A busy parent proves who writes the subagent file, not that this subagent still runs.
+                let quiet_subagent = shares_parent_process && own_status == Some("busy") && quiet_ms >= idle_threshold_ms;
 
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
@@ -1669,6 +1691,17 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "clock_set_back".to_string(),
                             detail: "The process or the last write has a time in the future, so what the chat does now is unknown".to_string(),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
+                } else if quiet_subagent {
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "subagent_without_output".to_string(),
+                            detail: format!("The parent process is busy, but this subagent transcript has no writes for {elapsed_secs}s"),
                             native_event_id: None,
                             at: Some(mtime_ms),
                         }],
@@ -1746,7 +1779,7 @@ impl LiveDetector {
                     )
                 };
 
-                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan) {
+                let (confidence, evidence) = match own.zip(own_status).filter(|_| is_alive && self.process_scan && !quiet_subagent) {
                     Some((own, status)) => (Confidence::High, vec![Evidence {
                         kind: evidence[0].kind.clone(),
                         detail: format!("Process {} says in its own status that it is {status}", own.pid),
@@ -2405,8 +2438,10 @@ pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> Option<bool> {
     })
 }
 
-pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
-    if orrery_adapters::credentials::is_credential_file(path) {
+const LAST_LINE_READ_CAP: u64 = 64 << 10;
+
+fn read_last_non_empty_line_within(path: &Path, cap: u64) -> Option<String> {
+    if cap == 0 || orrery_adapters::credentials::is_credential_file(path) {
         return None;
     }
     let mut file = open_history_file(path)?;
@@ -2415,34 +2450,32 @@ pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
         return None;
     }
 
-    let read_size = std::cmp::min(file_len, 65536);
+    let read_size = std::cmp::min(file_len, cap);
     file.seek(SeekFrom::End(-(read_size as i64))).ok()?;
     let mut buf = vec![0u8; read_size as usize];
     use std::io::Read;
     file.read_exact(&mut buf).ok()?;
 
     let tail = if file_len == read_size { orrery_adapters::readers::without_utf8_bom(&buf) } else { &buf };
-    let text = String::from_utf8_lossy(tail);
-    let mut lines = text
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>();
-
-    if file_len > read_size && lines.len() <= 1 {
-        file.seek(SeekFrom::Start(0)).ok()?;
-        let reader = history_reader(file);
-        let mut all_lines = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                all_lines.push(trimmed.to_string());
-            }
-        }
-        return all_lines.pop();
+    let mut end = tail.len();
+    while end > 0 && tail[end - 1].is_ascii_whitespace() {
+        end -= 1;
     }
+    if end == 0 {
+        return None;
+    }
+    let start = tail[..end].iter().rposition(|byte| *byte == b'\n').map(|pos| pos + 1).unwrap_or(0);
+    // Without a line end inside the part that was read, the last line can begin before it.
+    if file_len > read_size && start == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&tail[start..end]);
+    let line = text.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
 
-    lines.pop().map(|s| s.to_string())
+pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
+    read_last_non_empty_line_within(path, LAST_LINE_READ_CAP)
 }
 
 pub fn read_first_non_empty_line(path: &Path) -> Option<String> {
@@ -4090,6 +4123,20 @@ mod tests {
     }
 
     #[test]
+    fn an_overlong_last_line_is_not_known() {
+        let dir = tempdir().unwrap();
+        let session_file = dir.path().join("session-long-last.jsonl");
+        let long = "x".repeat(160);
+        fs::write(
+            &session_file,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s_long\",\"cwd\":\"/app\"}}\n{{\"type\":\"assistant\",\"message\":\"{long}\"}}\n"
+            ),
+        ).unwrap();
+        assert_eq!(read_last_non_empty_line_within(&session_file, 80), None);
+    }
+
+    #[test]
     fn test_no_em_or_en_dashes_in_source() {
         let source = include_str!("live.rs");
         assert!(!source.contains('\u{2014}'), "Source code must not contain em dashes");
@@ -4551,6 +4598,88 @@ mod tests {
         let owner = list.iter().find(|live| live.session_id == newest_id)
             .unwrap_or_else(|| panic!("the newest transcript is missing: {list:?}"));
         assert_eq!(owner.process.as_ref().map(|p| p.pid), Some(32), "{list:?}");
+    }
+
+    #[test]
+    fn a_running_subagent_is_tied_to_the_process_of_its_parent_chat() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        let paths = claude_folder(dir.path(), &[("parent", 30)], now);
+        let project = dir.path().join("projects/-proj");
+        let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
+        claude_status(dir.path(), 41, "parent", start, "busy");
+        // A second window in the same folder already has a status file, but no transcript yet.
+        claude_status(dir.path(), 42, "empty", start, "busy");
+        let mut detector = claim_detector(
+            &dir.path().join("projects"),
+            vec![started_process(41, "/proj", start), started_process(42, "/proj", start)],
+        );
+        let subagent_id = expected_session_id(&detector, &subagent, "agent-one");
+        let parent_id = expected_session_id(&detector, &paths[0], "parent");
+        let list = detector.scan(ms(now));
+        let subagent_row = list.iter().find(|live| live.session_id == subagent_id)
+            .unwrap_or_else(|| panic!("subagent missing: {list:?}"));
+        assert_eq!(subagent_row.state, LiveState::Working, "{list:?}");
+        assert_eq!(subagent_row.process.as_ref().map(|p| p.pid), Some(41), "{list:?}");
+        let parent_row = list.iter().find(|live| live.session_id == parent_id)
+            .unwrap_or_else(|| panic!("parent missing: {list:?}"));
+        assert_ne!(parent_row.state, LiveState::Done, "{list:?}");
+    }
+
+    #[test]
+    fn a_subagent_is_not_done_when_its_parent_chat_is_open_twice() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(300);
+        claude_folder(dir.path(), &[("parent", 30)], now);
+        let project = dir.path().join("projects/-proj");
+        let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
+        claude_status(dir.path(), 41, "parent", start, "busy");
+        claude_status(dir.path(), 42, "parent", start, "idle");
+        for pids in [[41, 42], [42, 41]] {
+            let processes = pids.map(|pid| started_process(pid, "/proj", start)).to_vec();
+            let mut detector = claim_detector(&dir.path().join("projects"), processes);
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((LiveState::Working, Some(41))), "{pids:?}");
+        }
+    }
+
+    #[test]
+    fn a_subagent_takes_the_state_of_its_parent_process_but_not_when_it_is_gone() {
+        for (status, wanted) in [
+            ("busy", LiveState::Working),
+            ("idle", LiveState::Idle),
+            ("waiting", LiveState::Waiting),
+        ] {
+            let dir = tempdir().unwrap();
+            let now = SystemTime::now();
+            let start = now - Duration::from_secs(300);
+            claude_folder(dir.path(), &[("parent", 30)], now);
+            let project = dir.path().join("projects/-proj");
+            let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(5));
+            claude_status(dir.path(), 41, "parent", start, status);
+            let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((wanted, Some(41))), "{status}");
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![]));
+            assert_eq!(seen(&mut detector, &subagent, "agent-one", now), Some((LiveState::Done, None)), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_subagent_is_not_working_for_ever_while_its_parent_goes_on() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(900);
+        claude_folder(dir.path(), &[("parent", 5)], now);
+        let project = dir.path().join("projects/-proj");
+        let subagent = write_claude_subagent(&project, "parent", "agent-one", now - Duration::from_secs(180));
+        claude_status(dir.path(), 41, "parent", start, "busy");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(41, "/proj", start)]);
+        assert_eq!(
+            seen(&mut detector, &subagent, "agent-one", now),
+            Some((LiveState::Unknown, Some(41))),
+            "a subagent quiet past the idle line is not still working only because its parent is"
+        );
     }
 
     #[test]
@@ -5677,6 +5806,23 @@ mod tests {
         }).collect()
     }
 
+    /// A Claude Code subagent transcript in the folder shape version 2.1 writes: the parent chat id
+    /// is the folder above `subagents`, while the records carry the subagent's own agent id.
+    fn write_claude_subagent(project: &Path, parent: &str, agent: &str, mtime: SystemTime) -> PathBuf {
+        let dir = project.join(parent).join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{agent}.jsonl"));
+        fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{parent}\",\"isSidechain\":true,\"agentId\":\"{agent}\",\"cwd\":\"/proj\",\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n"
+            ),
+        ).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(mtime).unwrap();
+        path
+    }
+
     /// The file of Claude Code 2.1.358 for one of its processes, with the fields that are read.
     fn claude_status(dir: &Path, pid: u32, session: &str, started: SystemTime, status: &str) {
         fs::write(
@@ -5862,8 +6008,8 @@ mod tests {
         let paths = claude_folder(dir.path(), &[("chat", 20)], now);
         for (one, two, wanted) in [
             ("idle", "busy", (LiveState::Working, Some(42))),
-            ("busy", "waiting", (LiveState::Working, Some(41))),
-            ("waiting", "idle", (LiveState::Idle, Some(42))),
+            ("busy", "waiting", (LiveState::Waiting, Some(42))),
+            ("waiting", "idle", (LiveState::Waiting, Some(41))),
             ("waiting", "waiting", (LiveState::Waiting, Some(41))),
             ("busy", "busy", (LiveState::Working, Some(41))),
         ] {
@@ -6436,7 +6582,7 @@ mod tests {
         let project = dir.path().join("projects/-proj");
         let path = write_claude_session(&project, "chat.jsonl", "chat", "/proj", true, before(now, 20));
         for (second, state) in [("unknown", LiveState::Working), ("busy", LiveState::Working), ("idle", LiveState::Idle), ("waiting", LiveState::Waiting)] {
-            claude_status(dir.path(), 41, "chat", start, "waiting");
+            claude_status(dir.path(), 41, "chat", start, "unknown");
             claude_status(dir.path(), 42, "chat", start, second);
             let mut detector = claim_detector(&project, vec![started_process(41, "/proj", start), started_process(42, "/proj", start)]);
             assert_eq!(seen(&mut detector, &path, "chat", now).unwrap().0, state, "{second}");
