@@ -544,6 +544,44 @@ fn usage_scan_yields_to_the_archive_rewrite_and_survives_it() {
     );
 }
 #[test]
+fn stored_falling_cumulative_series_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("kimi-code-cli")).unwrap();
+    let store = StoreIdentity::new("usage-oracle", "fixture://usage-oracle", "falling-series");
+    let session = serde_json::json!({
+        "native_id": "kimi",
+        "agent_id": "kimi-code-cli",
+        "adapter_id": "kimi-code-cli",
+        "adapter_version": "1.2.0",
+        "status": "done",
+        "ended_at": 3,
+        "model": "kimi",
+        "observations": [
+            {"id":"k1","semantics":"cumulative","input_tokens":18234,"output_tokens":742,"at":1},
+            {"id":"k2","semantics":"cumulative","input_tokens":19105,"output_tokens":311,"at":2}
+        ],
+        "messages": []
+    });
+    let batch = batch_for(&session, &store, None, None, 1);
+    let session_id = batch.sessions[0].session.id.clone();
+    assert!(archive.import_batch(&batch).unwrap().applied);
+    drop(archive);
+    // Writers before the falling-series rule stored this falling last value as known. The import
+    // path now refuses such a contradiction, so put the old bytes into the file directly.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET payload=json_set(payload,'$.usage.input_tokens',19105,'$.usage.output_tokens',311) WHERE id=?1",
+            [session_id],
+        )
+        .unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let report = archive.usage_report(&UsageFilter::default()).unwrap();
+    assert_eq!((report.sessions_total, report.sessions_with_usage), (1, 0));
+}
+#[test]
 fn stored_claude_fork_counts_a_copied_answer_once() {
     let archive = Archive::in_memory().unwrap();
     archive.register_agent(&agent("claude-code")).unwrap();

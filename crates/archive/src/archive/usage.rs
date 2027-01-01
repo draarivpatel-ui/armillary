@@ -7,7 +7,7 @@
 use super::{session_filter_where, statuses_json, Archive, SessionFilter};
 use crate::{
     error::{ArchiveError, Result},
-    model::{UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
+    model::{Usage, UsageObservation, UsageSemantics, MAX_SAFE_INTEGER},
 };
 use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,9 @@ fn usage_report_on(conn: &Connection, filter: &UsageFilter) -> Result<UsageRepor
     let rules = usage_rules(conn)?;
     let where_sql = session_filter_where(conn, filter)?;
     let mut sessions = read_usage_summaries(conn, filter, &where_sql)?;
+    for session in &mut sessions {
+        recheck_stored_usage(session);
+    }
     apply_claude_copy_rules(&mut sessions);
     Ok(build_usage_report(sessions, &rules))
 }
@@ -323,6 +326,28 @@ fn read_stored_messages(
         session.messages = by_session.remove(&session.session_id).unwrap_or_default();
     }
     Ok(())
+}
+
+/// Stored summaries were written by older rules. Recompute them from the retained observations
+/// before counting, so a falling cumulative series or a missing side is unknown exactly as it is
+/// in a fresh reading. A summary without observations keeps its old evidence rather than becoming
+/// unknown only because its file is gone.
+fn recheck_stored_usage(session: &mut SessionUsage) {
+    if session.observations.is_empty() {
+        return;
+    }
+    match Usage::from_observations(session.observations.clone()) {
+        Ok(usage) => {
+            session.semantics = usage.semantics;
+            session.input_tokens = usage.input_tokens;
+            session.output_tokens = usage.output_tokens;
+        }
+        Err(_) => {
+            session.semantics = UsageSemantics::Unknown;
+            session.input_tokens = None;
+            session.output_tokens = None;
+        }
+    }
 }
 
 fn answer_key(message: &StoredMessage) -> Option<AnswerKey> {
