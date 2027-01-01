@@ -9,7 +9,7 @@ Every AI agent you use, in one observatory.
 
 Armillary is a Mac app that finds the AI coding agents on your computer, gathers the session history each one already keeps into one private archive on that Mac, and shows it back to you: what is running now, what happened on any day, any past session read as a document, and one search across all of them.
 
-Armillary is a working name. This is an early release (version 0.1.12): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
+Armillary is a working name. This page describes the development build for 0.1.13. Published builds are unsigned and for macOS only (see [Install](#install)). Everything in the screenshots is invented sample data.
 
 ![The Orrery: projects as suns, live sessions as planets, two sessions that need you](docs/screenshots/orrery-dark.png)
 
@@ -54,14 +54,14 @@ Armillary keeps everything local. There is no cloud component.
 - **Copies:** Armillary checks the usual folder and the one named by the agent's setting. A copy with nothing new is not stored twice. If you continue a chat after moving it, you see the old entry and the whole chat. Moving back or between custom folders can duplicate chats and bring removed ones back. A removed Goose chat can return from a copied folder. See [Privacy](PRIVACY.md) for the limits.
 - **What it never does:** open credential files, keys or tokens (also when a link points at one); follow a link out of an agent's folder or project; change your agents' files; send anything off your Mac.
 - **Where your data goes:** into one SQLite archive file in the app's own data folder, readable only by your user account. It is a plain, unencrypted copy of what was imported, so treat it like the originals. The archive keeps its copy of a transcript after an agent deletes its own file, until you remove that session from the archive or delete the archive.
-- **No network, no telemetry.** The app makes no network requests of its own, has no analytics and no update check, and its content security policy blocks connections other than to itself. The two things that can touch the network are links you click (the Field Guide's Docs links) and agents you launch yourself from the Launchpad, which run under their own rules.
+- **No network, no telemetry.** The app makes no network requests of its own, has no analytics and no update check, and its content security policy blocks connections other than to itself. Links you click, programs you start in the Launchpad and your login shell's startup files can use the network independently.
 - **Size limit:** each history file is read whole and skipped if it is over 64 MiB or holds more than 250,000 records (for T3 Code, which keeps everything in one database, this counts for each thread); the Field Guide shows "Skipped, too large" with the file's name.
 
 Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to know now: the credential protection works by file name and safe file reading, so a secret pasted inside an ordinary transcript is still copied into the archive; and the app has been exercised end to end on a synthetic home folder, not on a large set of real agent folders. It has not had an external security audit.
 
 ### Removing your data
 
-- **One chat:** open it in the Folio and choose **Remove from archive**. After you confirm, Armillary removes the session, its messages, title, search entries, statistics, pin and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, and Armillary does not read that chat in again. Right after that it writes the archive file anew in the background, because words of the chat can still be in unused parts of the file. That needs free disk space of a bit more than twice the archive's size. Without it, or when you quit before it is done, words can stay in the file until a later start finishes the work; **Delete archive and reset** removes everything at once. The session id that stops the chat returning, and the path of the agent's file, which can name the project, are kept. The matching id in a paired default or moved folder also stops the same native chat there when that copy was not already stored as a chat of its own, except for Goose and any agent whose ids are unique only inside one folder: there the mark counts only in the folder it was made in (see the limits above). Copies of the archive moved aside earlier can still have the chat.
+- **One chat:** open it in the Folio and choose **Remove from archive**. After you confirm, Armillary removes the session, its messages, title, search entries, statistics, pin and its Taken back part. Forks and subagent sessions stay as their own documents. The agent's own file is not touched, and Armillary skips that chat on later imports from the same folder. Right after that it writes the archive file anew in the background, because words of the chat can still be in unused parts of the file. That needs free disk space of a bit more than twice the archive's size. Without it, or when you quit before it is done, words can stay in the file until a later start finishes the work; **Delete archive and reset** removes everything at once. The session id that stops the chat returning, and the path of the agent's file, which can name the project, are kept. Removal also covers an unstored copy in a paired folder, except for Goose. A copy already stored separately stays. Copies of the archive moved aside earlier can still have the chat.
 - **In the app:** **Delete archive and reset** in the rail. After you confirm, it stops background reading, deletes the archive (`armillary-archive.sqlite3` with its `-wal` and `-shm` files, and any `.bak-<time>` copies that "Move it aside" kept), the first-run choice and leftover import snapshots, clears the app's local storage and shows the first-run screen again. Your agents' own files are not touched.
 - **By hand:** quit the app and delete `~/Library/Application Support/com.armillary.app` (the bundle identifier is `com.armillary.app`). macOS may also keep web storage and caches under `~/Library/WebKit/com.armillary.app` and `~/Library/Caches/com.armillary.app`.
 
@@ -72,7 +72,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ## Install
 
-Download `Armillary-0.1.12.dmg` or `Armillary-0.1.12.app.zip` from the [v0.1.12 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.12) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
+Download the `.dmg` or `.app.zip` from the [latest release](https://github.com/draarivpatel-ui/armillary/releases/latest) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. The release may not yet include the changes on this branch. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
 
 Either way the app is **unsigned**: not signed with an Apple Developer ID and not notarized, so macOS will refuse to open it on the first try. These are the standard macOS steps for an unsigned app you downloaded or built and trust:
 
@@ -122,7 +122,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.12, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 
