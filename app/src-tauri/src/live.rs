@@ -1665,7 +1665,8 @@ impl LiveDetector {
                 // left open before this window and this server began is not running any more.
                 let quiet_turn = (agent.agent_id == "codex-cli" && is_alive && quiet_ms >= idle_threshold_ms
                     && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
-                        || codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()))
+                        || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
+                            && files_seen[index].1.may_run_in_server(&file_path))))
                     .then(|| files_seen[index].1.codex_turn(&file_path));
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
@@ -1885,10 +1886,11 @@ impl LiveDetector {
                     if real.starts_with(base) && !credential_path(&real) && !credential_path(&entry) {
                         let stamp = Stamp::of(&meta);
                         // Two patterns can name the same file, for example the moved and the ordinary
-                        // Claude folder. Its place in the list is the first match, but the path kept
-                        // for it is the lexically first name, so pattern order does not change it.
+                        // Claude folder. Its place in the list is the first match. The real path is
+                        // kept when one name is it, as the importer does; otherwise the lexically
+                        // first name, so pattern order does not change it.
                         if let Some(&index) = by_real_file.get(&real) {
-                            if entry.as_os_str() < out[index].0.as_os_str() {
+                            if entry == real || (out[index].0 != real && entry.as_os_str() < out[index].0.as_os_str()) {
                                 out[index] = (entry, stamp);
                             }
                         } else {
@@ -6385,16 +6387,48 @@ mod tests {
             fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
             let mut process = started_process(41, "/proj", start);
             process.binary = "codex".to_string();
-            let mut detector = codex_claim_detector(&history, vec![process, codex_server(dir.path(), start)]);
+            let server = codex_server(dir.path(), start);
+            // The first look is without the killed process, so the turn is read before the file grows.
+            let mut detector = codex_claim_detector(&history, vec![server.clone()]);
             let wanted = expected_codex_session_id(&detector, &path, trigger);
             let mut state = |detector: &mut LiveDetector| {
                 let list = detector.scan(ms(now));
                 let live = list.iter().find(|live| live.session_id == wanted).unwrap();
                 (live.state, live.process.as_ref().map(|p| p.pid))
             };
-            assert_eq!(state(&mut detector), (LiveState::Working, Some(41)), "{trigger}");
-            detector.scanner = Box::new(FakeProcessScanner::new(vec![codex_server(dir.path(), start)]));
-            assert_eq!(state(&mut detector), without_process, "{trigger}");
+            assert_eq!(state(&mut detector), without_process, "{trigger} before the file grows");
+            // These records are inside the same turn. The next read must remember that it was an exec turn.
+            add_codex_events(&path, &["item_completed", "token_count"], write);
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![process, server.clone()]));
+            assert_eq!(state(&mut detector), (LiveState::Working, Some(41)), "{trigger} after the file grows");
+            detector.scanner = Box::new(FakeProcessScanner::new(vec![server]));
+            assert_eq!(state(&mut detector), without_process, "{trigger} after the process is gone");
+            fs::remove_file(&path).unwrap();
+        }
+
+        // Reopening the transcript in a window is not a new turn. The server must not keep an exec turn open.
+        let write = now - Duration::from_secs(150);
+        for (trigger, expected) in [("exec", LiveState::Idle), ("user", LiveState::Working)] {
+            let native = format!("reopened-{trigger}");
+            let path = write_codex_session(&history, &format!("{native}.jsonl"), &native, "/proj", write);
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str(&format!(r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_attribution":{{"turn_trigger":"{trigger}"}}}}}}"#));
+            text.push('\n');
+            fs::write(&path, text).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
+            let mut process = started_process(41, "/proj", now - Duration::from_secs(10));
+            process.binary = "codex".to_string();
+            process.resume = Some(ResumeTarget::Session(native.clone()));
+            let server = codex_server(dir.path(), start);
+            let mut detector = codex_claim_detector(&history, vec![process, server]);
+            let wanted = expected_codex_session_id(&detector, &path, &native);
+            let list = detector.scan(ms(now));
+            let live = list.iter().find(|live| live.session_id == wanted).unwrap_or_else(|| panic!("reopened {trigger} missing: {list:?}"));
+            assert_eq!(
+                (live.state, live.process.as_ref().map(|p| p.pid)),
+                (expected, Some(41)),
+                "reopened {trigger}"
+            );
             fs::remove_file(&path).unwrap();
         }
     }
@@ -6935,7 +6969,7 @@ mod tests {
             ];
             #[cfg(unix)]
             {
-                let link = home.join("config-link");
+                let link = home.join(".aa-link");
                 std::os::unix::fs::symlink(&real, &link).unwrap();
                 values.push(("link", link.to_string_lossy().to_string()));
             }
@@ -6972,7 +7006,9 @@ mod tests {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let root = home.join(".claude");
         let now = SystemTime::now();
-        claude_folder(&root, &[("chat", 60)], now);
+        let written = claude_folder(&root, &[("chat", 60)], now);
+        assert_eq!(written.len(), 1);
+        let real_file = written[0].canonicalize().unwrap();
         let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(vec![])));
         detector.reads_claude_status = true;
         if std::env::var(REVERSE).ok().as_deref() == Some("1") {
@@ -6990,12 +7026,16 @@ mod tests {
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!(second.len(), 1, "{second:?}");
         assert_eq!(first[0].session_id, second[0].session_id);
+        let kept = detector.learned.keys().map(|(_, path)| path.clone()).collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0], real_file, "the real path is kept when it is one of the two names");
         println!(
-            "PROOF_DEDUP order={} id={} first={} second={}",
+            "PROOF_DEDUP order={} id={} first={} second={} path={}",
             if std::env::var(REVERSE).ok().as_deref() == Some("1") { "reversed" } else { "given" },
             first[0].session_id,
             first_opens,
-            second_opens
+            second_opens,
+            kept[0].display()
         );
         assert_eq!((first_opens, second_opens), (1, 0), "one file may be opened once, then not again while unchanged");
     }
