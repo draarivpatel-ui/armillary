@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { buildBlocks, type FolioBlock, type MarginalNote } from "./blockify";
-import { Row } from "./components/Row";
+import { buildBlocks, type BlockPlan, type FolioBlock, type MarginalNote } from "./blockify";
 import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
+import { escapeHtmlText, renderBlocksStaticHtml } from "./markdown/staticHtml";
 import { REDACTED, redact, redactionSummary, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
 import type { Message, NormalizedSession, Session, Theme, ToolCall } from "./types";
@@ -251,61 +251,109 @@ function escapeHtml(text: string): string {
 const CONTENT_SECURITY_POLICY =
   "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 
-/** A single HTML file: the same page markup with the stylesheet inlined and every diff open. */
-export function exportHtml(session: NormalizedSession, options: ExportOptions = {}): string {
+interface PreparedHtml {
+  source: NormalizedSession;
+  theme: Theme;
+  plan: BlockPlan;
+  notes: Map<number, MarginalNote[]>;
+  unanchored: MarginalNote[];
+}
+
+function prepareHtml(session: NormalizedSession, options: ExportOptions): PreparedHtml {
   const redaction = options.redact ?? true;
   // Theme lands in attributes, so it is narrowed to the closed set whatever the caller passes.
   const theme: Theme = options.theme === "light" ? "light" : "dark";
   const source = prepare(session, redaction);
   const plan = buildBlocks(source.messages, source.toolCalls);
-  const notes = notesByAnchor(plan);
-  const unanchored = plan.marginalia.filter((note) => note.anchorIndex === null);
+  return {
+    source,
+    theme,
+    plan,
+    notes: notesByAnchor(plan),
+    unanchored: plan.marginalia.filter((note) => note.anchorIndex === null),
+  };
+}
 
-  const page = renderToStaticMarkup(
-    <div className="folio-shell folio-shell--no-rail" data-theme={theme}>
-      <header className="folio-head">
-        <div>
-          <h1 className="folio-head__title">{titleLabel(source.session)}</h1>
-          <p className="folio-head__meta">{`${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`}</p>
-        </div>
-      </header>
-      <article className="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">
-        {unanchored.length > 0 && (
-          <div className="folio-row" id="row-0">
-            <div className="folio-body" />
-            <div className="folio-margin">
-              {unanchored.map((note) => (
-                <Marginalia
-                  key={note.id}
-                  note={note}
-                  find={EMPTY_FIND}
-                  diffDefaultOpen
-                  interactiveDiffs={false}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-        {plan.blocks.map((block) => (
-          <Row
-            key={block.id}
-            block={block}
-            notes={notes.get(block.index) ?? []}
-            find={EMPTY_FIND}
-            diffDefaultOpen
-            interactiveDiffs={false}
-          />
-        ))}
-      </article>
-      <footer className="folio-foot" role="contentinfo">
-        <span className="folio-foot__model">{modelLabel(source.session)}</span>
-        <span className="folio-foot__count">{tokensLabel(source.session)}</span>
-        <span className="folio-foot__item">{`${source.session.turns} turns`}</span>
-        <span className="folio-foot__item">{formatDuration(source.session.started_at, source.session.ended_at, source.session.status)}</span>
-      </footer>
-    </div>,
+function noteHtml(note: MarginalNote): string {
+  return renderToStaticMarkup(
+    <Marginalia note={note} find={EMPTY_FIND} diffDefaultOpen interactiveDiffs={false} />,
   );
+}
 
+function renderUnanchoredHtml(unanchored: MarginalNote[]): string {
+  if (unanchored.length === 0) return "";
+  const notes = unanchored.map(noteHtml).join("");
+  return `<div class="folio-row" id="row-0"><div class="folio-body"></div><div class="folio-margin">${notes}</div></div>`;
+}
+
+function blockHtml(block: FolioBlock): string {
+  const body = renderBlocksStaticHtml(block.blocks);
+  const id = escapeHtmlText(block.id);
+  if (block.kind === "prompt") {
+    return `<div class="folio-prompt" data-block-kind="prompt" id="${id}"><h2 class="folio-prompt__title">${escapeHtmlText(block.title ?? "")}</h2><div class="folio-prompt__body" data-folio-body="">${body}</div></div>`;
+  }
+  if (block.kind === "system") {
+    return `<div class="folio-system" data-block-kind="system" id="${id}"><div data-folio-body="">${body}</div></div>`;
+  }
+  return `<div class="folio-reply${block.isError ? " folio-reply--error" : ""}" data-block-kind="reply" data-error="${block.isError ? "true" : "false"}" id="${id}"><div data-folio-body="">${body}</div></div>`;
+}
+
+function rowHtml(prepared: PreparedHtml, block: FolioBlock): string {
+  const notes = (prepared.notes.get(block.index) ?? []).map(noteHtml).join("");
+  return `<div id="row-${block.index}" class="folio-row" data-message-index="${block.index}" data-seq="${block.seq}" data-block-kind="${block.kind}" data-current="false"><div class="folio-body">${blockHtml(block)}</div><div class="folio-margin">${notes}</div></div>`;
+}
+
+const EXPORT_ROW_CHUNK = 25;
+
+function renderRowChunk(prepared: PreparedHtml, first: number): string {
+  return prepared.plan.blocks
+    .slice(first, first + EXPORT_ROW_CHUNK)
+    .map((block) => rowHtml(prepared, block))
+    .join("");
+}
+
+function renderArticleHtml(prepared: PreparedHtml): string {
+  const rows: string[] = [];
+  for (let first = 0; first < prepared.plan.blocks.length; first += EXPORT_ROW_CHUNK) {
+    rows.push(renderRowChunk(prepared, first));
+  }
+  return renderUnanchoredHtml(prepared.unanchored) + rows.join("");
+}
+
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel === "undefined") {
+      setTimeout(resolve, 0);
+      return;
+    }
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
+async function renderArticleHtmlProgressively(prepared: PreparedHtml): Promise<string> {
+  const rows: string[] = [];
+  for (let first = 0; first < prepared.plan.blocks.length; first += EXPORT_ROW_CHUNK) {
+    rows.push(renderRowChunk(prepared, first));
+    if (first + EXPORT_ROW_CHUNK < prepared.plan.blocks.length) await yieldToMainThread();
+  }
+  return renderUnanchoredHtml(prepared.unanchored) + rows.join("");
+}
+
+function renderPageHtml(prepared: PreparedHtml, articleHtml: string): string {
+  const { source, theme } = prepared;
+  const meta = `${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`;
+  const duration = formatDuration(source.session.started_at, source.session.ended_at, source.session.status);
+  return `<div class="folio-shell folio-shell--no-rail" data-theme="${theme}"><header class="folio-head"><div><h1 class="folio-head__title">${escapeHtmlText(titleLabel(source.session))}</h1><p class="folio-head__meta">${escapeHtmlText(meta)}</p></div></header><article class="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">${articleHtml}</article><footer class="folio-foot" role="contentinfo"><span class="folio-foot__model">${escapeHtmlText(modelLabel(source.session))}</span><span class="folio-foot__count">${escapeHtmlText(tokensLabel(source.session))}</span><span class="folio-foot__item">${escapeHtmlText(`${source.session.turns} turns`)}</span><span class="folio-foot__item">${escapeHtmlText(duration)}</span></footer></div>`;
+}
+
+function htmlDocument(prepared: PreparedHtml, page: string): string {
+  const { source, theme } = prepared;
   return [
     "<!DOCTYPE html>",
     '<html lang="en">',
@@ -327,4 +375,17 @@ export function exportHtml(session: NormalizedSession, options: ExportOptions = 
     "</html>",
     "",
   ].join("\n");
+}
+
+/** A single HTML file: the same page markup with the stylesheet inlined and every diff open. */
+export function exportHtml(session: NormalizedSession, options: ExportOptions = {}): string {
+  const prepared = prepareHtml(session, options);
+  return htmlDocument(prepared, renderPageHtml(prepared, renderArticleHtml(prepared)));
+}
+
+/** The same HTML export, built in small pieces so the window can answer between them. */
+export async function exportHtmlAsync(session: NormalizedSession, options: ExportOptions = {}): Promise<string> {
+  const prepared = prepareHtml(session, options);
+  const article = await renderArticleHtmlProgressively(prepared);
+  return htmlDocument(prepared, renderPageHtml(prepared, article));
 }

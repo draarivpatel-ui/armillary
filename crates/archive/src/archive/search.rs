@@ -53,7 +53,7 @@ impl Archive {
         // 201 so a caller paging with limit 200 can ask for one extra row to learn has_more.
         let limit = f.limit.unwrap_or(20).clamp(1, 201) as usize;
         let offset = f.offset.unwrap_or(0) as usize;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         conn.execute_batch(SEARCHING)?;
         // Several statements, one state of the archive: another connection may be writing.
         let tx = conn.unchecked_transaction()?;
@@ -77,9 +77,9 @@ impl Archive {
     pub fn read_lengths(&self) -> Result<()> {
         const STEP: i64 = 20_000;
         let last: Option<i64> =
-            self.conn.lock().unwrap().query_row("SELECT max(id) FROM search_index_docsize", [], |r| r.get(0))?;
+            self.to_read().query_row("SELECT max(id) FROM search_index_docsize", [], |r| r.get(0))?;
         for first in (0..=last.unwrap_or(0)).step_by(STEP as usize) {
-            self.conn.lock().unwrap().query_row(
+            self.to_read().query_row(
                 "SELECT sum(length(sz)) FROM search_index_docsize WHERE id BETWEEN ?1 AND ?2",
                 params![first, first + STEP - 1],
                 |_| Ok(()),
@@ -92,7 +92,7 @@ impl Archive {
 
     /// The columns of the sessions, without their records: these hold the usage of every message.
     pub fn session_heads<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, SessionHead>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut one = conn.prepare("SELECT agent_id,project_root,title,started_at FROM sessions WHERE id=?1")?;
         let mut out = HashMap::with_capacity(ids.len());
         for id in ids {

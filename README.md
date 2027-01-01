@@ -24,12 +24,14 @@ Seven views, named like the parts of an observatory:
 | View | What it is |
 |---|---|
 | **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter selects one. |
-| **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model, or pin the sessions that matter and show only those. |
+| **Almanac** | History by day. A small table counts input as reported and output tokens by agent, with model rows when known, for all chats that match your filters, including chats beyond the limit of the list beside it. A chat counts only when both sides are known, and a chat that goes on from another one is left out when its count could hold the other's part. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model, or pin the sessions that matter and show only those. |
 | **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export a session to Markdown or HTML through the macOS save panel, with Redact on unless you turn it off. One chat can also be removed from Armillary's archive after a confirmation. |
 | **Field Guide** | An illustrated entry for each of the **81 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
 | **Search** | One box across every imported session (SQLite full-text search): prompts, replies, tool names and file paths, filtered by agent, project and date. Quotes make a phrase, and Chinese, Japanese and other scripts written without spaces are indexed by character. A hit opens in the Folio. |
+
+The Almanac reports input as each agent reported it and never adds input across agents.
 
 There are two themes (night, and a light "Day almanac") and a **first run**: an opening of about half a minute in which an armillary sphere assembles ring by ring, a plaque asks your permission, each agent it finds ignites as a star as its history imports, the stars form constellations named for your projects, and the view hands over to the Orrery. It is driven by the real detection and import, not a timer. You can replay it from the rail, skip it with Escape, and it has a reduced-motion version.
 

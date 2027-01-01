@@ -142,7 +142,7 @@ fn an_append_after_a_replacement_does_not_lower_a_running_total() {
     // generation 1 still has the later time and the higher running total.
     set_usage(&mut append, vec![cumulative_input("u150", 150, 5_000)]);
     assert!(archive.import_batch(&append).unwrap().applied);
-    assert_eq!(input_total(&archive, &first), Some(200));
+    assert_eq!(input_total(&archive, &first), None);
     assert_eq!(
         archive.import_batch(&append).unwrap().reason.as_deref(),
         Some("replay")
@@ -185,7 +185,7 @@ fn a_total_that_reappears_with_another_time_still_orders_two_files() {
         ],
     );
     assert!(archive.import_batch(&grown).unwrap().applied);
-    assert_eq!(input_total(&archive, &first), Some(250));
+    assert_eq!(input_total(&archive, &first), None);
     assert_eq!(
         archive.import_batch(&grown).unwrap().reason.as_deref(),
         Some("replay")
@@ -257,7 +257,7 @@ fn a_file_that_goes_past_the_last_total_is_later_than_the_clock_says() {
     revision(&mut second, 2);
     set_usage(&mut second, vec![a, cumulative_input("c", 250, 3)]);
     assert!(archive.import_batch(&second).unwrap().applied);
-    assert_eq!(input_total(&archive, &first), Some(250));
+    assert_eq!(input_total(&archive, &first), None);
 }
 
 /// Repeating an earlier observation must not change its position or the last running total.
@@ -472,7 +472,7 @@ fn a_lower_append_repeating_the_earlier_highest_total_keeps_it_last() {
 
     assert!(archive.import_batch(&append).unwrap().applied);
     let accepted = archive.get_session(id).unwrap().unwrap();
-    assert_eq!(accepted.usage.input_tokens, Some(200));
+    assert_eq!(accepted.usage.input_tokens, None);
     assert_eq!(accepted.usage.observations, vec![middle.clone(), low, high]);
     assert_eq!(archive.session_messages(id).unwrap().len(), 4);
     assert_unchanged_replay(&archive, &append);
@@ -522,7 +522,7 @@ fn a_lower_append_repeating_the_older_importers_highest_total_keeps_it_last() {
         .get_session(&next.sessions[0].session.id)
         .unwrap()
         .unwrap();
-    assert_eq!(accepted.usage.input_tokens, Some(20));
+    assert_eq!(accepted.usage.input_tokens, None);
     assert_eq!(accepted.usage.observations, vec![middle, low, high]);
     assert_eq!(archive.session_messages(&accepted.id).unwrap().len(), 5);
     assert_unchanged_replay(&archive, &next);
@@ -538,12 +538,12 @@ fn lower_novel_and_higher_repeated_appends_keep_their_order() {
         (
             vec![middle.clone()],
             vec![middle, low.clone(), high.clone()],
-            200,
+            None,
         ),
         (
             vec![high.clone(), higher.clone()],
             vec![low.clone(), high.clone(), higher],
-            250,
+            Some(250),
         ),
     ];
     for (part, expected, tokens) in cases {
@@ -560,7 +560,7 @@ fn lower_novel_and_higher_repeated_appends_keep_their_order() {
             .unwrap()
             .unwrap();
         assert_eq!(accepted.usage.observations, expected);
-        assert_eq!(accepted.usage.input_tokens, Some(tokens));
+        assert_eq!(accepted.usage.input_tokens, tokens);
         assert_unchanged_replay(&archive, &append);
     }
 }

@@ -14,7 +14,7 @@
         },
         "source_id": "amp-threads",
         "adapter_id": "amp",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "threads/T-0f3a9c2e-88d5-4c7f-9d21-7be3a1e5c4f9.json",
         "file_identity": "synthetic:threads/T-0f3a9c2e-88d5-4c7f-9d21-7be3a1e5c4f9.json",
         "generation": 1,
@@ -39,13 +39,13 @@
       },
       "turns": 1,
       "usage": {
-        "semantics": "cumulative",
+        "semantics": "delta",
         "input_tokens": 8123,
         "output_tokens": 402,
         "observations": [
           {
             "event_id": "058a638b19f7f537ec0e64fcc151460752b653ac614f4cca9a0cd4f59e4d652d",
-            "semantics": "cumulative",
+            "semantics": "delta",
             "input_tokens": 8123,
             "output_tokens": 402,
             "at": 1791800144000

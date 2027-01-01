@@ -256,6 +256,9 @@ fn run() -> Result<(), String> {
         messages.insert(session.id.clone(), items);
     }
 
+    let usage_report = archive_api::usage_report_core(&archive, &SessionQuery::default())
+        .map_err(|e| format!("usage_report failed: {e}"))?;
+
     // Search: every typing prefix of every query, in typing order.
     let mut entries: Vec<Value> = Vec::new();
     for query in &query_list {
@@ -281,6 +284,7 @@ fn run() -> Result<(), String> {
         "agents_list": to_value(&agents_list)?,
         "config_list": to_value(&config_list)?,
         "sessions": to_value(&sessions)?,
+        "usage_report": to_value(&usage_report)?,
         "messages": messages,
         "message_totals": message_totals,
         "search": {"limit": limit, "entries": entries},

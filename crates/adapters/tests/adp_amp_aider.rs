@@ -43,6 +43,25 @@ fn amp_thread(id: &str, text: &str) -> String {
 }
 
 #[test]
+fn amp_usage_ledger_events_are_per_request_deltas() {
+    let d = tempdir().unwrap();
+    fs::create_dir_all(d.path().join("threads")).unwrap();
+    fs::write(
+        d.path().join("threads/T-use.json"),
+        r#"{"id":"T-use","created":1791800000000,"messages":[],"usageLedger":{"events":[
+            {"timestamp":"2026-10-12T10:00:00Z","model":"amp-model","tokens":{"input":100,"output":10}},
+            {"timestamp":"2026-10-12T10:10:00Z","model":"amp-model","tokens":{"input":150,"output":15}}
+        ]}}"#,
+    )
+    .unwrap();
+    let b = batches("amp", d.path());
+    let s = &b[0].sessions[0];
+    assert_eq!(s.session.usage.semantics, UsageSemantics::Delta);
+    assert_eq!(s.session.usage.input_tokens, Some(250));
+    assert_eq!(s.session.usage.output_tokens, Some(25));
+}
+
+#[test]
 fn amp_each_thread_is_its_own_batch_with_its_own_provenance() {
     let d = tempdir().unwrap();
     fs::create_dir_all(d.path().join("threads")).unwrap();

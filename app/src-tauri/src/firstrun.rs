@@ -806,6 +806,10 @@ mod tests {
             self.hit();
             self.inner.read_dir(p)
         }
+        fn read_file(&self, p: &Path) -> Result<Vec<u8>, std::io::Error> {
+            self.hit();
+            self.inner.read_file(p)
+        }
         fn which(&self, b: &str) -> Option<PathBuf> {
             self.hit();
             self.inner.which(b)
@@ -835,6 +839,13 @@ mod tests {
         fn read_dir(&self, p: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             if p.starts_with(&self.home) {
                 self.inner.read_dir(p)
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        }
+        fn read_file(&self, p: &Path) -> Result<Vec<u8>, std::io::Error> {
+            if p.starts_with(&self.home) {
+                self.inner.read_file(p)
             } else {
                 Err(std::io::ErrorKind::NotFound.into())
             }

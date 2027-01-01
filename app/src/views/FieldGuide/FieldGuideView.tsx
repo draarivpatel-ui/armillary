@@ -207,7 +207,7 @@ function errorText(err: unknown): string {
 }
 
 /** The diagnostics about history files that this view shows; their messages are plain words. */
-const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict"];
+const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict", "reader_panic"];
 
 /** Keep the newest notice of each kind in the short list, then fill it with recent files. */
 async function keptNotices() {

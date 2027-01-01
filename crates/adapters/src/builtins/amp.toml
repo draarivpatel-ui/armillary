@@ -4,9 +4,10 @@
 #     secrets file ~/.local/share/amp/secrets.json which must never be opened)
 #   https://ampcode.com/manual/settings (user settings at ~/.config/amp/settings.json)
 #   https://ampcode.com/manual/cli (binary name "amp", thread ids "T-...")
-#   https://github.com/holgern/toktrail/blob/main/toktrail/adapters/amp.py
-#     (real thread file shape: JSON object with "id", "created" epoch ms, "messages" array
-#     carrying role/messageId/usage per turn, "usageLedger"; cross-check, read 2026-10-12)
+#   npm package @sourcegraph/amp 0.0.1767211275-g453f32
+#     (Amp's own published CLI, dist/main.js: one usageLedger event is appended for every
+#     inference:completed usage object; tarball SHA-256
+#     4a51b3b0a0727884c8417f2406c4d97e01689f57828bb057a049d1da86358cf7)
 # Amp stores one JSON file per thread. The dedicated Rust module implements
 # schema-drift tolerance, extracts messages and tokens, and ignores secret files.
 id = "amp"
@@ -14,7 +15,7 @@ name = "Amp"
 vendor = "Amp Inc."
 family = "other"
 kind = "cli"
-adapter_version = "1.1.0"
+adapter_version = "1.2.0"
 store_namespace = "amp-history"
 coverage = "history"
 homepage = "https://ampcode.com"

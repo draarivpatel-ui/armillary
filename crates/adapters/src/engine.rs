@@ -3,7 +3,7 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
-    codex, gemini,
+    claude, codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     qwen,
@@ -11,7 +11,7 @@ use crate::readers::{
 };
 use serde_json::Value;
 use std::{
-    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -85,16 +85,19 @@ impl AdapterEngine {
                 .into());
             }
             let files = select_files(&root, &patterns)?;
+            let prefix_shadowed = codex::prefix_shadowed(&adapter.id, &files, &boundary);
             for file in &files {
-                if codex::shadowed(&adapter.id, file) {
+                if prefix_shadowed.contains(file)
+                    || codex::read_with_the_first(&adapter.id, file, &files, &boundary, &prefix_shadowed)
+                {
                     continue;
                 }
                 let relative = file
                     .strip_prefix(&root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                batches.push(Self::read_source(
-                    adapter, source, &context, &boundary, file, &relative, &files,
+                batches.push(Self::read_source_guarded(
+                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed,
                 ));
             }
         }
@@ -195,6 +198,7 @@ impl AdapterEngine {
                 &root,
             );
         }
+        let prefix_shadowed = codex::prefix_shadowed(&adapter.id, files, &boundary);
         let mut manifest = Vec::new();
         for file in files.iter().collect::<BTreeSet<_>>() {
             // Validate the entire manifest before resolving a fork against it.
@@ -207,17 +211,64 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !codex::shadowed(&adapter.id, file) {
+            if !prefix_shadowed.contains(file)
+                && !codex::read_with_the_first(&adapter.id, file, files, &boundary, &prefix_shadowed)
+            {
                 manifest.push((file, relative));
             }
         }
         let mut batches = vec![];
         for (file, relative) in manifest {
-            batches.push(Self::read_source(
-                adapter, source, context, &boundary, file, &relative, files,
+            batches.push(Self::read_source_guarded(
+                adapter, source, context, &boundary, file, &relative, files, &prefix_shadowed,
             ));
         }
         Ok(batches)
+    }
+    /// Read one file without letting a reader panic stop the rest of the pass. The file gets a
+    /// failed batch with a loud diagnostic; every other file is still read and delivered.
+    fn read_source_guarded(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        boundary: &ReadBoundary,
+        file: &Path,
+        relative: &str,
+        files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
+    ) -> ImportBatch {
+        let read = crate::modules::shared::guarded(|| {
+            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed)
+        });
+        match read {
+            Ok(batch) => batch,
+            Err(error) => {
+                let provenance = SourceProvenance {
+                    store: context.store.clone(),
+                    source_id: source.id.clone().unwrap_or_else(|| source.format.clone()),
+                    adapter_id: adapter.id.clone(),
+                    adapter_version: adapter.adapter_version.clone(),
+                    source_path: relative.into(),
+                    file_identity: "unread".into(),
+                    generation: context.generation,
+                    checkpoint: Checkpoint {
+                        revision: context.revision,
+                        offset: 0,
+                        records: 0,
+                        digest: String::new(),
+                    },
+                };
+                let diagnostic = crate::modules::shared::failure_diagnostic(&provenance, relative, &error);
+                ImportBatch {
+                    source: provenance,
+                    mode: ImportMode::Snapshot,
+                    read_status: ReadStatus::Failed,
+                    sessions: vec![],
+                    diagnostics: vec![diagnostic],
+                    live_updates: vec![],
+                }
+            }
+        }
     }
     fn read_source(
         adapter: &AdapterDef,
@@ -227,6 +278,7 @@ impl AdapterEngine {
         file: &Path,
         relative: &str,
         files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -244,6 +296,7 @@ impl AdapterEngine {
             },
         };
         let mut notices: Vec<ImportDiagnostic> = Vec::new();
+        let mut diagnostic_file = relative;
         let result = (|| -> Result<Vec<NormalizedSession>, ReaderError> {
             adapter
                 .validate()
@@ -255,6 +308,8 @@ impl AdapterEngine {
             }
             // Which records hold turns that were taken back, as the agent's own file says.
             let mut taken_back = Vec::<bool>::new();
+            let mut sidecar_project_root = None;
+            let mut qwen_sidecars = None;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -270,12 +325,26 @@ impl AdapterEngine {
                 Raw::Rows(rows)
             } else {
                 let mut bytes = boundary.read(file)?;
-                if codex::keeps_rollouts(&adapter.id) && relative.ends_with(".jsonl.zst") {
-                    bytes.bytes = codex::decompress(&bytes.bytes)?;
-                }
                 if codex::keeps_rollouts(&adapter.id) {
-                    let (joined, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
-                    bytes.bytes = joined;
+                    bytes.bytes = codex::rollout_bytes(file, bytes.bytes)?;
+                    let shortened;
+                    if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary, prefix_shadowed) {
+                        let whole = whole.map_err(|(path, error)| {
+                            diagnostic_file = path.file_name().and_then(|name| name.to_str()).unwrap_or(relative);
+                            error
+                        })?;
+                        (bytes.bytes, taken_back, shortened) = (whole.bytes, whole.taken_back, whole.shortened);
+                        for name in whole.damaged {
+                            notices.push(ImportDiagnostic {
+                                source_key: provenance.key(),
+                                code: "damaged_line".into(),
+                                message: format!("Read up to a damaged line in {name}"),
+                                retryable: true,
+                            });
+                        }
+                    } else {
+                        (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    }
                     if shortened {
                         // No parent copy has the part this fork starts from. The child's own rows
                         // still come in, and a later scan drops the notice when the parent is back.
@@ -293,14 +362,42 @@ impl AdapterEngine {
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
                 provenance.checkpoint.digest = digest(&bytes.bytes);
+                if adapter.id == "gemini-cli" {
+                    if let Some((root, sidecar_digest)) = gemini::project_root(file, boundary)? {
+                        sidecar_project_root = Some(root);
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, &sidecar_digest);
+                    }
+                }
+                if adapter.id == "qwen-code" {
+                    let sidecars = qwen::sidecars(file, boundary)?;
+                    for sidecar_digest in &sidecars.digests {
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, sidecar_digest);
+                    }
+                    for problem in &sidecars.problems {
+                        notices.push(ImportDiagnostic {
+                            source_key: provenance.key(),
+                            code: "damaged_sidecar".into(),
+                            message: problem.clone(),
+                            retryable: true,
+                        });
+                    }
+                    qwen_sidecars = Some(sidecars);
+                }
                 match source.format.as_str() {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
+                        if let Some(sidecars) = &qwen_sidecars {
+                            qwen::apply_sidecars(&mut rows, sidecars);
+                        }
                         if codex::keeps_rollouts(&adapter.id) {
+                            taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
                         }
                         if adapter.id == "gemini-cli" {
                             taken_back = gemini::project(&mut rows, relative);
+                        }
+                        if adapter.id == "claude-code" {
+                            claude::project(&mut rows);
                         }
                         Raw::Rows(rows)
                     }
@@ -338,14 +435,22 @@ impl AdapterEngine {
             if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
                 taken_back = qwen::taken_back(rows);
             }
-            normalize(
+            let mut sessions = normalize(
                 adapter,
                 source,
                 &provenance,
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
-            )
+            )?;
+            if let Some(root) = sidecar_project_root {
+                for session in &mut sessions {
+                    if session.session.project_root.as_deref().is_none_or(str::is_empty) {
+                        session.session.project_root = Some(root.clone());
+                    }
+                }
+            }
+            Ok(sessions)
         })();
         match result {
             Ok(sessions) => ImportBatch {
@@ -357,7 +462,7 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
+                let d = crate::modules::shared::failure_diagnostic(&provenance, diagnostic_file, &e);
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,
@@ -603,6 +708,11 @@ fn normalize_apart(
         ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
         _ => None,
     });
+    // A running total counts the turns before these, too. It cannot say what these alone used.
+    for o in back.session.usage.observations.iter_mut().filter(|o| o.semantics == UsageSemantics::Cumulative) {
+        o.semantics = UsageSemantics::Unknown;
+    }
+    back.session.usage = Usage::from_observations(back.session.usage.observations).map_err(ReaderError::Parse)?;
     back.session.title = Some(match asked {
         Some(line) if line.chars().count() > 60 => {
             format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
@@ -630,6 +740,9 @@ fn filter(v: &Value, p: Option<&String>, expected: Option<&String>) -> bool {
         (Some(p), Some(e)) => resolve_pointer(v, p).and_then(Value::as_str) == Some(e.as_str()),
         _ => true,
     }
+}
+fn not_a_copy(v: &Value, p: Option<&String>) -> bool {
+    p.is_none_or(|p| pointer(v, Some(p)).is_none_or(Value::is_null))
 }
 fn record_matches(v: &Value, r: Option<&RecordsMappingDef>, expected: Option<&String>) -> bool {
     expected.is_none_or(|e| {
@@ -813,6 +926,7 @@ fn normalize_one(
                     u.usage_filter_pointer.as_ref(),
                     u.usage_filter_value.as_ref(),
                 )
+                && not_a_copy(record, u.copied_record_pointer.as_ref())
         }) {
             let input = pointer(record, u.tokens_in_pointer.as_ref()).and_then(Value::as_u64);
             let output = pointer(record, u.tokens_out_pointer.as_ref()).and_then(Value::as_u64);
@@ -870,12 +984,41 @@ fn normalize_one(
             title: string(get(s.and_then(|s| s.title.as_ref()))),
             started_at,
             ended_at,
-            model: string(get(s.and_then(|s| s.model.as_ref()))).or_else(|| {
-                let (s, r) = (s?, r?);
-                let kind = s.model_match_type.as_ref()?;
-                let named = records.iter().filter(|v| record_matches(v, Some(r), Some(kind)));
-                named.into_iter().find_map(|v| string(pointer(v, s.model.as_ref())))
-            }),
+            model: {
+                // A copied answer in a fork still names the model that wrote it in the parent.
+                // Only an answer that belongs to this chat itself proves its model. A fork without
+                // such an answer is unknown-model, never the parent's model.
+                let copied_pointer = r
+                    .and_then(|r| r.usage.as_ref())
+                    .and_then(|u| u.copied_record_pointer.as_ref());
+                let model_of = |v: &Value| {
+                    string(pointer(v, s.and_then(|s| s.model.as_ref())))
+                        .filter(|model| model != "<synthetic>")
+                };
+                let has_copied = metadata.iter().any(|v| !not_a_copy(v, copied_pointer))
+                    || records.iter().any(|v| !not_a_copy(v, copied_pointer));
+                let direct_own = metadata
+                    .iter()
+                    .filter(|v| not_a_copy(v, copied_pointer))
+                    .find_map(|v| model_of(v));
+                let direct = (!has_copied).then(|| metadata.iter().find_map(|v| model_of(v))).flatten();
+                direct_own.or(direct).or_else(|| {
+                    let (s, r) = (s?, r?);
+                    let kind = s.model_match_type.as_ref()?;
+                    records
+                        .iter()
+                        .filter(|v| record_matches(v, Some(r), Some(kind)) && not_a_copy(v, copied_pointer))
+                        .find_map(|v| model_of(v))
+                        .or_else(|| {
+                            (!has_copied).then(|| {
+                                records
+                                    .iter()
+                                    .filter(|v| record_matches(v, Some(r), Some(kind)))
+                                    .find_map(|v| model_of(v))
+                            }).flatten()
+                        })
+                })
+            },
             status,
             completion,
             turns,

@@ -16,12 +16,92 @@ export const REDACTED: Record<RedactionLabel, string> = {
   token: "[masked token]",
 };
 
+const NAMED_KEY = /["']?(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]/gi;
+const BEARER_WORD = /\bBearer\s+/gi;
+
+interface NamedRedaction {
+  text: string;
+  keys: number;
+  tokens: number;
+}
+
+function isWordByte(char: string | undefined): boolean {
+  return char !== undefined && /[A-Za-z0-9_]/.test(char);
+}
+
+/** Mask assignment values without a backtracking pattern. Quoted values may contain any sign. */
+function redactNamedSecrets(input: string): NamedRedaction {
+  let text = input;
+  let keys = 0;
+  let out = "";
+  let copied = 0;
+  NAMED_KEY.lastIndex = 0;
+  for (;;) {
+    const match = NAMED_KEY.exec(text);
+    if (!match) break;
+    const start = match.index;
+    if (isWordByte(text[start - 1])) continue;
+    let valueStart = start + match[0].length;
+    while (valueStart < text.length && /\s/.test(text[valueStart])) valueStart += 1;
+    let end = valueStart;
+    // A Bearer value is one assignment value even though the key itself follows whitespace.
+    // Mask the scheme and the key together; stopping at the space would leave the key behind.
+    let bearerEnd = 0;
+    if (text.slice(valueStart, valueStart + 6).toLowerCase() === "bearer" && /\s/.test(text[valueStart + 6] ?? "")) {
+      let tokenStart = valueStart + 6;
+      while (tokenStart < text.length && /\s/.test(text[tokenStart])) tokenStart += 1;
+      let tokenEnd = tokenStart;
+      while (tokenEnd < text.length && /[A-Za-z0-9._~+/=-]/.test(text[tokenEnd])) tokenEnd += 1;
+      if (tokenEnd - tokenStart >= 8) bearerEnd = tokenEnd;
+    }
+    const quote = text[valueStart];
+    if (bearerEnd > 0) {
+      end = bearerEnd;
+    } else if (quote === "\"" || quote === "'") {
+      end = valueStart + 1;
+      while (end < text.length) {
+        if (text[end] === "\\") {
+          end += 2;
+        } else if (text[end] === quote) {
+          end += 1;
+          break;
+        } else {
+          end += 1;
+        }
+      }
+    } else {
+      while (end < text.length && !/[\s,;]/.test(text[end])) end += 1;
+    }
+    out += text.slice(copied, start) + text.slice(start, valueStart) + REDACTED.key;
+    copied = end;
+    keys += 1;
+    NAMED_KEY.lastIndex = Math.max(end, start + match[0].length);
+  }
+  out += text.slice(copied);
+  text = out;
+
+  let tokens = 0;
+  out = "";
+  copied = 0;
+  BEARER_WORD.lastIndex = 0;
+  for (;;) {
+    const match = BEARER_WORD.exec(text);
+    if (!match) break;
+    const start = match.index;
+    const tokenStart = start + match[0].length;
+    let end = tokenStart;
+    while (end < text.length && /[A-Za-z0-9._~+/=-]/.test(text[end])) end += 1;
+    if (end - tokenStart < 8) continue;
+    out += text.slice(copied, start) + REDACTED.token;
+    copied = end;
+    tokens += 1;
+    BEARER_WORD.lastIndex = end;
+  }
+  out += text.slice(copied);
+  return { text: out, keys, tokens };
+}
+
 export const REDACTION_PATTERNS: RedactionPattern[] = [
-  { label: "key", pattern: /\bBearer\s+[A-Za-z0-9._~+/-]+=*\s*[A-Za-z0-9._~+/=-]{8,}/g, keep: [0] },
-  {
-    label: "key",
-    pattern: /\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]*["']?/gi,
-  },
   { label: "key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g },
   { label: "key", pattern: /\b(AKIA|ASIA|SA)[0-9A-Z]{16,}\b/g },
   { label: "key", pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
@@ -60,8 +140,9 @@ function labelFor(input: string): RedactionLabel {
 }
 
 /** Mask every path, email, token and key found in the text. */
-export function redact(text: string): string {
-  if (!text) return text;
+export function redact(input: string): string {
+  if (!input) return input;
+  const text = redactNamedSecrets(input).text;
   return text.replace(MATCHER, (found) => {
     const [pathPrefix, matched] = splitUnixPathPrefix(found);
     const label = labelFor(matched);
@@ -79,15 +160,20 @@ export interface RedactionSummary {
   total: number;
 }
 
-export function redactionSummary(text: string): RedactionSummary {
+export function redactionSummary(input: string): RedactionSummary {
   const counts: Record<RedactionLabel, number> = { path: 0, email: 0, key: 0, token: 0 };
-  for (const match of text.matchAll(MATCHER)) {
+  const named = redactNamedSecrets(input);
+  counts.key += named.keys;
+  counts.token += named.tokens;
+  for (const match of named.text.matchAll(MATCHER)) {
     counts[labelFor(match[0])] += 1;
   }
   return { counts, total: counts.path + counts.email + counts.key + counts.token };
 }
 
-export function containsSensitive(text: string): boolean {
+export function containsSensitive(input: string): boolean {
+  const named = redactNamedSecrets(input);
+  if (named.keys + named.tokens > 0) return true;
   MATCHER.lastIndex = 0;
-  return MATCHER.test(text);
+  return MATCHER.test(named.text);
 }
