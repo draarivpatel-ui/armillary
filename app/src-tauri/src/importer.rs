@@ -4106,8 +4106,8 @@ mod skip_notices {
         std::fs::write(project.join("b.jsonl"), &first).unwrap();
         assert!(run(&archive, &targets).0.is_empty());
         let sql = rusqlite::Connection::open(&database).unwrap();
-        sql.execute_batch("CREATE TEMP TABLE kept_copy AS SELECT * FROM source_sessions WHERE source_key LIKE '%b.jsonl';
-            DELETE FROM source_sessions WHERE source_key LIKE '%b.jsonl';").unwrap();
+        sql.execute_batch("CREATE TEMP TABLE kept_copy AS SELECT ss.* FROM source_sessions ss JOIN sources s ON s.source_key=ss.source_key WHERE json_extract(s.provenance,'$.source_path')='projects/app/b.jsonl';
+            DELETE FROM source_sessions WHERE source_key IN (SELECT source_key FROM kept_copy);").unwrap();
         std::fs::write(&owner, &second).unwrap();
         let copy = project.join("c.jsonl");
         std::fs::write(&copy, &second).unwrap();
