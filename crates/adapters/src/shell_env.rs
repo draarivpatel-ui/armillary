@@ -483,6 +483,174 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    /// The marker the generated script prints, whatever shape it has. The script carries it
+    /// inside single quotes in each printf.
+    fn marker_inside(script: &str) -> String {
+        let start = script.find("printf '").map(|i| i + "printf '".len()).expect("a printf");
+        let end = script[start..].find('\'').map(|i| start + i).expect("quoted marker");
+        script[start..end].to_string()
+    }
+
+    fn startup_file(home: &Path, name: &str, text: &str) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join(name), text).unwrap();
+    }
+
+    /// Run the generated question through a real zsh whose startup files come from `home`.
+    /// Returns the raw stdout and the script that ran, so the test can read the marker the
+    /// question really used. Skips nothing: zsh exists on every supported Mac.
+    fn run_question_through_zsh(home: &Path) -> (String, String) {
+        let script = printenv_script();
+        let output = Command::new("/bin/zsh")
+            .arg("-ilc")
+            .arg(&script)
+            .env_clear()
+            .env("HOME", home)
+            .env("ZDOTDIR", home)
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .expect("zsh runs");
+        (String::from_utf8_lossy(&output.stdout).to_string(), script)
+    }
+
+    #[test]
+    fn an_unset_variable_leaves_only_its_own_field_empty_under_errexit() {
+        let tmp = tempfile::tempdir().unwrap();
+        startup_file(
+            tmp.path(),
+            ".zshrc",
+            "set -e\nexport GOOSE_PATH_ROOT=/moved/goose\n",
+        );
+        let (out, script) = run_question_through_zsh(tmp.path());
+        assert!(
+            out.contains("/moved/goose"),
+            "one unset variable must not end the whole question: {out:?}"
+        );
+        let marker = marker_inside(&script);
+        let marks = out.matches(&marker).count();
+        assert_eq!(
+            marks,
+            NAMES.len() + 1,
+            "every field is still asked, the unset one simply empty"
+        );
+    }
+
+    #[test]
+    fn startup_text_shaped_like_the_old_marker_does_not_shift_the_answer() {
+        // The fixed marker once in the output was enough to move every value one field on.
+        let tmp = tempfile::tempdir().unwrap();
+        startup_file(
+            tmp.path(),
+            ".zshrc",
+            "echo noise __ARMILLARY_ENV__ noise\nexport CLAUDE_CONFIG_DIR=/moved/claude\n",
+        );
+        let (out, script) = run_question_through_zsh(tmp.path());
+        let marker = marker_inside(&script);
+        let fields: Vec<&str> = out.split(marker.as_str()).collect();
+        assert_eq!(
+            fields.len(),
+            NAMES.len() + 2,
+            "startup noise must not add to the answer's marks"
+        );
+        assert_eq!(
+            fields.get(1).map(|f| f.trim()),
+            Some("/moved/claude"),
+            "startup noise must never move a value into another variable's field: {out:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_with_more_marks_than_expected_is_discarded() {
+        let mut text = String::new();
+        for _ in 0..(NAMES.len() + 1) * 2 {
+            text.push_str(MARK);
+            text.push_str("/some/folder\n");
+        }
+        assert!(
+            parse(&text).is_empty(),
+            "an answer that does not have exactly the expected marks is discarded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_answered_ends_by_itself_after_publishing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("finishing-shell");
+        let witness = tmp.path().join("finished");
+        let mut output = String::new();
+        for i in 0..NAMES.len() {
+            output.push_str(MARK);
+            if i == 0 {
+                output.push_str("/moved/claude\n");
+            }
+        }
+        output.push_str(MARK);
+        executable(
+            &shell,
+            &format!(
+                "#!/bin/sh\nprintf '%s' '{output}'\n/bin/sleep 1\n/usr/bin/touch '{}'\n",
+                witness.display()
+            ),
+        );
+        let found = ask(&shell, Duration::from_secs(4));
+        assert_eq!(
+            found,
+            vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
+            "the answer is complete"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !witness.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            witness.exists(),
+            "a shell that answered in full is left to end by itself"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_answered_but_lingers_is_killed_at_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("lingering-answered-shell");
+        let witness = tmp.path().join("linger-finished");
+        let mut output = String::new();
+        for i in 0..NAMES.len() {
+            output.push_str(MARK);
+            if i == 0 {
+                output.push_str("/moved/claude\n");
+            }
+        }
+        output.push_str(MARK);
+        executable(
+            &shell,
+            &format!(
+                "#!/bin/sh\nprintf '%s' '{output}'\n/bin/sleep 3\n/usr/bin/touch '{}'\n",
+                witness.display()
+            ),
+        );
+        let started = Instant::now();
+        let found = ask(&shell, Duration::from_millis(1200));
+        assert_eq!(
+            found,
+            vec![("CLAUDE_CONFIG_DIR", "/moved/claude".to_string())],
+            "the answer is published at once"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "nothing waits for the shell meanwhile: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(3600 - 1200));
+        assert!(
+            !witness.exists(),
+            "a shell that lingers past the limit is killed, not left to finish"
+        );
+    }
+
     fn a_shell_that_answered_is_not_awaited_while_it_lingers() {
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("lingering-shell");

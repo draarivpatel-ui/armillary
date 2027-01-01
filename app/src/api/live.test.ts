@@ -46,6 +46,40 @@ describe("watchLiveModel scan completeness", () => {
     expect(models[0].scanComplete).toBe(false);
   });
 
+  it("asks once more when the first readiness question fails", async () => {
+    let readinessCalls = 0;
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "live_scan_ready") {
+        readinessCalls += 1;
+        if (readinessCalls === 1) throw new Error("core busy");
+        return true;
+      }
+      if (cmd === "live_list") return [];
+      if (cmd === "agents_list") return [];
+      return null;
+    });
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(true);
+    expect(readinessCalls).toBe(2);
+  });
+
+  it("stays incomplete when the readiness question fails twice", async () => {
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "live_scan_ready") throw new Error("core busy");
+      if (cmd === "live_list") return [];
+      if (cmd === "agents_list") return [];
+      return null;
+    });
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(false);
+  });
+
   it("is complete when the scan already ran before the view opened", async () => {
     answerScanReady(true);
     const models: LiveListResult[] = [];

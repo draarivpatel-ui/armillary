@@ -3185,6 +3185,100 @@ mod tests {
     }
 
     #[test]
+    fn stage_goose_database_with_altered_victim(moved_root: &Path, victim: &str) {
+        let moved_sessions = moved_root.join("data/sessions");
+        std::fs::create_dir_all(&moved_sessions).unwrap();
+        std::fs::copy(
+            testutil::repo_fixtures().join("goose/sessions/sessions.sqlite"),
+            moved_sessions.join("sessions.db"),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(moved_sessions.join("sessions.db")).unwrap();
+        conn.execute(
+            "UPDATE messages SET content_json = '[{\"type\":\"text\",\"text\":\"other words entirely\"}]' WHERE session_id = ?1",
+            rusqlite::params![victim],
+        )
+        .unwrap();
+        drop(conn);
+    }
+
+    #[test]
+    fn a_different_goose_chat_with_the_same_day_number_is_not_hidden_by_a_removal() {
+        // Goose numbers chats by day and the next free number inside one database, so two
+        // folders can hold different chats under one id. A chat removed in the default folder
+        // must not hide that different chat in the moved folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let before = archive.stats().unwrap().sessions;
+        assert!(before > 0);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].clone();
+        let victim_native = victim.native_id.clone().expect("goose native id");
+        assert!(archive.remove_session(&victim.id).unwrap());
+
+        // The default folder is gone; the moved database holds a different chat with the same id.
+        std::fs::remove_dir_all(home.join(".local/share/goose")).unwrap();
+        stage_goose_database_with_altered_victim(&moved_root, &victim_native);
+        let targets = discover_targets(&env, &fs);
+        let (result, events) = collect_reporting(&importer, &targets, Some("goose"), &env);
+        result.expect("import of the moved database");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            before,
+            "the different chat with the same day number is archived"
+        );
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        assert!(
+            page.items
+                .iter()
+                .any(|s| s.native_id.as_deref() == Some(victim_native.as_str())),
+            "the moved chat is present under its own store id"
+        );
+        assert!(
+            events.iter().all(|p| p.error.is_none()),
+            "no import error: {:?}",
+            events.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_removed_goose_chat_stays_removed_inside_its_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (_moved_root, env) = goose_default_home(&home);
+        let fs = orrery_adapters::env::SystemFileSystem;
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("first goose import");
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let victim = page.items[0].clone();
+        assert!(archive.remove_session(&victim.id).unwrap());
+        let kept = archive.stats().unwrap().sessions;
+
+        let targets = discover_targets(&env, &fs);
+        collect_reporting(&importer, &targets, Some("goose"), &env)
+            .0
+            .expect("reimport of the same folder");
+        assert_eq!(
+            archive.stats().unwrap().sessions,
+            kept,
+            "the removal holds inside the folder it was made in"
+        );
+    }
+
     fn a_goose_copy_that_outlives_the_default_home_is_neither_rejected_nor_revived() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
