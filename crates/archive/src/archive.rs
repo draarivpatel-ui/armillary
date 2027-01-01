@@ -1410,6 +1410,10 @@ impl Archive {
         }
         Ok(session)
     }
+    /// Replay compares the recorded link, even when the parent is no longer visible.
+    pub(crate) fn session_as_stored(&self, id: &str) -> Result<Option<Session>> {
+        stored_session(&self.to_read(), id)
+    }
     pub fn session_removed(&self, id: &str) -> Result<bool> {
         let conn = self.to_read();
         let count: i64 = conn.query_row(

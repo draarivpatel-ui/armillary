@@ -136,7 +136,7 @@ pub fn suppress_moved_home_copies(
         };
         // A link once stored does not change: the unchanged reading of a finished file must
         // compare equal to what is stored, or it is refused at every import.
-        if let Some(stored) = archive.get_session(&reading.session.id)? {
+        if let Some(stored) = archive.session_as_stored(&reading.session.id)? {
             if stored.native_parent_id.as_deref() == Some(native_parent.as_str()) {
                 reading.session.parent_id = stored.parent_id.clone();
                 continue;
