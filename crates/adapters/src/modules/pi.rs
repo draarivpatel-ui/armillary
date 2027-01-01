@@ -769,7 +769,7 @@ fn parse_agent_message(
             for key in ["details", "nestedCalls", "durationMs"] {
                 if let Some(value) = message_value.get(key) {
                     if !value.is_null() {
-                        output_parts.insert(key.into(), value.clone());
+                        output_parts.insert(key.into(), without_image_data(value));
                     }
                 }
             }
@@ -1048,7 +1048,10 @@ fn without_image_data(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(without_image_data).collect()),
         Value::Object(fields) => {
             let mut out = Map::new();
-            let is_image = fields.get("type").and_then(Value::as_str) == Some("image");
+            let is_image = fields.get("type").and_then(Value::as_str) == Some("image")
+                || ["mimeType", "media_type"].iter().any(|key| {
+                    fields.get(*key).and_then(Value::as_str).is_some_and(|mime| mime.starts_with("image/"))
+                });
             for (key, inner) in fields {
                 if is_image && key == "data" {
                     continue;

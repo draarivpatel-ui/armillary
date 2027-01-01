@@ -243,6 +243,30 @@ fn dispatch_pi_dir(dir: &std::path::Path) -> Vec<orrery_adapters::model::ImportB
 }
 
 #[test]
+fn pi_tool_images_are_removed_without_a_limit_on_ordinary_details() {
+    let dir = tempdir().unwrap();
+    let text = "ordinary text ".repeat(40_000);
+    let image = serde_json::json!({"type":"image","mimeType":"image/png","data":"PICTURE_BYTES"});
+    let row = serde_json::json!({
+        "type":"message","id":"t1","parentId":null,
+        "message":{"role":"toolResult","toolCallId":"preview","toolName":"preview","isError":false,
+            "content":[image], "details":{"preview":[image],"data":text},
+            "nestedCalls":{"calls":[{"result":{"content":[image]}}]}, "durationMs":42}
+    });
+    let header = r#"{"type":"session","version":3,"id":"tool"}"#;
+    std::fs::write(dir.path().join("tool.jsonl"), format!("{header}\n{row}\n")).unwrap();
+    let batches = dispatch_pi_dir(dir.path());
+    let blocks = &batches[0].sessions[0].messages[0].blocks;
+    let orrery_adapters::model::ContentBlock::ToolResult { output, .. } = &blocks[0] else {
+        panic!("missing result");
+    };
+    assert!(!output.to_string().contains("PICTURE_BYTES"));
+    assert_eq!(output["details"]["data"], text);
+    assert_eq!(output["nestedCalls"]["calls"][0]["result"]["content"][0]["mimeType"], "image/png");
+    assert_eq!(output["durationMs"], 42);
+}
+
+#[test]
 fn test_pi_metadata_only_branch_is_not_a_chat() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("metadata-branch.jsonl");
