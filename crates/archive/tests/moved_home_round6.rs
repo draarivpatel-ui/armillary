@@ -170,6 +170,7 @@ fn moved_gemini_context_matches_only_an_older_reading_with_the_same_blocks() {
         ("0.8.0-unverified", "0.12.1-unverified", 1),
         ("0.8.0", "0.12.1", 1),
         ("0.12.1", "0.12.1", 0),
+        ("0.12.1-unverified", "0.12.1", 0),
         ("0.13.0-unverified", "0.12.1-unverified", 0),
         ("0.12.1", "0.8.0", 0),
         ("unknown", "0.12.1", 0),
@@ -190,6 +191,11 @@ fn moved_gemini_context_matches_only_an_older_reading_with_the_same_blocks() {
         let mut reading = chat(&moved);
         reading.messages[0].role = "system".into();
         let mut copy = batch(moved, vec![reading]);
+        let mut other_context = copy.clone();
+        other_context.sessions[0].messages[0].blocks[0] = ContentBlock::Text {
+            text: "<session_context>elsewhere</session_context>".into(),
+        };
+        assert_eq!(suppress(&archive, &mut other_context, &partners), 0, "context changed");
         let mut changed = copy.clone();
         changed.sessions[0].messages[2].blocks[1] = ContentBlock::Text { text: "new words".into() };
         assert_eq!(suppress(&archive, &mut changed, &partners), 0, "typed words changed");

@@ -71,12 +71,22 @@ pub fn suppress_moved_home_copies(
                 continue;
             }
             let stored_messages = archive.session_messages(&stored.id)?;
-            // Claude 1.4.0 recorded machine context as user text. Only allow
-            // that role correction when both readers saw the same file bytes.
-            let reclassified = stored.agent_id == "claude-code"
-                && stored.provenance.adapter_version == "1.4.0"
-                && batch.source.adapter_version != stored.provenance.adapter_version
-                && batch.source.checkpoint.digest == stored.provenance.checkpoint.digest;
+            let old = &stored.provenance;
+            let new = &batch.source;
+            let reclassified = match stored.agent_id.as_str() {
+                // Claude 1.4.0 recorded machine context as user text. Require the same bytes.
+                "claude-code" => old.adapter_version == "1.4.0"
+                    && new.adapter_version != old.adapter_version
+                    && new.checkpoint.digest == old.checkpoint.digest,
+                // Gemini now labels session context as system text. Its digest can
+                // change even for the same transcript because it includes .project_root.
+                "gemini-cli" => old.adapter_id == "gemini-cli"
+                    && new.adapter_id == "gemini-cli"
+                    && gemini_version(&old.adapter_version)
+                        .zip(gemini_version(&new.adapter_version))
+                        .is_some_and(|(before, after)| before < after),
+                _ => false,
+            };
             if reading_within_stored(&reading.messages, &stored_messages, reclassified) {
                 kept_for.insert(reading.session.id.clone(), stored.id.clone());
                 dropped.insert(reading.session.id.clone());
@@ -160,6 +170,16 @@ pub fn suppress_moved_home_copies(
         }
     }
     Ok(count)
+}
+
+fn gemini_version(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.strip_suffix("-unverified").unwrap_or(version).split('.');
+    let numbers = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(numbers)
 }
 
 /// Whether every message of `reading` already occurs in `stored`, in the same order. Message
