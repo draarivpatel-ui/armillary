@@ -541,6 +541,15 @@ fn dropping_a_middle_message_is_not_a_prefix_rewrite() {
 }
 
 #[test]
+fn a_conflicting_rewrite_that_goes_on_is_still_refused() {
+    for ids in [true, false] {
+        let mut changed = count(first(6, 6, 2, "a.jsonl", ids), 6);
+        say(&mut changed, 2, "otherthree");
+        refused_rewrite_preserves_live_copy(ids, changed);
+    }
+}
+
+#[test]
 fn a_summary_with_fewer_or_as_many_messages_cannot_replace_a_live_copy() {
     for ids in [true, false] {
         for fewer in [true, false] {

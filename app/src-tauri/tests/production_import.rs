@@ -1812,7 +1812,9 @@ fn a_divergent_codex_backup_is_refused_and_the_first_reading_stays() {
     let said = |text: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
     let lines = ["one", "two", "three", "four", "five"].map(said);
     let padding = said("padding");
-    for (primary, backup) in [("a", "z"), ("z", "a")] {
+    let first = "2026-12-24T15-00-00-018e6f6f-8d7b-7f5e-a244-f1d29de5a001";
+    let second = "2026-12-24T15-01-00-018e6f6f-8d7b-7f5e-a244-f1d29de5a001";
+    for (primary, backup) in [(first, second), (second, first)] {
         let lab = Lab::empty("codex-cli");
         let file = |name| format!(".codex/sessions/2026/12/24/rollout-{name}.jsonl");
         let primary = file(primary);
