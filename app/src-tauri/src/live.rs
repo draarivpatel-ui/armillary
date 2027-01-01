@@ -26,8 +26,6 @@ pub enum ResumeTarget {
     Session(String),
     /// A resume command naming the transcript file path.
     TranscriptPath(String),
-    /// Not a resume: `codex exec` and `codex review` run one new chat and never the turn of a window.
-    NewExec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +35,8 @@ pub struct ProcessInfo {
     pub cwd: Option<PathBuf>,
     pub started_at: Option<i64>,
     pub resume: Option<ResumeTarget>,
+    /// The command line has an exact `exec`, `e` or `review` argument before `--`.
+    pub may_exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -747,6 +747,12 @@ fn codex_folder(args: &[OsString]) -> Option<PathBuf> {
     folder
 }
 
+fn codex_may_exec(args: &[OsString]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.to_string_lossy() != "--")
+        .any(|arg| matches!(&*arg.to_string_lossy(), "exec" | "e" | "review"))
+}
+
 fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
     let positional = codex_positionals(args);
     let resume_at = if positional.first().is_some_and(|index| args[*index].to_string_lossy() == "resume") {
@@ -758,12 +764,7 @@ fn codex_resume_target(args: &[OsString]) -> Option<ResumeTarget> {
         Some(positional[1])
     } else {
         None
-    };
-    let Some(resume_at) = resume_at else {
-        return positional.first()
-            .is_some_and(|index| matches!(&*args[*index].to_string_lossy(), "exec" | "e" | "review"))
-            .then_some(ResumeTarget::NewExec);
-    };
+    }?;
     let mut index = resume_at + 1;
     let mut automatic_choice = false;
     while index < args.len() {
@@ -922,6 +923,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                                 cwd: Some(home),
                                 started_at,
                                 resume: None,
+                                may_exec: false,
                             };
                             candidates.push((server, None));
                         }
@@ -931,6 +933,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                         cwd = cwd.map(|cwd| cwd.join(folder));
                     }
                     let resume = resume_intent_for_command(&known_lower, process.cmd(), agent_args_start);
+                    let may_exec = known_lower == "codex" && codex_may_exec(agent_args);
                     if matches_npm_exec {
                         npm_titles.insert(pid.as_u32(), known.binary.clone());
                     }
@@ -941,6 +944,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                             cwd,
                             started_at,
                             resume,
+                            may_exec,
                         },
                         process.parent().map(|p| p.as_u32()),
                     ));
@@ -1682,8 +1686,11 @@ impl LiveDetector {
                     && files_seen[index].1.has_open_exec_turn(&file_path)
                     && !matching_processes_cached(agent, project_root.as_deref(), &running_processes, now_ms, &self.path_cache)
                         .iter()
-                        .any(|p| p.resume == Some(ResumeTarget::NewExec)
-                            || resume_target_matches_session(p.resume.as_ref(), &native_id, &file_path, now_ms, &self.path_cache));
+                        .any(|p| p.may_exec
+                            || resume_target_matches_session(p.resume.as_ref(), &native_id, &file_path, now_ms, &self.path_cache))
+                    && !running_processes.iter().any(|p| {
+                        matches!(&p.resume, Some(ResumeTarget::Session(id)) if id == &native_id)
+                    });
                 let quiet_turn = (is_quiet && !exec_is_gone
                     && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
                         || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
@@ -2240,7 +2247,7 @@ fn resume_target_matches_session(
             now_ms,
             cache,
         ),
-        Some(ResumeTarget::NewExec) | None => false,
+        None => false,
     }
 }
 
@@ -3047,7 +3054,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 60_000),
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3089,7 +3097,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3351,7 +3360,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3397,28 +3407,32 @@ mod tests {
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/frontend")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 2002,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/backend")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 2003,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/cli-tool")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 2004,
                 binary: "claude".to_string(),
                 cwd: Some(PathBuf::from("/workspace/docs-site")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             // /workspace/finished-project has no process running
         ];
@@ -3489,28 +3503,32 @@ mod tests {
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/engine")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 3002,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/parser")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 3003,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/db-migrator")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             ProcessInfo {
                 pid: 3004,
                 binary: "codex".to_string(),
                 cwd: Some(PathBuf::from("/projects/indexer")),
                 started_at: None,
-                resume: None
+                resume: None,
+                may_exec: false
             },
             // /projects/old-task has no process running
         ];
@@ -3865,7 +3883,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: None,
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3892,7 +3911,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: cwd.map(PathBuf::from),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }
     }
 
@@ -4147,7 +4167,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -4251,7 +4272,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 20_000),
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
 
         let mut detector = LiveDetector::new(config.clone(), scanner);
@@ -4335,7 +4357,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }]));
         let mut detector = LiveDetector::new(config, scanner);
 
@@ -4395,7 +4418,8 @@ mod tests {
             binary: "claude".to_string(),
             cwd: Some(PathBuf::from(cwd)),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         }
     }
 
@@ -4486,7 +4510,8 @@ mod tests {
             binary: "codex".to_string(),
             cwd: Some(PathBuf::from("/proj")),
             started_at: None,
-            resume: None
+            resume: None,
+            may_exec: false
         };
         let mut detector = claim_detector(dir.path(), vec![codex]);
         let list = detector.scan(ms(now));
@@ -5135,8 +5160,16 @@ mod tests {
         assert_eq!(codex_resume_target(&cmd(&["resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(codex_resume_target(&cmd(&["exec", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
         assert_eq!(codex_resume_target(&cmd(&["e", "resume", "abc"])), Some(ResumeTarget::Session("abc".to_string())));
-        assert_eq!(codex_resume_target(&cmd(&["-m", "x", "exec", "resume this"])), Some(ResumeTarget::NewExec));
+        assert_eq!(codex_resume_target(&cmd(&["-m", "x", "exec", "resume this"])), None);
         assert_eq!(codex_resume_target(&cmd(&["exec the plan"])), None);
+        assert!(codex_may_exec(&cmd(&["--enable", "x", "exec", "a prompt"])));
+        assert!(codex_may_exec(&cmd(&["--oss", "--local-provider", "ollama", "exec", "a prompt"])));
+        assert!(codex_may_exec(&cmd(&["exec", "resume", "some-name"])));
+        assert!(codex_may_exec(&cmd(&["--enable", "exec"])), "an unknown option's value counts wherever it stands");
+        assert!(codex_may_exec(&cmd(&["e"])));
+        assert!(codex_may_exec(&cmd(&["review"])));
+        assert!(!codex_may_exec(&cmd(&["--", "exec"])));
+        assert!(!codex_may_exec(&cmd(&["execution"])));
         assert_eq!(
             codex_resume_target(&cmd(&["-c", "model=x", "resume", "abc"])),
             Some(ResumeTarget::Session("abc".to_string())),
@@ -6286,6 +6319,24 @@ mod tests {
             .unwrap())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sysinfo_scanner_marks_an_exact_exec_word_before_the_separator() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let program = compile_sleep_program(dir.path(), "codex");
+        for (args, expected) in [
+            (&["--enable", "x", "exec", "a prompt"][..], true),
+            (&["--", "exec"][..], false),
+        ] {
+            let child = spawn_codex(&program, &project, args);
+            let process = scan_for_pid(&SysinfoProcessScanner::new(), "codex", child.id()).expect("the process is found");
+            assert_eq!(process.may_exec, expected);
+            child.end();
+        }
+    }
+
     /// The command lines are those of Codex 0.180.0, seen after its window had ended.
     #[cfg(unix)]
     #[test]
@@ -6403,33 +6454,64 @@ mod tests {
         let codex = |pid, args: &[&str], start| {
             let mut process = codex_window("/proj", start);
             process.pid = pid;
-            process.resume = codex_resume_target(&args.iter().map(OsString::from).collect::<Vec<_>>());
+            let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
+            process.resume = codex_resume_target(&argv);
+            process.may_exec = codex_may_exec(&argv);
             process
         };
         let window = codex(41, &[], open);
         let exec = |args: &[&str]| codex(42, args, now - Duration::from_secs(200));
         let working = |pid| (LiveState::Working, Some(pid));
-        for (case, trigger, processes, expected) in [
+        let mut resumed_elsewhere = exec(&["exec", "resume", "anywhere"]);
+        resumed_elsewhere.pid = 44;
+        resumed_elsewhere.cwd = Some(PathBuf::from("/elsewhere"));
+        let mut wrong = Vec::new();
+        for (row, (case, trigger, processes, expected)) in [
             ("killed", "exec", vec![window.clone()], (LiveState::Idle, Some(41))),
             ("at work", "exec", vec![window.clone(), exec(&["-C", "/proj", "exec", "a prompt"])], working(42)),
             ("resumed", "exec", vec![window.clone(), exec(&["exec", "resume", "resumed"])], working(42)),
+            ("unknown-option", "exec", vec![exec(&["--enable", "x", "exec", "a prompt"])], working(42)),
+            ("named-resume", "exec", vec![exec(&["exec", "resume", "some-name", "a prompt"])], working(42)),
+            ("anywhere", "exec", vec![window.clone(), resumed_elsewhere], working(41)),
+            ("tool-call", "exec", vec![window.clone(), exec(&["exec", "a prompt"])], (LiveState::Unknown, Some(42))),
             // The newer window takes the chat, but the exec is still there.
             ("newer window", "exec", vec![codex(43, &[], now - Duration::from_secs(160)), exec(&["e", "a prompt"])], working(43)),
             ("own turn", "user", vec![window.clone()], working(41)),
-        ] {
+        ].into_iter().enumerate() {
             let path = write_codex_session(&history, &format!("{case}.jsonl"), case, "/proj", now);
             let mut text = fs::read_to_string(&path).unwrap();
             text.push_str(&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_attribution\":{{\"turn_trigger\":\"{trigger}\"}}}}}}\n"));
             fs::write(&path, text).unwrap();
             let write = now - Duration::from_secs(150);
+            if case == "tool-call" {
+                add_text(&path, &codex_call("function_call", "open-call"), write);
+            }
             fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(write).unwrap();
             let mut detector = codex_claim_detector(&history, processes);
             let wanted = expected_codex_session_id(&detector, &path, case);
             let list = detector.scan(ms(now));
-            let live = list.iter().find(|live| live.session_id == wanted).unwrap_or_else(|| panic!("{case} missing: {list:?}"));
-            assert_eq!((live.state, live.process.as_ref().map(|p| p.pid)), expected, "{case}");
+            let Some(live) = list.iter().find(|live| live.session_id == wanted) else {
+                wrong.push(format!("row {row} missing"));
+                fs::remove_file(&path).unwrap();
+                continue;
+            };
+            let first = (live.state, live.process.as_ref().map(|p| p.pid));
+            if first != expected {
+                wrong.push(format!("row {row} first was {first:?}, not {expected:?}"));
+            }
+            if case == "tool-call" {
+                detector.scanner = Box::new(FakeProcessScanner::new(vec![window.clone()]));
+                let list = detector.scan(ms(now));
+                let live = list.iter().find(|live| live.session_id == wanted).unwrap();
+                let gone = (live.state, live.process.as_ref().map(|p| p.pid));
+                let expected_gone = (LiveState::Idle, Some(41));
+                if gone != expected_gone {
+                    wrong.push(format!("row {row} after removal was {gone:?}, not {expected_gone:?}"));
+                }
+            }
             fs::remove_file(&path).unwrap();
         }
+        assert!(wrong.is_empty(), "wrong rows: {}", wrong.join("; "));
     }
 
     #[test]

@@ -462,6 +462,7 @@ fn read_process_table(home: &Path) -> Option<Vec<ProcessInfo>> {
                     cwd: r["cwd"].as_str().map(PathBuf::from),
                     started_at: r["started_at"].as_i64(),
                     resume: None,
+                    may_exec: false,
                 })
             })
             .collect(),
