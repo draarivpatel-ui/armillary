@@ -1807,7 +1807,7 @@ fn an_earlier_copy_restores_dropped_messages_in_the_same_import() {
 }
 
 #[test]
-fn codex_keeps_writing_after_a_backup_restores_the_end_of_a_rollout() {
+fn codex_keeps_writing_and_a_divergent_backup_stays_visible() {
     let header = r#"{"type":"session_meta","payload":{"id":"shared","cwd":"/work/app"}}"#;
     let said = |text: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
     let lines = ["one", "two", "three", "four", "five"].map(said);
@@ -1832,12 +1832,16 @@ fn codex_keeps_writing_after_a_backup_restores_the_end_of_a_rollout() {
             short.push(line);
             lab.write(&primary, &short);
             assert_eq!(lab.import(), [""; 0]);
-            let current = session();
-            assert_eq!(current.provenance.key(), owner.key());
+            let entries = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            assert_eq!(entries.len(), 2);
+            let current = entries.iter().find(|s| s.provenance.key() == owner.key()).unwrap();
             assert_eq!(current.provenance.generation, owner.generation);
             let messages = lab.archive.session_messages(&current.id).unwrap();
             assert!(messages.iter().all(|m| m.native_id.is_none()));
-            assert_eq!(messages.len(), 6 + i);
+            assert_eq!(messages.len(), 3 + i);
+            let copy = entries.iter().find(|s| s.id != current.id).unwrap();
+            let copy_messages = lab.archive.session_messages(&copy.id).unwrap();
+            assert_eq!(copy_messages.len(), 5);
             assert_eq!(lab.archive.search("freshone", &Default::default()).unwrap().len(), 1);
             assert_eq!(lab.archive.search("five", &Default::default()).unwrap().len(), 1);
         }

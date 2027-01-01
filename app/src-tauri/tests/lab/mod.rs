@@ -42,6 +42,33 @@ impl Lab {
         assert_eq!(run(), first, "a second import changes nothing");
         first
     }
+    pub fn import_entries(&self) -> Vec<(Option<String>, Vec<String>, Option<u64>)> {
+        let run = || {
+            let targets = discover_targets(&self.env(), &SystemFileSystem);
+            Importer::new(self.archive.clone()).run_with_env(&targets, Some(self.agent), &self.env(), &|_| {}).unwrap();
+            let problems = self.archive.recent_diagnostics(20).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            self.entries()
+        };
+        let first = run();
+        assert_eq!(run(), first, "a second import changes nothing");
+        first
+    }
+    pub fn entries(&self) -> Vec<(Option<String>, Vec<String>, Option<u64>)> {
+        let mut all: Vec<_> = self.archive.sessions_query(&SessionFilter::default()).unwrap().items.into_iter()
+            .map(|s| {
+                let words = self.archive.session_messages(&s.id).unwrap().iter().flat_map(|m| &m.blocks)
+                    .filter_map(|b| match b {
+                        armillary_model::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (s.native_id, words, s.usage.input_tokens)
+            })
+            .collect();
+        all.sort();
+        all
+    }
     /// Puts into the archive what a version before this one read: every record in its place, in one session.
     pub fn import_as_before(&self, version: &str) {
         let mut adapter = builtin_adapters().into_iter().find(|a| a.id == self.agent).unwrap();
