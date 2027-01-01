@@ -74,24 +74,24 @@ pub fn process(
                 .to_string_lossy()
                 .replace('\\', "/");
 
+            let one = super::shared::guarded(|| {
             let source_bytes = match boundary.read(path) {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(_) => return None,
             };
 
             // The messages are in agents/main/wire.jsonl, a log that only grows, so its length is the
             // extent of the source: a shorter one is another file, and takes nothing from what was
             // accepted. The digest covers state.json too.
             let wire_path = path.with_file_name("agents/main/wire.jsonl");
-            let wire_name = wire_path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let wire_name = wire_path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
             // The checkpoint belongs to state.json, and so does a failure: the next good read clears it.
             let wire = match boundary.read(&wire_path) {
                 Ok(bytes) => Some(bytes),
                 Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     boundary.forget_refusal(&wire_path);
-                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
-                    continue;
+                    return Some(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                 }
             };
             let mut digest = crate::boundary::digest(&source_bytes.bytes);
@@ -127,15 +127,13 @@ pub fn process(
                 Ok(state_doc) => state_doc,
                 Err(e) => {
                     let e = ReaderError::DamagedLine(e.to_string());
-                    batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
-                    continue;
+                    return Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
                 }
             };
             let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
                 Ok(records) => records,
                 Err(e) => {
-                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
-                    continue;
+                    return Some(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                 }
             };
 
@@ -146,20 +144,24 @@ pub fn process(
             // Without an id in it, only the log beside it says that the file is about a session.
             let id = if forked { folder.or(own) } else { own.or(folder.filter(|_| wire_content.is_some())) };
             let Some(id) = id else {
-                continue;
+                return None;
             };
             if forked {
-                forks.insert(relative);
+                forks.insert(relative.clone());
             }
             let session = parse_kimi_session(adapter, &provenance, id, &state_doc, wire_content.as_deref().unwrap_or(&[]));
-            batches.push(ImportBatch {
+            Some(ImportBatch {
                 source: provenance,
                 mode: ImportMode::Snapshot,
                 read_status: ReadStatus::Complete,
                 sessions: vec![session],
                 diagnostics: vec![],
                 live_updates: vec![],
-            });
+            })
+            }).unwrap_or_else(|e| Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e)));
+            if let Some(batch) = one {
+                batches.push(batch);
+            }
         }
     }
 

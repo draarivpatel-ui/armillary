@@ -84,7 +84,10 @@ pub(crate) fn project(rows: &mut [Value]) {
     }
     let real_model = attached_model.or(answering_model);
     for row in rows.iter_mut() {
-        if row["type"] == "assistant" && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
+        if row["type"] == "assistant"
+            && row.get("forkedFrom").is_none_or(Value::is_null)
+            && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
+        {
             if let (Some(model), Some(message)) = (&real_model, row.get_mut("message").and_then(Value::as_object_mut)) {
                 message.insert("model".into(), model.clone().into());
             }

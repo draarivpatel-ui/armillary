@@ -64,7 +64,8 @@ pub fn parse_batches(
     let mut consumed_transcripts = HashSet::new();
 
     for (dir, (meta_path, db_path)) in chat_dirs {
-        if let Some((batch, used_transcript)) = parse_chat_dir(
+        let relative = dir.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let parsed = super::shared::guarded(|| parse_chat_dir(
             adapter,
             source,
             context,
@@ -74,7 +75,12 @@ pub fn parse_batches(
             meta_path.as_deref(),
             db_path.as_deref(),
             &transcript_files,
-        ) {
+        ));
+        if let Err(_) = parsed {
+            batches.push(super::shared::panic_file_batch(adapter, source, context, &relative));
+            continue;
+        }
+        if let Some((batch, used_transcript)) = parsed.unwrap_or(None) {
             if let Some(t) = used_transcript {
                 consumed_transcripts.insert(t);
             }
@@ -91,9 +97,15 @@ pub fn parse_batches(
         if consumed_transcripts.contains(stem) {
             continue;
         }
-        if let Some(batch) =
+        let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let parsed = super::shared::guarded(|| {
             parse_standalone_transcript(adapter, source, context, boundary, root, path, stem)
-        {
+        });
+        if let Err(_) = parsed {
+            batches.push(super::shared::panic_file_batch(adapter, source, context, &relative));
+            continue;
+        }
+        if let Some(batch) = parsed.unwrap_or(None) {
             let fresh = batch.sessions.first().map(|s| seen_ids.insert(s.session.id.clone())).unwrap_or(true);
             if fresh {
                 batches.push(batch);

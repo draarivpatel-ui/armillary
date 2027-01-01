@@ -12,7 +12,6 @@ use crate::readers::{
 use serde_json::Value;
 use std::{
     collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
-    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -48,7 +47,6 @@ impl AdapterEngine {
         root: &Path,
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
-        crate::readers::codex::begin_import();
         let root = root.canonicalize()?;
         let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
         // Synthetic identity is portable across worktrees, never the user's HOME.
@@ -87,8 +85,9 @@ impl AdapterEngine {
                 .into());
             }
             let files = select_files(&root, &patterns)?;
+            let prefix_shadowed = codex::prefix_shadowed(&adapter.id, &files, &boundary);
             for file in &files {
-                if codex::shadowed(&adapter.id, file) || codex::read_with_the_first(&adapter.id, file, &files, &boundary) {
+                if codex::shadowed(&adapter.id, file) || prefix_shadowed.contains(file) {
                     continue;
                 }
                 let relative = file
@@ -177,7 +176,6 @@ impl AdapterEngine {
         files: &[PathBuf],
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
-        crate::readers::codex::begin_import();
         if !context.store.valid() {
             return Err("invalid store identity".into());
         }
@@ -198,6 +196,7 @@ impl AdapterEngine {
                 &root,
             );
         }
+        let prefix_shadowed = codex::prefix_shadowed(&adapter.id, files, &boundary);
         let mut manifest = Vec::new();
         for file in files.iter().collect::<BTreeSet<_>>() {
             // Validate the entire manifest before resolving a fork against it.
@@ -210,7 +209,7 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !codex::shadowed(&adapter.id, file) && !codex::read_with_the_first(&adapter.id, file, files, &boundary) {
+            if !codex::shadowed(&adapter.id, file) && !prefix_shadowed.contains(file) {
                 manifest.push((file, relative));
             }
         }
@@ -233,17 +232,12 @@ impl AdapterEngine {
         relative: &str,
         files: &[PathBuf],
     ) -> ImportBatch {
-        let read = catch_unwind(AssertUnwindSafe(|| {
+        let read = crate::modules::shared::guarded(|| {
             Self::read_source(adapter, source, context, boundary, file, relative, files)
-        }));
+        });
         match read {
             Ok(batch) => batch,
-            Err(panic) => {
-                let detail = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".into());
+            Err(error) => {
                 let provenance = SourceProvenance {
                     store: context.store.clone(),
                     source_id: source.id.clone().unwrap_or_else(|| source.format.clone()),
@@ -259,17 +253,13 @@ impl AdapterEngine {
                         digest: String::new(),
                     },
                 };
+                let diagnostic = crate::modules::shared::failure_diagnostic(&provenance, relative, &error);
                 ImportBatch {
-                    source: provenance.clone(),
+                    source: provenance,
                     mode: ImportMode::Snapshot,
                     read_status: ReadStatus::Failed,
                     sessions: vec![],
-                    diagnostics: vec![ImportDiagnostic {
-                        source_key: provenance.key(),
-                        code: "reader_panic".into(),
-                        message: format!("Not updated, reader failed unexpectedly in {relative}: {detail}"),
-                        retryable: false,
-                    }],
+                    diagnostics: vec![diagnostic],
                     live_updates: vec![],
                 }
             }
@@ -334,11 +324,7 @@ impl AdapterEngine {
                 }
                 if codex::keeps_rollouts(&adapter.id) {
                     let shortened;
-                    if let Some(whole) = codex::planned_with_reverts(file, &bytes.bytes, files, boundary)? {
-                        (bytes.bytes, taken_back, shortened) = whole;
-                    } else {
-                        (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
-                    }
+                    (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
                     if shortened {
                         // No parent copy has the part this fork starts from. The child's own rows
                         // still come in, and a later scan drops the notice when the parent is back.
@@ -994,30 +980,36 @@ fn normalize_one(
             ended_at,
             model: {
                 // A copied answer in a fork still names the model that wrote it in the parent.
-                // Credit the first answer that belongs to this chat itself; when there is none,
-                // keep the older first-model reading rather than inventing uncertainty.
+                // Only an answer that belongs to this chat itself proves its model. A fork without
+                // such an answer is unknown-model, never the parent's model.
                 let copied_pointer = r
                     .and_then(|r| r.usage.as_ref())
                     .and_then(|u| u.copied_record_pointer.as_ref());
+                let model_of = |v: &Value| {
+                    string(pointer(v, s.and_then(|s| s.model.as_ref())))
+                        .filter(|model| model != "<synthetic>")
+                };
+                let has_copied = metadata.iter().any(|v| !not_a_copy(v, copied_pointer))
+                    || records.iter().any(|v| !not_a_copy(v, copied_pointer));
                 let direct_own = metadata
                     .iter()
                     .filter(|v| not_a_copy(v, copied_pointer))
-                    .find_map(|v| string(pointer(v, s.and_then(|s| s.model.as_ref()))));
-                let direct = metadata
-                    .iter()
-                    .find_map(|v| string(pointer(v, s.and_then(|s| s.model.as_ref()))));
+                    .find_map(|v| model_of(v));
+                let direct = (!has_copied).then(|| metadata.iter().find_map(|v| model_of(v))).flatten();
                 direct_own.or(direct).or_else(|| {
                     let (s, r) = (s?, r?);
                     let kind = s.model_match_type.as_ref()?;
                     records
                         .iter()
                         .filter(|v| record_matches(v, Some(r), Some(kind)) && not_a_copy(v, copied_pointer))
-                        .find_map(|v| string(pointer(v, s.model.as_ref())))
+                        .find_map(|v| model_of(v))
                         .or_else(|| {
-                            records
-                                .iter()
-                                .filter(|v| record_matches(v, Some(r), Some(kind)))
-                                .find_map(|v| string(pointer(v, s.model.as_ref())))
+                            (!has_copied).then(|| {
+                                records
+                                    .iter()
+                                    .filter(|v| record_matches(v, Some(r), Some(kind)))
+                                    .find_map(|v| model_of(v))
+                            }).flatten()
                         })
                 })
             },

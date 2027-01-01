@@ -76,14 +76,14 @@ pub fn process(
             continue;
         };
         let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let one = super::shared::guarded(|| {
         let Ok(source_bytes) = boundary.read(path) else {
-            continue;
+            return None;
         };
         let transcript = match crate::readers::jsonl::parse_jsonl(&source_bytes.bytes[..]) {
             Ok(records) => records,
             Err(e) => {
-                batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         let about = history.get(uuid).cloned().unwrap_or_default();
@@ -120,7 +120,7 @@ pub fn process(
             } else {
                 source_bytes.file_identity.clone()
             },
-            source_path: relative,
+            source_path: relative.clone(),
             generation: context.generation,
             checkpoint: Checkpoint {
                 revision: context.revision,
@@ -141,14 +141,18 @@ pub fn process(
             tokens_in,
             tokens_out,
         );
-        batches.push(ImportBatch {
+        Some(ImportBatch {
             source: provenance,
             mode: ImportMode::Snapshot,
             read_status: ReadStatus::Complete,
             sessions: session.into_iter().collect(),
             diagnostics: vec![],
             live_updates: vec![],
-        });
+        })
+        }).unwrap_or_else(|e| Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e)));
+        if let Some(batch) = one {
+            batches.push(batch);
+        }
     }
     batches.sort_by(|a, b| a.source.source_path.cmp(&b.source.source_path));
     Ok(batches)

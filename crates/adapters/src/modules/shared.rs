@@ -325,7 +325,14 @@ pub fn reader_error_code(e: &crate::readers::jsonl::ReaderError) -> &'static str
         ReaderError::Changed(_) => "changed",
         ReaderError::Parse(_) => "parse",
         ReaderError::DamagedLine(_) => "damaged_line",
+        ReaderError::Panic => "reader_panic",
     }
+}
+
+/// Run one independent file read without letting a panic escape into the rest of the pass.
+pub fn guarded<T>(read: impl FnOnce() -> T) -> Result<T, crate::readers::jsonl::ReaderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .map_err(|_| crate::readers::jsonl::ReaderError::Panic)
 }
 
 /// What is said about a file of `source` that could not be read or understood. A file over a limit and
@@ -343,6 +350,7 @@ pub fn failure_diagnostic(
         }
         ReaderError::Limit(_) => format!("Skipped, too large (over 64 MiB): {file}"),
         ReaderError::DamagedLine(_) => format!("Not updated, damaged line in {file}"),
+        ReaderError::Panic => format!("Not updated, reader failed unexpectedly in {file}"),
         other => other.to_string(),
     };
     armillary_model::ImportDiagnostic {
@@ -362,6 +370,16 @@ pub fn left_out_diagnostic(source: &SourceProvenance, count: usize) -> armillary
         message: format!("Left out {what} in {}", source.source_path),
         retryable: false,
     }
+}
+
+/// The fixed failed batch of one independent file whose reader panicked.
+pub fn panic_file_batch(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    relative_path: &str,
+) -> ImportBatch {
+    failed_file_batch(adapter, source, context, relative_path, &crate::readers::jsonl::ReaderError::Panic)
 }
 
 /// A Failed batch for one source file that could not be read or understood. CONTRACT.md: a failed
