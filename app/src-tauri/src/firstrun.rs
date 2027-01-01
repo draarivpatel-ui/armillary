@@ -704,6 +704,7 @@ pub fn aider_project_files_status(app: tauri::AppHandle) -> Result<bool, String>
 /// the started services perform their ordinary import; no project folder is watched either way.
 #[tauri::command]
 pub fn aider_project_files_set(app: tauri::AppHandle, allowed: bool) -> Result<bool, String> {
+    let _start = crate::archive_api::START_OR_DELETE.lock().unwrap_or_else(|e| e.into_inner());
     let data_dir = app_data_dir(&app)?;
     let allowed = record_project_files_in(&data_dir, allowed)?;
     crate::launch::stop_background_services(&app);
@@ -1306,6 +1307,25 @@ mod tests {
         assert_eq!(old.consented_at, Some(1));
         assert_eq!(old.completed_at, Some(2));
         assert_eq!(old.declined_at, None, "0.1.12 still reads the file because unknown fields are ignored");
+    }
+
+    #[test]
+    fn the_two_disclosures_are_independent_until_the_plaque_is_accepted() {
+        use crate::archive_api::consent::{project_files_told, told_login_shell};
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for (name, expected) in [("toldLoginShell", (true, false)), ("toldProjectFiles", (false, true))] {
+            let mut state = serde_json::json!({"version":1,"consentedAt":1,"completedAt":2});
+            state[name] = true.into();
+            std::fs::write(d.join("firstrun.json"), state.to_string()).unwrap();
+            assert_eq!((told_login_shell(d), project_files_told(d)), expected);
+            record_project_files_in(d, !expected.1).unwrap();
+            assert_eq!((told_login_shell(d), project_files_told(d)), (expected.0, !expected.1));
+            record_consent_in(d, true, 3).unwrap();
+            assert!(told_login_shell(d) && project_files_told(d));
+            record_consent_in(d, false, 4).unwrap();
+            assert!(!told_login_shell(d) && !project_files_told(d));
+        }
     }
 
     #[test]

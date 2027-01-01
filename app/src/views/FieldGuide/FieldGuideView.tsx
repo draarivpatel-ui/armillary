@@ -776,7 +776,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                             <p>
                               {aiderProjectFiles
                                 ? "Reads only `.aider.chat.history.md` in projects already named by other imported chats; projects in macOS protected document folders are not read."
-                                : "Aider's chat files in project folders are not read."}
+                                : "Aider's chat files in project folders are not read. Chats already copied stay in the archive."}
                             </p>
                             <Button
                               size="sm"

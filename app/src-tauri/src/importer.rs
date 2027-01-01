@@ -1552,10 +1552,11 @@ impl Importer {
 
     /// Run one already discovered agent with the same environment choice as the other watcher imports.
     fn run_agent_inferred(&self, targets: &[ImportTarget], agent_id: &str, emit: &dyn Fn(ImportPayload)) {
-        let base_env = orrery_adapters::env::SystemEnvironment;
-        let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => self.run_reporting(targets, Some(agent_id), &ScopedEnvironment { base: &base_env, home }, emit),
-            None => self.run_reporting(targets, Some(agent_id), &base_env, emit),
+        let (base_env, _) = crate::archive_api::scope::detection_env();
+        let base = base_env.as_ref();
+        let _ = match infer_home_dir(targets, base) {
+            Some(home) => self.run_reporting(targets, Some(agent_id), &ScopedEnvironment { base, home }, emit),
+            None => self.run_reporting(targets, Some(agent_id), base, emit),
         };
     }
 
