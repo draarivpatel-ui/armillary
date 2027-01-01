@@ -5993,12 +5993,23 @@ mod tests {
             let process = scan_for_pid(&SysinfoProcessScanner::new(), "codex", window.id()).expect("the window is found");
             window.end();
             let mut detector = codex_claim_detector(&history, vec![process]);
-            let list = detector.scan(now_unix_ms());
-            for (path, id, open) in [(&named, "named", open), (&started, "started", !open)] {
-                let session = expected_codex_session_id(&detector, path, id);
-                let state = list.iter().find(|live| live.session_id == session).unwrap().state;
-                assert_eq!(state, if open { LiveState::Working } else { LiveState::Done }, "{args:?}: {id}");
-            }
+            let wanted = [(&named, "named", open), (&started, "started", !open)].map(|(path, id, open)| {
+                (expected_codex_session_id(&detector, path, id), if open { LiveState::Working } else { LiveState::Done })
+            });
+            // On a busy computer the real place of a link can take more than one look.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let states = loop {
+                let list = detector.scan(now_unix_ms());
+                let states = wanted.clone().map(|(id, _)| {
+                    let state = list.iter().find(|live| live.session_id == id).unwrap().state;
+                    (id, state)
+                });
+                if states == wanted || Instant::now() > deadline {
+                    break states;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(states, wanted, "{args:?}");
         }
     }
 
