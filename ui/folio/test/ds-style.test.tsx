@@ -36,6 +36,14 @@ describe("Folio presentation (DS)", () => {
     expect(FOLIO_CSS).toMatch(/\.folio-head__title \{[^}]*overflow-wrap: anywhere/);
   });
 
+  it("breaks unbroken words in the reading text and the contents instead of running past the paper", () => {
+    // one long token is wider than the reading column and the rail; anywhere breaks it inside both
+    expect(FOLIO_CSS).toMatch(/\.folio-body \{[^}]*overflow-wrap: anywhere/);
+    expect(FOLIO_CSS).toMatch(/\.folio-toc__link \{[^}]*overflow-wrap: anywhere/);
+    // code and diffs keep their sideways scroll: their pre forbids wrapping, so the wrap never reaches them
+    expect(FOLIO_CSS).toMatch(/\.folio-diff__body \{[^}]*white-space: pre/);
+  });
+
   it("puts the find field below the title when there is too little room beside it", () => {
     const rule = FOLIO_CSS.match(/@media \(max-width: (\d+)px\) \{\s*\.folio-head \{ flex-direction: column;/);
     // the app opens 1280 wide, and there the field stays beside the title
