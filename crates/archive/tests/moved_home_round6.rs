@@ -130,6 +130,30 @@ fn suppress(archive: &Archive, batch: &mut ImportBatch, partners: &[StoreIdentit
     suppress_moved_home_copies(archive, batch, partners).unwrap()
 }
 
+#[test]
+fn moved_claude_machine_row_needs_the_same_transcript_to_match_an_old_user_row() {
+    let archive = archive_with("claude-code");
+    let mut old = source("/default-home");
+    old.adapter_version = "1.4.0".into();
+    let mut moved = source("/moved-home");
+    moved.adapter_version = "1.9.3".into();
+    let words = ["machine context", "answer"];
+    let stored = normalized(&old, "claude-code", "chat-x", &words);
+    archive.import_batch(&batch(old.clone(), vec![stored])).unwrap();
+    let reading = |source: &SourceProvenance| {
+        let mut session = normalized(source, "claude-code", "chat-x", &words);
+        session.messages[0].role = "system".into();
+        batch(source.clone(), vec![session])
+    };
+    let partners = [old.store.clone()];
+    assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 0, "different bytes");
+    moved.checkpoint.digest = old.checkpoint.digest;
+    let mut changed = reading(&moved);
+    changed.sessions[0].messages[1].blocks = vec![ContentBlock::Text { text: "another answer".into() }];
+    assert_eq!(suppress(&archive, &mut changed, &partners), 0, "different content");
+    assert_eq!(suppress(&archive, &mut reading(&moved), &partners), 1, "unchanged isMeta record");
+}
+
 /// One chat in two folders, each entry with its own taken-back part. `go_on` makes the moved
 /// chat a chat of its own.
 fn two_entries_each_with_a_part(agent_id: &str) -> (Archive, SourceProvenance, SourceProvenance, ImportBatch) {
