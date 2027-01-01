@@ -1,5 +1,5 @@
-//! A rollout has a plain and a cold representation. Only the plain one is
-//! authoritative if both exist (codex-rs/rollout/src/compression.rs).
+//! A rollout has plain and compressed representations. Both are copies: only a readable
+//! true byte extension may hide a shorter one.
 use crate::boundary::{ReadBoundary, MAX_SOURCE_BYTES};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
@@ -11,11 +11,6 @@ use std::path::{Path, PathBuf};
 /// The agents that keep Codex rollouts. Open Interpreter is a fork with a home folder of its own.
 pub fn keeps_rollouts(agent: &str) -> bool {
     matches!(agent, "codex-cli" | "open-interpreter")
-}
-
-pub(crate) fn shadowed(agent: &str, file: &Path) -> bool {
-    keeps_rollouts(agent) && file.extension().is_some_and(|e| e == "zst")
-        && file.with_extension("").is_file()
 }
 
 /// Called only on bytes already obtained through ReadBoundary. Bound both the
@@ -57,9 +52,6 @@ pub(crate) fn prefix_shadowed(agent: &str, files: &[PathBuf], boundary: &ReadBou
     }
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for file in files {
-        if shadowed(agent, file) {
-            continue;
-        }
         if let Some((_, id)) = rollout(file) {
             groups.entry(id.to_string()).or_default().push(file.clone());
         }
@@ -611,7 +603,14 @@ mod tests {
         let hidden = prefix_shadowed("codex-cli", &files, &boundary);
         assert_eq!(hidden, HashSet::from([short_path.clone()]));
 
+        // A compressed copy can be the readable extension, too. The shorter plain copy is the one left out.
+        let zst_path = temp.path().join(format!("rollout-2026-12-01T12-00-00-{THREAD}.jsonl.zst"));
+        std::fs::write(&zst_path, zstd::encode_all(long.as_bytes(), 3).unwrap()).unwrap();
+        let files = vec![short_path.clone(), zst_path.clone()];
+        assert_eq!(prefix_shadowed("codex-cli", &files, &boundary), HashSet::from([short_path.clone()]));
+
         // A damaged extension is not proof: the intact shorter copy is still delivered.
+        let files = vec![short_path.clone(), long_path.clone()];
         std::fs::write(&long_path, format!("{short}{{not json}}\n")).unwrap();
         assert!(prefix_shadowed("codex-cli", &files, &boundary).is_empty());
 

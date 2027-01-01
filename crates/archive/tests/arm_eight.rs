@@ -127,6 +127,23 @@ fn fuller_archived_continuation_copy_is_used() {
     assert!(display(&a).iter().any(|s| s == "newanswer"));
 }
 
+
+#[test]
+fn a_compressed_true_extension_is_delivered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    first(p);
+    let plain = p.join(format!("sessions/2026/12/01/rollout-2026-12-01T12-00-00-{THREAD}.jsonl"));
+    let short = fs::read_to_string(&plain).unwrap();
+    let long = format!("{}{}\n", short, visible(7, "later", "laterwords"));
+    fs::write(p.join(format!("sessions/2026/12/01/rollout-2026-12-01T12-00-00-{THREAD}.jsonl.zst")), zstd::encode_all(long.as_bytes(), 3).unwrap()).unwrap();
+    let a = Archive::in_memory().unwrap();
+    read(&a, "codex-cli", p, 1);
+    let all = all_display(&a);
+    assert!(all.iter().any(|s| s == "oldanswer"), "{all:?}");
+    assert!(all.iter().any(|s| s == "laterwords"), "{all:?}");
+}
+
 #[test]
 fn divergent_copies_reach_the_archive_and_archived_growth_survives() {
     let tmp = tempfile::tempdir().unwrap();

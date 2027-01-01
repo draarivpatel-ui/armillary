@@ -87,7 +87,7 @@ impl AdapterEngine {
             let files = select_files(&root, &patterns)?;
             let prefix_shadowed = codex::prefix_shadowed(&adapter.id, &files, &boundary);
             for file in &files {
-                if codex::shadowed(&adapter.id, file) || prefix_shadowed.contains(file) {
+                if prefix_shadowed.contains(file) {
                     continue;
                 }
                 let relative = file
@@ -209,7 +209,7 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !codex::shadowed(&adapter.id, file) && !prefix_shadowed.contains(file) {
+            if !prefix_shadowed.contains(file) {
                 manifest.push((file, relative));
             }
         }
