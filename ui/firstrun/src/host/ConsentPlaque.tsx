@@ -13,6 +13,7 @@ export interface ConsentPlaqueProps {
 const READS = [
   "Session histories your agents already keep",
   "The one Aider history file in projects already named by imported chats",
+  "When you open Armillary from the Dock or Finder, it asks your login shell where your agents keep their folders. This runs your shell's startup files.",
   "Agent settings, rules and MCP config files",
   "Which agents are installed (it checks for their apps and commands)",
   "Running agent processes, for the live Orrery",

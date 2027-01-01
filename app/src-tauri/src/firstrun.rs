@@ -580,10 +580,13 @@ pub fn record_consent_in(data_dir: &Path, accepted: bool, now_ms: i64) -> Result
         // The current plaque names Aider's project-local history file. An older consent file
         // without this field is not upgraded silently; the Field Guide button is the other opt-in.
         state.told_project_files = Some(true);
+        state.told_login_shell = Some(true);
     } else {
         state.consented_at = None;
         state.declined_at = Some(now_ms);
         state.completed_at = Some(now_ms);
+        state.told_project_files = None;
+        state.told_login_shell = None;
     }
     write_consent(data_dir, &state)?;
     Ok(status_of(&state))
@@ -715,13 +718,25 @@ pub fn firstrun_plan() -> FirstRunPlan {
     plan_core(&SystemEnvironment)
 }
 
+fn prepare_shell_env_unless_scoped(data_dir: &Path) {
+    let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref())
+        && crate::archive_api::consent::told_login_shell(data_dir)
+    {
+        orrery_adapters::shell_env::prepare();
+    }
+}
+
 #[tauri::command]
 pub fn firstrun_consent(app: tauri::AppHandle, accepted: bool) -> Result<FirstRunStatus, String> {
-    let status = record_consent_in(&app_data_dir(&app)?, accepted, now_ms())?;
+    let data_dir = app_data_dir(&app)?;
+    let status = record_consent_in(&data_dir, accepted, now_ms())?;
     if !accepted {
         // Withdrawing consent (Not now, also on a Replay) stops the watcher, the live detector and
         // any running import at once; nothing reads the agent folders after this.
         crate::launch::stop_background_services(&app);
+    } else {
+        prepare_shell_env_unless_scoped(&data_dir);
     }
     Ok(status)
 }
@@ -747,6 +762,11 @@ pub async fn firstrun_scan(
     let emitter = app.clone();
     let aider_project_files = crate::archive_api::consent::project_files_told(&data_dir);
     let (done, targets) = tauri::async_runtime::spawn_blocking(move || {
+        if !consent_recorded(&data_dir) {
+            return Err("consent not recorded".to_string());
+        }
+        prepare_shell_env_unless_scoped(&data_dir);
+        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_secs(5));
         // Detection and discovery honour ARMILLARY_DETECT_SCOPE=home (captures and tests never see
         // this machine's installed apps or PATH outside the temporary HOME).
         let (env, fs) = crate::archive_api::scope::detection_env();
@@ -1286,6 +1306,50 @@ mod tests {
         assert_eq!(old.consented_at, Some(1));
         assert_eq!(old.completed_at, Some(2));
         assert_eq!(old.declined_at, None, "0.1.12 still reads the file because unknown fields are ignored");
+    }
+
+    #[test]
+    fn login_shell_disclosure_is_written_for_new_consent_only() {
+        let old = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(old.path()).unwrap();
+        std::fs::write(
+            old.path().join("firstrun.json"),
+            r#"{"version":1,"consentedAt":100,"completedAt":200,"declinedAt":null}"#,
+        )
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(old.path().join("firstrun.json")).unwrap())
+                .unwrap();
+        assert!(
+            raw.get("toldLoginShell").is_none(),
+            "an old consent has no shell disclosure field"
+        );
+        assert!(
+            !crate::archive_api::consent::told_login_shell(old.path()),
+            "an old consent does not allow the shell lookup"
+        );
+
+        let accepted = tempfile::tempdir().unwrap();
+        record_consent_in(accepted.path(), true, 300).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(accepted.path().join("firstrun.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw["toldLoginShell"], true,
+            "accepting the new first screen records the shell disclosure"
+        );
+        assert!(crate::archive_api::consent::told_login_shell(accepted.path()));
+
+        let declined = tempfile::tempdir().unwrap();
+        record_consent_in(declined.path(), false, 400).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(declined.path().join("firstrun.json")).unwrap())
+                .unwrap();
+        assert_ne!(
+            raw["toldLoginShell"], true,
+            "Not now never records the shell disclosure"
+        );
+        assert!(!crate::archive_api::consent::told_login_shell(declined.path()));
     }
 
     // 5 ------------------------------------------------------------------------------------

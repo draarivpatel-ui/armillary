@@ -428,12 +428,26 @@ impl Archive {
     /// `import_batch`, unless the archive was emptied after `emptied` was read. A batch can wait for seconds for
     /// its turn to write, and what was read before a reset must not come into the new archive.
     pub fn import_batch_since(&self, batch: &ImportBatch, emptied: usize) -> Result<ImportOutcome> {
-        self.write_batch(batch, Some(emptied))
+        self.write_batch(batch, Some(emptied), &[])
+    }
+    /// `import_batch_since`, with the stores that form a default/moved pair with the batch's
+    /// store, so the removal question can reach across them inside the write transaction.
+    pub fn import_batch_since_paired(
+        &self,
+        batch: &ImportBatch,
+        emptied: usize,
+        partners: &[StoreIdentity],
+    ) -> Result<ImportOutcome> {
+        self.write_batch(batch, Some(emptied), partners)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
-        self.write_batch(batch, None)
+        self.write_batch(batch, None, &[])
     }
-    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>) -> Result<ImportOutcome> {
+    /// `import_batch`, with the paired stores, see `import_batch_since_paired`.
+    pub fn import_batch_paired(&self, batch: &ImportBatch, partners: &[StoreIdentity]) -> Result<ImportOutcome> {
+        self.write_batch(batch, None, partners)
+    }
+    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>, partners: &[StoreIdentity]) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.to_write();
         if since.is_some_and(|since| since != self.emptied()) {
@@ -459,7 +473,7 @@ impl Archive {
         }
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
-        let result = Self::apply_batch(&tx, batch, Pass { again, ..Pass::default() }, &mut notice);
+        let result = Self::apply_batch(&tx, batch, Pass { again, partners, ..Pass::default() }, &mut notice);
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
             Err(_) => notice.is_some(),
@@ -527,7 +541,7 @@ impl Archive {
         // A removed conversation is treated as absent from every later reading, while the source
         // checkpoint still advances. Keeping the complete list in `pass` preserves the ownership rules
         // for the conversations that remain in the batch.
-        let removed = removed_in_batch(tx, batch)?;
+        let removed = removed_in_batch(tx, batch, pass.partners)?;
         if !removed.is_empty() {
             let filtered = without_removed(batch, &removed);
             let listed = pass.listed.unwrap_or(&batch.sessions);
@@ -724,7 +738,7 @@ impl Archive {
         } else {
             (batch, replay)
         };
-        let removed = removed_in_batch(tx, batch)?;
+        let removed = removed_in_batch(tx, batch, pass.partners)?;
         if !removed.is_empty() {
             let filtered = without_removed(batch, &removed);
             let listed = pass.listed.unwrap_or(&shared.sessions);
@@ -2962,6 +2976,10 @@ struct Pass<'a> {
     waiting: bool,
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
+    /// The stores that form a default/moved pair with this batch's store. Only the importer
+    /// knows them; the removal question across paired folders is asked with them inside the
+    /// write transaction, so a removal made while the import ran is seen.
+    partners: &'a [StoreIdentity],
 }
 /// Whether this source already links the document whose durable id is made from its file.
 /// The title is presentation only and is never part of recognition.
@@ -2999,13 +3017,58 @@ fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Re
     }
     Ok(ids)
 }
-/// Sessions in this reading whose content-free ids are remembered as removed.
-fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
+/// Sessions in this reading whose content-free ids are remembered as removed. The question is
+/// asked here, inside the write transaction, in one place: a removal made while the import was
+/// still reading its folders is seen. A paired folder's mark counts as well, unless the agent's
+/// ids are only unique inside one database, and it never counts against a session this store
+/// already holds as a chat of its own.
+fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch, partners: &[StoreIdentity]) -> Result<BTreeSet<String>> {
     let mut removed = BTreeSet::new();
     let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
     for n in &batch.sessions {
         if stmt.exists(params![n.session.id.as_str()])? {
             removed.insert(n.session.id.clone());
+        }
+    }
+    if partners.is_empty() {
+        return Ok(removed);
+    }
+    for n in &batch.sessions {
+        if removed.contains(&n.session.id)
+            || crate::moved_home::IDS_UNIQUE_ONLY_PER_DATABASE.contains(&n.session.agent_id.as_str())
+        {
+            continue;
+        }
+        let Some(native) = n.session.native_id.as_deref() else {
+            continue;
+        };
+        if stored_session(tx, &n.session.id)?.is_some() {
+            continue;
+        }
+        for partner in partners {
+            if partner.namespace != batch.source.store.namespace
+                || partner.profile_id != batch.source.store.profile_id
+            {
+                continue;
+            }
+            let other_id = stable_session_id(&partner.id, native);
+            if stmt.exists(params![other_id.as_str()])? {
+                // A mark on the partner's taken-back part can come from removing the partner's
+                // whole chat, and then it says nothing about this folder's part. It counts only
+                // when the partner's chat itself is not marked: a part removed alone stays away,
+                // while the part of a chat that lives on comes in.
+                if let Some(main_native) = native.strip_suffix("#taken-back") {
+                    let main_here = stable_session_id(&batch.source.store.id, main_native);
+                    if stored_session(tx, &main_here)?.is_some() {
+                        let partner_main = stable_session_id(&partner.id, main_native);
+                        if stmt.exists(params![partner_main.as_str()])? {
+                            continue;
+                        }
+                    }
+                }
+                removed.insert(n.session.id.clone());
+                break;
+            }
         }
     }
     Ok(removed)

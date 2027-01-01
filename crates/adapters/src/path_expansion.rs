@@ -1,6 +1,44 @@
 use crate::env::{Environment, TargetOs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Documented variables that move an agent's data or history folder. They are additional
+/// locations: the default folders stay supported whether these variables are set or not.
+pub const MOVED_HOME_VARS: [&str; 13] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "QWEN_HOME",
+    "QWEN_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "GOOSE_PATH_ROOT",
+    "CRUSH_DATA_DIR",
+    "KIMI_CODE_HOME",
+    "HERMES_HOME",
+    "PI_SESSIONS_DIR",
+    "INTERPRETER_HOME",
+    "QODER_CONFIG_DIR",
+];
+
+pub fn is_moved_home_var(name: &str) -> bool {
+    MOVED_HOME_VARS.contains(&name)
+}
+
+/// Whether a pattern starts at a variable. Such a variable must expand to an absolute path;
+/// a relative or empty value is ignored rather than interpreted inside the archive root.
+pub fn env_rooted(pattern: &str) -> bool {
+    pattern.starts_with('$') || pattern.starts_with('%')
+}
+
+/// True for an absolute path on any supported OS, whatever OS the process runs on.
+pub fn absolute_any_os(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with('/') || s.starts_with("\\\\") || (s.len() > 2 && s.as_bytes()[1] == b':')
+}
+
+fn nonempty_var(env: &dyn Environment, key: &str) -> Option<String> {
+    env.var(key).filter(|value| !value.is_empty())
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathError {
@@ -25,7 +63,7 @@ pub fn expand_path(
         if let Some(end) = expanded[abs_start + 1..].find('%') {
             let abs_end = abs_start + 1 + end;
             let var_name = &expanded[abs_start + 1..abs_end];
-            if let Some(val) = env.var(var_name) {
+            if let Some(val) = nonempty_var(env, var_name) {
                 expanded.replace_range(abs_start..=abs_end, &val);
                 win_start = abs_start + val.len();
             } else {
@@ -41,7 +79,7 @@ pub fn expand_path(
         if let Some(end) = expanded[start + 2..].find('}') {
             let abs_end = start + 2 + end;
             let var_name = &expanded[start + 2..abs_end];
-            if let Some(val) = env.var(var_name) {
+            if let Some(val) = nonempty_var(env, var_name) {
                 expanded.replace_range(start..=abs_end, &val);
             } else {
                 return Err(PathError::UnresolvedEnv(var_name.to_string()));
@@ -72,7 +110,7 @@ pub fn expand_path(
             }
             if end_pos > abs_pos + 1 {
                 let var_name = &expanded[abs_pos + 1..end_pos];
-                if let Some(val) = env.var(var_name) {
+                if let Some(val) = nonempty_var(env, var_name) {
                     expanded.replace_range(abs_pos..end_pos, &val);
                     i = abs_pos + val.len();
                     continue;

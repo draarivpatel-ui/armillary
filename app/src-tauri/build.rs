@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "agents_list",
     "config_list",
     "live_list",
+    "live_scan_ready",
     // embedded terminal
     "pty_open",
     "pty_write",

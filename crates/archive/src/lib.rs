@@ -7,6 +7,7 @@
 pub mod archive;
 pub mod error;
 pub mod model;
+pub mod moved_home;
 pub mod schema;
 
 pub use archive::usage::{UsageFilter, UsageReport, UsageReportRow};
@@ -15,4 +16,5 @@ pub use archive::{
     SessionActivity, SessionFilter, SessionHead, FIRST_TEXT_MAX_CHARS, HIT_END, HIT_START,
 };
 pub use error::{ArchiveError, Result};
+pub use moved_home::suppress_moved_home_copies;
 pub use model::*;

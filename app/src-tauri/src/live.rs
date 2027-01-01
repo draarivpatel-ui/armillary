@@ -1239,6 +1239,7 @@ impl LiveDetector {
         // Only consecutive observations count toward the same wait.
         self.state_tracker = next_tracker;
         self.previous_claims = next_claims;
+        remember_live_scan(&results);
         Some(results)
     }
 
@@ -1254,13 +1255,18 @@ impl LiveDetector {
             return out;
         }
 
-        let sys_env = orrery_adapters::env::SystemEnvironment;
-        let os = orrery_adapters::env::TargetOs::current();
+        let (scoped_env, _scoped_fs) = crate::archive_api::scope::detection_env();
+        let os = scoped_env.os();
 
         for pattern in &agent.history_patterns {
-            let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, &sys_env) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => pattern.clone(),
+            let expanded_pattern = match orrery_adapters::path_expansion::expand_path(pattern, os, scoped_env.as_ref()) {
+                Ok(p) if orrery_adapters::path_expansion::env_rooted(pattern)
+                    && !orrery_adapters::path_expansion::absolute_any_os(&p) => continue,
+                Ok(p) => match orrery_adapters::engine::glob_text_for(pattern, &p, os) {
+                    Some(text) => text,
+                    None => continue,
+                },
+                Err(_) => continue,
             };
 
             // Every match must really sit under the pattern's fixed folder, must not be a link,
@@ -1940,6 +1946,33 @@ pub fn now_unix_ms() -> i64 {
 }
 
 static GLOBAL_DETECTOR: OnceLock<Mutex<LiveDetector>> = OnceLock::new();
+static LAST_SCAN: OnceLock<Mutex<Vec<Live>>> = OnceLock::new();
+
+fn last_scan_cell() -> &'static Mutex<Vec<Live>> {
+    LAST_SCAN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_live_scan(list: &[Live]) {
+    *last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()) = list.to_vec();
+    FIRST_SCAN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+static FIRST_SCAN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the detector finished at least one scan since services last started. Until then an
+/// empty answer only means "not looked yet", never "no agent is running".
+pub fn first_scan_done() -> bool {
+    FIRST_SCAN_DONE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn cached_live_scan() -> Vec<Live> {
+    last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_cached_live_scan() {
+    last_scan_cell().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FIRST_SCAN_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub fn get_global_detector() -> &'static Mutex<LiveDetector> {
     GLOBAL_DETECTOR.get_or_init(|| {
@@ -2089,12 +2122,26 @@ pub fn live_list_in(
 }
 
 #[tauri::command]
+pub fn live_scan_ready(app: tauri::AppHandle) -> Result<bool, crate::archive_api::ApiError> {
+    let data_dir = crate::archive_api::app_data_dir_of(&app)?;
+    crate::archive_api::consent::require(&data_dir)?;
+    Ok(first_scan_done())
+}
+
+#[tauri::command]
 pub fn live_list(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::archive_api::CoreState>,
 ) -> Result<Vec<Live>, crate::archive_api::ApiError> {
     let data_dir = crate::archive_api::app_data_dir_of(&app)?;
-    live_list_in(&data_dir, get_global_detector(), &state.archive)
+    crate::archive_api::consent::require(&data_dir)?;
+    // The command answers from the background scan. It never walks a history folder itself:
+    // a disappeared network disk can delay that worker, but never the window. The next
+    // `live:update` event carries the fresh list when the worker finishes.
+    let removed = state.archive.removed_sessions_nonblocking();
+    let mut list = cached_live_scan();
+    mark_removed_sessions(&mut list, &removed);
+    Ok(list)
 }
 
 #[cfg(test)]

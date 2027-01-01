@@ -43,11 +43,15 @@ pub mod consent {
         /// Older consent files do not have this field, and older app versions ignore it when it is there.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub told_project_files: Option<bool>,
+        /// Whether the consent text the person accepted told them about the login-shell lookup.
+        /// Missing means an older consent, and the shell is not asked.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub told_login_shell: Option<bool>,
     }
 
     impl Default for ConsentFile {
         fn default() -> Self {
-            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None }
+            Self { version: 1, consented_at: None, completed_at: None, declined_at: None, told_project_files: None, told_login_shell: None }
         }
     }
 
@@ -62,6 +66,11 @@ pub mod consent {
     /// True only when `consentedAt` is a number.
     pub fn recorded(data_dir: &Path) -> bool {
         read(data_dir).consented_at.is_some()
+    }
+
+    /// True only when the accepted first screen included the login-shell sentence.
+    pub fn told_login_shell(data_dir: &Path) -> bool {
+        read(data_dir).told_login_shell == Some(true)
     }
 
     /// Background services may start at launch only when the user consented AND finished the first
@@ -2106,7 +2115,7 @@ mod tests {
     fn two_divergent_cline_documents_count_and_the_removed_copy_stays_out() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join(".cline/data");
-        let target = ImportTarget {adapter:orrery_adapters::get_builtin_adapter("cline").unwrap(),data_dirs:vec![root.clone()]};
+        let target = ImportTarget {adapter:orrery_adapters::get_builtin_adapter("cline").unwrap(),data_dirs:vec![root.clone()], notes: vec![] };
         let state = CoreState::new(Arc::new(Archive::in_memory().unwrap()),vec![target]);
         let save = |folder:&str, text:&str| {
             let d = root.join(folder).join("s");

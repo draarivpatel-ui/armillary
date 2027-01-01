@@ -75,6 +75,8 @@ export interface LiveListResult {
   projects: LiveProject[];
   sessions: LiveSession[];
   telemetry: LiveTelemetry;
+  /** False until the detector's first scan since the last start has finished. */
+  scanComplete?: boolean;
 }
 
 /**
@@ -162,6 +164,14 @@ export async function liveList(): Promise<Live[]> {
 
 /** Older name kept for existing callers. */
 export const live_list = liveList;
+
+/** Whether the detector finished its first scan since services started. Without a core the mock answers at once. */
+export async function liveScanReady(): Promise<boolean> {
+  if (!isCoreAvailable()) return true;
+  return call<boolean>("live_scan_ready").catch(() =>
+    call<boolean>("live_scan_ready").catch(() => false),
+  );
+}
 
 /** `live:update`: the detector's full current list whenever it changes. */
 export function onLiveUpdate(handler: (list: Live[]) => void): Promise<Unsubscribe> {
@@ -439,15 +449,19 @@ export async function watchLiveModel(
   onError: (error: unknown) => void,
 ): Promise<Unsubscribe> {
   let latest = 0;
-  const publish = (request: Promise<LiveListResult>) => {
+  const publish = (request: Promise<LiveListResult>, scanComplete: boolean) => {
     const generation = ++latest;
     request.then(
-      (model) => { if (generation === latest) onModel(model); },
+      (model) => { if (generation === latest) onModel({ ...model, scanComplete }); },
       (error) => { if (generation === latest) onError(error); },
     );
   };
-  const off = await onLiveUpdate((lives) => publish(liveModelFor(lives)));
-  if (!latest) publish(fetchLiveList());
+  // A live:update can only exist after a scan finished, so updates are always complete answers.
+  const off = await onLiveUpdate((lives) => publish(liveModelFor(lives), true));
+  if (!latest) {
+    const ready = await liveScanReady();
+    if (!latest) publish(fetchLiveList(), ready);
+  }
   return off;
 }
 

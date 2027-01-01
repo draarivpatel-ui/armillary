@@ -9,6 +9,7 @@ children_count_own_usage = true
 store_namespace = "claude-history"
 homepage = "https://code.claude.com"
 docs_url = "https://docs.anthropic.com/en/docs/agents-and-tools/claude-code"
+# CLAUDE_CONFIG_DIR is documented at https://code.claude.com/docs/en/claude-directory.
 
 [detection]
 binaries = ["claude"]
@@ -19,30 +20,36 @@ version_args = ["--version"]
 
 [detection.paths.macos]
 data_folders = [
+    "$CLAUDE_CONFIG_DIR/projects",
     "~/.claude/projects",
     "~/Library/Application Support/Claude/local-agent-mode-sessions"
 ]
 config_files = [
+    "$CLAUDE_CONFIG_DIR/settings.json",
     "~/.claude/settings.json",
     "~/.claude.json"
 ]
 
 [detection.paths.linux]
 data_folders = [
+    "$CLAUDE_CONFIG_DIR/projects",
     "~/.claude/projects",
     "~/.config/Claude/local-agent-mode-sessions"
 ]
 config_files = [
+    "$CLAUDE_CONFIG_DIR/settings.json",
     "~/.claude/settings.json",
     "~/.claude.json"
 ]
 
 [detection.paths.windows]
 data_folders = [
+    "%CLAUDE_CONFIG_DIR%\\projects",
     "%USERPROFILE%\\.claude\\projects",
     "%APPDATA%\\Claude\\local-agent-mode-sessions"
 ]
 config_files = [
+    "%CLAUDE_CONFIG_DIR%\\settings.json",
     "%USERPROFILE%\\.claude\\settings.json",
     "%USERPROFILE%\\.claude.json"
 ]
@@ -54,9 +61,9 @@ source_unit = "file_per_session"
 fixture_paths = ["projects/*/*.jsonl", "projects/*/*/subagents/agent-*.jsonl"]
 
 [history_sources.paths]
-macos = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
-linux = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
-windows = ["%USERPROFILE%\\.claude\\projects\\*\\*.jsonl", "%USERPROFILE%\\.claude\\projects\\*\\*\\subagents\\agent-*.jsonl"]
+macos = ["$CLAUDE_CONFIG_DIR/projects/*/*.jsonl", "$CLAUDE_CONFIG_DIR/projects/*/*/subagents/agent-*.jsonl", "~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+linux = ["$CLAUDE_CONFIG_DIR/projects/*/*.jsonl", "$CLAUDE_CONFIG_DIR/projects/*/*/subagents/agent-*.jsonl", "~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/agent-*.jsonl"]
+windows = ["%CLAUDE_CONFIG_DIR%\\projects\\*\\*.jsonl", "%CLAUDE_CONFIG_DIR%\\projects\\*\\*\\subagents\\agent-*.jsonl", "%USERPROFILE%\\.claude\\projects\\*\\*.jsonl", "%USERPROFILE%\\.claude\\projects\\*\\*\\subagents\\agent-*.jsonl"]
 
 [history_sources.mapping.session]
 id = "/sessionId"

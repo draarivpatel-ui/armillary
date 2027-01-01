@@ -241,7 +241,7 @@ where
 pub fn detection_env() -> (Box<dyn Environment>, Box<dyn FileSystem>) {
     detection_pair(
         std::env::var(SCOPE_VAR).ok().as_deref(),
-        SystemEnvironment,
+        orrery_adapters::shell_env::ShellPathEnvironment::new(SystemEnvironment),
         SystemFileSystem,
     )
 }
