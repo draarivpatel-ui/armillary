@@ -550,8 +550,8 @@ fn live_sessions_are_seen_by_the_real_detector_and_can_swing_to_waiting() {
     // waiting signals are native records at the end of the file
     let claude_waiting = f.manifest["live"].as_array().unwrap().iter().find(|e| e["state"] == "waiting" && e["agent"] == "claude-code").unwrap();
     let codex_waiting = f.manifest["live"].as_array().unwrap().iter().find(|e| e["state"] == "waiting" && e["agent"] == "codex-cli").unwrap();
-    assert!(is_waiting_record("claude-code", &f.home.join(claude_waiting["path"].as_str().unwrap())));
-    assert!(is_waiting_record("codex-cli", &f.home.join(codex_waiting["path"].as_str().unwrap())));
+    assert_eq!(is_waiting_record("claude-code", &f.home.join(claude_waiting["path"].as_str().unwrap())), Some(true));
+    assert_eq!(is_waiting_record("codex-cli", &f.home.join(codex_waiting["path"].as_str().unwrap())), Some(true));
 
     let mut det = detector(&f.home);
     let live = det.scan(NOW_MS);

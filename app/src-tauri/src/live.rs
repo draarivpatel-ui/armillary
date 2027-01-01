@@ -429,73 +429,91 @@ fn codex_server_of<'a>(processes: &'a [ProcessInfo], file_path: &Path, mtime_ms:
 enum Turn {
     /// The chat names the start of its last turn and no end. A crash leaves the same behind.
     Open,
+    /// The same, and a call in this turn has no output yet: it runs, or Codex asks for an approval.
+    InCall,
     /// The last turn has an end, or the chat names no turn at all.
     Ended,
     /// Neither was found in the part that is read.
     NotKnown,
 }
 
-/// The last turn of a rollout, as far as it was read.
+/// The last turn of a rollout, as far as its whole lines were read.
 struct CodexTurn {
     turn: Turn,
-    /// All whole lines up to here are read, and `mark` is what stands right before it.
+    /// The calls of an open turn that have no output yet.
+    calls: Vec<String>,
+    /// The end of the last whole line, and what stands right before it. Empty without a whole line.
     read_to: u64,
     mark: Vec<u8>,
 }
 
 impl CodexTurn {
     /// Long output can lie between the start and now, so a larger part of the file is read when the
-    /// end of it names neither. A file that only grew is read from where the last look ended.
+    /// end of it names neither. `before` is the place in a file that only grew since.
     fn read(path: &Path, before: Option<Self>) -> Option<Self> {
         let mut file = open_history_file(path)?;
         let len = file.metadata().ok()?.len();
-        let (floor, known) = before
-            .filter(|before| {
-                read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
-                    .is_some_and(|bytes| bytes == before.mark)
-            })
-            .map_or((0, Turn::Ended), |before| (before.read_to, before.turn));
-        let mut from = len;
-        let mut tail = Vec::new();
-        let mut turn = None;
+        let before = before.filter(|before| {
+            read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
+                .is_some_and(|bytes| bytes == before.mark)
+        });
+        let start = before.unwrap_or(Self { turn: Turn::Ended, calls: Vec::new(), read_to: 0, mark: Vec::new() });
         for window in [64 << 10, 1 << 20, 16 << 20] {
-            from = len.saturating_sub(window).max(floor);
-            tail = read_part(&mut file, from, len)?;
-            turn = last_turn_event(&tail).or((from == floor).then_some(known));
-            if turn.is_some() {
-                break;
-            }
+            let from = len.saturating_sub(window).max(start.read_to);
+            let mut lines = read_part(&mut file, from, len)?;
+            lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
+            let (turn, calls) = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                (Turn::NotKnown, _) if from > start.read_to && window < 16 << 20 => continue,
+                found => found,
+            };
+            let mark = if lines.is_empty() && from == start.read_to {
+                start.mark
+            } else {
+                lines[lines.len().saturating_sub(64)..].to_vec()
+            };
+            return Some(Self { turn, calls, read_to: from + lines.len() as u64, mark });
         }
-        let whole = tail.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
-        Some(Self {
-            turn: turn.unwrap_or(Turn::NotKnown),
-            read_to: from + whole as u64,
-            mark: tail[whole.saturating_sub(64)..whole].to_vec(),
-        })
+        None
     }
 }
 
+/// `None` when not all of it could be read.
 fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
     use std::io::Read;
+    let size = to.checked_sub(from)?;
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(from)).ok()?;
-    file.take(to.checked_sub(from)?).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    file.take(size).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
 }
 
-/// The state of the last turn named in these lines. `None` when they name no turn.
-fn last_turn_event(lines: &[u8]) -> Option<Turn> {
-    lines.rsplit(|byte| *byte == b'\n').find_map(|line| {
-        let record = serde_json::from_slice::<RecordTypeProbe>(line).ok()?;
-        if record.record_type.as_deref() != Some("event_msg") {
-            return None;
+/// The state of the last turn in these lines and its calls without an output. `before` is what is
+/// known of the lines in front of them, if anything is.
+fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> (Turn, Vec<String>) {
+    let mut answered = HashSet::new();
+    let mut open = Vec::new();
+    for line in lines.rsplit(|byte| *byte == b'\n') {
+        let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
+            continue;
+        };
+        match (record.as_str(), payload.payload_type.as_deref().unwrap_or_default(), payload.call_id) {
+            ("event_msg", "task_started" | "turn_started", _) => return (Turn::Open, open),
+            ("event_msg", "task_complete" | "turn_complete" | "turn_aborted", _) => return (Turn::Ended, Vec::new()),
+            ("response_item", kind, Some(id)) if kind.ends_with("_output") => {
+                answered.insert(id);
+            }
+            ("response_item", kind, Some(id)) if kind.ends_with("_call") && !answered.contains(&id) => open.push(id),
+            _ => {}
         }
-        match record.payload?.payload_type?.as_str() {
-            "task_started" | "turn_started" => Some(Turn::Open),
-            "task_complete" | "turn_complete" | "turn_aborted" => Some(Turn::Ended),
-            _ => None,
+    }
+    match before {
+        Some(before) if before.turn == Turn::Open => {
+            open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
+            (Turn::Open, open)
         }
-    })
+        Some(before) => (before.turn, Vec::new()),
+        None => (Turn::NotKnown, Vec::new()),
+    }
 }
 
 /// What Claude Code says about one of its own processes, in `<its folder>/sessions/<pid>.json`.
@@ -562,10 +580,10 @@ impl ClaudeSays {
         }
     }
 
-    fn is_about(&self, home: Option<usize>, header: &SessionHeader, path: &Path) -> bool {
+    fn is_about(&self, home: Option<usize>, id: Option<&str>, path: &Path) -> bool {
         Some(self.home) == home
-            && match &header.session_id {
-                Some(id) => *id == self.session_id,
+            && match id {
+                Some(id) => id == self.session_id,
                 // The first lines can come without an id, but the file always has its name.
                 None => path.file_stem().is_some_and(|name| name == self.session_id.as_str()),
             }
@@ -998,6 +1016,15 @@ impl Stamp {
             unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
         }
     }
+
+    /// Whether this is the same file as before, only longer. Windows gives no file number here.
+    fn grew_from(&self, before: &Self) -> bool {
+        #[cfg(unix)]
+        let same_file = (self.unix.0, self.unix.1) == (before.unix.0, before.unix.1);
+        #[cfg(not(unix))]
+        let same_file = false;
+        same_file && self.len > before.len
+    }
 }
 
 /// What a look learned of one history file. The next look uses it again when the stamp is the same,
@@ -1006,7 +1033,10 @@ struct Learned {
     stamp: Stamp,
     /// The file was written so lately that a clock with coarse steps could hide another write.
     fresh: bool,
-    header: SessionHeader,
+    /// When a look first found this stamp, by the clock of the looks.
+    first_seen_ms: i64,
+    /// `None` when the file could not be read. Then the next look tries again.
+    header: Option<SessionHeader>,
     waiting: Option<bool>,
     /// The last turn of a Codex chat, and whether it was read for this stamp.
     turn: Option<CodexTurn>,
@@ -1015,39 +1045,53 @@ struct Learned {
 
 /// Files beyond this number are read at every look. One takes about 1.4 KB here, so all 28 MB.
 const MAX_LEARNED: usize = 20_000;
-/// A longer id or folder name is no usual one and is not kept.
+/// Longer ids and folder names are no usual ones and are not kept.
 const MAX_LEARNED_TEXT: usize = 1024;
 const COARSE_CLOCK_MS: i64 = 3_000;
 
 impl Learned {
     fn look(agent_id: &str, path: &Path, stamp: &Stamp, now_ms: i64, before: Option<Learned>) -> Self {
+        let same = before.as_ref().filter(|known| known.stamp == *stamp);
+        let first_seen_ms = same.map_or(now_ms, |known| known.first_seen_ms.min(now_ms));
         match before {
-            Some(known) if known.stamp == *stamp && !known.fresh => known,
+            Some(known) if known.stamp == *stamp && !known.fresh && known.header.is_some() => Self { first_seen_ms, ..known },
             before => Self {
                 stamp: stamp.clone(),
-                fresh: now_ms - stamp.mtime_ms < COARSE_CLOCK_MS,
+                fresh: now_unix_ms() - stamp.mtime_ms < COARSE_CLOCK_MS,
+                first_seen_ms,
                 header: parse_session_header(agent_id, path),
                 waiting: None,
-                turn: before.and_then(|known| known.turn),
+                turn: before.filter(|known| stamp.grew_from(&known.stamp))
+                    .and_then(|known| known.turn)
+                    .filter(|turn| !turn.mark.is_empty()),
                 turn_is_read: false,
             },
         }
     }
 
     fn is_short(&self) -> bool {
-        [&self.header.session_id, &self.header.cwd].into_iter().flatten().all(|text| text.len() <= MAX_LEARNED_TEXT)
+        let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
+        let calls = self.turn.iter().flat_map(|turn| &turn.calls);
+        header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
     }
 
     fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
-        *self.waiting.get_or_insert_with(|| is_waiting_record(agent_id, path))
+        if self.waiting.is_none() {
+            self.waiting = is_waiting_record(agent_id, path);
+        }
+        self.waiting == Some(true)
     }
 
     fn codex_turn(&mut self, path: &Path) -> Turn {
         if !self.turn_is_read {
             self.turn = CodexTurn::read(path, self.turn.take());
-            self.turn_is_read = true;
+            self.turn_is_read = self.turn.is_some();
         }
-        self.turn.as_ref().map_or(Turn::NotKnown, |read| read.turn)
+        match &self.turn {
+            Some(read) if read.turn == Turn::Open && !read.calls.is_empty() => Turn::InCall,
+            Some(read) => read.turn,
+            None => Turn::NotKnown,
+        }
     }
 }
 
@@ -1282,7 +1326,7 @@ impl LiveDetector {
 
         // Taken out, so a look that is stopped forgets what it knew: then nothing may be read any more.
         let mut learned = std::mem::take(&mut self.learned);
-        let clock_ms = now_unix_ms();
+        let mut next_learned = HashMap::new();
         let mut results = Vec::new();
         let mut next_tracker = HashMap::new();
         let mut next_claims = HashMap::new();
@@ -1347,11 +1391,10 @@ impl LiveDetector {
                 let mtime_ms = stamp.mtime_ms;
                 let index = files_seen.len();
                 let before = learned.remove(&(agent_index, file_path.clone()));
-                let seen = Learned::look(&agent.agent_id, &file_path, &stamp, clock_ms, before);
-                let native_id = seen
-                    .header
-                    .session_id
-                    .clone()
+                let seen = Learned::look(&agent.agent_id, &file_path, &stamp, now_ms, before);
+                let header = seen.header.as_ref();
+                let native_id = header
+                    .and_then(|header| header.session_id.clone())
                     .unwrap_or_else(|| file_path.to_string_lossy().to_string());
                 let session_id = contract_session_id(
                     agent,
@@ -1360,7 +1403,7 @@ impl LiveDetector {
                     Some(&self.config.history_roots),
                     &mut stores,
                 );
-                let project_root = seen.header.cwd.clone();
+                let project_root = header.and_then(|header| header.cwd.clone());
                 files_seen.push((file_path.clone(), seen));
 
                 if seen_sessions.contains_key(&session_id) {
@@ -1379,7 +1422,8 @@ impl LiveDetector {
                     HashSet::new()
                 } else {
                     let home = claude_home(&file_path).and_then(|name| home_of.get(name).copied().flatten());
-                    says.iter().filter(|(_, own)| own.is_about(home, &files_seen[index].1.header, &file_path)).map(|(pid, _)| *pid).collect()
+                    let id = files_seen[index].1.header.as_ref().and_then(|header| header.session_id.as_deref());
+                    says.iter().filter(|(_, own)| own.is_about(home, id, &file_path)).map(|(pid, _)| *pid).collect()
                 };
                 if let Some(own) = running_processes.iter()
                     .filter(|p| own_processes.contains(&p.pid))
@@ -1599,6 +1643,17 @@ impl LiveDetector {
                             at: Some(mtime_ms),
                         }],
                     )
+                } else if quiet_turn == Some(Turn::InCall) {
+                    (
+                        LiveState::Unknown,
+                        Confidence::Low,
+                        vec![Evidence {
+                            kind: "call_without_output".to_string(),
+                            detail: format!("Codex may be waiting for you or running a tool; no writes for {elapsed_secs}s"),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
                 } else if quiet_turn == Some(Turn::Open) && !in_server && quiet_ms < active_window_ms {
                     (
                         LiveState::Working,
@@ -1606,7 +1661,7 @@ impl LiveDetector {
                         vec![Evidence {
                             kind: "turn_without_end".to_string(),
                             detail: format!(
-                                "Process {} is open and the last turn has no end yet; no writes for {elapsed_secs}s. Codex does not write down when it waits for an answer",
+                                "Process {} is open and the last turn has no end yet; no writes for {elapsed_secs}s",
                                 pid.unwrap_or_default()
                             ),
                             native_event_id: None,
@@ -1689,8 +1744,8 @@ impl LiveDetector {
                 });
             }
             // Newest first, so beyond the limit it is the oldest that are read again.
-            let room = MAX_LEARNED.saturating_sub(self.learned.len());
-            self.learned.extend(files_seen.into_iter()
+            let room = MAX_LEARNED.saturating_sub(next_learned.len());
+            next_learned.extend(files_seen.into_iter()
                 .filter(|(_, seen)| seen.is_short())
                 .take(room)
                 .map(|(path, seen)| ((agent_index, path), seen)));
@@ -1699,6 +1754,7 @@ impl LiveDetector {
         if !remember_live_scan(&results, stop) {
             return None;
         }
+        self.learned = next_learned;
         // Only consecutive observations count toward the same wait.
         self.state_tracker = next_tracker;
         self.previous_claims = next_claims;
@@ -2168,20 +2224,22 @@ fn history_reader(file: fs::File) -> BufReader<fs::File> {
     reader
 }
 
-fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
+/// `None` when the file could not be read.
+fn parse_session_header(agent_id: &str, file_path: &Path) -> Option<SessionHeader> {
     if orrery_adapters::credentials::is_credential_file(file_path) {
-        return SessionHeader::default();
+        return Some(SessionHeader::default());
     }
 
-    let file = match open_history_file(file_path) {
-        Some(f) => f,
-        None => return SessionHeader::default(),
-    };
-
-    let reader = history_reader(file);
+    let reader = history_reader(open_history_file(file_path)?);
     let mut header = SessionHeader::default();
 
-    for line in reader.lines().map_while(Result::ok).take(20) {
+    for line in reader.lines().take(20) {
+        let line = match line {
+            Ok(line) => line,
+            // Not text, so there is no header to find.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(_) => return None,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2222,7 +2280,7 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         }
     }
 
-    header
+    Some(header)
 }
 
 #[derive(Deserialize)]
@@ -2236,6 +2294,7 @@ struct RecordTypeProbe {
 struct PayloadTypeProbe {
     #[serde(rename = "type")]
     payload_type: Option<String>,
+    call_id: Option<String>,
     item: Option<ItemTypeProbe>,
 }
 
@@ -2245,19 +2304,11 @@ struct ItemTypeProbe {
     item_type: Option<String>,
 }
 
-pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
-    if orrery_adapters::credentials::is_credential_file(file_path) {
-        return false;
-    }
-
-    let line = match read_last_non_empty_line(file_path) {
-        Some(l) => l,
-        None => return false,
-    };
-
-    let probe: RecordTypeProbe = match serde_json::from_str(&line) {
-        Ok(p) => p,
-        Err(_) => return false,
+/// `None` when the file has no line that could be read.
+pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> Option<bool> {
+    let line = read_last_non_empty_line(file_path)?;
+    let Ok(probe) = serde_json::from_str::<RecordTypeProbe>(&line) else {
+        return Some(false);
     };
 
     let r_type = probe.record_type.as_deref().unwrap_or_default();
@@ -2273,7 +2324,7 @@ pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
         .and_then(|i| i.item_type.as_deref())
         .unwrap_or_default();
 
-    if agent_id == "claude-code" {
+    Some(if agent_id == "claude-code" {
         matches!(
             r_type,
             "permission_prompt"
@@ -2321,7 +2372,7 @@ pub fn is_waiting_record(agent_id: &str, file_path: &Path) -> bool {
         )
     } else {
         false
-    }
+    })
 }
 
 pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
@@ -2943,8 +2994,8 @@ mod tests {
         let file = dir.path().join("session.jsonl");
         let record = r#"{"type":"permission_prompt","sessionId":"s","cwd":"/app"}"#;
         fs::write(&file, format!("\u{feff}{record}\r\n")).unwrap();
-        assert_eq!(parse_session_header("claude-code", &file).session_id.as_deref(), Some("s"));
-        assert!(is_waiting_record("claude-code", &file));
+        assert_eq!(parse_session_header("claude-code", &file).unwrap().session_id.as_deref(), Some("s"));
+        assert_eq!(is_waiting_record("claude-code", &file), Some(true));
     }
 
     #[test]
@@ -2956,7 +3007,7 @@ mod tests {
             "{\"type\":\"user\",\"sessionId\":\"s4\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}\n{\"type\":\"permission_prompt\",\"sessionId\":\"s4\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:05Z\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -2968,7 +3019,7 @@ mod tests {
             "{\"type\":\"user\",\"sessionId\":\"s5\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}\n{\"type\":\"idle_prompt\",\"sessionId\":\"s5\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:05Z\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -2980,7 +3031,7 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c1\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"request_approval\"}}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("codex-cli", &session_file));
+        assert_eq!(is_waiting_record("codex-cli", &session_file), Some(true));
     }
 
     #[test]
@@ -2992,7 +3043,7 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c2\",\"cwd\":\"/app\",\"timestamp\":\"2026-10-12T15:00:00Z\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"waiting_for_input\"}}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("codex-cli", &session_file));
+        assert_eq!(is_waiting_record("codex-cli", &session_file), Some(true));
     }
 
     #[test]
@@ -3004,7 +3055,7 @@ mod tests {
             "{\"type\":\"permission_prompt\",\"sensitive_secret_content\":\"SUPER_SECRET_USER_INPUT_DO_NOT_READ\"}\n",
         ).unwrap();
 
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -3016,7 +3067,7 @@ mod tests {
         assert!(orrery_adapters::credentials::is_credential_file(&auth_file));
         assert_eq!(read_first_non_empty_line(&auth_file), None);
         assert_eq!(read_last_non_empty_line(&auth_file), None);
-        assert!(!is_waiting_record("claude-code", &auth_file));
+        assert_eq!(is_waiting_record("claude-code", &auth_file), None);
     }
 
     struct CountingScanner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -3076,7 +3127,7 @@ mod tests {
         std::os::unix::fs::symlink(outer.path(), root.join("linkdir")).unwrap();
 
         let link = root.join("session.jsonl");
-        assert_eq!(parse_session_header("claude-code", &link).session_id, None);
+        assert_eq!(parse_session_header("claude-code", &link).and_then(|header| header.session_id), None);
         assert_eq!(read_first_non_empty_line(&link), None);
         assert_eq!(read_last_non_empty_line(&link), None);
 
@@ -3106,7 +3157,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, "{\"type\":\"user\",\"sessionId\":\"CANARY_REFUSED\",\"cwd\":\"/canary\"}\n").unwrap();
         }
-        assert_eq!(parse_session_header("claude-code", &session).session_id.as_deref(), Some("KEYCHAIN_APP_SID"));
+        assert_eq!(parse_session_header("claude-code", &session).unwrap().session_id.as_deref(), Some("KEYCHAIN_APP_SID"));
         let mut found = Vec::new();
         find_session_files_recursively(&root, &mut found);
         let names: Vec<_> = found.iter().map(|(p, _)| p.clone()).collect();
@@ -4005,7 +4056,7 @@ mod tests {
         let last_line = read_last_non_empty_line(&session_file);
         assert!(last_line.is_some());
         assert!(last_line.unwrap().contains("idle_prompt"));
-        assert!(is_waiting_record("claude-code", &session_file));
+        assert_eq!(is_waiting_record("claude-code", &session_file), Some(true));
     }
 
     #[test]
@@ -6160,8 +6211,126 @@ mod tests {
         assert_eq!(CodexTurn::read(&path, Some(first)).unwrap().turn, Turn::Ended);
     }
 
+    fn codex_call(kind: &str, id: &str) -> String {
+        format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"{kind}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    fn add_text(path: &Path, text: &str, mtime: SystemTime) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn codex_window(cwd: &str, start: SystemTime) -> ProcessInfo {
+        let mut window = started_process(78, cwd, start);
+        window.binary = "codex".to_string();
+        window
+    }
+
     fn before(now: SystemTime, secs: u64) -> SystemTime {
         now - Duration::from_secs(secs)
+    }
+
+    /// The last turn is changed, and the lines after it are the same. What a detector that knew the
+    /// chat says is what one says that never saw it.
+    #[test]
+    fn a_codex_chat_that_did_more_than_grow_is_read_from_its_end_again() {
+        let now = SystemTime::now();
+        let event = |kind: &str| format!("{:80}\n", format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}"));
+        for (old, new) in [("task_started", "task_complete"), ("task_complete", "task_started")] {
+            for another_file in [false, true] {
+                let dir = tempdir().unwrap();
+                let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &[]);
+                let first_line = fs::read_to_string(&path).unwrap();
+                let detector = || codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+                let mut knew = detector();
+                fs::write(&path, format!("{first_line}{}{}", event(old), event("token_count"))).unwrap();
+                add_text(&path, "", before(now, 30));
+                let first = knew.scan(ms(now))[0].state;
+                let place = if another_file { dir.path().join("restored") } else { path.clone() };
+                fs::write(&place, format!("{first_line}{}{}", event(new), event("token_count"))).unwrap();
+                if another_file {
+                    add_text(&place, &event("token_count"), before(now, 30));
+                    fs::rename(&place, &path).unwrap();
+                }
+                add_text(&path, "", before(now, 30));
+                let (after, fresh) = (knew.scan(ms(now))[0].state, detector().scan(ms(now))[0].state);
+                assert_ne!(first, fresh);
+                assert_eq!(after, fresh, "{old} became {new}, another file: {another_file}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_written_line_is_no_place_to_go_on_from() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &["task_started"]);
+        let whole = fs::read_to_string(&path).unwrap();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+        add_text(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}", before(now, 30));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working, "the line has no end yet");
+        fs::write(&path, format!("{whole}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"more\":1}}}}\n")).unwrap();
+        add_text(&path, "", before(now, 30));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+        // One line that is longer than what is read: nothing to go on from, and then its end comes.
+        fs::write(&path, "x".repeat(17 << 20)).unwrap();
+        let read = CodexTurn::read(&path, None).unwrap();
+        assert!(read.turn == Turn::NotKnown && read.mark.is_empty());
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let mut known = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert_eq!(known.codex_turn(&path), Turn::NotKnown);
+        add_text(&path, "\n", before(now, 30));
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        assert!(Learned::look("codex-cli", &path, &stamp, ms(now), Some(known)).turn.is_none());
+    }
+
+    #[test]
+    fn a_read_that_failed_is_tried_again_at_the_next_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 30, &["task_started", "request_approval"]);
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let away = dir.path().join("away");
+        let mut known = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert_eq!(known.codex_turn(&away), Turn::NotKnown);
+        assert!(!known.is_waiting("codex-cli", &away));
+        let mut next = Learned::look("codex-cli", &path, &stamp, ms(now) + 2_000, Some(known));
+        assert_eq!(next.codex_turn(&path), Turn::Open);
+        assert!(next.is_waiting("codex-cli", &path));
+        let known = Learned::look("codex-cli", &away, &stamp, ms(now), None);
+        let next = Learned::look("codex-cli", &path, &stamp, ms(now) + 2_000, Some(known));
+        assert!(format!("{:?}", next.header).contains("/elsewhere"), "{:?}", next.header);
+        // A part that is shorter than it was said to be is no answer.
+        let mut file = fs::File::open(&path).unwrap();
+        assert_eq!(read_part(&mut file, 0, stamp.len + 1), None);
+    }
+
+    #[test]
+    fn a_codex_call_without_an_output_may_wait_for_the_person() {
+        let now = SystemTime::now();
+        let state = |calls: &str, later: i64| {
+            let dir = tempdir().unwrap();
+            let path = codex_home(dir.path(), "sessions", "chat", "/proj", 150, &["task_started"]);
+            add_text(&path, calls, before(now, 150));
+            add_codex_events(&path, &["token_count"], before(now, 150));
+            let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+            let live = detector.scan(ms(now) + later).remove(0);
+            (live.state, live.evidence[0].detail.contains("waiting for you or running a tool"))
+        };
+        let (open, done) = (|id| codex_call("function_call", id), |id| codex_call("function_call_output", id));
+        let turn = |kind: &str| format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\"}}}}\n");
+        let (maybe, works) = ((LiveState::Unknown, true), (LiveState::Working, false));
+        assert_eq!(state(&open("a"), 0), maybe);
+        assert_eq!(state(&open("a"), -40_000), works, "110 s are not quiet yet");
+        assert_eq!(state(&(open("a") + &done("a")), 0), works, "it thinks");
+        assert_eq!(state(&(open("a") + &done("a") + &open("b")), 0), maybe);
+        assert_eq!(state(&(open("a") + &open("b") + &done("b")), 0), maybe, "b is answered, a is not");
+        assert_eq!(state(&(codex_call("custom_tool_call", "c")), 0), maybe);
+        assert_eq!(state(&(codex_call("custom_tool_call", "c") + &codex_call("custom_tool_call_output", "c")), 0), works);
+        assert_eq!(state(&(open("a") + &turn("turn_aborted") + &turn("task_started")), 0), works, "a was in another turn");
+        assert_eq!(state(&(open("a") + &turn("task_complete")), 0), (LiveState::Idle, false));
     }
 
     #[test]
@@ -6188,6 +6357,23 @@ mod tests {
         });
         assert_eq!(opened, 0);
         assert!(!remember_live_scan(&[], &|| true));
+    }
+
+    #[test]
+    fn a_stop_at_the_second_agent_forgets_the_first_one_too() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        claude_folder(dir.path(), &[("first", 30)], now);
+        codex_home(dir.path(), "sessions", "other", "/elsewhere", 25, &["task_started"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600))]);
+        detector.config.history_roots.insert("claude-code".into(), dir.path().join("projects"));
+        detector.config.history_roots.insert("codex-cli".into(), dir.path().join("sessions"));
+        let opened = OPENED.with(|opened| opened.get());
+        STOP_AT.with(|at| at.set(Some((opened + 2, &STOP))));
+        assert!(detector.scan_until(ms(now), &|| STOP.load(std::sync::atomic::Ordering::SeqCst)).is_none());
+        STOP_AT.with(|at| at.set(None));
+        assert!(detector.learned.is_empty());
     }
 
     thread_local! {
@@ -6283,7 +6469,9 @@ mod tests {
         let mut seed = 7u32;
         for step in 0..400 {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            match (seed >> 16) % 8 {
+            match (seed >> 16) % 10 {
+                8 => text += &codex_call("function_call", &format!("call-{}", step % 7)),
+                9 => text += &codex_call("function_call_output", &format!("call-{}", step % 5)),
                 0 => text += &event("task_started"),
                 1 => text += &event("task_complete"),
                 // Half of a line now, the other half at the next step.
@@ -6300,8 +6488,11 @@ mod tests {
             }
             fs::write(&path, &text).unwrap();
             known = CodexTurn::read(&path, known);
-            let at_once = CodexTurn::read(&path, None).unwrap().turn;
-            assert_eq!(known.as_ref().unwrap().turn, at_once, "step {step}");
+            let at_once = CodexTurn::read(&path, None).unwrap();
+            let in_parts = known.as_ref().unwrap();
+            assert_eq!(in_parts.turn, at_once.turn, "step {step}");
+            let sorted = |read: &CodexTurn| { let mut calls = read.calls.clone(); calls.sort(); calls };
+            assert_eq!(sorted(in_parts), sorted(&at_once), "step {step}");
         }
     }
 
