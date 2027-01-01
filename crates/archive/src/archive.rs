@@ -4507,6 +4507,7 @@ mod tests {
         assert_eq!(a.schema_version().unwrap(), schema::LATEST_VERSION);
         assert_eq!(a.agents().unwrap()[0].id, "test");
         assert_eq!(a.stats().unwrap().agents, 1);
+        assert!(a.source_session_ids("missing").unwrap().is_empty());
         assert!(a.messages_page("missing", 1, 0).unwrap().items.is_empty());
         assert!(a.session_heads(&["missing"]).unwrap().is_empty());
         assert!(a.search("needle", &SearchFilter::default()).unwrap().is_empty());

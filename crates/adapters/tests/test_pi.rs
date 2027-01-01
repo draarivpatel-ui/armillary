@@ -1,9 +1,11 @@
 use orrery_adapters::adapter_spec::AdapterDef;
-use orrery_adapters::boundary::ReadBoundary;
+use orrery_adapters::boundary::{with_read_stop, ReadBoundary};
 use orrery_adapters::engine::{AdapterEngine, SourceContext};
 use orrery_adapters::model::{ReadStatus, StoreIdentity};
 use orrery_adapters::modules::dispatch_module_batches;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use tempfile::tempdir;
 
 fn pi_adapter() -> AdapterDef {
@@ -16,6 +18,51 @@ fn pi_adapter() -> AdapterDef {
     let toml =
         std::fs::read_to_string(repo_root.join("crates/adapters/src/builtins/pi.toml")).unwrap();
     AdapterDef::from_toml(&toml).unwrap()
+}
+
+#[test]
+fn a_panic_reading_one_pi_parent_keeps_the_chats_before_and_after_it() {
+    let dir = tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        let mut header = serde_json::json!({"type":"session","version":3,"id":name});
+        if name == "b" {
+            header["parentSession"] = "c.jsonl".into();
+        }
+        let row = serde_json::json!({
+            "type":"message","id":"u1","parentId":null,
+            "message":{"role":"user","content":name}
+        });
+        std::fs::write(dir.path().join(format!("{name}.jsonl")), format!("{header}\n{row}\n")).unwrap();
+    }
+    let adapter = pi_adapter();
+    let context = SourceContext {
+        store: StoreIdentity::new("pi-history", "fixture://pi-history", "synthetic"),
+        approved_roots: vec![dir.path().to_path_buf()],
+        installation_id: None,
+        generation: 1,
+        revision: 1,
+    };
+    let boundary = ReadBoundary::new(&context.approved_roots).unwrap();
+    // Files are sorted. After opening a and b, the third read is b's parent
+    // lookup inside parse_pi_file. Let c's own read succeed.
+    let reads = Cell::new(0);
+    let fault = Rc::new(move || {
+        reads.set(reads.get() + 1);
+        assert_ne!(reads.get(), 3, "synthetic failure reading a Pi parent");
+        false
+    });
+    let batches = with_read_stop(fault, || {
+        dispatch_module_batches("pi", &adapter, &adapter.history_sources[0], &context, &boundary, dir.path())
+    }).unwrap();
+    assert_eq!(batches.len(), 3);
+    assert_eq!(batches[1].read_status, ReadStatus::Failed);
+    assert_eq!(batches[1].source.source_path, "b.jsonl");
+    assert_eq!(batches[1].diagnostics[0].code, "reader_panic");
+    assert!(batches[1].sessions.is_empty());
+    for (index, name) in [(0, "a"), (2, "c")] {
+        assert_eq!(batches[index].read_status, ReadStatus::Complete);
+        assert_eq!(batches[index].sessions[0].session.native_id.as_deref(), Some(name));
+    }
 }
 
 #[test]
