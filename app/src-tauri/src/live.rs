@@ -114,14 +114,14 @@ impl SysinfoProcessScanner {
 }
 
 fn live_process_refresh_kind() -> sysinfo::ProcessRefreshKind {
-    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The working
-    // folder and command line are read every time: either can be wrong for a process first
-    // seen between fork and exec, and a process can change its folder while it runs.
+    // The convenience refresh keeps memory, CPU, disk, executable and tasks. The program, the
+    // working folder and the command line are read every time: each can be wrong for a process
+    // first seen between fork and exec, and a process can change its folder while it runs.
     sysinfo::ProcessRefreshKind::nothing()
         .with_memory()
         .with_cpu()
         .with_disk_usage()
-        .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+        .with_exe(sysinfo::UpdateKind::Always)
         .with_tasks()
         .with_user(sysinfo::UpdateKind::OnlyIfNotSet)
         .with_cwd(sysinfo::UpdateKind::Always)
@@ -6646,6 +6646,27 @@ mod tests {
         assert!(scanner.scan(&process_rules(&["codex"])).iter().all(|p| p.pid != updater.id()));
         server.end();
         updater.end();
+    }
+
+    /// Codex starts its server by a fork and an exec, and a look can fall in between.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_server_first_seen_before_its_program_is_found_later() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("codex-home/packages/app-server-daemon/releases/0.180.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = compile_sleep_program(&bin, "codex");
+        let go = root.join("go");
+        let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done; exec '{}' app-server --managed-daemon", go.display(), program.display());
+        let server = spawn_codex(Path::new("/bin/sh"), &root, &["-c", &script]);
+        let scanner = SysinfoProcessScanner::new();
+        let rules = process_rules(&["codex"]);
+        assert!(scanner.scan(&rules).iter().all(|p| p.pid != server.id()));
+        fs::write(&go, "").unwrap();
+        let found = scan_for_pid(&scanner, "codex", server.id()).map(|p| (p.binary, p.cwd));
+        server.end();
+        assert_eq!(found, Some((CODEX_SERVER.to_string(), Some(root.join("codex-home")))));
     }
 
     #[cfg(unix)]
