@@ -1649,10 +1649,14 @@ impl LiveDetector {
                 let idle_threshold_ms = (self.config.idle_threshold_secs * 1000) as i64;
                 // A subagent has no state of its own. It is listed only while its file is being written,
                 // and not after its answer: the window it ran in can stay open for hours.
-                if shares_parent_process
-                    && (quiet_ms >= idle_threshold_ms || files_seen[index].1.subagent_has_answered(&file_path))
-                {
-                    continue;
+                // One that a window before this one left behind ended with that window.
+                if shares_parent_process {
+                    let could_write = running_processes.iter().any(|p| {
+                        own_processes.contains(&p.pid) && (started_before(p, mtime_ms) || starts_later(p, now_ms))
+                    });
+                    if !could_write || quiet_ms >= idle_threshold_ms || files_seen[index].1.subagent_has_answered(&file_path) {
+                        continue;
+                    }
                 }
                 let own_status = own_status.filter(|_| !shares_parent_process);
                 let expires_at = Some(mtime_ms + active_window_ms);
@@ -4784,6 +4788,27 @@ mod tests {
             fs::write(&subagent, text).unwrap();
             assert_eq!(seen(&mut detector, &subagent, "agent-one", now), expected, "after {line}");
         }
+    }
+
+    #[test]
+    fn a_subagent_left_by_a_killed_window_is_not_working_when_the_chat_is_resumed() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let wrote = now - Duration::from_secs(20);
+        claude_folder(dir.path(), &[("parent", 20)], now);
+        let subagent = write_claude_subagent(&dir.path().join("projects/-proj"), "parent", "agent-one", wrote);
+        let resumed = now - Duration::from_secs(5);
+        let older = now - Duration::from_secs(300);
+        claude_status(dir.path(), 41, "parent", older, "busy");
+        claude_status(dir.path(), 42, "parent", resumed, "waiting");
+        let mut detector = claim_detector(&dir.path().join("projects"), vec![started_process(42, "/proj", resumed)]);
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now), None);
+        // While the window that started it is open too, it can still be at work.
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![
+            started_process(41, "/proj", older),
+            started_process(42, "/proj", resumed),
+        ]));
+        assert_eq!(seen(&mut detector, &subagent, "agent-one", now).map(|(state, _)| state), Some(LiveState::Working));
     }
 
     #[test]
