@@ -1435,7 +1435,7 @@ jobs:
           index = Path('app/index.html')
           s = index.read_text()
           needle = '<script type="module" src="/src/main.tsx"></script>'
-          inject = '<script>window.__TAURI_INTERNALS__={invoke:function(){},transformCallback:function(){return 0}};</script>\n    ' + needle
+          inject = '<script>window.__TAURI_INTERNALS__={invoke:function(){},transformCallback:function(){return 0}};window.__ARMILLARY_NOW__=1798653600000;</script>\n    ' + needle
           if '__TAURI_INTERNALS__' not in s:
               if needle not in s:
                   raise SystemExit('index.html module script not found')
@@ -1512,10 +1512,6 @@ jobs:
                 "op": "waitFor",
                 "selector": "[data-testid=\"almanac-session-item\"]",
                 "timeoutMs": 180000
-              },
-              {
-                "op": "click",
-                "selector": "[data-testid=\"almanac-session-item\"]"
               },
               {
                 "op": "key",
@@ -1769,6 +1765,7 @@ jobs:
           cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json
 
       - name: Upload measurements
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: arm-scale-measurements
@@ -1782,6 +1779,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload the compressed archive
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: arm-scale-archive-zst
