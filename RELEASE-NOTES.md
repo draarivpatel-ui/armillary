@@ -1,3 +1,10 @@
+# Unreleased
+
+## What changed since 0.2.0
+
+- **Narrow Almanac windows keep the date picker beside the other filters.** Session details use the width under the status mark, and the token table shortens long agent and model names instead of growing sideways. Full model names remain in tooltips.
+- **The Folio export note stays with the export controls.** A right click outside an open long title folds it again.
+
 # Armillary 0.2.0
 
 7 January 2027
@@ -9,8 +16,6 @@ This release is for Apple silicon Macs. Download `Armillary-0.2.0.dmg` or `Armil
 - The Field Guide can import ChatGPT and Claude conversations from a ZIP or JSON file. A later export adds new messages only if the saved part still matches. If an earlier message changed, Armillary keeps the first copy and tells you how many chats changed.
 - **Every view starts with its title alone.** The small labels above the titles and the helper lines under them are gone.
 - **The Field Guide buttons stay at the right edge when they move below the title.** More counts of one now use singular words.
-- **Narrow Almanac windows keep the date picker beside the other filters.** Session details use the width under the status mark, and the token table shortens long agent and model names instead of growing sideways. Full model names remain in tooltips.
-- **The Folio export note stays with the export controls.** A right click outside an open long title folds it again.
 
 # Armillary 0.1.16
 
