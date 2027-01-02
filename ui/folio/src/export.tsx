@@ -26,6 +26,12 @@ export interface ExportOptions {
   theme?: Theme;
 }
 
+export function agentLabel(id: string): string {
+  if (id === "chatgpt-export") return "ChatGPT export";
+  if (id === "claude-export") return "Claude export";
+  return id;
+}
+
 function fileSafeAgent(agentId: string): string {
   const safe = agentId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   return safe || "agent";
@@ -182,7 +188,7 @@ function noteMarkdown(note: MarginalNote): string {
 function usageLine(session: NormalizedSession["session"]): string {
   return [
     `**model** ${modelLabel(session)}`,
-    `**agent** ${session.agent_id}`,
+    `**agent** ${agentLabel(session.agent_id)}`,
     tokensLabel(session),
     `${session.turns} turns`,
     formatDuration(session.started_at, session.ended_at, session.status),
@@ -326,7 +332,7 @@ async function renderArticleHtmlProgressively(prepared: PreparedHtml): Promise<s
 
 function renderPageHtml(prepared: PreparedHtml, articleHtml: string): string {
   const { source, theme } = prepared;
-  const meta = `${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`;
+  const meta = `${agentLabel(source.session.agent_id)} . ${modelLabel(source.session)} . ${source.session.turns} turns`;
   const duration = formatDuration(source.session.started_at, source.session.ended_at, source.session.status);
   return `<div class="folio-shell folio-shell--no-rail" data-theme="${theme}"><header class="folio-head"><div><h1 class="folio-head__title">${escapeHtmlText(titleLabel(source.session))}</h1><p class="folio-head__meta">${escapeHtmlText(meta)}</p></div></header><article class="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">${articleHtml}</article><footer class="folio-foot" role="contentinfo"><span class="folio-foot__model">${escapeHtmlText(modelLabel(source.session))}</span><span class="folio-foot__count">${escapeHtmlText(tokensLabel(source.session))}</span><span class="folio-foot__item">${escapeHtmlText(`${source.session.turns} turns`)}</span><span class="folio-foot__item">${escapeHtmlText(duration)}</span></footer></div>`;
 }

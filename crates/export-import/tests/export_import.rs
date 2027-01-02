@@ -1,23 +1,8 @@
+use armillary_model::ContentBlock;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use orrery_export_import::{
-    export_store, normalized_sessions, scan_export, ExportService, EXPORT_ADAPTER_VERSION,
-};
-use armillary_model::{ContentBlock, Checkpoint, SourceProvenance};
+use orrery_export_import::scan_export;
 use std::io::Write;
-
-fn provenance() -> SourceProvenance {
-    SourceProvenance {
-        store: export_store(ExportService::ChatGpt),
-        source_id: "chatgpt-export".into(),
-        adapter_id: "chatgpt-export".into(),
-        adapter_version: EXPORT_ADAPTER_VERSION.into(),
-        source_path: "chatgpt-export/part-00000".into(),
-        file_identity: "invented".into(),
-        generation: 1,
-        checkpoint: Checkpoint { revision: 1, offset: 10, records: 1, digest: "0".repeat(64) },
-    }
-}
 
 fn chatgpt_export() -> serde_json::Value {
     serde_json::json!([
@@ -40,7 +25,7 @@ fn chatgpt_export() -> serde_json::Value {
                 }},
                 "n3": {"id":"n3","parent":"n2","children":[],"message":{
                     "id":"m3","author":{"role":"user"},"create_time":1700000003.0,
-                    "content":{"content_type":"multimodal_text","parts":["Look at ","{"],
+                    "content":{"content_type":"multimodal_text","parts":["Look at ","{"]},"metadata":{
                         "attachments":[{"id":"file-invented","name":"invented.txt","mime_type":"text/plain"}]}
                 }},
                 "a1": {"id":"a1","parent":"n1","children":[],"message":{
@@ -67,21 +52,19 @@ fn chatgpt_active_branch_and_attachments_are_normalized() {
     let summary = scan_export(&file, &|| false, |item| {
         seen.push(item);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(summary.conversations, 1);
     assert_eq!(summary.damaged, 1);
     assert_eq!(seen.len(), 1);
     let parsed = &seen[0].parsed;
     assert_eq!(parsed.messages.len(), 3);
     assert_eq!(parsed.messages[0].blocks[0], ContentBlock::Text { text: "Please keep these exact words".into() });
-    assert_eq!(parsed.branch_messages.len(), 1);
-    assert!(parsed.branch_messages.iter().all(|m| !m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "hidden instruction"))));
-
-    let sessions = normalized_sessions(parsed, &provenance(), ExportService::ChatGpt);
-    assert_eq!(sessions.len(), 2);
-    assert_eq!(sessions[1].session.title.as_deref(), Some("Branches not current"));
-    assert_eq!(sessions[1].session.native_parent_id.as_deref(), Some("conv-1"));
-    assert!(sessions[0].messages[2].blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { label: Some(label), .. } if label == "invented.txt")));
+    assert_eq!(summary.other_answers, 1);
+    assert!(parsed.messages[2]
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Attachment { label: Some(label), .. } if label == "invented.txt")));
 }
 
 #[test]
@@ -106,15 +89,27 @@ fn claude_export_prefers_content_and_keeps_file_names_only() {
     let summary = scan_export(&file, &|| false, |item| {
         seen.push(item);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(summary.conversations, 1);
     let parsed = &seen[0].parsed;
     assert_eq!(parsed.messages.len(), 2);
-    assert_eq!(parsed.branch_messages.len(), 1);
-    assert!(parsed.messages[0].blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "Exact human words")));
-    assert!(!parsed.messages[0].blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "fallback must not win" || text == "not shown")));
-    assert!(parsed.messages[0].blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { reference, .. } if reference == "notes.txt")));
-    assert!(!parsed.messages[0].blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "do not copy")));
+    assert_eq!(summary.other_answers, 1);
+    assert!(parsed.messages[0]
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { text } if text == "Exact human words")));
+    assert!(!parsed.messages[0].blocks.iter().any(
+        |b| matches!(b, ContentBlock::Text { text } if text == "fallback must not win" || text == "not shown")
+    ));
+    assert!(parsed.messages[0]
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Attachment { reference, .. } if reference == "notes.txt")));
+    assert!(!parsed.messages[0]
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { text } if text == "do not copy")));
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -186,8 +181,8 @@ fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn split_deflated_zip_is_streamed_in_order() {
-    let one = serde_json::to_vec(&serde_json::json!([{"uuid":"one","name":"One","created_at":"2026-01-01T00:00:00Z","chat_messages":[]}])).unwrap();
-    let two = serde_json::to_vec(&serde_json::json!([{"uuid":"two","name":"Two","created_at":"2026-01-02T00:00:00Z","chat_messages":[]}])).unwrap();
+    let one = serde_json::to_vec(&serde_json::json!([{"uuid":"one","name":"One","created_at":"2026-01-01T00:00:00Z","chat_messages":[{"sender":"human","text":"invented"}]}])).unwrap();
+    let two = serde_json::to_vec(&serde_json::json!([{"uuid":"two","name":"Two","created_at":"2026-01-02T00:00:00Z","chat_messages":[{"sender":"human","text":"invented"}]}])).unwrap();
     let zip = zip_with(&[("conversations-001.json", &two), ("conversations-000.json", &one)]);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.zip");
@@ -196,27 +191,23 @@ fn split_deflated_zip_is_streamed_in_order() {
     let summary = scan_export(&file, &|| false, |item| {
         ids.push(item.parsed.native_id);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(summary.files, 2);
     assert_eq!(summary.conversations, 2);
     assert_eq!(ids, vec!["one", "two"]);
 }
 
 #[test]
-fn a_nested_privacy_zip_is_read() {
-    let json = serde_json::to_vec(&serde_json::json!([{"uuid":"nested","name":"Nested","created_at":"2026-01-03T00:00:00Z","chat_messages":[]}])).unwrap();
+fn a_nested_privacy_zip_is_not_opened() {
+    let json = serde_json::to_vec(&serde_json::json!([{"uuid":"nested","name":"Nested","created_at":"2026-01-03T00:00:00Z","chat_messages":[{"sender":"human","text":"invented"}]}])).unwrap();
     let inner = zip_with(&[("conversations.json", &json)]);
     let outer = zip_with(&[("User Online Activity/invented.zip", &inner)]);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("privacy.zip");
     std::fs::write(&file, outer).unwrap();
-    let mut ids = Vec::new();
-    let summary = scan_export(&file, &|| false, |item| {
-        ids.push(item.parsed.native_id);
-        Ok(())
-    }).unwrap();
-    assert_eq!(summary.files, 1);
-    assert_eq!(ids, vec!["nested"]);
+    let err = scan_export(&file, &|| false, |_| panic!("unexpected visit")).unwrap_err();
+    assert_eq!(err.message, "This zip is not a ChatGPT or Claude export.");
 }
 
 #[test]
@@ -226,4 +217,79 @@ fn a_zip_without_conversations_gets_one_plain_sentence() {
     std::fs::write(&file, zip_with(&[("user.json", b"{}")]).as_slice()).unwrap();
     let err = scan_export(&file, &|| false, |_| Ok(())).unwrap_err();
     assert_eq!(err.message, "This zip is not a ChatGPT or Claude export.");
+}
+
+#[test]
+fn wrong_compression_size_and_checksum_are_not_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.zip");
+    let plain = serde_json::to_vec(&chatgpt_export()).unwrap();
+    let zip = zip_with(&[("conversations.json", &plain)]);
+    let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    for (offset, bytes) in [(10, vec![99, 0]), (24, u32::MAX.to_le_bytes().to_vec()), (16, vec![0; 4])] {
+        let mut bad = zip.clone();
+        bad[cd + offset..cd + offset + bytes.len()].copy_from_slice(&bytes);
+        bad[offset - 2..offset - 2 + bytes.len()].copy_from_slice(&bytes);
+        std::fs::write(&file, bad).unwrap();
+        let error = scan_export(&file, &|| false, |_| Ok(())).unwrap_err();
+        assert_eq!(error.message.matches('.').count(), 1, "offset {offset}");
+    }
+}
+
+#[test]
+fn damage_is_local_and_large_messages_keep_whitespace_and_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let long = " \n\t{} [,] \\\" ".repeat(100_000);
+    let item = |body: &str| {
+        serde_json::json!({
+            "uuid":"a","chat_messages":[{"sender":"human","text":body,"created_at":null}]
+        })
+        .to_string()
+    };
+    std::fs::write(&file, format!("[{},{{bad}},{}]", item(&"x".repeat(8 * 1024 * 1024)), item(&long))).unwrap();
+    let summary = scan_export(&file, &|| false, |item| {
+        assert_eq!(item.parsed.started_at, None);
+        assert_eq!(item.parsed.messages[0].at, None);
+        assert_eq!(item.parsed.messages[0].blocks[0], ContentBlock::Text { text: long.clone() });
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((summary.conversations, summary.damaged), (1, 2));
+}
+
+#[test]
+fn the_shared_file_boundary_still_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("auth.json");
+    std::fs::write(&file, serde_json::to_vec(&chatgpt_export()).unwrap()).unwrap();
+    let err = scan_export(&file, &|| false, |_| panic!("wrong file")).unwrap_err();
+    assert!(err.message.contains("cannot open"));
+}
+
+#[test]
+fn no_hidden_text_no_tree_loops_and_no_guessed_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let mut current = chatgpt_export()[0].clone();
+    current["mapping"]["n2"]["message"]["metadata"] =
+        serde_json::json!({"is_visually_hidden_from_conversation":true});
+    let mut looping = current.clone();
+    looping["mapping"]["n1"]["parent"] = serde_json::json!("n3");
+    let ambiguous = serde_json::json!({"uuid":"a","chat_messages":[
+        {"uuid":"q","sender":"human","text":"question"},
+        {"uuid":"r","parent_message_uuid":"q","sender":"assistant","text":"one"},
+        {"uuid":"s","parent_message_uuid":"q","sender":"assistant","text":"two"}
+    ]});
+    let mut missing = ambiguous.clone();
+    missing["current_leaf_message_uuid"] = serde_json::json!("missing");
+    let items = serde_json::json!([looping, current, ambiguous, missing]);
+    std::fs::write(&file, serde_json::to_vec(&items).unwrap()).unwrap();
+    let summary = scan_export(&file, &|| false, |item| {
+        assert_eq!(item.parsed.messages.len(), 2);
+        assert!(item.parsed.messages.iter().all(|m| m.role == "user"));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((summary.damaged, summary.other_answers), (3, 1));
 }

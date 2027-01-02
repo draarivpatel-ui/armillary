@@ -234,7 +234,7 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     const figures = screen.getByRole("group", { name: "Registry summary" });
     expect(figures).toHaveTextContent(/5\s*agents/);
     expect(figures).toHaveTextContent(/2\s*installed/);
-    expect(screen.getByText("Agents", { selector: ".view-eyebrow" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("The Field Guide");
     expect(screen.queryByText(/Total Agents/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/\(Demo\)/)).not.toBeInTheDocument();
   });

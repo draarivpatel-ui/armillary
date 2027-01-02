@@ -57,7 +57,6 @@ fn main() {
             pty::pty_resize,
             pty::pty_close,
             archive_api::import_now,
-            export_import::export_file_preview,
             export_import::export_file_import,
             export_import::export_file_import_cancel,
             archive_api::sessions_query,

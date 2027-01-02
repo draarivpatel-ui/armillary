@@ -115,40 +115,17 @@ pub fn load_builtin_specs() -> Vec<AdapterDef> {
     specs
 }
 
-
-fn export_source_entries() -> Vec<AgentEntry> {
-    vec![
+fn export_source_entries() -> impl Iterator<Item = AgentEntry> {
+    use orrery_export_import::ExportService::{ChatGpt, Claude};
+    [ChatGpt, Claude].into_iter().map(|service| {
+        let agent = service.agent();
         AgentEntry {
-            id: "chatgpt-export".into(),
-            name: "ChatGPT export".into(),
-            vendor: "OpenAI".into(),
-            family: "openai".into(),
-            kind: "cloud".into(),
-            installed: false,
-            version: None,
-            data_paths: vec![],
-            default_data_paths: vec![],
-            coverage: vec!["history".into()],
-            docs_url: Some("https://help.openai.com/".into()),
-            homepage: Some("https://chatgpt.com/".into()),
-            detection_note: Some("Import a downloaded export file from the button above.".into()),
-        },
-        AgentEntry {
-            id: "claude-export".into(),
-            name: "Claude export".into(),
-            vendor: "Anthropic".into(),
-            family: "anthropic".into(),
-            kind: "cloud".into(),
-            installed: false,
-            version: None,
-            data_paths: vec![],
-            default_data_paths: vec![],
-            coverage: vec!["history".into()],
-            docs_url: Some("https://support.claude.com/".into()),
-            homepage: Some("https://claude.ai/".into()),
-            detection_note: Some("Import a downloaded export file from the button above.".into()),
-        },
-    ]
+            id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
+            installed: false, version: None, data_paths: vec![], default_data_paths: vec![],
+            coverage: vec!["history".into()], docs_url: None, homepage: None,
+            detection_note: Some("Only files you choose. No folder is watched.".into()),
+        }
+    })
 }
 
 pub fn agents_list_with_env(
@@ -189,7 +166,6 @@ pub fn agents_list_with_env(
         });
     }
 
-    entries.extend(export_source_entries());
     Ok(entries)
 }
 
@@ -201,7 +177,11 @@ pub fn agents_list_in(
     fs: &dyn FileSystem,
 ) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    agents_list_with_env(env, fs).map_err(|message| crate::archive_api::ApiError { code: "agents_failed".into(), message })
+    let mut entries = agents_list_with_env(env, fs)
+        .map_err(|message| crate::archive_api::ApiError { code: "agents_failed".into(), message })?;
+    // File sources are visible in the app but never part of detection or the first run.
+    entries.extend(export_source_entries());
+    Ok(entries)
 }
 
 // Not on the main thread: it looks for the files of every known agent.

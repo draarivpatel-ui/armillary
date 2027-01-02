@@ -14,6 +14,7 @@
  */
 
 import type { ImportDiagnostic, Live, Message } from "@armillary/model";
+import { EXPORT_SOURCES } from "../api/agents";
 import { countProjects } from "../api/archive";
 import type { ImportProgress, ImportSummary, SearchHit, SearchPage, SessionRow, UsageReport } from "../api/types";
 import { installIpcShim, type IpcShim } from "./ipcShim";
@@ -203,33 +204,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
   const handle = (command: string, args: Args): unknown => {
     switch (command) {
       case "agents_list":
-        return [
-          ...snapshot.agents_list,
-          {
-            id: "chatgpt-export",
-            name: "ChatGPT export",
-            vendor: "OpenAI",
-            family: "openai",
-            kind: "cloud",
-            installed: false,
-            data_paths: [],
-            default_data_paths: [],
-            coverage: ["history"],
-            detection_note: "Import a downloaded export file from the button above.",
-          },
-          {
-            id: "claude-export",
-            name: "Claude export",
-            vendor: "Anthropic",
-            family: "anthropic",
-            kind: "cloud",
-            installed: false,
-            data_paths: [],
-            default_data_paths: [],
-            coverage: ["history"],
-            detection_note: "Import a downloaded export file from the button above.",
-          },
-        ];
+        return [...snapshot.agents_list, ...EXPORT_SOURCES.filter((source) =>
+          !snapshot.agents_list.some((row) => (row as { id?: string }).id === source.id))];
       case "config_list": {
         const agentId = str(args.agentId);
         const config = snapshot.config_list as { agents?: Array<{ id?: string; agent_id?: string }> } | null;
@@ -288,37 +264,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
       }
       case "import_now":
         return snapshot.import.summary;
-      case "export_file_preview":
-        return {
-          status: "preview",
-          preview: {
-            path: "/private/tmp/demo-home/invented-chatgpt-export.zip",
-            fileName: "invented-chatgpt-export.zip",
-            service: "chatgpt",
-            serviceName: "ChatGPT",
-            conversations: 18,
-            newConversations: 12,
-            firstAt: snapshot.reference_time - 45 * 86_400_000,
-            lastAt: snapshot.reference_time - 86_400_000,
-            damaged: 1,
-            branchMessages: 7,
-            files: 2,
-          },
-        };
       case "export_file_import":
-        return {
-          status: "done",
-          service: "chatgpt",
-          serviceName: "ChatGPT",
-          conversations: 18,
-          storedConversations: 18,
-          newConversations: 12,
-          reimportedConversations: 6,
-          branchSessions: 4,
-          branchMessages: 7,
-          damaged: 1,
-          batches: 1,
-        };
+        return fail("unavailable_in_presentation", "The sample archive cannot import files.");
       case "export_file_import_cancel":
         return null;
       case "import_diagnostics":

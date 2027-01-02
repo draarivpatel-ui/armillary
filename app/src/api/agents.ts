@@ -41,41 +41,17 @@ export type AgentWithInstall = Agent & {
 /** True when a core answers commands (see ./client). */
 export { isCoreAvailable } from "./client";
 
-/**
- * Single canonical mock agent catalogue for tests and browser previews.
- * Contains the mock builtins plus the two export sources.
- */
+export const EXPORT_SOURCES: AgentWithInstall[] = [
+  { id: "chatgpt-export", name: "ChatGPT export", vendor: "OpenAI", family: "openai" },
+  { id: "claude-export", name: "Claude export", vendor: "Anthropic", family: "anthropic" },
+].map((agent) => ({
+  ...agent, kind: "cloud", installed: false, coverage: ["history"], data_paths: [], default_data_paths: [],
+  detection_note: "Only files you choose. No folder is watched.",
+}));
+
+/** Single canonical mock agent catalogue for tests and browser previews. */
 export const MOCK_AGENTS: AgentWithInstall[] = [
-  {
-    id: "chatgpt-export",
-    name: "ChatGPT export",
-    vendor: "OpenAI",
-    family: "openai",
-    kind: "cloud",
-    installed: false,
-    version: null,
-    data_paths: [],
-    default_data_paths: [],
-    coverage: ["history"],
-    docs_url: "https://help.openai.com/",
-    homepage: "https://chatgpt.com",
-    detection_note: "Import a downloaded export file from the button above.",
-  },
-  {
-    id: "claude-export",
-    name: "Claude export",
-    vendor: "Anthropic",
-    family: "anthropic",
-    kind: "cloud",
-    installed: false,
-    version: null,
-    data_paths: [],
-    default_data_paths: [],
-    coverage: ["history"],
-    docs_url: "https://support.claude.com/",
-    homepage: "https://claude.ai",
-    detection_note: "Import a downloaded export file from the button above.",
-  },
+  ...EXPORT_SOURCES,
   {
     id: "aider",
     name: "Aider",
