@@ -409,9 +409,9 @@ describe("Field Guide View (Acceptance Criteria)", () => {
 
     render(<FieldGuideView />);
 
-    // Should fetch and render every registry entry from agents.ts
+    // Should fetch and render all 21 registry entries from agents.ts
     const cards = await screen.findAllByTestId(/^agent-card-/);
-    expect(cards.length).toBe(23);
+    expect(cards.length).toBe(21);
   });
 
   it("shows one neutral Demo data mark in the header only when running without the core", async () => {

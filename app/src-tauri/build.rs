@@ -18,9 +18,6 @@ const COMMANDS: &[&str] = &[
     "pty_close",
     // archive: import, query, search
     "import_now",
-    "export_file_preview",
-    "export_file_import",
-    "export_file_import_cancel",
     "sessions_query",
     "projects_list",
     "session_get",

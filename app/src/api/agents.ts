@@ -4,7 +4,7 @@
  * Single source of truth typed client for the agents_list command.
  * Used everywhere an agent list is needed (Field Guide, Launchpad, Almanac, Search).
  *
- * Provides a canonical mock of the builtin adapters and export sources for tests and browser previews
+ * Provides a canonical mock of all 21 builtin adapters for tests and browser previews
  * when the Tauri core is absent.
  *
  * Note: No em or en dashes in any user-facing text.
@@ -43,39 +43,9 @@ export { isCoreAvailable } from "./client";
 
 /**
  * Single canonical mock agent catalogue for tests and browser previews.
- * Contains the mock builtins plus the two export sources.
+ * Contains all 21 builtins matching the crates/adapters builtins specifications.
  */
 export const MOCK_AGENTS: AgentWithInstall[] = [
-  {
-    id: "chatgpt-export",
-    name: "ChatGPT export",
-    vendor: "OpenAI",
-    family: "openai",
-    kind: "cloud",
-    installed: false,
-    version: null,
-    data_paths: [],
-    default_data_paths: [],
-    coverage: ["history"],
-    docs_url: "https://help.openai.com/",
-    homepage: "https://chatgpt.com",
-    detection_note: "Import a downloaded export file from the button above.",
-  },
-  {
-    id: "claude-export",
-    name: "Claude export",
-    vendor: "Anthropic",
-    family: "anthropic",
-    kind: "cloud",
-    installed: false,
-    version: null,
-    data_paths: [],
-    default_data_paths: [],
-    coverage: ["history"],
-    docs_url: "https://support.claude.com/",
-    homepage: "https://claude.ai",
-    detection_note: "Import a downloaded export file from the button above.",
-  },
   {
     id: "aider",
     name: "Aider",

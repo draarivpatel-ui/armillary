@@ -20,7 +20,6 @@ toml = "=0.8.23"
 armillary-model = { path = "../../crates/model" }
 orrery-adapters = { path = "../../crates/adapters" }
 orrery-archive = { path = "../../crates/archive" }
-orrery-export-import = { path = "../../crates/export-import" }
 portable-pty = "=0.9.0"
 sysinfo = "=0.39.6"
 glob = "=0.3.2"

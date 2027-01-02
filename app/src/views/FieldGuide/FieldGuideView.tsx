@@ -13,20 +13,7 @@ import {
   type AgentFamily as DesignAgentFamily,
 } from "@orrery/design";
 import { AgentWithInstall, agentsList, isCoreAvailable } from "../../api/agents";
-import {
-  aiderProjectFilesStatus,
-  cancelExportFileImport,
-  exportFilePreview,
-  importDiagnostics,
-  importExportFile,
-  importNow,
-  onExportImportProgress,
-  onImportProgress,
-  setAiderProjectFiles,
-  type ExportFilePreview,
-  type ExportImportProgress,
-  type ExportImportResult,
-} from "../../api/archive";
+import { aiderProjectFilesStatus, importDiagnostics, importNow, onImportProgress, setAiderProjectFiles } from "../../api/archive";
 import { useDisplayPath } from "../../api/paths";
 import "./FieldGuide.css";
 import { NO_ACCESS, NoAccessNotice, isConsentRequired } from "../../access";
@@ -219,29 +206,6 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function plural(count: number, one: string, many: string): string {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
-function exportDateRange(preview: ExportFilePreview): string {
-  if (!preview.firstAt || !preview.lastAt) return "dates unknown";
-  const format = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
-  return `${format.format(new Date(preview.firstAt))} to ${format.format(new Date(preview.lastAt))}`;
-}
-
-function exportResultNote(result: ExportImportResult): string {
-  const changed = result.sincePreview
-    ? ` The file changed since preview: conversations ${result.sincePreview.conversationsBefore} to ${result.sincePreview.conversationsAfter}, damaged ${result.sincePreview.damagedBefore} to ${result.sincePreview.damagedAfter}, branch messages ${result.sincePreview.branchMessagesBefore} to ${result.sincePreview.branchMessagesAfter}.`
-    : "";
-  const parts = [
-    `${plural(result.newConversations, "new conversation", "new conversations")}`,
-    `${plural(result.reimportedConversations, "conversation", "conversations")} already there`,
-    result.damaged > 0 ? `${plural(result.damaged, "damaged conversation was skipped", "damaged conversations were skipped")}` : null,
-    result.branchMessages > 0 ? `${plural(result.branchMessages, "message", "messages")} kept in branches not current` : null,
-  ].filter(Boolean);
-  return `${parts.join(", ")}.${changed}`;
-}
-
 /** The diagnostics about history files that this view shows; their messages are plain words. */
 const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict", "reader_panic"];
 
@@ -279,12 +243,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  const [exportPreview, setExportPreview] = useState<ExportFilePreview | null>(null);
-  const [exportBusy, setExportBusy] = useState(false);
-  const [exportImporting, setExportImporting] = useState(false);
-  const [exportCancelling, setExportCancelling] = useState(false);
-  const [exportProgress, setExportProgress] = useState<ExportImportProgress | null>(null);
-  const [exportEndNote, setExportEndNote] = useState<string | null>(null);
   const [aiderProjectFiles, setAiderProjectFilesState] = useState<boolean | null>(null);
   const [aiderProjectBusy, setAiderProjectBusy] = useState(false);
   const [fileNotices, setFileNotices] = useState<{ all: string[]; brief: string[] }>({ all: [], brief: [] });
@@ -404,24 +362,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     };
   }, [readNotices]);
 
-  useEffect(() => {
-    let mounted = true;
-    let unlisten: (() => void) | undefined;
-    onExportImportProgress((progress) => {
-      if (mounted) setExportProgress(progress);
-    }).then(
-      (off) => {
-        if (mounted) unlisten = off;
-        else off();
-      },
-      () => {},
-    );
-    return () => {
-      mounted = false;
-      unlisten?.();
-    };
-  }, []);
-
   // P2-2: the launch import and the first-run import run while this view is closed, so read the
   // notices the archive kept once when it opens.
   useEffect(() => {
@@ -496,55 +436,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
       setImportProgress(null);
       setImportFraction(null);
     }
-  };
-
-  const handleExportFilePick = async () => {
-    if (exportBusy || exportImporting) return;
-    setExportBusy(true);
-    setExportPreview(null);
-    setExportEndNote(null);
-    setImportError(null);
-    try {
-      const answer = await exportFilePreview();
-      if (answer.status === "preview" && answer.preview) setExportPreview(answer.preview);
-    } catch (err) {
-      if (isConsentRequired(err)) setLoadError(NO_ACCESS);
-      else setImportError(errorText(err));
-    } finally {
-      setExportBusy(false);
-    }
-  };
-
-  const handleExportFileImport = async () => {
-    const preview = exportPreview;
-    if (!preview || exportImporting) return;
-    setExportImporting(true);
-    setExportCancelling(false);
-    setExportProgress({ phase: "started", service: preview.service, conversations: 0, storedConversations: 0, damaged: 0 });
-    setExportEndNote(null);
-    setImportError(null);
-    try {
-      const result = await importExportFile(preview.path);
-      setExportEndNote(exportResultNote(result));
-      setExportPreview(null);
-    } catch (err) {
-      const code = err && typeof err === "object" && "code" in err ? String((err as { code: unknown }).code) : "";
-      if (code === "cancelled") setExportEndNote("Import cancelled.");
-      else if (isConsentRequired(err)) setLoadError(NO_ACCESS);
-      else setImportError(errorText(err));
-    } finally {
-      setExportImporting(false);
-      setExportCancelling(false);
-      setExportProgress(null);
-    }
-  };
-
-  const handleExportFileCancel = () => {
-    setExportCancelling(true);
-    cancelExportFileImport().catch((err) => {
-      setExportCancelling(false);
-      setImportError(errorText(err));
-    });
   };
 
   const handleAiderProjectFiles = async () => {
@@ -705,16 +596,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
             >
               {isImporting ? (importProgress || "Importing...") : "Import now"}
             </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={handleExportFilePick}
-              disabled={exportBusy || exportImporting || !hasCore}
-              title={!hasCore ? "Import unavailable without core backend" : undefined}
-              data-testid="import-export-file-button"
-            >
-              {exportBusy ? "Reading export file..." : "Import export file"}
-            </Button>
           </div>
           {isImporting && importFraction !== null && (
             <div className="fg-progress" aria-hidden="true">
@@ -755,63 +636,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           </Mark>
         </p>
       ))}
-
-      {exportPreview && !exportImporting && (
-        <section className="fg-export" aria-labelledby="export-preview-title" data-testid="export-preview">
-          <div className="fg-export__main">
-            <h3 id="export-preview-title" className="fg-export__title">
-              Import this export?
-            </h3>
-            <p className="fg-export__line">
-              {exportPreview.serviceName} export, {exportPreview.fileName}, {plural(exportPreview.conversations, "conversation", "conversations")}, {exportPreview.newConversations} new, {exportDateRange(exportPreview)}.
-            </p>
-            {exportPreview.files > 1 && <p className="fg-export__detail">The zip has {exportPreview.files} conversation files.</p>}
-            {exportPreview.damaged > 0 && (
-              <p className="fg-export__detail">{plural(exportPreview.damaged, "damaged conversation", "damaged conversations")} will be skipped.</p>
-            )}
-            {exportPreview.branchMessages > 0 && (
-              <p className="fg-export__detail">
-                {plural(exportPreview.branchMessages, "message", "messages")} on branches that are not current will be kept separately.
-              </p>
-            )}
-          </div>
-          <div className="fg-export__actions">
-            <Button size="sm" variant="ghost" onClick={() => setExportPreview(null)} data-testid="export-preview-cancel">
-              Cancel
-            </Button>
-            <Button size="sm" onClick={handleExportFileImport} data-testid="export-preview-import">
-              Import {plural(exportPreview.conversations, "conversation", "conversations")}
-            </Button>
-          </div>
-        </section>
-      )}
-
-      {exportImporting && (
-        <section className="fg-export" aria-labelledby="export-importing-title" data-testid="export-importing">
-          <div className="fg-export__main">
-            <h3 id="export-importing-title" className="fg-export__title">
-              Importing export file
-            </h3>
-            <p className="fg-export__line" role="status">
-              {exportProgress ? `${plural(exportProgress.conversations, "conversation", "conversations")} read` : "Starting import..."}
-              {exportProgress && exportProgress.storedConversations > 0 ? `, ${exportProgress.storedConversations} in the archive` : ""}
-            </p>
-          </div>
-          <div className="fg-export__actions">
-            <Button size="sm" variant="ghost" onClick={handleExportFileCancel} disabled={exportCancelling} data-testid="export-import-cancel">
-              {exportCancelling ? "Cancelling..." : "Cancel import"}
-            </Button>
-          </div>
-        </section>
-      )}
-
-      {exportEndNote && (
-        <p role="status" className="fg-notice" data-testid="export-import-result">
-          <Mark tone="success" shape="dot">
-            {exportEndNote}
-          </Mark>
-        </p>
-      )}
 
       {/* Quick filter, kind and installed chips, family */}
       <div className="fg-toolbar" role="group" aria-label="Filters">
@@ -927,8 +751,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                               <Mark tone="success" shape="dot">Installed</Mark>
                               {agent.version && <span className="fg-entry__version">{agent.version}</span>}
                             </>
-                          ) : agent.id.endsWith("-export") ? (
-                            <Mark tone="neutral" shape="ring">Export file</Mark>
                           ) : (
                             <Mark tone="neutral" shape="ring">Not on this Mac</Mark>
                           )}

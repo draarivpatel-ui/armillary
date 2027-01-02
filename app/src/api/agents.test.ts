@@ -17,8 +17,8 @@ describe("agents.ts client", () => {
     delete (window as any).__TAURI__;
   });
 
-  it("contains registry entries for the builtins and export sources in MOCK_AGENTS", () => {
-    expect(MOCK_AGENTS.length).toBe(23);
+  it("contains registry entries for all 21 builtins in MOCK_AGENTS", () => {
+    expect(MOCK_AGENTS.length).toBe(21);
 
     const ids = MOCK_AGENTS.map((a) => a.id);
     const expected = [
@@ -60,7 +60,7 @@ describe("agents.ts client", () => {
 
   it("returns mock registry entries when core is absent (browser preview)", async () => {
     const list = await agents_list();
-    expect(list.length).toBe(23);
+    expect(list.length).toBe(21);
     expect(list.map((a) => a.id)).toEqual(MOCK_AGENTS.map((a) => a.id));
   });
 

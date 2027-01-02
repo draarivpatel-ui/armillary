@@ -14,7 +14,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
 /** Event names emitted by the core (SPEC section 6). */
-export type CoreEvent = "import:progress" | "export-import:progress" | "live:update" | "pty:data" | `firstrun:${string}`;
+export type CoreEvent = "import:progress" | "live:update" | "pty:data" | `firstrun:${string}`;
 
 export type Unsubscribe = () => void;
 
