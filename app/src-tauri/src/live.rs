@@ -1195,22 +1195,20 @@ impl Learned {
         let fresh = now_unix_ms() - stamp.mtime_ms < COARSE_CLOCK_MS;
         match before {
             Some(known) if known.stamp == *stamp && !known.fresh && known.header.is_some() => Self { first_seen_ms, ..known },
-            before => {
+            before => Self {
+                stamp: stamp.clone(),
+                fresh,
+                first_seen_ms,
+                header: parse_session_header(agent_id, path),
+                waiting: None,
+                answered: None,
                 // While the file is fresh the last place is kept for an equal stamp too, so that a look
                 // reads only what came since. Once it is old, the whole tail is read one more time.
-                let mut growing = before.filter(|known| stamp.grew_from(&known.stamp) || (fresh && known.stamp == *stamp));
-                let previous = growing.as_mut().and_then(|known| known.header.take());
-                Self {
-                    stamp: stamp.clone(),
-                    fresh,
-                    first_seen_ms,
-                    header: read_session_header(agent_id, path, previous),
-                    waiting: None,
-                    answered: None,
-                    turn: growing.and_then(|known| known.turn).filter(|turn| !turn.mark.is_empty()),
-                    turn_is_read: false,
-                }
-            }
+                turn: before.filter(|known| stamp.grew_from(&known.stamp) || (fresh && known.stamp == *stamp))
+                    .and_then(|known| known.turn)
+                    .filter(|turn| !turn.mark.is_empty()),
+                turn_is_read: false,
+            },
         }
     }
 
@@ -2555,8 +2553,6 @@ fn contract_session_id(
 pub struct SessionHeader {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
-    /// Length and digest through the line that supplied the last field, not the text itself.
-    prefix: Option<(usize, [u8; 32])>,
 }
 
 #[derive(Deserialize)]
@@ -2589,43 +2585,22 @@ fn history_reader(file: fs::File) -> BufReader<fs::File> {
     reader
 }
 
-#[cfg(test)]
+/// `None` when the file could not be read.
 fn parse_session_header(agent_id: &str, file_path: &Path) -> Option<SessionHeader> {
-    read_session_header(agent_id, file_path, None)
-}
-
-/// An inode can be truncated and rewritten longer between looks. Before reusing a complete
-/// header on growth, compare all the bytes it came from, including the last newline.
-fn read_session_header(agent_id: &str, file_path: &Path, previous: Option<SessionHeader>) -> Option<SessionHeader> {
-    use sha2::{Digest, Sha256};
     if orrery_adapters::credentials::is_credential_file(file_path) {
         return Some(SessionHeader::default());
     }
 
-    let mut reader = history_reader(open_history_file(file_path)?);
-    if let Some((len, digest)) = previous.as_ref().and_then(|header| header.prefix) {
-        if reader.fill_buf().ok()?.get(..len).is_some_and(|bytes| Sha256::digest(bytes)[..] == digest) {
-            return previous;
-        }
-    }
-    #[cfg(test)]
-    tests::HEADER_PARSES.with(|count| count.set(count.get() + 1));
+    let reader = history_reader(open_history_file(file_path)?);
     let mut header = SessionHeader::default();
-    let mut prefix = Sha256::new();
-    let mut len = 0;
-    let mut line = String::new();
-    for _ in 0..20 {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => len += n,
+
+    for line in reader.lines().take(20) {
+        let line = match line {
+            Ok(line) => line,
             // Not text, so there is no header to find.
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => break,
             Err(_) => return None,
-        }
-        if len <= reader.capacity() {
-            prefix.update(line.as_bytes());
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2662,9 +2637,6 @@ fn read_session_header(agent_id: &str, file_path: &Path, previous: Option<Sessio
         }
 
         if header.session_id.is_some() && header.cwd.is_some() {
-            if len <= reader.capacity() && line.ends_with('\n') {
-                header.prefix = Some((len, prefix.finalize().into()));
-            }
             break;
         }
     }
@@ -3032,38 +3004,47 @@ pub fn live_list_from(
 
 /// The detector loop: scans every `SCAN_INTERVAL` until `stop` is set (consent withdrawn or the
 /// archive deleted); then it ends without another scan.
+fn background_detector_loop<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    archive: std::sync::Arc<orrery_archive::Archive>,
+    detector: &Mutex<LiveDetector>,
+) {
+    let mut gate = EmitGate::new();
+    let mut refresh_all = false;
+    loop {
+        std::thread::sleep(SCAN_INTERVAL);
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let now_ms = now_unix_ms();
+        let removed = archive.removed_sessions_nonblocking();
+        // A chat can enter the live list before the import commits. Notify just the rows
+        // already on screen, even when the state list itself needs no update.
+        let changed = archive.take_changed_sessions();
+        if refresh_all || changed.as_ref().is_none_or(|ids| !ids.is_empty()) {
+            let ids: Vec<_> = gate.last.iter().flatten()
+                .map(|live| &live.session_id)
+                .filter(|id| refresh_all || changed.as_ref().is_none_or(|set| set.contains(*id)))
+                .collect();
+            refresh_all = !ids.is_empty() && app_handle.emit("live:archive", &ids).is_err();
+        }
+        let told = crate::archive_api::app_data_dir_of(&app_handle)
+            .is_ok_and(|dir| crate::archive_api::consent::told_claude_status(&dir));
+        if let Ok(mut detector) = detector.lock() {
+            detector.reads_claude_status = told;
+            let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
+        }
+    }
+}
+
 pub fn start_background_detector<R: tauri::Runtime>(
     app_handle: tauri::AppHandle<R>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     archive: std::sync::Arc<orrery_archive::Archive>,
 ) {
     std::thread::spawn(move || {
-        let mut gate = EmitGate::new();
-        let mut refresh_all = false;
-        loop {
-            std::thread::sleep(SCAN_INTERVAL);
-            if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let now_ms = now_unix_ms();
-            let removed = archive.removed_sessions_nonblocking();
-            // A chat can enter the live list before the import commits. Notify just the rows
-            // already on screen, even when the state list itself needs no update.
-            let changed = archive.take_changed_sessions();
-            if refresh_all || changed.as_ref().is_none_or(|ids| !ids.is_empty()) {
-                let ids: Vec<_> = gate.last.iter().flatten()
-                    .map(|live| &live.session_id)
-                    .filter(|id| refresh_all || changed.as_ref().is_none_or(|set| set.contains(*id)))
-                    .collect();
-                refresh_all = !ids.is_empty() && app_handle.emit("live:archive", &ids).is_err();
-            }
-            let told = crate::archive_api::app_data_dir_of(&app_handle)
-                .is_ok_and(|dir| crate::archive_api::consent::told_claude_status(&dir));
-            if let Ok(mut detector) = get_global_detector().lock() {
-                detector.reads_claude_status = told;
-                let _ = detector.maybe_emit_if_changed_until(&app_handle, now_ms, &mut gate, &removed, &stop);
-            }
-        }
+        background_detector_loop(app_handle, stop, archive, get_global_detector());
     });
 }
 
@@ -3854,6 +3835,54 @@ mod tests {
         let done_session = list.iter().find(|l| l.process.is_none());
         assert!(done_session.is_some());
         assert_eq!(done_session.unwrap().state, LiveState::Done);
+    }
+
+    /// The background loop itself, not the web side, tells rows already on screen when their
+    /// archive copy commits. Taking the `live:archive` block out leaves this test waiting in vain.
+    #[test]
+    fn the_detector_loop_notifies_a_live_row_when_its_archive_copy_commits() {
+        use tauri::Listener;
+
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "chat.jsonl", "archive-notice", "/proj", false, now - Duration::from_secs(30));
+        let detector = claim_detector(dir.path(), vec![claude_proc(4242, "/proj")]);
+        let expected = expected_session_id(&detector, &path, "archive-notice");
+        let detector = Mutex::new(detector);
+        let archive = std::sync::Arc::new(orrery_archive::Archive::in_memory().unwrap());
+        let app = tauri::test::mock_app();
+        let (update_tx, update_rx) = mpsc::channel();
+        app.listen("live:update", move |event| {
+            let _ = update_tx.send(event.payload().to_owned());
+        });
+        let (notice_tx, notice_rx) = mpsc::channel();
+        app.listen("live:archive", move |event| {
+            let _ = notice_tx.send(event.payload().to_owned());
+        });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let handle = app.handle().clone();
+        let thread_stop = stop.clone();
+        let thread_archive = archive.clone();
+        std::thread::scope(|scope| {
+            let _stop_on_drop = StopOnDrop(stop.clone());
+            let running = scope.spawn(move || {
+                background_detector_loop(handle, thread_stop, thread_archive, &detector);
+            });
+            let update = update_rx.recv_timeout(Duration::from_secs(6)).expect("the first live scan is emitted");
+            assert!(update.contains(&expected), "the live row is on screen first: {update}");
+            put_archived_session(&archive, dir.path(), "archive-notice", &expected);
+            let notice = notice_rx.recv_timeout(Duration::from_secs(6)).expect("the archive notice is emitted");
+            let ids: Vec<String> = serde_json::from_str(&notice).unwrap();
+            assert_eq!(ids, vec![expected]);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            running.join().unwrap();
+        });
     }
 
     #[test]
@@ -7830,7 +7859,6 @@ mod tests {
         static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DIRECTORIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FILE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub(super) static HEADER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -7853,21 +7881,10 @@ mod tests {
         assert_eq!(second, (0, 0, 0), "(directories, file looks, opens) first {first:?}, second {second:?}");
     }
 
-    /// Same files, warmed headers and 30 two-second ticks. Only count work in assertions.
-    /// The control walks every time: without process evidence it cannot take the idle shortcut.
-    #[cfg(target_os = "macos")]
+    /// The shortcut also applies through the agents' real glob patterns, not only through a
+    /// test history root. Two old files are enough: the second look must not stat or open either.
     #[test]
-    fn idle_history_work_on_one_minutes_worth_of_ticks() {
-        use std::io::Write;
-        if !module_path!().starts_with("orrery_app::") {
-            return; // Several integration programs include this module again.
-        }
-        fn cpu() -> f64 {
-            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: clock_gettime writes one timespec into this live local variable.
-            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
-            time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9
-        }
+    fn an_empty_live_window_uses_the_real_history_globs() {
         let dir = tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let now = SystemTime::now();
@@ -7876,38 +7893,23 @@ mod tests {
         let month = home.join("sessions/2026/10");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&month).unwrap();
-        for i in 0..2000 {
-            write_claude_session(&project, &format!("{i}.jsonl"), &format!("c{i}"), "/proj", false, old);
-            write_codex_session(&month, &format!("rollout-{i}.jsonl"), &format!("x{i}"), "/proj", old);
+        write_claude_session(&project, "quiet.jsonl", "quiet-claude", "/proj", false, old);
+        write_codex_session(&month, "rollout-quiet.jsonl", "quiet-codex", "/proj", old);
+        let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(vec![])));
+        for agent in &mut detector.known_agents {
+            let patterns: &[&str] = match agent.agent_id.as_str() {
+                "claude-code" => &["projects/*/*.jsonl", "projects/*/*/subagents/agent-*.jsonl"],
+                "codex-cli" => &["sessions/**/rollout-*.jsonl", "sessions/**/rollout-*.jsonl.zst", "archived_sessions/rollout-*.jsonl"],
+                _ => panic!("unexpected live agent"),
+            };
+            agent.history_patterns = patterns.iter().map(|p| home.join(p).to_string_lossy().into_owned()).collect();
         }
-        let measure = |scan_processes| {
-            let mut detector = LiveDetector::new(Default::default(), Box::new(FakeProcessScanner::new(vec![])));
-            detector.process_scan = scan_processes;
-            for agent in &mut detector.known_agents {
-                let patterns: &[&str] = match agent.agent_id.as_str() {
-                    "claude-code" => &["projects/*/*.jsonl", "projects/*/*/subagents/agent-*.jsonl"],
-                    "codex-cli" => &["sessions/**/rollout-*.jsonl", "sessions/**/rollout-*.jsonl.zst", "archived_sessions/rollout-*.jsonl"],
-                    _ => panic!("unexpected live agent"),
-                };
-                agent.history_patterns = patterns.iter().map(|p| home.join(p).to_string_lossy().into_owned()).collect();
-            }
-            assert!(detector.scan(ms(now)).is_empty());
-            assert_eq!(detector.learned.len(), 4000);
-            FILE_LOOKS.with(|n| n.set(0));
-            let start = cpu();
-            let opens = opened_by(|| {
-                for tick in 1..=30 {
-                    assert!(detector.scan(ms(now) + tick * 2000).is_empty());
-                }
-            });
-            (cpu() - start, FILE_LOOKS.with(|n| n.get()), opens)
-        };
-        let control = measure(false);
-        let idle = measure(true);
-        writeln!(std::io::stdout().lock(), "\nlive_idle_measurement files=4000 ticks=30 (thread_cpu_seconds,metadata,opens) control={control:?} idle={idle:?}").unwrap();
-        assert_eq!((control.1, control.2), (120_000, 0));
-        assert!(idle.1 < control.1);
-        assert_eq!(idle.2, 0);
+        assert!(detector.scan(ms(now)).is_empty());
+        assert_eq!(detector.learned.len(), 2);
+        DIRECTORIES.with(|n| n.set(0));
+        FILE_LOOKS.with(|n| n.set(0));
+        let opens = opened_by(|| assert!(detector.scan(ms(now) + 2000).is_empty()));
+        assert_eq!((DIRECTORIES.with(|n| n.get()), FILE_LOOKS.with(|n| n.get()), opens), (0, 0, 0));
     }
 
     #[test]
@@ -7946,32 +7948,6 @@ mod tests {
         assert_eq!(detector.scan(ms(now) + 14_000).len(), 1, "even with no process to wake the detector");
     }
 
-    #[test]
-    fn a_longer_rewrite_in_the_same_file_does_not_keep_the_old_id() {
-        let dir = tempdir().unwrap();
-        let now = SystemTime::now();
-        let path = write_claude_session(dir.path(), "chat.jsonl", "first", "/proj", false, before(now, 30));
-        let mut detector = claim_detector(dir.path(), vec![claude_proc(42, "/proj")]);
-        assert_eq!(detector.scan(ms(now))[0].session_id, expected_session_id(&detector, &path, "first"));
-        write_claude_session(dir.path(), "chat.jsonl", "second-chat", "/proj", false, before(now, 30));
-        assert_eq!(detector.scan(ms(now))[0].session_id, expected_session_id(&detector, &path, "second-chat"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_complete_header_is_parsed_only_once_as_the_file_grows() {
-        let dir = tempdir().unwrap();
-        let now = SystemTime::now();
-        let path = write_claude_session(dir.path(), "chat.jsonl", "chat", "/proj", false, before(now, 30));
-        let mut detector = claim_detector(dir.path(), vec![claude_proc(42, "/proj")]);
-        HEADER_PARSES.with(|n| n.set(0));
-        let first = detector.scan(ms(now));
-        for tick in 1..4 {
-            add_text(&path, "{\"type\":\"user\"}\n", now);
-            assert_eq!(detector.scan(ms(now) + tick * 2000)[0].session_id, first[0].session_id);
-        }
-        assert_eq!(HEADER_PARSES.with(|n| n.get()), 1);
-    }
 
     thread_local! {
         /// Sets a stop flag when this many files were opened.

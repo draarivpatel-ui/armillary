@@ -51,8 +51,6 @@ if wants app; then
   # The targets are separate words on purpose.
   (cd "$APP" && { [ -z "$targets" ] || cargo build ${OFFLINE_FLAG:+$OFFLINE_FLAG} --examples; } &&
     cargo test ${OFFLINE_FLAG:+$OFFLINE_FLAG} $targets) > "$LOG/cargo-app.txt" 2>&1 || status=1
-  grep '^live_idle_measurement ' "$LOG/cargo-app.txt" || true
-  grep 'import work:' "$LOG/cargo-app.txt" || true
 fi
 
 if wants web; then

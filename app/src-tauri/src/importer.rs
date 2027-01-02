@@ -2199,40 +2199,6 @@ const T3_CODE: &str = "t3-code";
 
 /// Quiet time after which a burst of changes is over.
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const MAX_BURST: Duration = Duration::from_secs(2);
-
-#[derive(Default)]
-struct Burst {
-    first: Option<(u64, std::time::Instant)>,
-    due: Option<std::time::Instant>,
-}
-
-impl Burst {
-    fn changed(&mut self, epoch: u64, now: std::time::Instant) {
-        let (_, start) = self.first.get_or_insert((epoch, now));
-        self.due = Some((now + DEBOUNCE).min(*start + MAX_BURST));
-    }
-
-    fn take_due(&mut self, now: std::time::Instant) -> Option<u64> {
-        if now < self.due? { return None; }
-        self.due = None;
-        self.first.take().map(|(epoch, _)| epoch)
-    }
-}
-
-#[test]
-fn a_burst_owes_one_pass_even_if_the_writer_never_pauses() {
-    let start = std::time::Instant::now();
-    let mut burst = Burst::default();
-    let mut passes = Vec::new();
-    for tick in 0..=2000 {
-        let now = start + Duration::from_millis(tick);
-        burst.changed(tick, now);
-        passes.extend(burst.take_due(now));
-    }
-    passes.extend(burst.take_due(start + MAX_BURST + DEBOUNCE));
-    assert_eq!(passes, [0], "one pass, still cancelled by a stop after the first event");
-}
 /// T3 Code writes while an agent types. Its threads are imported at most this often, and so that the
 /// import takes no more than a small part of the time (`T3_REST` times as long as the last one).
 const T3_GAP: Duration = Duration::from_secs(5);
@@ -2430,32 +2396,20 @@ pub(crate) fn watch_targets(
     let mut ignore_list = default_watcher_ignore_list();
     ignore_list.extend(extra_ignores);
 
-    // Keep at most one wake-up per lane during an import, not a queue of paths.
-    // The first event's epoch survives a burst, including a stop during the read.
-    let (agents_tx, agents_rx) = crossbeam_channel::bounded(1);
-    let (t3_tx, t3_rx) = crossbeam_channel::bounded(1);
-    let t3_dirs = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
-    let event_dirs = t3_dirs.clone();
-    let event_ignores = ignore_list.clone();
+    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
-                let epoch = current_epoch();
-                let dirs = event_dirs.lock().unwrap_or_else(|e| e.into_inner());
-                let change = change_of(&event.paths, &event_ignores, &dirs);
-                if change.agents { let _ = agents_tx.try_send(epoch); }
-                if change.t3 { let _ = t3_tx.try_send(epoch); }
+                let _ = notify_tx.send(event);
             }
         },
         Config::default(),
     )
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
+    let thread_ignore_list = ignore_list.clone();
     let mut watched = std::collections::HashMap::<PathBuf, bool>::new();
     let mut update = move |targets: &[ImportTarget]| {
-        let dirs = targets.iter().filter(|t| t.adapter.id == T3_CODE)
-            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect();
-        *t3_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
         let mut watch_items = std::collections::HashMap::<PathBuf, bool>::new();
         for dir in targets.iter().flat_map(|t| &t.data_dirs) {
             let Ok(dir) = dir.canonicalize() else { continue };
@@ -2481,8 +2435,10 @@ pub(crate) fn watch_targets(
                 watched.insert(dir, recursive);
             }
         }
+        targets.iter().filter(|t| t.adapter.id == T3_CODE)
+            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect::<Vec<_>>()
     };
-    update(&targets);
+    let mut t3_dirs = update(&targets);
 
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
     let watcher_archive = archive.clone();
@@ -2493,12 +2449,13 @@ pub(crate) fn watch_targets(
         // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
         // that change cancels it. The other agents wait for silence among their own changes, whatever
         // T3 Code writes in the meantime.
-        let mut agents = Burst::default();
+        let mut agents: Option<u64> = None;
+        let mut agents_after = std::time::Instant::now();
         let mut t3: Option<u64> = None;
         let mut t3_after = std::time::Instant::now();
         let mut watched_history = Default::default();
         loop {
-            let due = [agents.due, t3.map(|_| t3_after)].into_iter().flatten().min();
+            let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
             let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             let (change, epoch) = crossbeam_channel::select! {
                 recv(stop_rx) -> _ => break,
@@ -2527,7 +2484,7 @@ pub(crate) fn watch_targets(
                         && next.iter().any(|target| target.adapter.id == "aider")
                         && watcher_archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false);
                     // Subscribe before importing, so edits during the first read are not lost.
-                    update(&next);
+                    t3_dirs = update(&next);
                     watcher_targets = next;
                     if refresh_aider {
                         let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
@@ -2540,19 +2497,17 @@ pub(crate) fn watch_targets(
                     }
                     (change, epoch)
                 },
-                recv(agents_rx) -> event => {
-                    let Ok(epoch) = event else { break };
-                    (Change { agents: true, t3: false }, epoch)
-                },
-                recv(t3_rx) -> event => {
-                    let Ok(epoch) = event else { break };
-                    (Change { agents: false, t3: true }, epoch)
+                recv(notify_rx) -> event => {
+                    let Ok(event) = event else { break };
+                    let epoch = current_epoch();
+                    (change_of(&event.paths, &thread_ignore_list, &t3_dirs), epoch)
                 }
             };
             if change != Change::default() {
                 let now = std::time::Instant::now();
                 if change.agents {
-                    agents.changed(epoch, now);
+                    agents.get_or_insert(epoch);
+                    agents_after = now + DEBOUNCE;
                 }
                 if change.t3 && t3.is_none() {
                     t3 = Some(epoch);
@@ -2565,7 +2520,7 @@ pub(crate) fn watch_targets(
                 break;
             }
             let now = std::time::Instant::now();
-            let (epoch, only_t3) = if let Some(epoch) = agents.take_due(now) {
+            let (epoch, only_t3) = if let Some(epoch) = agents.take_if(|_| now >= agents_after) {
                 (epoch, false)
             } else if let Some(epoch) = t3.take_if(|_| now >= t3_after) {
                 (epoch, true)

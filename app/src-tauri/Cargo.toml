@@ -43,6 +43,7 @@ default = []
 capture = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:objc2-core-foundation", "dep:block2"]
 
 [dev-dependencies]
+tauri = { version = "2.13.0", features = ["test"] }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 tempfile = "=3.19.1"
 zstd = "=0.13.3"

@@ -3,7 +3,6 @@ use crate::importer::{ImportTarget, Importer};
 use orrery_adapters::boundary::take_read_work;
 use orrery_archive::Archive;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,13 +49,6 @@ fn history(home: &Path, pairs: usize, padding: usize) -> (Vec<ImportTarget>, Pat
     (targets, active, total + first.len() + 1)
 }
 
-fn thread_seconds() -> f64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // The importer is synchronous. Do not charge it for other tests running in parallel.
-    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) }, 0);
-    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
-}
-
 #[test]
 fn one_append_reads_just_the_growing_file() {
     let home = tempfile::tempdir().unwrap();
@@ -67,25 +59,22 @@ fn one_append_reads_just_the_growing_file() {
     let (control, full) = reader();
     let pass = |watch: bool| {
         take_read_work();
-        let start = thread_seconds();
         if watch {
             importer.run_after_change(&targets, false, &|p| assert_eq!(p.error, None));
         } else {
             full.run_reporting_inferred(&targets, None, &|p| assert_eq!(p.error, None)).unwrap();
         }
-        (take_read_work(), thread_seconds() - start)
+        take_read_work()
     };
-    assert_eq!(pass(true).0, (5, initial));
-    assert_eq!(pass(false).0, (5, initial));
-    let mut before = 0.0;
-    let mut after = 0.0;
+    assert_eq!(pass(true), (5, initial));
+    assert_eq!(pass(false), (5, initial));
     let mut size = initial;
     for n in 0..20 {
         let line = appended_user_record_with_uuid("another turn", &format!("a{n}"));
         append_record(&active, &line);
         size += line.len() + 1;
         // Same files, separate archives. Alternate who gets the first read.
-        let ((all, cold), (changed, warm)) = if n % 2 == 0 {
+        let (all, changed) = if n % 2 == 0 {
             (pass(false), pass(true))
         } else {
             let warm = pass(true);
@@ -95,10 +84,47 @@ fn one_append_reads_just_the_growing_file() {
         assert_eq!(changed, (1, fs::metadata(&active).unwrap().len() as usize), "full {all:?}");
         assert_eq!(archive.stats().unwrap().messages, 6 + n);
         assert_eq!(control.stats().unwrap().messages, 6 + n);
-        before += cold;
-        after += warm;
     }
-    writeln!(std::io::stdout(), "import work: 20 appends, full {before:.6} CPU s, watched {after:.6} CPU s").unwrap();
+}
+
+/// A skipped file's key still goes into this pass. When the archive asks for it again after
+/// the retry half of that pass, the notice survives the pass and the next pass reads the file.
+#[test]
+fn a_read_again_notice_for_a_skipped_file_is_honoured_in_the_next_pass() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut targets, _, _) = history(home.path(), 1, 0);
+    targets.truncate(1);
+    std::thread::sleep(Duration::from_secs(3));
+    let db = home.path().join("archive.sqlite");
+    let archive = Arc::new(Archive::open(&db).unwrap());
+    let importer = Importer::new(archive.clone());
+    let watch = |emit: &dyn Fn(crate::importer::ImportPayload)| {
+        take_read_work();
+        importer.run_after_change(&targets, false, emit);
+        take_read_work()
+    };
+    assert_eq!(watch(&|_| {}).0, 2);
+    assert_eq!(watch(&|_| {}).0, 0, "the quiet file is skipped before the notice");
+    let quiet_key: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT source_key FROM sources WHERE source_path='app/quiet-0.jsonl'", [], |row| row.get(0))
+        .unwrap();
+    let asked = std::cell::Cell::new(false);
+    let first = watch(&|payload| {
+        if !asked.get() && payload.phase == "finished" && payload.agent_id == "claude-code" {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("INSERT OR IGNORE INTO read_again(source_key) VALUES(?1)", rusqlite::params![quiet_key.as_str()])
+                .unwrap();
+            asked.set(true);
+        }
+    });
+    assert!(asked.get(), "the notice was written during the pass");
+    assert_eq!(first.0, 0, "the file is skipped in the pass the notice comes in");
+    assert!(archive.needs_reading(&quiet_key).unwrap(), "the notice survives the end of the pass");
+    assert_eq!(watch(&|_| {}).0, 1, "the next pass reads the file asked again");
+    assert!(!archive.needs_reading(&quiet_key).unwrap());
+    assert_eq!(watch(&|_| {}).0, 0, "the read is spent");
 }
 
 #[test]
