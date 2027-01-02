@@ -321,8 +321,7 @@ impl ReadBoundary {
         {
             return Err(ReaderError::Changed("source changed during read".into()));
         }
-        // An unterminated JSONL record can be silently incomplete even on a successful parse.
-        if bytes.ends_with(b"\n") && opened == FileStamp::of(&after) {
+        if opened == FileStamp::of(&after) {
             *stamp = opened;
         }
         Ok(SourceBytes {
