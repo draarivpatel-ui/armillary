@@ -71,6 +71,8 @@ describe("Folio presentation (DS)", () => {
     // Folding now would move the button away from under the pointer.
     expect(title).toHaveClass("is-open");
     fireEvent.pointerUp(document.body);
+    // The click comes after the release, so the title may fold only after that.
+    expect(title).toHaveClass("is-open");
     await waitFor(() => expect(title).not.toHaveClass("is-open"));
     expect(title.scrollTop).toBe(0);
 
