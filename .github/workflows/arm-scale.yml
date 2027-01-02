@@ -1621,6 +1621,7 @@ jobs:
       - name: Prove the importer regression test red then green
         run: |
           cp crates/adapters/src/engine.rs /tmp/arm-scale-engine-repaired.rs
+          git fetch --depth=5 origin proof/arm-scale-1
           git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/engine.rs > crates/adapters/src/engine.rs
           if cargo test -p orrery-adapters --test arm_scale_regressions > /tmp/arm-scale-test-red.log 2>&1; then
             echo 'the regression test unexpectedly passed on the base importer'
