@@ -127,6 +127,12 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
         <div className="almanac-usage__scroll" role="region" aria-label="Token use by agent" tabIndex={0}>
           <table className="almanac-usage__table">
             <caption className="obs-visually-hidden">Input as reported and output tokens by agent and model</caption>
+            <colgroup>
+              <col />
+              <col className="almanac-usage__col-input" />
+              <col className="almanac-usage__col-output" />
+              <col className="almanac-usage__col-chats" />
+            </colgroup>
             <thead>
               <tr>
                 <th scope="col">Agent</th>
@@ -152,7 +158,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
                     </tr>
                     {modelRows.map((row) => (
                       <tr key={`${agent.agentId}-${row.model ?? "unknown"}`} className="almanac-usage__model-row" data-testid="almanac-usage-model">
-                        <th scope="row">{row.model ?? "Model unknown"}</th>
+                        <th scope="row" title={row.model ?? undefined}>{row.model ?? "Model unknown"}</th>
                         <td className="almanac-usage__numeric">{tokenText(row.input_tokens, row.approximate)}</td>
                         <td className="almanac-usage__numeric">{tokenText(row.output_tokens, row.approximate)}</td>
                         <td className="almanac-usage__numeric">{row.sessions.toLocaleString()}</td>

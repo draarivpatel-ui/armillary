@@ -153,7 +153,14 @@ const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen,
           <AgentGlyph family={family} size={16} />
         </span>
         <span className="almanac-row__main">
-          <span className="almanac-row__title">{sessionLabel(session as Session & { display_title?: string | null })}</span>
+          <span className="almanac-row__top">
+            <span className="almanac-row__title">{sessionLabel(session as Session & { display_title?: string | null })}</span>
+            <span className="almanac-row__status">
+              <Mark tone={mark.tone} shape={mark.shape} emphasis={mark.emphasis}>
+                {mark.text}
+              </Mark>
+            </span>
+          </span>
           <span className="almanac-row__meta">
             <span>{startText(session)}</span>
             <span className="almanac-row__sep" aria-hidden="true">
@@ -179,11 +186,6 @@ const SessionRow = memo(function SessionRow({ session, family, tabbable, onOpen,
               {more > 0 && <span className="almanac-row__more">+{more} more</span>}
             </span>
           )}
-        </span>
-        <span className="almanac-row__status">
-          <Mark tone={mark.tone} shape={mark.shape} emphasis={mark.emphasis}>
-            {mark.text}
-          </Mark>
         </span>
       </button>
       <button
