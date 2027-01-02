@@ -22,7 +22,7 @@ fn open_paths_of(pid: u32) -> Option<Vec<PathBuf>> {
     }
     const PROC_PIDLISTFDS: i32 = 1;
     const PROC_PIDFDVNODEPATHINFO: i32 = 2;
-    const PROX_FDTYPE_VNODE: u32 = 2;
+    const PROX_FDTYPE_VNODE: u32 = 1;
     // struct vnode_fdinfowithpath of xnu bsd/sys/proc_info.h: proc_fileinfo (24) and vnode_info
     // (152), then the path of at most 1024 bytes, so the path begins at byte 176 of 1200.
     const INFO_SIZE: i32 = 1200;
