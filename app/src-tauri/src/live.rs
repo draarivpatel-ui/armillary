@@ -488,6 +488,7 @@ impl CodexTurn {
             read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
                 .is_some_and(|bytes| bytes == before.mark)
         });
+        let has_before = before.is_some();
         let start = before.unwrap_or(Self {
             turn: Turn::Ended,
             calls: Vec::new(),
@@ -501,7 +502,9 @@ impl CodexTurn {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
-            let found = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+            // Even a tail that starts after `read_to` is newer than what was read, so the state
+            // before it is still the one to go on from. What lies in the gap is read once it is old.
+            let found = match last_turn(&lines, has_before.then_some(&start)) {
                 scan if scan.turn == Turn::NotKnown && widening && from > start.read_to && window < 16 << 20 => continue,
                 scan => scan,
             };
