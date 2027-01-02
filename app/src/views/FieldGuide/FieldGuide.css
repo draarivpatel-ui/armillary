@@ -41,6 +41,21 @@
   color: var(--color-dust);
 }
 
+#export-status:empty {
+  position: absolute;
+}
+
+#export-status {
+  line-height: var(--line-height-normal);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1010px) {
+  .field-guide .view-head { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+  .fg-head-side { align-items: flex-start; }
+  .fg-actions { justify-content: flex-start; }
+}
+
 /* ---------- Toolbar: one quiet row ---------- */
 .fg-toolbar {
   display: flex;
@@ -138,7 +153,7 @@
 /* ---------- Entries ---------- */
 .fg-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 0 var(--space-10);
   margin: 0;
   padding: 0;

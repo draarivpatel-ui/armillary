@@ -13,8 +13,15 @@ import {
   type AgentFamily as DesignAgentFamily,
 } from "@orrery/design";
 import { AgentWithInstall, agentsList, isCoreAvailable } from "../../api/agents";
-import { aiderProjectFilesStatus, importDiagnostics, importNow, onImportProgress, setAiderProjectFiles } from "../../api/archive";
+import {
+  aiderProjectFilesStatus,
+  importDiagnostics,
+  importNow,
+  onImportProgress,
+  setAiderProjectFiles,
+} from "../../api/archive";
 import { useDisplayPath } from "../../api/paths";
+import { chooseOrCancel, useExportFile } from "./exportFile";
 import "./FieldGuide.css";
 import { NO_ACCESS, NoAccessNotice, isConsentRequired } from "../../access";
 
@@ -39,6 +46,8 @@ function getKindLabel(kind: string): string {
       return "IDE Agents";
     case "cloud":
       return "Cloud Agents";
+    case "export":
+      return "Export files";
     case "ide_extension":
       return "IDE Extensions";
     case "tui":
@@ -243,6 +252,8 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const fileImport = useExportFile();
+  const fileBusy = fileImport.phase === "choosing" || fileImport.phase === "stopping";
   const [aiderProjectFiles, setAiderProjectFilesState] = useState<boolean | null>(null);
   const [aiderProjectBusy, setAiderProjectBusy] = useState(false);
   const [fileNotices, setFileNotices] = useState<{ all: string[]; brief: string[] }>({ all: [], brief: [] });
@@ -489,7 +500,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const kindCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const agent of agents) {
-      if (matches(agent, "kind")) {
+      if (agent.kind !== "export" && matches(agent, "kind")) {
         const k = agent.kind.toLowerCase();
         counts[k] = (counts[k] ?? 0) + 1;
       }
@@ -560,15 +571,11 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   return (
     <section className="view field-guide" aria-labelledby="field-guide-title">
       <header className="view-head">
-        <div>
-          <h2 id="field-guide-title" className="view-title">
-            The Field Guide
-          </h2>
-        </div>
+        <h2 id="field-guide-title" className="view-title">The Field Guide</h2>
         <div className="fg-head-side">
           {loaded && (
             <FigureGroup className="view-figures" aria-label="Registry summary">
-              <Figure value={agents.length} label="agents" />
+              <Figure value={agents.filter((a) => a.kind !== "export").length} label="agents" />
               <Figure value={installedCount} label="installed" tone="success" />
             </FigureGroup>
           )}
@@ -592,6 +599,17 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
             >
               {isImporting ? (importProgress || "Importing...") : "Import now"}
             </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={chooseOrCancel}
+              disabled={!hasCore}
+              aria-disabled={fileBusy || !hasCore}
+              aria-describedby="export-status"
+              data-testid="import-export-file-button"
+            >
+              {fileImport.phase === "reading" ? "Cancel import" : fileImport.phase === "stopping" ? "Stopping..." : "Import an export file"}
+            </Button>
           </div>
           {isImporting && importFraction !== null && (
             <div className="fg-progress" aria-hidden="true">
@@ -604,6 +622,9 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
         </div>
       </header>
 
+      <p id="export-status" className="fg-notice" role="status" aria-atomic="true">
+        {fileImport.note}
+      </p>
       {loadError && (
         <p role="alert" className="fg-notice">
           <Mark tone="alert" shape="diamond" emphasis>
@@ -655,7 +676,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
         </div>
 
         <div className="fg-chips" role="group" aria-label="Kind">
-          {kinds.map((kind) => (
+          {kinds.filter((kind) => kind !== "export").map((kind) => (
             <FilterChip
               key={kind}
               label={getKindChipLabel(kind)}
@@ -731,7 +752,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                       if (e.target === e.currentTarget) setFocusedId(agent.id);
                     }}
                     onKeyDown={(e) => handleCardKeyDown(e, agent.id, agent.docs_url)}
-                    aria-label={`${agent.name} by ${agent.vendor}, ${agent.installed ? "installed" : "not installed"}`}
+                    aria-label={`${agent.name} by ${agent.vendor}, ${agent.kind === "export" ? "export file, not watched" : agent.installed ? "installed" : "not installed"}`}
                   >
                     <div className="fg-entry__row">
                       <Medallion family={agent.family} />
@@ -747,6 +768,8 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                               <Mark tone="success" shape="dot">Installed</Mark>
                               {agent.version && <span className="fg-entry__version">{agent.version}</span>}
                             </>
+                          ) : agent.kind === "export" ? (
+                            <Mark tone="neutral" shape="ring">Export file</Mark>
                           ) : (
                             <Mark tone="neutral" shape="ring">Not on this Mac</Mark>
                           )}

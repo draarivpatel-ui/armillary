@@ -4,6 +4,8 @@ Version 0.1.16. Every statement below names where it comes from. Where something
 
 The short version: Armillary reads the history your AI agents already keep on your Mac, copies it into one archive file on your Mac, and shows it to you. The app itself makes no network requests and has no telemetry or analytics. Nothing is read until you say yes on the first-run screen.
 
+**Files you choose.** After consent, the Field Guide can also read a ChatGPT or Claude export. Only the file you pick in the Mac file window is opened. Armillary does not copy the export, unpack files to disk, remember its path or watch its folder. It saves chat text (including transcripts and unnamed Claude pastes), titles, identifiers, dates and attachment labels in the same local archive as other chats. Secrets in that text remain there. The usual Folio masks apply when you export it again. [What gets saved](docs/export-import.md)
+
 ## What it reads
 
 Nothing is read before you consent. On a fresh install the app opens its own archive file and shows the first-run consent plaque; discovery, the file watcher, the live detector and the first import start only after consent is recorded (`app/src-tauri/src/main.rs`, `launch.rs`, `firstrun.rs`: `firstrun_scan` refuses with "consent not recorded"). Choosing "Not now" records the decline and withdraws any earlier consent (`firstrun.rs`, `record_consent_in`). On a fresh install the archive is then empty. If you choose "Not now" later, for example on a Replay, the sessions imported before stay in the archive and the Almanac, Folio and Search still show them; only Delete archive and reset (below) removes them. The plaque says so above its buttons.

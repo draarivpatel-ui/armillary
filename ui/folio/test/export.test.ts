@@ -7,6 +7,21 @@ import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
 
+it.each([["chatgpt-export", "ChatGPT export"], ["claude-export", "Claude export"]])(
+  "names %s and applies the usual export masks", (agent_id, label) => {
+    const text = "Write to example@example.invalid";
+    const chat = {
+      ...refactor, session: { ...refactor.session, agent_id },
+      messages: [{ ...refactor.messages[0], text }], toolCalls: [],
+    };
+    for (const render of [exportMarkdown, exportHtml]) {
+      expect(render(chat)).toContain(label);
+      expect(render(chat)).not.toContain("example@example.invalid");
+      expect(render(chat, { redact: false })).toContain("example@example.invalid");
+    }
+  },
+);
+
 const toolOnly = {
   ...refactor,
   messages: [],

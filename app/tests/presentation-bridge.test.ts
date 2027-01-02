@@ -185,6 +185,15 @@ afterEach(() => {
 });
 
 describe("presentation bridge", () => {
+  it("lists chosen sources without offering real file access", async () => {
+    const agents = await call<{id: string; installed: boolean}[]>("agents_list");
+    for (const id of ["claude-export", "chatgpt-export"]) {
+      expect(agents.filter(a => a.id === id)).toMatchObject([{ installed: false, data_paths: [] }]);
+    }
+    await expect(call("export_file_import")).rejects.toMatchObject({ code: "unavailable_in_presentation" });
+    await expect(call("export_file_import_cancel")).resolves.toBeNull();
+  });
+
   it("reports a healthy sample archive that cannot be moved", async () => {
     await expect(call("archive_status")).resolves.toEqual({ ok: true, message: null, canMoveAside: false });
   });

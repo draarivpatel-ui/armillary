@@ -967,6 +967,31 @@ export async function searchHits(query: string, filter?: SearchFilter): Promise<
   return (await searchPage(query, filter)).items;
 }
 
+export interface ExportImportResult {
+  added: number;
+  existing: number;
+  grown: number;
+  changed: number;
+  removed: number;
+  damaged: number;
+  tooLarge: number;
+  otherAnswers: number;
+}
+
+/** The native file window owns the choice. A dismissal returns null. */
+export function importExportFile(): Promise<ExportImportResult | null> {
+  return call<ExportImportResult | null>("export_file_import");
+}
+
+/** Ask the running export-file import to stop. */
+export async function cancelExportFileImport(): Promise<void> {
+  return call<void>("export_file_import_cancel");
+}
+
+export function onExportImportProgress(handler: (count: number) => void): Promise<Unsubscribe> {
+  return subscribe<number>("export-import:progress", handler);
+}
+
 /** Run an import now (all agents, or one). Progress arrives on onImportProgress. Needs a core. */
 export async function importNow(agentId?: string | null): Promise<ImportSummary> {
   return call<ImportSummary>("import_now", { agentId: agentId ?? null });

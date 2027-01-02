@@ -1,3 +1,8 @@
+# Unreleased
+
+- The Field Guide can import ChatGPT and Claude conversations from a ZIP or JSON file. A later export adds new messages only if the saved part still matches. If an earlier message changed, Armillary keeps the first copy and tells you how many chats changed.
+- **Every view starts with its title alone.** The small labels above the titles and the helper lines under them are gone.
+
 # Armillary 0.1.16
 
 6 January 2027

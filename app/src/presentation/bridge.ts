@@ -14,6 +14,7 @@
  */
 
 import type { ImportDiagnostic, Live, Message } from "@armillary/model";
+import { EXPORT_SOURCES } from "../api/agents";
 import { countProjects } from "../api/archive";
 import type { ImportProgress, ImportSummary, SearchHit, SearchPage, SessionRow, UsageReport } from "../api/types";
 import { installIpcShim, type IpcShim } from "./ipcShim";
@@ -203,7 +204,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
   const handle = (command: string, args: Args): unknown => {
     switch (command) {
       case "agents_list":
-        return snapshot.agents_list;
+        return [...snapshot.agents_list, ...EXPORT_SOURCES.filter((source) =>
+          !snapshot.agents_list.some((row) => (row as { id?: string }).id === source.id))];
       case "config_list": {
         const agentId = str(args.agentId);
         const config = snapshot.config_list as { agents?: Array<{ id?: string; agent_id?: string }> } | null;
@@ -262,6 +264,10 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
       }
       case "import_now":
         return snapshot.import.summary;
+      case "export_file_import":
+        return fail("unavailable_in_presentation", "The sample archive cannot import files.");
+      case "export_file_import_cancel":
+        return null;
       case "import_diagnostics":
         return snapshot.diagnostics ?? [];
       case "session_remove":

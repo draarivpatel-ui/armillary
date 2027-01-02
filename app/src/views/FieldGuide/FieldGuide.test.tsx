@@ -234,6 +234,7 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     const figures = screen.getByRole("group", { name: "Registry summary" });
     expect(figures).toHaveTextContent(/5\s*agents/);
     expect(figures).toHaveTextContent(/2\s*installed/);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("The Field Guide");
     expect(document.querySelector(".view-eyebrow")).toBeNull();
     expect(document.querySelector(".view-lede")).toBeNull();
     expect(screen.queryByText(/Total Agents/i)).not.toBeInTheDocument();
@@ -410,9 +411,9 @@ describe("Field Guide View (Acceptance Criteria)", () => {
 
     render(<FieldGuideView />);
 
-    // Should fetch and render all 21 registry entries from agents.ts
+    // Should fetch and render every registry entry from agents.ts
     const cards = await screen.findAllByTestId(/^agent-card-/);
-    expect(cards.length).toBe(21);
+    expect(cards.length).toBe(23);
   });
 
   it("shows one neutral Demo data mark in the header only when running without the core", async () => {

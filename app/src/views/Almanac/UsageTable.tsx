@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { EXPORT_SOURCES } from "../../api/agents";
 import { usageReport, type UsageFilter, type UsageReport, type UsageReportRow } from "../../api/archive";
 
 interface UsageTableProps {
@@ -142,7 +143,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
                 return (
                   <Fragment key={agent.agentId}>
                     <tr className="almanac-usage__agent-row" data-testid="almanac-usage-agent">
-                      <th scope="row">{agent.agentId}</th>
+                      <th scope="row">{EXPORT_SOURCES.find((s) => s.id === agent.agentId)?.name ?? agent.agentId}</th>
                       <td className="almanac-usage__numeric" data-testid="almanac-usage-input">
                         {tokenText(agent.inputTokens, agent.approximate)}
                       </td>

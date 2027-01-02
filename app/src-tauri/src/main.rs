@@ -4,6 +4,7 @@ mod agents;
 pub mod archive_api;
 mod config_scan;
 mod export;
+mod export_import;
 mod firstrun;
 pub mod importer;
 pub mod launch;
@@ -58,6 +59,8 @@ fn main() {
             pty::pty_resize,
             pty::pty_close,
             archive_api::import_now,
+            export_import::export_file_import,
+            export_import::export_file_import_cancel,
             archive_api::sessions_query,
             archive_api::projects_list,
             archive_api::session_get,
