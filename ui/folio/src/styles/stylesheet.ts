@@ -116,6 +116,14 @@ const RULES = `
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }
 
+/* the exported file and its print show the whole title: the clamp is for the window, not the paper */
+.folio-export-doc .folio-head__title {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
+}
+
 /* ---------- tools ---------- */
 .folio-tools {
   grid-area: tools;

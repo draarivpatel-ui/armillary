@@ -102,7 +102,7 @@ function baseExportHtml(session: NormalizedSession, options: ExportOptions = {})
     <div className="folio-shell folio-shell--no-rail" data-theme={theme}>
       <header className="folio-head">
         <div>
-          <h1 className="folio-head__title" title={titleLabel(source.session)}>{titleLabel(source.session)}</h1>
+          <h1 className="folio-head__title">{titleLabel(source.session)}</h1>
           <p className="folio-head__meta">{`${source.session.agent_id} . ${modelLabel(source.session)} . ${source.session.turns} turns`}</p>
         </div>
       </header>

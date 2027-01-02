@@ -36,6 +36,15 @@ describe("Folio presentation (DS)", () => {
     expect(FOLIO_CSS).toMatch(/\.folio-head__title \{[^}]*overflow-wrap: anywhere/);
   });
 
+  it("shows the whole title in the exported file and its print, however long it is", () => {
+    // the clamp is for the window; the paper and its print carry every letter, as in 0.1.14
+    const exportRule = FOLIO_CSS.match(/\.folio-export-doc \.folio-head__title \{([^}]*)\}/);
+    expect(exportRule, "the export rules the title by itself").not.toBeNull();
+    expect(exportRule![1]).toContain("display: block");
+    expect(exportRule![1]).toContain("-webkit-line-clamp: unset");
+    expect(exportRule![1]).toContain("overflow: visible");
+  });
+
   it("keeps at least half of an ordinary window for reading, however long the title is", () => {
     // real measurements at the ordinary window of the complaint, 1130 by 750 in the app:
     // the title column there is the window without the app rail (230), the contents rail
