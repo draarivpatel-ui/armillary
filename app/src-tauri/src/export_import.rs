@@ -15,7 +15,7 @@ use crate::archive_api::{app_data_dir_of, consent, ApiError, CoreState};
 
 static EXPORT_CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static EXPORT_IMPORT_LOCK: Mutex<()> = Mutex::new(());
-static LAST_PICKED_EXPORT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LAST_PICKED_EXPORT: Mutex<Option<(PathBuf, ExportFilePreview)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +38,12 @@ pub struct ExportFilePreview {
     pub damaged: u32,
     pub branch_messages: u32,
     pub files: u32,
+    #[serde(skip)]
+    pub scan_digest: String,
+    #[serde(skip)]
+    pub file_len: u64,
+    #[serde(skip)]
+    pub file_modified_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -49,16 +55,31 @@ pub struct ExportFilePreviewAnswer {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportImportDelta {
+    pub conversations_before: u32,
+    pub conversations_after: u32,
+    pub damaged_before: u32,
+    pub damaged_after: u32,
+    pub branch_messages_before: u32,
+    pub branch_messages_after: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportImportResult {
     pub status: String,
     pub service: String,
     pub service_name: String,
     pub conversations: u32,
     pub stored_conversations: u32,
+    pub new_conversations: u32,
+    pub reimported_conversations: u32,
     pub branch_sessions: u32,
     pub branch_messages: u32,
     pub damaged: u32,
     pub batches: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_preview: Option<ExportImportDelta>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -96,12 +117,14 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn remember_pick(path: &Path) {
-    *LAST_PICKED_EXPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical(path));
+fn remember_pick(path: &Path, preview: &ExportFilePreview) {
+    *LAST_PICKED_EXPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some((canonical(path), preview.clone()));
 }
 
-fn was_picked(path: &Path) -> bool {
-    LAST_PICKED_EXPORT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&canonical(path))
+fn picked_preview(path: &Path) -> Option<ExportFilePreview> {
+    let guard = LAST_PICKED_EXPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let (picked, preview) = guard.as_ref()?;
+    (picked == &canonical(path)).then(|| preview.clone())
 }
 
 fn file_identity(path: &Path) -> Result<String, ApiError> {
@@ -149,6 +172,13 @@ pub fn export_preview_core(archive: &Archive, path: &Path) -> Result<ExportFileP
             new_conversations += 1;
         }
     }
+    let meta = std::fs::metadata(path).ok();
+    let file_modified_ms = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     Ok(ExportFilePreview {
         path: path.display().to_string(),
         file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
@@ -161,6 +191,9 @@ pub fn export_preview_core(archive: &Archive, path: &Path) -> Result<ExportFileP
         damaged: summary.damaged,
         branch_messages: summary.branch_messages,
         files: summary.files,
+        scan_digest: summary.digest.clone(),
+        file_len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        file_modified_ms,
     })
 }
 
@@ -273,6 +306,7 @@ fn register_export_agents(archive: &Archive) -> Result<(), ApiError> {
 pub fn export_import_core(
     archive: &Archive,
     path: &Path,
+    prior_preview: Option<&ExportFilePreview>,
     cancel: &dyn Fn() -> bool,
     emit: &dyn Fn(ExportImportProgress),
 ) -> Result<ExportImportResult, ApiError> {
@@ -293,11 +327,17 @@ pub fn export_import_core(
     let mut batches = 0u32;
     let mut branch_sessions = 0u32;
     let mut stored_ids = HashSet::new();
+    let mut already_ids = HashSet::new();
     let mut progress_seen = 0u32;
     emit(ExportImportProgress { phase: "started".into(), service: None, conversations: 0, stored_conversations: 0, damaged: 0 });
     let scan = scan_export(path, cancel, |item| {
         service = Some(item.service);
         progress_seen += 1;
+        let id = stable_session_id_for(item.service, &item.parsed.native_id);
+        let present = archive.get_session(&id).map_err(archive_error)?.is_some() && !archive.session_removed(&id).map_err(archive_error)?;
+        if present {
+            already_ids.insert(id);
+        }
         chunk.push(item);
         if chunk.len() == IMPORT_CHUNK {
             branch_sessions += flush_chunk(archive, service.expect("service"), &identity, chunk_index, &mut chunk, &mut stored_ids, emptied)?;
@@ -326,16 +366,51 @@ pub fn export_import_core(
         batches += 1;
     }
     let service = service.ok_or_else(|| ApiError::invalid("This file is not a ChatGPT or Claude export."))?;
+    let since_preview = prior_preview.and_then(|old| {
+        let now_meta = std::fs::metadata(path).ok();
+        let now_modified_ms = now_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let changed = old.scan_digest != summary.digest
+            || old.file_len != now_meta.as_ref().map(|m| m.len()).unwrap_or(0)
+            || old.file_modified_ms != now_modified_ms
+            || old.conversations != summary.conversations
+            || old.damaged != summary.damaged
+            || old.branch_messages != summary.branch_messages;
+        changed.then(|| ExportImportDelta {
+            conversations_before: old.conversations,
+            conversations_after: summary.conversations,
+            damaged_before: old.damaged,
+            damaged_after: summary.damaged,
+            branch_messages_before: old.branch_messages,
+            branch_messages_after: summary.branch_messages,
+        })
+    });
+    let mut new_conversations = 0u32;
+    let mut reimported_conversations = 0u32;
+    for id in &stored_ids {
+        if already_ids.contains(id) {
+            reimported_conversations += 1;
+        } else {
+            new_conversations += 1;
+        }
+    }
     let result = ExportImportResult {
         status: "done".into(),
         service: service.as_str().into(),
         service_name: service.label().into(),
         conversations: summary.conversations,
         stored_conversations: stored_ids.len() as u32,
+        new_conversations,
+        reimported_conversations,
         branch_sessions,
         branch_messages: summary.branch_messages,
         damaged: summary.damaged,
         batches,
+        since_preview,
     };
     emit(ExportImportProgress {
         phase: "finished".into(),
@@ -354,7 +429,7 @@ pub fn preview_with_picker(archive: &Archive, picker: impl FnOnce() -> Option<Pa
     };
     valid_export_path(&path)?;
     let preview = export_preview_core(archive, &path)?;
-    remember_pick(&path);
+    remember_pick(&path, &preview);
     Ok(ExportFilePreviewAnswer { status: ExportPickStatus::Preview, preview: Some(preview) })
 }
 
@@ -387,15 +462,16 @@ pub async fn export_file_import(
     let data_dir = app_data_dir_of(&app)?;
     consent::require(&data_dir)?;
     let path = PathBuf::from(path);
-    if !was_picked(&path) {
+    let Some(prior_preview) = picked_preview(&path) else {
         return Err(ApiError::invalid("Choose the export file first."));
-    }
+    };
     let archive = state.archive.clone();
     let epoch = EXPORT_CANCEL_EPOCH.load(Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         export_import_core(
             &archive,
             &path,
+            Some(&prior_preview),
             &|| EXPORT_CANCEL_EPOCH.load(Ordering::SeqCst) != epoch,
             &|progress| {
                 use tauri::Emitter;

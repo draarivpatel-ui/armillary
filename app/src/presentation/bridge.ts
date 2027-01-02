@@ -312,6 +312,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
           serviceName: "ChatGPT",
           conversations: 18,
           storedConversations: 18,
+          newConversations: 12,
+          reimportedConversations: 6,
           branchSessions: 4,
           branchMessages: 7,
           damaged: 1,

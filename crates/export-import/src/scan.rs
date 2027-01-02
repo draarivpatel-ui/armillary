@@ -72,6 +72,8 @@ pub struct ScanSummary {
     pub damaged: u32,
     pub branch_messages: u32,
     pub bytes: u64,
+    #[doc(hidden)]
+    pub digest: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,7 @@ pub struct ScannedConversation {
 struct ScanState {
     service: Option<ExportService>,
     summary: ScanSummary,
+    objects_digest: Sha256,
 }
 
 fn classify(value: &Value) -> Option<ExportService> {
@@ -118,6 +121,7 @@ fn scan_json<R: Read>(
         }
         let JsonObject::Value(bytes) = object else { continue };
         state.summary.bytes = state.summary.bytes.saturating_add(bytes.len() as u64);
+        state.objects_digest.update(&bytes);
         let value = match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) => value,
             Err(_) => {
@@ -180,7 +184,7 @@ pub fn scan_export(
         return Err(ExportError::cancelled());
     }
     let mut file = File::open(path).map_err(ExportError::io)?;
-    let mut state = ScanState { service: None, summary: ScanSummary::default() };
+    let mut state = ScanState { service: None, summary: ScanSummary::default(), objects_digest: Sha256::new() };
     if is_zip(&mut file)? {
         let mut archive = zip::ZipArchive::new(file).map_err(|_| ExportError::plain("This zip is not a ChatGPT or Claude export."))?;
         if archive.len() > 10_000 || archive.decompressed_size().unwrap_or(0) > 2 * 1024 * 1024 * 1024 {
@@ -223,5 +227,6 @@ pub fn scan_export(
     if state.service.is_none() {
         return Err(ExportError::plain("This file is not a ChatGPT or Claude export."));
     }
+    state.summary.digest = format!("{:x}", state.objects_digest.finalize());
     Ok(state.summary)
 }

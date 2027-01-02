@@ -230,12 +230,16 @@ function exportDateRange(preview: ExportFilePreview): string {
 }
 
 function exportResultNote(result: ExportImportResult): string {
+  const changed = result.sincePreview
+    ? ` The file changed since preview: conversations ${result.sincePreview.conversationsBefore} to ${result.sincePreview.conversationsAfter}, damaged ${result.sincePreview.damagedBefore} to ${result.sincePreview.damagedAfter}, branch messages ${result.sincePreview.branchMessagesBefore} to ${result.sincePreview.branchMessagesAfter}.`
+    : "";
   const parts = [
-    `${plural(result.storedConversations, "conversation", "conversations")} in the archive`,
+    `${plural(result.newConversations, "new conversation", "new conversations")}`,
+    `${plural(result.reimportedConversations, "conversation", "conversations")} already there`,
     result.damaged > 0 ? `${plural(result.damaged, "damaged conversation was skipped", "damaged conversations were skipped")}` : null,
     result.branchMessages > 0 ? `${plural(result.branchMessages, "message", "messages")} kept in branches not current` : null,
   ].filter(Boolean);
-  return `${parts.join(", ")}.`;
+  return `${parts.join(", ")}.${changed}`;
 }
 
 /** The diagnostics about history files that this view shows; their messages are plain words. */

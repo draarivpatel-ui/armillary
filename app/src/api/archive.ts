@@ -987,16 +987,28 @@ export interface ExportFilePreviewAnswer {
   preview?: ExportFilePreview;
 }
 
+export interface ExportImportDelta {
+  conversationsBefore: number;
+  conversationsAfter: number;
+  damagedBefore: number;
+  damagedAfter: number;
+  branchMessagesBefore: number;
+  branchMessagesAfter: number;
+}
+
 export interface ExportImportResult {
   status: string;
   service: "chatgpt" | "claude";
   serviceName: string;
   conversations: number;
   storedConversations: number;
+  newConversations: number;
+  reimportedConversations: number;
   branchSessions: number;
   branchMessages: number;
   damaged: number;
   batches: number;
+  sincePreview?: ExportImportDelta;
 }
 
 export interface ExportImportProgress {
