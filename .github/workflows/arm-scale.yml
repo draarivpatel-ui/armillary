@@ -104,14 +104,20 @@ jobs:
                        "archive silver index the ab test vector kernel query result ")
               parts = [first]
               size = 2500 if long else 1450
+              word_list = words.split()
               n = 0
-              while sum(len(p) + 1 for p in parts) < size:
-                  pos = (seed + n * 17) % len(words)
-                  parts.append(words[pos:].split()[0])
+              current = len(first) + 1
+              while current < size:
+                  pos = (seed + n * 17) % len(word_list)
+                  word = word_list[pos]
+                  parts.append(word)
+                  current += len(word) + 1
                   if n % 11 == 5:
                       parts.append("the")
+                      current += 4
                   if n % 23 == 7:
                       parts.append("ab")
+                      current += 3
                   n += 1
               return " ".join(parts)
           
@@ -285,7 +291,7 @@ jobs:
                       "start": start, "cwd": cwd}
           
           
-          def create_goose(home, entries):
+          def create_goose(home, entries, count):
               d = home / ".local" / "share" / "goose" / "sessions"
               d.mkdir(parents=True, exist_ok=True)
               path = d / "sessions.sqlite"
@@ -300,7 +306,7 @@ jobs:
               conn.execute("""CREATE TABLE messages (message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL
                   REFERENCES sessions(id), id INTEGER NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL,
                   tool_calls_json TEXT, created_at TEXT NOT NULL)""")
-              for chat in range(SQLITE_CHATS["goose"]):
+              for chat in range(count):
                   start = chat_start("goose", chat)
                   sid = "20" + str(start)[:8] + "_" + f"{chat:04d}"
                   cwd = project_cwd(chat % 300)
@@ -321,7 +327,7 @@ jobs:
               conn.close()
           
           
-          def create_opencode(home, entries):
+          def create_opencode(home, entries, count):
               d = home / ".local" / "share" / "opencode"
               d.mkdir(parents=True, exist_ok=True)
               path = d / "opencode.db"
@@ -330,7 +336,7 @@ jobs:
                   directory TEXT, time_created INTEGER, time_updated INTEGER, model TEXT, tokens_input INTEGER, tokens_output INTEGER)""")
               conn.execute("""CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
               conn.execute("""CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
-              for chat in range(SQLITE_CHATS["opencode"]):
+              for chat in range(count):
                   start = chat_start("opencode", chat)
                   sid = "ses_" + hashlib.sha256(f"arm-scale-opencode-{chat}".encode()).hexdigest()[:22]
                   cwd = project_cwd(chat % 300)
@@ -394,9 +400,9 @@ jobs:
                           entries.append(entry)
               finally:
                   sys.argv[:] = oldargv
-              if not small:
-                  create_goose(home, entries)
-                  create_opencode(home, entries)
+              sqlite_count = 3 if small else SQLITE_CHATS["goose"]
+              create_goose(home, entries, sqlite_count)
+              create_opencode(home, entries, sqlite_count)
               for entry in entries:
                   if entry["agent"] == "claude" and entry["huge"]:
                       entry["append_target"] = True
