@@ -19,6 +19,8 @@ pub struct AdapterDef {
     pub detection: DetectionDef,
     #[serde(default = "default_version")]
     pub adapter_version: String,
+    #[serde(default)]
+    pub children_count_own_usage: bool,
     pub store_namespace: Option<String>,
     #[serde(default)]
     pub history_sources: Vec<HistorySourceDef>,
@@ -182,6 +184,7 @@ pub struct UsageMappingDef {
     pub event_id_pointer: Option<String>,
     pub usage_filter_pointer: Option<String>,
     pub usage_filter_value: Option<String>,
+    pub copied_record_pointer: Option<String>,
     pub tokens_in_pointer: Option<String>,
     pub tokens_out_pointer: Option<String>,
 }

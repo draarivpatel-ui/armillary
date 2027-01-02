@@ -75,6 +75,8 @@ export interface LiveListResult {
   projects: LiveProject[];
   sessions: LiveSession[];
   telemetry: LiveTelemetry;
+  /** False until the detector's first scan since the last start has finished. */
+  scanComplete?: boolean;
 }
 
 /**
@@ -162,6 +164,14 @@ export async function liveList(): Promise<Live[]> {
 
 /** Older name kept for existing callers. */
 export const live_list = liveList;
+
+/** Whether the detector finished its first scan since services started. Without a core the mock answers at once. */
+export async function liveScanReady(): Promise<boolean> {
+  if (!isCoreAvailable()) return true;
+  return call<boolean>("live_scan_ready").catch(() =>
+    call<boolean>("live_scan_ready").catch(() => false),
+  );
+}
 
 /** `live:update`: the detector's full current list whenever it changes. */
 export function onLiveUpdate(handler: (list: Live[]) => void): Promise<Unsubscribe> {
@@ -398,21 +408,62 @@ export function getMockLiveList(): LiveListResult {
   };
 }
 
+type SessionLookupAnswer =
+  | { id: string; revision: number; outcome: "row"; row: Session | null }
+  | { id: string; revision: number; outcome: "removed" }
+  | { id: string; outcome: "unknown" };
+
+function isSessionRemoved(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "session_removed";
+}
+
 /** Archive rows can change between observations, even when the session ID stays the same. */
+async function lookupSessions(
+  lives: Live[],
+  beginLookup: (id: string) => number,
+  current = () => true,
+): Promise<SessionLookupAnswer[]> {
+  const ids = new Set(lives.map((live) => live.session_id));
+  for (const live of lives) if (isRemovedLive(live)) ids.delete(live.session_id);
+  const pending = ids.values();
+  const answers: SessionLookupAnswer[] = [];
+  // Share one queue. A newer list can retire the rest without starting more blocking commands.
+  const worker = async () => {
+    while (current()) {
+      const next = pending.next();
+      if (next.done) return;
+      const id = next.value;
+      const revision = beginLookup(id);
+      try {
+        const row = await sessionGet(id);
+        answers.push({ id, revision, outcome: "row", row });
+      } catch (error) {
+        if (isSessionRemoved(error)) answers.push({ id, revision, outcome: "removed" });
+        else answers.push({ id, outcome: "unknown" });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, ids.size) }, worker));
+  return answers;
+}
+
 async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
   const sessions = new Map<string, Session>();
-  const ids = new Set(lives.map((live) => live.session_id));
-  await Promise.all(
-    [...ids].map(async (id) => {
-      if (lives.some((live) => live.session_id === id && isRemovedLive(live))) return;
-      const s = await sessionGet(id).catch(() => null);
-      if (s) sessions.set(id, s);
-    }),
-  );
+  for (const answer of await lookupSessions(lives, () => 0)) {
+    if (answer.outcome === "row" && answer.row) sessions.set(answer.id, answer.row);
+  }
   return sessions;
 }
 
 let familyCache: Map<string, string> | null = null;
+/** A busy archive can hold the titles back. The states are shown without them after this time. */
+const STATES_ALONE_MS = 200;
+
+// Another app can import a missing chat without a local notice. Retry on changes to
+// this row only, ignoring the poll time just like the detector's live_lists_equivalent.
+function missingRowKey(live: Live): string {
+  return JSON.stringify([live.state, live.since, live.confidence, live.process, live.evidence, live.expires_at]);
+}
 
 async function familiesFor(): Promise<Map<string, string>> {
   if (familyCache) return familyCache;
@@ -433,22 +484,120 @@ export async function fetchLiveList(): Promise<LiveListResult> {
   return liveModelFor(await liveList());
 }
 
-/** Subscribe before reading the initial list. Only the newest list may finish the archive join. */
+/**
+ * Subscribe before reading the initial list. Only the newest list may show the archive join. Its
+ * states do not wait for that: when the join is slow they are shown first, with the titles known then.
+ * Rows an older lookup learned are kept through a busy or unreadable archive. A removal mark or a
+ * session_removed answer forgets them until the archive has the chat again. One join runs at a time,
+ * and of the lists that come meanwhile only the last is joined.
+ */
 export async function watchLiveModel(
   onModel: (model: LiveListResult) => void,
   onError: (error: unknown) => void,
 ): Promise<Unsubscribe> {
   let latest = 0;
-  const publish = (request: Promise<LiveListResult>) => {
-    const generation = ++latest;
-    request.then(
-      (model) => { if (generation === latest) onModel(model); },
-      (error) => { if (generation === latest) onError(error); },
-    );
+  const titles = new Map<string, Session>();
+  // expires_at is the file's last write plus the fixed live window, not the time of the poll.
+  // A committed import invalidates it separately: the archive can lag behind the last write.
+  const joined = new Map<string, number | string>();
+  let listed = new Map<string, Live>();
+  let nextRevision = 0;
+  const archiveRevisions = new Map<string, number>();
+  const revisionOf = (id: string) => archiveRevisions.get(id) ?? 0;
+  // Count starts, not answers: a busy chat can invalidate every answer before it arrives.
+  let order = 0;
+  const lastAsked = new Map<string, number>();
+  const beginLookup = (id: string) => {
+    lastAsked.set(id, ++order);
+    return revisionOf(id);
   };
-  const off = await onLiveUpdate((lives) => publish(liveModelFor(lives)));
-  if (!latest) publish(fetchLiveList());
-  return off;
+  const forgetArchiveRow = (id: string) => {
+    archiveRevisions.set(id, ++nextRevision);
+    joined.delete(id);
+    titles.delete(id);
+  };
+  let join: Promise<void> = Promise.resolve();
+  const publish = (lives: Live[], scanComplete: boolean) => {
+    const generation = ++latest;
+    const show = (sessions: Map<string, Session>) => {
+      if (generation === latest) onModel({ ...buildLiveModel(lives, sessions, familyCache ?? new Map()), scanComplete });
+    };
+    const snapshot = new Map(lives.map((live) => [live.session_id, live]));
+    for (const id of listed.keys()) {
+      if (!snapshot.has(id)) {
+        archiveRevisions.delete(id);
+        lastAsked.delete(id);
+        joined.delete(id);
+        titles.delete(id);
+      }
+    }
+    listed = snapshot;
+    for (const live of lives) {
+      if (isRemovedLive(live)) forgetArchiveRow(live.session_id);
+      else if (!archiveRevisions.has(live.session_id)) archiveRevisions.set(live.session_id, ++nextRevision);
+    }
+    const early = setTimeout(() => show(titles), STATES_ALONE_MS);
+    join = join.then(async () => {
+      if (generation !== latest) return;
+      const needed = lives.filter((live) => {
+        const key = joined.get(live.session_id);
+        if (typeof key === "string") return key !== missingRowKey(live);
+        return live.expires_at == null || key !== live.expires_at;
+      });
+      // First requests before refreshes, then the least recently asked first across restarts.
+      needed.sort((a, b) => (lastAsked.get(a.session_id) ?? 0) - (lastAsked.get(b.session_id) ?? 0));
+      const [answers] = await Promise.all([lookupSessions(needed, beginLookup, () => generation === latest), familiesFor()]);
+      for (const answer of answers) {
+        if (answer.outcome === "unknown" || revisionOf(answer.id) !== answer.revision) continue;
+        if (answer.outcome === "removed") forgetArchiveRow(answer.id);
+        else {
+          const live = snapshot.get(answer.id)!;
+          if (answer.row) {
+            titles.set(answer.id, answer.row);
+            if (live.expires_at != null) joined.set(answer.id, live.expires_at);
+            else joined.delete(answer.id);
+          } else {
+            joined.set(answer.id, missingRowKey(live));
+          }
+        }
+      }
+      show(titles);
+    }).catch((error) => { if (generation === latest) onError(error); }).finally(() => clearTimeout(early));
+  };
+  const offArchive = await subscribe<string[]>("live:archive", (ids) => {
+    let changed = false;
+    for (const id of ids) {
+      if (!listed.has(id)) continue;
+      archiveRevisions.set(id, ++nextRevision);
+      joined.delete(id);
+      changed = true;
+    }
+    if (changed) publish([...listed.values()], true);
+  });
+  // A live:update can only exist after a scan finished, so updates are always complete answers.
+  const off = await onLiveUpdate((lives) => publish(lives, true)).catch((error) => {
+    offArchive();
+    throw error;
+  });
+  if (!latest) {
+    const ready = await liveScanReady();
+    if (!latest && !isCoreAvailable()) {
+      onModel({ ...getMockLiveList(), scanComplete: ready });
+    } else if (!latest) {
+      const first = await liveList().catch((error) => { if (!latest) onError(error); });
+      if (first && !latest) publish(first, ready);
+    }
+  }
+  return () => {
+    latest += 1;
+    listed.clear();
+    lastAsked.clear();
+    archiveRevisions.clear();
+    joined.clear();
+    titles.clear();
+    offArchive();
+    off();
+  };
 }
 
 /** Test helper. */

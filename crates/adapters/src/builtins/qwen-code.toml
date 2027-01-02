@@ -3,13 +3,14 @@
 # - https://github.com/QwenLM/qwen-code
 # - https://qwenlm.github.io/qwen-code-docs/
 # - https://github.com/QwenLM/qwen-code/blob/main/docs/cli/session-management.md
+# - QWEN_HOME and QWEN_RUNTIME_DIR: Qwen Code source and environment documentation
 
 id = "qwen-code"
 name = "Qwen Code"
 vendor = "Alibaba"
 family = "Chinese labs"
 kind = "cli"
-adapter_version = "0.4.0-unverified"
+adapter_version = "0.8.1-unverified"
 homepage = "https://qwenlm.github.io/qwen-code-docs/"
 docs_url = "https://qwenlm.github.io/qwen-code-docs/"
 
@@ -20,28 +21,43 @@ version_args = ["--version"]
 
 [detection.paths.macos]
 data_folders = [
+    "$QWEN_RUNTIME_DIR/tmp",
+    "$QWEN_RUNTIME_DIR/projects",
+    "$QWEN_HOME/tmp",
+    "$QWEN_HOME/projects",
     "~/.qwen/tmp",
     "~/.qwen/projects"
 ]
 config_files = [
+    "$QWEN_HOME/settings.json",
     "~/.qwen/settings.json"
 ]
 
 [detection.paths.linux]
 data_folders = [
+    "$QWEN_RUNTIME_DIR/tmp",
+    "$QWEN_RUNTIME_DIR/projects",
+    "$QWEN_HOME/tmp",
+    "$QWEN_HOME/projects",
     "~/.qwen/tmp",
     "~/.qwen/projects"
 ]
 config_files = [
+    "$QWEN_HOME/settings.json",
     "~/.qwen/settings.json"
 ]
 
 [detection.paths.windows]
 data_folders = [
+    "%QWEN_RUNTIME_DIR%\\tmp",
+    "%QWEN_RUNTIME_DIR%\\projects",
+    "%QWEN_HOME%\\tmp",
+    "%QWEN_HOME%\\projects",
     "%USERPROFILE%\\.qwen\\tmp",
     "%USERPROFILE%\\.qwen\\projects"
 ]
 config_files = [
+    "%QWEN_HOME%\\settings.json",
     "%USERPROFILE%\\.qwen\\settings.json"
 ]
 
@@ -55,16 +71,34 @@ fixture_paths = ["tmp/*/chats/*.jsonl", "projects/*/chats/*.jsonl", "projects/*/
 
 [history_sources.paths]
 macos = [
+    "$QWEN_RUNTIME_DIR/tmp/*/chats/*.jsonl",
+    "$QWEN_RUNTIME_DIR/projects/*/chats/*.jsonl",
+    "$QWEN_RUNTIME_DIR/projects/*/chats/archive/*-*-*-*-*.jsonl",
+    "$QWEN_HOME/tmp/*/chats/*.jsonl",
+    "$QWEN_HOME/projects/*/chats/*.jsonl",
+    "$QWEN_HOME/projects/*/chats/archive/*-*-*-*-*.jsonl",
     "~/.qwen/tmp/*/chats/*.jsonl",
     "~/.qwen/projects/*/chats/*.jsonl",
     "~/.qwen/projects/*/chats/archive/*-*-*-*-*.jsonl"
 ]
 linux = [
+    "$QWEN_RUNTIME_DIR/tmp/*/chats/*.jsonl",
+    "$QWEN_RUNTIME_DIR/projects/*/chats/*.jsonl",
+    "$QWEN_RUNTIME_DIR/projects/*/chats/archive/*-*-*-*-*.jsonl",
+    "$QWEN_HOME/tmp/*/chats/*.jsonl",
+    "$QWEN_HOME/projects/*/chats/*.jsonl",
+    "$QWEN_HOME/projects/*/chats/archive/*-*-*-*-*.jsonl",
     "~/.qwen/tmp/*/chats/*.jsonl",
     "~/.qwen/projects/*/chats/*.jsonl",
     "~/.qwen/projects/*/chats/archive/*-*-*-*-*.jsonl"
 ]
 windows = [
+    "%QWEN_RUNTIME_DIR%\\tmp\\*\\chats\\*.jsonl",
+    "%QWEN_RUNTIME_DIR%\\projects\\*\\chats\\*.jsonl",
+    "%QWEN_RUNTIME_DIR%\\projects\\*\\chats\\archive\\*-*-*-*-*.jsonl",
+    "%QWEN_HOME%\\tmp\\*\\chats\\*.jsonl",
+    "%QWEN_HOME%\\projects\\*\\chats\\*.jsonl",
+    "%QWEN_HOME%\\projects\\*\\chats\\archive\\*-*-*-*-*.jsonl",
     "%USERPROFILE%\\.qwen\\tmp\\*\\chats\\*.jsonl",
     "%USERPROFILE%\\.qwen\\projects\\*\\chats\\*.jsonl",
     "%USERPROFILE%\\.qwen\\projects\\*\\chats\\archive\\*-*-*-*-*.jsonl"
@@ -72,9 +106,11 @@ windows = [
 
 [history_sources.mapping.session]
 id = "/sessionId"
+title = "/title"
 project_root = "/cwd"
 timestamp = "/timestamp"
 model = "/model"
+parent_id = "/forkedFrom/sessionId"
 
 [history_sources.mapping.records]
 type_pointer = "/type"

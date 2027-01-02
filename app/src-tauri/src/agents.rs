@@ -75,7 +75,9 @@ pub fn compute_coverage(spec: &AdapterDef) -> Vec<String> {
         coverage.push("history".to_string());
     }
 
-    if spec.kind == "cli" || spec.id == "claude-code" || spec.id == "codex-cli" {
+    if (spec.kind == "cli" || spec.id == "claude-code" || spec.id == "codex-cli")
+        && spec.id != "pi"
+    {
         coverage.push("live".to_string());
     }
 
@@ -111,6 +113,19 @@ pub fn load_builtin_specs() -> Vec<AdapterDef> {
     let mut specs = orrery_adapters::builtin_adapters();
     specs.sort_by(|a, b| a.id.cmp(&b.id));
     specs
+}
+
+fn export_source_entries() -> impl Iterator<Item = AgentEntry> {
+    use orrery_export_import::ExportService::{ChatGpt, Claude};
+    [ChatGpt, Claude].into_iter().map(|service| {
+        let agent = service.agent();
+        AgentEntry {
+            id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
+            installed: false, version: None, data_paths: vec![], default_data_paths: vec![],
+            coverage: vec!["history".into()], docs_url: None, homepage: None,
+            detection_note: Some("Only files you choose. No folder is watched.".into()),
+        }
+    })
 }
 
 pub fn agents_list_with_env(
@@ -162,20 +177,29 @@ pub fn agents_list_in(
     fs: &dyn FileSystem,
 ) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
     crate::archive_api::consent::require(data_dir)?;
-    agents_list_with_env(env, fs).map_err(|message| crate::archive_api::ApiError { code: "agents_failed".into(), message })
+    let mut entries = agents_list_with_env(env, fs)
+        .map_err(|message| crate::archive_api::ApiError { code: "agents_failed".into(), message })?;
+    // File sources are visible in the app but never part of detection or the first run.
+    entries.extend(export_source_entries());
+    Ok(entries)
 }
 
+// Not on the main thread: it looks for the files of every known agent.
 #[tauri::command]
-pub fn agents_list(app: tauri::AppHandle) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
+pub async fn agents_list(app: tauri::AppHandle) -> Result<Vec<AgentEntry>, crate::archive_api::ApiError> {
     use tauri::Manager;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| crate::archive_api::ApiError::archive_failed(format!("no app data dir: {e}")))?;
     crate::archive_api::consent::require(&data_dir)?;
-    // ARMILLARY_DETECT_SCOPE=home confines detection to HOME (see scope.rs).
-    let (env, fs) = crate::archive_api::scope::detection_env();
-    agents_list_in(&data_dir, env.as_ref(), fs.as_ref())
+    tauri::async_runtime::spawn_blocking(move || {
+        // ARMILLARY_DETECT_SCOPE=home confines detection to HOME (see scope.rs).
+        let (env, fs) = crate::archive_api::scope::detection_env();
+        agents_list_in(&data_dir, env.as_ref(), fs.as_ref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::archive_api::ApiError { code: "agents_failed".into(), message: e.to_string() }))
 }
 
 #[cfg(test)]
@@ -269,6 +293,14 @@ mod tests {
         assert!(codex.data_paths.is_empty());
         assert!(codex.coverage.contains(&"detect".to_string()));
         assert!(codex.coverage.contains(&"history".to_string()));
+
+        let pi = result
+            .iter()
+            .find(|a| a.id == "pi")
+            .expect("pi must be present");
+        assert!(pi.coverage.contains(&"detect".to_string()));
+        assert!(pi.coverage.contains(&"history".to_string()));
+        assert!(!pi.coverage.contains(&"live".to_string()), "pi has no live watcher");
     }
 
     /// Formerly ran detection on the real machine; tests never read the real home folder, so this

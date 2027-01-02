@@ -9,13 +9,15 @@ import { layoutSidenotes, NARROW_QUERY, SidenoteLayoutContext } from "./componen
 import { useVirtualList } from "./virtual/useVirtualList";
 import { buildFind } from "./find";
 import {
+  agentLabel,
   exportFileName,
-  exportHtml,
+  exportHtmlAsync,
   exportMarkdown,
   formatDuration,
   modelLabel,
   titleLabel,
   tokensLabel,
+  turnsWord,
   type ExportFormat,
   type ExportResult,
   type ExportSaveAnswer,
@@ -77,8 +79,6 @@ export interface FolioProps {
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
   anchorPart?: AnchorPart;
-  /** A small-caps line above the title (the app shows "Folio" there, like every view's eyebrow). */
-  eyebrow?: string;
 }
 
 export function Folio(props: FolioProps) {
@@ -107,6 +107,14 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const exportBusy = useRef(false);
   const [exporting, setExporting] = useState(false);
+  const exportVisible = useRef({ mounted: true, sessionId: session.id });
+  exportVisible.current.sessionId = session.id;
+  useEffect(() => {
+    exportVisible.current.mounted = true;
+    return () => {
+      exportVisible.current.mounted = false;
+    };
+  }, []);
   const [pinning, setPinning] = useState(false);
   const [pinNote, setPinNote] = useState<string | null>(null);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
@@ -238,12 +246,22 @@ export function Folio(props: FolioProps) {
       try {
         if (!props.onExport) throw new Error("no saver is connected");
         const complete = props.exportSource ? await props.exportSource() : normalized;
+        const stillShown = () => exportVisible.current.mounted && exportVisible.current.sessionId === complete.session.id;
+        if (!stillShown()) {
+          if (exportVisible.current.mounted) setExportNote("nothing exported yet");
+          return;
+        }
         const contents =
           format === "markdown"
             ? exportMarkdown(complete, { redact: redactExport })
-            : exportHtml(complete, { redact: redactExport, theme });
+            : await exportHtmlAsync(complete, { redact: redactExport, theme });
+        if (!stillShown()) {
+          if (exportVisible.current.mounted) setExportNote("nothing exported yet");
+          return;
+        }
         const name = exportFileName(complete.session, format);
         const answer = await props.onExport({ format, name, contents });
+        if (!stillShown()) return;
         if (answer?.status === "cancelled") {
           setExportNote("nothing exported yet");
           return;
@@ -251,11 +269,13 @@ export function Folio(props: FolioProps) {
         const written = answer?.name ?? name;
         setExportNote(`${written} written as ${format}, ${redactExport ? "redacted" : "unredacted"}`);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        setExportNote(`Export failed: ${message}`);
+        if (exportVisible.current.mounted) {
+          const message = error instanceof Error ? error.message : String(error);
+          setExportNote(`Export failed: ${message}`);
+        }
       } finally {
         exportBusy.current = false;
-        setExporting(false);
+        if (exportVisible.current.mounted) setExporting(false);
       }
     })();
   };
@@ -313,12 +333,67 @@ export function Folio(props: FolioProps) {
     setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
+  const title = titleLabel(session);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const [titleOpen, setTitleOpen] = useState(false);
+  const pointerDown = useRef(false);
+  const measureTitle = useCallback(() => {
+    const heading = titleRef.current;
+    // An open title shows every line, so measure again after it folds back up.
+    if (!heading || heading.matches(":focus, .is-open")) return;
+    // Chromium can count a few pixels of ink below the last line. Look for a missing line.
+    const halfLine = parseFloat(getComputedStyle(heading).lineHeight) / 2 || 0;
+    setClipped(heading.scrollHeight > heading.clientHeight + halfLine);
+  }, []);
+  useLayoutEffect(measureTitle, [measureTitle, title, titleOpen]);
+
+  useEffect(() => {
+    const track = (event: Event) => { pointerDown.current = event.type === "pointerdown"; };
+    const kinds = ["pointerdown", "pointerup", "pointercancel"];
+    for (const kind of kinds) document.addEventListener(kind, track, true);
+    return () => { for (const kind of kinds) document.removeEventListener(kind, track, true); };
+  }, []);
+
+  const foldTitle = (force = false) => {
+    const heading = titleRef.current;
+    if (!heading || (!force && heading.matches(":focus"))) return;
+    heading.scrollTop = 0;
+    setTitleOpen(false);
+  };
+  // The press that takes the focus away must end on the button it began on,
+  // so nothing below the title moves until the pointer is up and its click is out.
+  const onTitleBlur = () => {
+    if (!pointerDown.current) return foldTitle();
+    const release = () => {
+      document.removeEventListener("pointerup", release);
+      document.removeEventListener("pointercancel", release);
+      setTimeout(foldTitle);
+    };
+    document.addEventListener("pointerup", release);
+    document.addEventListener("pointercancel", release);
+  };
+
+  useEffect(() => {
+    if (!titleOpen) return;
+    const close = (event: MouseEvent) => {
+      const heading = titleRef.current;
+      if (heading && event.target instanceof Node && !heading.contains(event.target)) foldTitle(true);
+    };
+    document.addEventListener("contextmenu", close, true);
+    return () => document.removeEventListener("contextmenu", close, true);
+  }, [titleOpen]);
+
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {
-    const onResize = () => relayout();
+    const onResize = () => {
+      measureTitle();
+      relayout();
+    };
     window.addEventListener("resize", onResize);
     const page = pageRef.current;
     const watcher = typeof ResizeObserver === "undefined" || !page ? null : new ResizeObserver(onResize);
+    if (watcher && titleRef.current) watcher.observe(titleRef.current);
     if (watcher && page) {
       watcher.observe(page);
       const scroller = page.closest(".folio-scroll");
@@ -336,7 +411,7 @@ export function Folio(props: FolioProps) {
       watcher?.disconnect();
       query?.removeEventListener?.("change", onResize);
     };
-  }, [relayout, enabled]);
+  }, [relayout, enabled, measureTitle]);
 
   return (
     <div
@@ -357,9 +432,17 @@ export function Folio(props: FolioProps) {
 
       <header className="folio-head">
         <div>
-          {props.eyebrow && <p className="folio-head__eyebrow">{props.eyebrow}</p>}
-          <h1 className="folio-head__title">{titleLabel(session)}</h1>
-          <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${session.turns === 1 ? "turn" : "turns"}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
+          <h1
+            ref={titleRef}
+            className={`folio-head__title${titleOpen ? " is-open" : ""}`}
+            title={title}
+            tabIndex={clipped ? 0 : undefined}
+            onFocus={() => setTitleOpen(true)}
+            onBlur={onTitleBlur}
+          >
+            {title}
+          </h1>
+          <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${turnsWord(session.turns)}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
         </div>
         <FindBar
           query={query}
@@ -404,7 +487,7 @@ export function Folio(props: FolioProps) {
                   <ExportGlyph />
                   HTML
                 </button>
-                <label className="folio-check" title="Masks paths, emails, tokens and keys in the exported file">
+                <label className="folio-check" title="Masks the paths, emails, tokens and keys it recognises. Read the file before you share it.">
                   <input
                     type="checkbox"
                     className="folio-check__box"
@@ -415,10 +498,10 @@ export function Folio(props: FolioProps) {
                 </label>
               </div>
             )}
+            <output className="folio-status" role="status" aria-label={pinNote ? "Pin" : "Export"}>
+              {pinNote ?? ((props.exportEnabled ?? true) ? exportNote : "")}
+            </output>
           </div>
-          <output className="folio-status" role="status" aria-label={pinNote ? "Pin" : "Export"}>
-            {pinNote ?? ((props.exportEnabled ?? true) ? exportNote : "")}
-          </output>
         </div>
       ) : null}
 
@@ -485,9 +568,9 @@ export function Folio(props: FolioProps) {
           </span>
         )}
         <span className="folio-foot__item">
-          <span className="folio-foot__figure">{session.turns}</span> turns
+          <span className="folio-foot__figure">{session.turns}</span> {turnsWord(session.turns)}
         </span>
-        <span className="folio-foot__item">{session.agent_id}</span>
+        <span className="folio-foot__item">{agentLabel(session.agent_id)}</span>
         <span className="folio-foot__item">{formatDuration(session.started_at, session.ended_at, session.status)}</span>
       </footer>
     </div>

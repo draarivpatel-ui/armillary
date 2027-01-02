@@ -4,7 +4,7 @@
  * Single source of truth typed client for the agents_list command.
  * Used everywhere an agent list is needed (Field Guide, Launchpad, Almanac, Search).
  *
- * Provides a canonical mock of all 21 builtin adapters for tests and browser previews
+ * Provides a canonical mock of the builtin adapters and export sources for tests and browser previews
  * when the Tauri core is absent.
  *
  * Note: No em or en dashes in any user-facing text.
@@ -41,11 +41,17 @@ export type AgentWithInstall = Agent & {
 /** True when a core answers commands (see ./client). */
 export { isCoreAvailable } from "./client";
 
-/**
- * Single canonical mock agent catalogue for tests and browser previews.
- * Contains all 21 builtins matching the crates/adapters builtins specifications.
- */
+export const EXPORT_SOURCES: AgentWithInstall[] = [
+  { id: "chatgpt-export", name: "ChatGPT export", vendor: "OpenAI", family: "openai" },
+  { id: "claude-export", name: "Claude export", vendor: "Anthropic", family: "anthropic" },
+].map((agent) => ({
+  ...agent, kind: "export", installed: false, coverage: ["history"], data_paths: [], default_data_paths: [],
+  detection_note: "Only files you choose. No folder is watched.",
+}));
+
+/** Single canonical mock agent catalogue for tests and browser previews. */
 export const MOCK_AGENTS: AgentWithInstall[] = [
+  ...EXPORT_SOURCES,
   {
     id: "aider",
     name: "Aider",

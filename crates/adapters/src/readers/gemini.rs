@@ -28,6 +28,70 @@ struct Said {
     nothing: bool,
 }
 
+
+/// Whether the whole trimmed text is exactly one XML-ish block, not typed words that only begin
+/// the same way or quote the block in a longer prompt.
+fn exact_block(text: &str, tag: &str) -> bool {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(inside) = text.trim().strip_prefix(&open).and_then(|rest| rest.strip_suffix(&close)) else {
+        return false;
+    };
+    !inside.contains(&open) && !inside.contains(&close)
+}
+
+/// The exact machine shapes the captured real files prove without a machine field.
+fn machine_text(text: &str) -> bool {
+    exact_block(text, "session_context")
+        || text.trim() == "You have stopped calling tools without finishing. You have one final chance to complete the task with a short grace period. You MUST call `complete_task` immediately with your best answer and explain that your investigation was interrupted. Do not call any other tools."
+}
+
+/// The program's context and interruptions are written as user rows, but they are not what the person typed.
+/// Only a row whose text parts all have the whole machine shape is machine data: one machine-shaped
+/// part must not relabel typed words beside it.
+fn generated_user_row(row: &Value) -> bool {
+    let content = &row["content"];
+    let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
+    let mut texts = 0;
+    for part in parts {
+        let Some(text) = part.as_str().or_else(|| part["text"].as_str()) else {
+            // A picture or any other sibling part is visible content of its own. Machine-shaped
+            // text never decides for the whole row beside it.
+            return false;
+        };
+        texts += 1;
+        if !machine_text(text) {
+            return false;
+        }
+    }
+    texts > 0
+}
+
+fn row_text(row: &Value) -> String {
+    let content = &row["content"];
+    let parts = content.as_array().map_or_else(|| std::slice::from_ref(content), Vec::as_slice);
+    parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).collect()
+}
+
+/// Give generated user rows the system role. The summary is the user-role row immediately before
+/// Gemini's fixed compaction acknowledgement only when its own whole shape is a state snapshot.
+fn mark_generated_rows(rows: &mut [Value]) {
+    for i in 0..rows.len() {
+        if rows[i]["type"] == "user" && generated_user_row(&rows[i]) {
+            rows[i]["type"] = "system".into();
+        }
+        if rows[i]["type"] == "gemini" && row_text(&rows[i]) == SUMMARY_TAKEN {
+            let mut before = i;
+            while before > 0 && rows[before - 1].is_null() {
+                before -= 1;
+            }
+            if before > 0 && rows[before - 1]["type"] == "user" && generated_user_row(&rows[before - 1]) {
+                rows[before - 1]["type"] = "system".into();
+            }
+        }
+    }
+}
+
 /// Names the parent of a subagent's chat, and tells which records were taken back.
 pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     name_parent(rows, path);
@@ -228,7 +292,35 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
             turn.since = new_place.get(&turn.since).copied().unwrap_or(turn.since);
         }
     }
+    mark_generated_rows(rows);
     gone
+}
+
+
+/// Read Gemini's project-root marker beside the chats folder. Subagent chats sit one folder lower.
+/// Returns the path and the sidecar digest so a title-only sidecar change is a new source revision.
+pub(crate) fn project_root(
+    file: &std::path::Path,
+    boundary: &crate::boundary::ReadBoundary,
+) -> Result<Option<(String, String)>, crate::readers::jsonl::ReaderError> {
+    let mut dir = file.parent();
+    // chats/<session>.jsonl: two folders up; chats/<parent>/<session>.jsonl: three.
+    for _ in 0..3 {
+        let Some(parent) = dir else { break };
+        let sidecar = parent.join(".project_root");
+        match boundary.read(&sidecar) {
+            Ok(bytes) => {
+                let root = String::from_utf8_lossy(&bytes.bytes).trim().to_string();
+                if !root.is_empty() && std::path::Path::new(&root).is_absolute() {
+                    return Ok(Some((root, crate::boundary::digest(&bytes.bytes))));
+                }
+            }
+            Err(crate::readers::jsonl::ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        dir = parent.parent();
+    }
+    Ok(None)
 }
 
 /// A subagent's chat is in a folder named after the session that started it, and does not name it itself.

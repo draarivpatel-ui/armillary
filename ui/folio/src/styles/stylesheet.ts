@@ -86,14 +86,7 @@ const RULES = `
   padding: 28px 40px 16px;
 }
 
-.folio-head__eyebrow {
-  margin: 0 0 8px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--gilt-text);
-}
+.folio-head > div:first-child { min-width: 0; }
 
 .folio-head__title {
   font-family: var(--font-display);
@@ -103,9 +96,34 @@ const RULES = `
   letter-spacing: 0.005em;
   margin: 0;
   color: var(--star);
+  overflow-wrap: anywhere;
+  /* a first prompt can be the whole title: three lines at most, so reading keeps the window */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }
+
+/* An open title shows the same full text as the exported file and its print. */
+.folio-shell .folio-head__title.is-open,
+.folio-export-doc .folio-head__title {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
+}
+
+.folio-shell .folio-head__title.is-open {
+  outline: 2px solid var(--gilt);
+  outline-offset: 4px;
+  padding-block: 0.125em;
+  margin-block: -0.125em;
+  max-height: 60vh;
+  overflow: auto;
+}
 
 /* ---------- tools ---------- */
 .folio-tools {
@@ -191,6 +209,7 @@ const RULES = `
   color: var(--dust);
   font-size: 12px;
   min-width: 48px;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums lining-nums;
 }
 
@@ -243,6 +262,7 @@ const RULES = `
 .folio-toc__link {
   position: relative;
   display: block;
+  overflow-wrap: anywhere;
   padding: 6px 10px 6px 14px;
   color: var(--dust);
   font-size: 14px;
@@ -270,7 +290,6 @@ const RULES = `
 .folio-toc__link[aria-current="true"] { color: var(--gilt-text); background: linear-gradient(to right, rgba(201, 162, 74, 0.08), transparent 85%); }
 .folio-toc__link[aria-current="true"]::before { background: var(--gilt); }
 
-.folio-rail__hint { color: var(--dust); font-size: 12px; line-height: 1.5; margin: 20px 10px 0; }
 
 /* ---------- the sheet (scroll area) and its unroll ---------- */
 .folio-sheet {
@@ -395,7 +414,7 @@ const RULES = `
   transform: rotate(45deg);
 }
 
-.folio-body { grid-column: 1; min-width: 0; }
+.folio-body { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
 .folio-margin { grid-column: 2; display: flex; flex-direction: column; gap: 14px; padding: 4px 28px 4px 0; min-width: 0; }
 
 /* Live reader: the notes column leaves the row's flow, so the reading text runs on without gaps.
@@ -700,6 +719,8 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
 /* beside the find field there is too little room for the title, so the field goes below it */
 @media (max-width: 1240px) {
   .folio-head { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .folio-find { max-width: 100%; }
+  .folio-find .folio-status { flex: none; white-space: nowrap; }
 }
 
 @media (max-width: 960px) {

@@ -16,6 +16,13 @@ describe("export release wording", () => {
     }
   });
 
+  it("describes matching growth and warns what reset throws away", () => {
+    const guide = repositoryFile("docs/export-import.md");
+    expect(guide).toContain("A longer chat grows only if the saved messages still match.");
+    expect(guide).toContain("Delete archive and reset also throws away every other saved chat, including ones whose original files are gone.");
+    expect(guide).not.toContain("newer reader");
+  });
+
   it("keeps the 0.1.9 release notes about 0.1.9", () => {
     const notes = repositoryFile("RELEASE-NOTES.md");
     if (notes.startsWith("# Armillary 0.1.9")) {

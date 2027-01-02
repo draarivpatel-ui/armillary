@@ -62,6 +62,41 @@ fn held(archive: &Archive) -> Vec<(bool, Vec<u32>, Option<u64>)> {
     held
 }
 
+
+fn as_goose(batch: &mut ImportBatch) {
+    batch.source.adapter_id = "goose".into();
+    for part in &mut batch.sessions {
+        part.session.agent_id = "goose".into();
+        part.session.provenance = batch.source.clone();
+    }
+}
+
+/// Approval bookkeeping rows can have no content at all. When a newer reading no longer writes
+/// them into its taken-back session, the stored rows must still not be deleted into nothing.
+#[test]
+fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
+    let archive = archive();
+    archive.register_agent(&agent("goose")).unwrap();
+    let mut before = read("a", 4, &[3, 4], (1, 1), true);
+    as_goose(&mut before);
+    for m in &mut before.sessions[1].messages {
+        m.blocks = vec![ContentBlock::Text { text: String::new() }];
+    }
+    archive.import_batch(&before).unwrap();
+    let taken = before.sessions[1].session.id.clone();
+    assert_eq!(archive.session_messages(&taken).unwrap().len(), 2);
+
+    let mut now = read("a", 4, &[3, 4], (2, 1), true);
+    as_goose(&mut now);
+    now.sessions[1].messages.clear();
+    now.sessions[1].session.turns = 0;
+    let outcome = archive.import_batch(&now).unwrap();
+    assert!(outcome.applied, "{outcome:?}");
+    let kept = archive.session_messages(&taken).unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().all(|m| m.blocks.iter().all(|b| b.search_text().is_empty())), "{kept:?}");
+}
+
 #[test]
 fn turns_the_archive_has_in_the_conversation_move_out_of_it() {
     for named in [true, false] {
@@ -397,4 +432,31 @@ fn a_long_chat_does_not_take_long() {
     let back: Vec<u32> = (n / 2..n).collect();
     let second = time(&read("a", n, &back, (1, 2), false));
     assert!(second < first * 5, "{first:?}, then {second:?}");
+}
+
+#[test]
+fn a_long_taken_back_title_is_cut_between_words_and_parts_of_a_link() {
+    let key = ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"].concat();
+    let forty = "x".repeat(40);
+    for (line, title) in [
+        (format!("{forty} use {key} now"), format!("Taken back: {forty} use...")),
+        (format!("{key}{key}"), "Taken back turns".into()),
+        (format!("{} and more words", "x".repeat(57)), format!("Taken back: {}...", "x".repeat(57))),
+        ("\u{8a71}".repeat(70), format!("Taken back: {}...", "\u{8a71}".repeat(57))),
+        ("https://github.com/example-org/example-repo/pull/1234/files#diff-0a1b2c please look".into(), "Taken back: https://github.com/example-org/example-repo/pull/1234/...".into()),
+        ("fix /Users/sam/projects/sample-app/src/components/settings/AccountPanel.tsx".into(), "Taken back: fix /Users/sam/projects/sample-app/src/components/...".into()),
+        ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy say hello, then go on with it".into(), "Taken back: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy say hello...".into()),
+        ("short words stay".into(), "Taken back: short words stay".into()),
+    ] {
+        let archive = archive();
+        archive.register_agent(&agent("goose")).unwrap();
+        let mut now = read("a", 3, &[1], (1, 1), true);
+        as_goose(&mut now);
+        now.sessions[1].messages[0].blocks = vec![ContentBlock::Text { text: line }];
+        assert!(archive.import_batch(&now).unwrap().applied);
+        let taken = now.sessions[1].session.id.clone();
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let session = page.items.iter().find(|s| s.id == taken).unwrap();
+        assert_eq!(session.title.as_deref(), Some(title.as_str()));
+    }
 }

@@ -18,7 +18,7 @@ name = "Hermes Agent CLI"
 vendor = "Nous Research"
 family = "open-source-clis"
 kind = "cli"
-adapter_version = "0.2.0-unverified"
+adapter_version = "0.3.1-unverified"
 homepage = "https://hermes-agent.nousresearch.com"
 docs_url = "https://hermes-agent.nousresearch.com/docs/user-guide/cli"
 coverage = "history"
@@ -32,14 +32,20 @@ fixture_paths = ["state.db"]
 
 [history_sources.paths]
 macos = [
+    "$HERMES_HOME/state.db",
+    "$HERMES_HOME/hermes.db",
     "~/.hermes/state.db",
     "~/.hermes/hermes.db"
 ]
 linux = [
+    "$HERMES_HOME/state.db",
+    "$HERMES_HOME/hermes.db",
     "~/.hermes/state.db",
     "~/.hermes/hermes.db"
 ]
 windows = [
+    "%HERMES_HOME%\\state.db",
+    "%HERMES_HOME%\\hermes.db",
     "%USERPROFILE%\\.hermes\\state.db",
     "%USERPROFILE%\\.hermes\\hermes.db"
 ]
@@ -52,30 +58,36 @@ version_args = ["--version"]
 
 [detection.paths.macos]
 data_folders = [
+    "$HERMES_HOME/sessions",
     "~/.hermes/sessions",
     "~/.hermes"
 ]
 config_files = [
+    "$HERMES_HOME/config.yaml",
     "~/.hermes/config.yaml",
     "~/.hermes/state.db"
 ]
 
 [detection.paths.linux]
 data_folders = [
+    "$HERMES_HOME/sessions",
     "~/.hermes/sessions",
     "~/.hermes"
 ]
 config_files = [
+    "$HERMES_HOME/config.yaml",
     "~/.hermes/config.yaml",
     "~/.hermes/state.db"
 ]
 
 [detection.paths.windows]
 data_folders = [
+    "%HERMES_HOME%\\sessions",
     "%USERPROFILE%\\.hermes\\sessions",
     "%USERPROFILE%\\.hermes"
 ]
 config_files = [
+    "%HERMES_HOME%\\config.yaml",
     "%USERPROFILE%\\.hermes\\config.yaml",
     "%USERPROFILE%\\.hermes\\state.db"
 ]
