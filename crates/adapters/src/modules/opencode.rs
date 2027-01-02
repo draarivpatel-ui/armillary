@@ -43,6 +43,19 @@ pub fn read_from_snapshot(
             }
         }
     }
+    // Empty rows are bookkeeping (notably the user row that marks a compaction). Keep them while
+    // version 1 and 2 are merged so a durable row with the same id can replace or suppress them,
+    // then drop what still has nothing to show.
+    for session in &mut sessions {
+        session.messages.retain(|message| {
+            !message.blocks.is_empty()
+                && !message.blocks.iter().all(|block| matches!(block, ContentBlock::Text { text } if text.is_empty()))
+        });
+        for (index, message) in session.messages.iter_mut().enumerate() {
+            message.seq = index as u32 + 1;
+        }
+        session.session.turns = count_turns(&session.messages);
+    }
     Ok(sessions)
 }
 
@@ -84,6 +97,7 @@ fn add_newer_messages(new: &mut NormalizedSession, old: NormalizedSession, chang
     }
     new.session.turns = count_turns(&new.messages);
 }
+
 
 /// The messages in which the user wrote something.
 fn count_turns(messages: &[Message]) -> u32 {
@@ -294,10 +308,10 @@ fn read_tables(
         );
         let started_at = created_raw
             .and_then(|v| parse_timestamp(&v, None))
-            .map(normalize_ms);
+            .and_then(normalize_ms);
         let ended_at = updated_raw
             .and_then(|v| parse_timestamp(&v, None))
-            .map(normalize_ms);
+            .and_then(normalize_ms);
 
         let model = model_raw.and_then(|m| {
             if let Ok(parsed) = serde_json::from_str::<Value>(&m) {
@@ -377,7 +391,7 @@ fn read_tables(
                         let parsed_data = data_str
                             .as_deref()
                             .and_then(|d| serde_json::from_str::<Value>(d).ok());
-                        let role = direct_role
+                        let mut role = direct_role
                             .or_else(|| {
                                 parsed_data
                                     .as_ref()
@@ -387,8 +401,10 @@ fn read_tables(
                             })
                             .unwrap_or_else(|| "user".to_string());
 
-                        let at = msg_ts.map(normalize_ms).or(started_at);
+                        let at = msg_ts.and_then(normalize_ms).or(started_at);
                         let mut blocks = Vec::new();
+                        let mut synthetic_note = false;
+                        let mut real_part = false;
 
                         // Query parts if part table exists
                         if let Some(prt_tbl) = part_table {
@@ -425,7 +441,15 @@ fn read_tables(
                                                 .get("type")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("");
+                                            if p_type != "text" {
+                                                real_part = true;
+                                            }
                                             if p_type == "text" {
+                                                if p_val.get("synthetic") == Some(&Value::Bool(true)) {
+                                                    synthetic_note = true;
+                                                } else {
+                                                    real_part = true;
+                                                }
                                                 if let Some(t) =
                                                     p_val.get("text").and_then(|v| v.as_str())
                                                 {
@@ -525,6 +549,32 @@ fn read_tables(
                             }
                         }
 
+                        // A note such as "The following tool was executed by the user" is written
+                        // for the model with `synthetic: true`; it is not something the person typed.
+                        if role == "user" && synthetic_note && !real_part {
+                            role = "system".into();
+                        }
+
+                        // OpenCode 1 stores a failed answer in the message itself, often with no
+                        // part at all. The answer is missing, but its reason is part of the chat.
+                        if role == "assistant" {
+                            if let Some(error) = parsed_data.as_ref().and_then(|data| data.get("error")) {
+                                let message = error
+                                    .pointer("/data/message")
+                                    .or_else(|| error.get("message"))
+                                    .and_then(Value::as_str)
+                                    .filter(|message| !message.is_empty());
+                                if let Some(message) = message {
+                                    let code = error
+                                        .get("name")
+                                        .or_else(|| error.get("type"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    blocks.push(ContentBlock::Error { message: message.to_string(), code });
+                                }
+                            }
+                        }
+
                         if blocks.is_empty() {
                             if let Some(c) = direct_content {
                                 blocks.push(ContentBlock::Text { text: c });
@@ -569,7 +619,9 @@ fn read_tables(
             let v2 = read_v2_messages(conn, &raw_id, &session_id, provenance);
             let mut durable_seq: HashMap<String, u32> = HashMap::new();
             for (message, seq) in &v2 {
-                durable_seq.insert(message.id.clone(), *seq);
+                if let Some(seq) = seq {
+                    durable_seq.insert(message.id.clone(), *seq);
+                }
             }
 
             // Separate rows into durable (have a session_message.seq) and
@@ -592,7 +644,13 @@ fn read_tables(
             // rows that have a V1 counterpart (replacing them) and durable-only rows.
             for (message, seq) in v2 {
                 if seen_durable.insert(message.id.clone()) {
-                    durable_rows.push((seq, message));
+                    if let Some(seq) = seq {
+                        durable_rows.push((seq, message));
+                    } else {
+                        // Shell and compaction events have no message sequence. They join the rows
+                        // that exist only in version 1 and are placed by time below.
+                        v1_only_rows.push(message);
+                    }
                 }
             }
             durable_rows.sort_by_key(|(seq, _)| *seq);
@@ -739,7 +797,7 @@ fn read_v2_messages(
     raw_id: &str,
     session_id: &str,
     provenance: &SourceProvenance,
-) -> Vec<(Message, u32)> {
+) -> Vec<(Message, Option<u32>)> {
     // Newer databases have the content of an assistant message in a table of its own, older ones in `content`.
     let mut parts = if table_exists(conn, "session_part") {
         conn.prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal").ok()
@@ -748,7 +806,10 @@ fn read_v2_messages(
     };
     let kilo = provenance.adapter_id == "kilo-code";
     let sql = if kilo {
-        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq"
+        // A compaction or command is not one of the model's messages and can have no place in
+        // `seq`, but it still happened at its own time. Keep it; a stale projected user row with
+        // no sequence is still ignored.
+        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1          AND (seq IS NOT NULL OR type IN ('compaction','shell'))"
     } else {
         "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 ORDER BY seq"
     };
@@ -766,7 +827,7 @@ fn read_v2_messages(
     }) else {
         return vec![];
     };
-    let mut messages: Vec<(Message, u32)> = Vec::new();
+    let mut messages: Vec<(Message, Option<u32>)> = Vec::new();
     for (id, kind, data, at, db_seq) in rows.flatten() {
         let Ok(data) = serde_json::from_str::<Value>(&data) else {
             continue;
@@ -844,7 +905,7 @@ fn read_v2_messages(
             continue;
         }
         let seq = messages.len() as u32 + 1;
-        let durable_seq = db_seq.map(|s| s as u32).unwrap_or(seq);
+        let durable_seq = db_seq.map(|s| s as u32);
         messages.push((
             Message {
                 id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
@@ -852,7 +913,7 @@ fn read_v2_messages(
                 native_id: Some(id),
                 seq,
                 role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
-                at: at.map(normalize_ms),
+                at: at.and_then(normalize_ms),
                 blocks,
             },
             durable_seq,
@@ -861,11 +922,13 @@ fn read_v2_messages(
     messages
 }
 
-fn normalize_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 100_000_000_000 {
-        ts * 1000
+fn normalize_ms(ts: i64) -> Option<i64> {
+    if ts <= 0 {
+        None
+    } else if ts < 100_000_000_000 {
+        Some(ts * 1000)
     } else {
-        ts
+        Some(ts)
     }
 }
 

@@ -39,11 +39,12 @@ fn current_codex_rollouts_in_both_folders() {
         assert_eq!(n.messages.len(), 4);
         assert_eq!(n.session.usage.input_tokens, Some(120));
         assert!(matches!(&n.messages[2].blocks[0], ContentBlock::ToolResult { output, .. } if output == "sky"));
-        // The plain file wins during materialization even if the compressed sibling is stale.
+        // Divergent plain and compressed copies are both delivered; the archive compares them.
         fs::write(dir.join(NAME), LOG.replace("Sky", "Ocean")).unwrap();
         let batches = read(temp.path());
-        assert_eq!(batches.len(), 1);
-        assert!(matches!(&batches[0].sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Ocean"));
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().any(|b| matches!(&b.sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Ocean")));
+        assert!(batches.iter().any(|b| matches!(&b.sessions[0].messages[3].blocks[0], ContentBlock::Text { text } if text == "Sky")));
     }
 }
 
@@ -347,4 +348,294 @@ fn searches_made_pictures_and_old_shell_calls_are_read() {
             assert_eq!(sessions[0].messages.len(), 5, "the calls and the answer of the shell");
         }
     }
+}
+
+const THREAD: &str = "01a2ccd1-0000-7000-8000-000000000001";
+
+/// The first rollout of a thread, or the one that follows when turns are taken back. `base`: the rollout that goes
+/// on, and after how many of its lines. Every word is a turn, and the running total grows by 100 with each.
+fn rollout(id: &str, base: Option<(&str, &str, usize)>, before: u64, words: &[&str]) -> (String, String) {
+    use serde_json::json;
+    let mut ordinal = 0;
+    let mut meta = json!({"id": THREAD, "session_id": THREAD, "cwd": "/blue", "cli_version": "0.180.0", "history_mode": "paginated"});
+    if let Some((name, text, lines)) = base {
+        let kept: Vec<&str> = text.split_inclusive('\n').take(lines).collect();
+        let last: serde_json::Value = serde_json::from_str(kept[lines - 1]).unwrap();
+        ordinal = last["ordinal"].as_u64().unwrap() + 1;
+        meta["history_base"] = json!({"thread_id": name, "end_ordinal_exclusive": ordinal, "end_byte_offset": kept.concat().len()});
+    }
+    let mut lines = vec![json!({"type": "session_meta", "payload": meta})];
+    for (i, word) in words.iter().enumerate() {
+        let total = (before + i as u64 + 1) * 100;
+        lines.push(json!({"type": "event_msg", "payload": {"type": "user_message", "message": word}}));
+        lines.push(json!({"type": "event_msg", "payload": {"type": "agent_message", "message": format!("{word}!")}}));
+        lines.push(json!({"type": "event_msg", "payload": {"type": "token_count",
+            "info": {"total_token_usage": {"input_tokens": total, "output_tokens": total / 10}}}}));
+    }
+    let mut text = String::new();
+    for line in &mut lines {
+        line["timestamp"] = json!(format!("2026-12-01T12:{:02}:{:02}.000Z", u32::from_str_radix(&id[id.len() - 1..], 16).unwrap(), ordinal % 60));
+        line["ordinal"] = json!(ordinal);
+        ordinal += 1;
+        text += &format!("{line}\n");
+    }
+    let name = if id == THREAD { id.to_string() } else { format!("{THREAD}_{id}") };
+    (format!("rollout-2026-12-01T12-00-00-{name}.jsonl"), text)
+}
+
+/// Id, words and input tokens of the sessions.
+fn told(batches: &[ImportBatch]) -> Vec<(String, String, Option<u64>)> {
+    batches.iter().flat_map(|b| &b.sessions).map(|n| {
+        let words = n.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        (n.session.native_id.clone().unwrap(), words.collect::<Vec<_>>().join(" "), n.session.usage.input_tokens)
+    }).collect()
+}
+
+#[test]
+fn continuations_are_read_with_the_first_rollout() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let one = rollout(THREAD, None, 0, &["Amber", "Bronze", "Cobalt"]);
+    let two = rollout(second, Some((THREAD, &one.1, 7)), 2, &["Denim"]);
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&two.0), &two.1).unwrap();
+
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 1, "the continuation is read behind the first rollout");
+    assert!(batches[0].source.source_path.ends_with(&one.0));
+    let told = told(&batches);
+    assert!(told.iter().any(|(id, words, _)| id == THREAD && words == "Amber Amber! Bronze Bronze! Denim Denim!"), "{told:?}");
+    assert!(told.iter().any(|(id, words, _)| id == &format!("{THREAD}#taken-back") && words == "Cobalt Cobalt!"), "{told:?}");
+}
+
+#[test]
+fn a_divergent_continuation_copy_is_delivered_for_archive_comparison() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    let archived = temp.path().join("archived_sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&archived).unwrap();
+    let one = rollout(THREAD, None, 0, &["Amber", "Bronze", "Cobalt"]);
+    let live = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Live"]);
+    let stored = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Stored"]);
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&live.0), &live.1).unwrap();
+    fs::write(archived.join(&stored.0), &stored.1).unwrap();
+
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 2, "the copy not chosen for the join reaches the archive");
+    assert!(batches.iter().any(|b| b.source.source_path.ends_with(&one.0)));
+    assert!(batches.iter().any(|b| b.source.source_path.contains("archived_sessions")));
+    let words = told(&batches).iter().map(|(_, words, _)| words.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(words.contains("Live Live!"), "{words}");
+    assert!(words.contains("Stored Stored!"), "{words}");
+}
+
+#[test]
+fn a_rollout_that_does_not_fit_the_first_one_is_read_by_itself() {
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let one = rollout(THREAD, None, 0, &["Amber"]);
+    let two = rollout(second, Some((THREAD, &one.1, 4)), 1, &["Denim"]);
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    // The place where it goes on is in the middle of a line.
+    fs::write(dir.join(&two.0), two.1.replacen(&format!("\"end_byte_offset\":{}", one.1.len()), "\"end_byte_offset\":40", 1)).unwrap();
+    let batches = read(temp.path());
+    assert_eq!(batches.len(), 2);
+    assert_eq!(told(&batches)[0].1, "Amber Amber!");
+}
+
+/// In a paginated history the provider's response items can be the only complete copy of a visible
+/// message. Use them only when no turn item already carries the same words, and never use harness
+/// context as a prompt.
+
+#[test]
+fn an_inherited_prompt_does_not_consume_a_provider_prompt_after_the_join() {
+    use serde_json::json;
+    let second = "01a2ccd2-0000-7000-8000-000000000002";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let one = rollout(THREAD, None, 0, &["yes"]);
+    let two = rollout(second, Some((THREAD, &one.1, 4)), 1, &["yes"]);
+    let mut rows: Vec<serde_json::Value> = two.1.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    rows[1] = json!({"timestamp":"2026-12-01T12:00:05.000Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"user","id":"new-yes","content":[{"type":"input_text","text":"yes"}],
+      "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}});
+    fs::write(dir.join(&one.0), &one.1).unwrap();
+    fs::write(dir.join(&two.0), rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+
+    let batches = read(temp.path());
+    let first = batches.iter().find(|batch| batch.source.source_path.ends_with(&one.0)).unwrap();
+    let yes = first.sessions[0].messages.iter().filter(|message| {
+        message.role == "user" && message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "yes"))
+    }).count();
+    assert_eq!(yes, 2, "{:?}", first.sessions[0].messages);
+}
+
+#[test]
+fn response_item_text_fills_only_missing_visible_messages() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let user_response = |id: &str, text: &str, provenance: &str| json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+        "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":provenance}}]}}});
+    let event_user = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","item":{"type":"UserMessage","id":"visible","content":[{"type":"text","text":"already shown"}]}}});
+    let assistant_response = json!({"timestamp":"2026-12-01T12:00:03.000Z","type":"response_item",
+        "payload":{"type":"message","id":"msg_answer","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"missing answer"}]}});
+    fs::write(dir.join(NAME), [
+        header.to_string(),
+        user_response("msg_context", "<environment_context>machine</environment_context>", "harness").to_string(),
+        user_response("msg_dup", "already shown", "user").to_string(),
+        event_user.to_string(),
+        user_response("msg_missing", "missing prompt", "user").to_string(),
+        assistant_response.to_string(),
+    ].join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let shown: Vec<_> = session.messages.iter().map(|m| {
+        let text = m.blocks.iter().filter_map(|b| match b { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
+        (m.role.as_str(), text)
+    }).collect();
+    assert_eq!(shown, [
+        ("user", "already shown".to_string()),
+        ("user", "missing prompt".to_string()),
+        ("assistant", "missing answer".to_string()),
+    ]);
+}
+
+
+/// Turn ids are evidence only together with the same words. A missing id is neutral, while two
+/// known different turns never make one message two; equal real prompts keep their own count.
+#[test]
+fn response_item_dedupe_counts_equal_visible_text_without_turn_ids() {
+    use serde_json::json;
+    let header = LOG.lines().next().unwrap();
+    let event_user = |id: &str, text: &str, turn: Option<&str>| {
+        let mut payload = json!({"type":"item_completed","item":{"type":"UserMessage","id":id,
+            "content":[{"type":"text","text":text}]}});
+        if let Some(turn) = turn {
+            payload["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":payload})
+    };
+    let response_user = |id: &str, text: &str, turn: Option<&str>| {
+        let mut passthrough = json!({"content_item_metadata":[{"provenance":{"type":"user"}}]});
+        if let Some(turn) = turn {
+            passthrough["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+            "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":passthrough}})
+    };
+    let response_assistant = |id: &str, text: &str, turn: Option<&str>| {
+        let mut passthrough = json!({});
+        if let Some(turn) = turn {
+            passthrough["turn_id"] = json!(turn);
+        }
+        json!({"timestamp":"2026-12-01T12:00:01.500Z","type":"response_item",
+            "payload":{"type":"message","id":id,"role":"assistant","content":[{"type":"output_text","text":text}],
+            "internal_chat_message_metadata_passthrough":passthrough}})
+    };
+    for (name, event_turn, response_turn, events, responses, want) in [
+        ("event has a turn id", Some("t"), None, 1, 1, 1),
+        ("response has a turn id", None, Some("t"), 1, 1, 1),
+        ("the ids differ", Some("event-turn"), Some("response-turn"), 1, 1, 2),
+        ("two equal prompts are in both lists", None, None, 2, 2, 2),
+        ("the response list has one more", None, None, 1, 2, 2),
+        ("the event list has one more", None, None, 2, 1, 2),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("sessions/2026/12/01");
+        fs::create_dir_all(&dir).unwrap();
+        let mut rows = vec![header.to_string()];
+        for n in 0..events {
+            rows.push(event_user(&format!("e{n}"), "continue", event_turn).to_string());
+        }
+        for n in 0..responses {
+            rows.push(response_user(&format!("r{n}"), "continue", response_turn).to_string());
+        }
+        rows.push(response_assistant("answer", "done", response_turn).to_string());
+        fs::write(dir.join(NAME), rows.join("\n") + "\n").unwrap();
+        let session = &read(temp.path())[0].sessions[0];
+        let equal = session.messages.iter().filter(|m| {
+            m.role == "user" && m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "continue"))
+        }).count();
+        assert_eq!(equal, want, "{name}: {:?}", session.messages);
+    }
+
+    // The same rule applies to assistant text.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let event_assistant = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","turn_id":"event-turn","item":{"type":"AgentMessage","id":"a",
+        "content":[{"type":"Text","text":"done"}]}}});
+    fs::write(dir.join(NAME), [header.to_string(), event_assistant.to_string(), response_assistant("ra", "done", None).to_string()].join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    assert_eq!(session.messages.iter().filter(|m| m.role == "assistant").count(), 1, "{:?}", session.messages);
+}
+
+
+/// Equal words can stand in both lists more than once. A response item directly behind its visible
+/// message is that message's provider copy; it must not consume the count of an earlier real prompt.
+#[test]
+fn a_response_item_behind_equal_visible_words_belongs_to_that_message() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let response_user = |id: &str, text: &str| json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"response_item",
+        "payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}});
+    let event_user = json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg",
+        "payload":{"type":"item_completed","item":{"type":"UserMessage","id":"e2","content":[{"type":"text","text":"continue"}]}}});
+    let rows = [
+        header.to_string(),
+        response_user("r1", "continue").to_string(),
+        event_user.to_string(),
+        // The surrounding whitespace is not part of the comparison. This copy belongs to e2.
+        response_user("r2", " continue
+").to_string(),
+    ];
+    fs::write(dir.join(NAME), rows.join("\n") + "
+").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let ids: Vec<_> = session.messages.iter().filter(|m| m.role == "user").map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(ids, [Some("r1"), Some("e2")], "{:?}", session.messages);
+}
+
+/// When a turn cannot be answered, `task_complete.error` is the only place that says why.
+/// Show that machine notice as a system row instead of leaving a blank turn.
+#[test]
+fn a_failed_task_says_why_as_a_system_row() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let header = LOG.lines().next().unwrap();
+    let inner = json!({"error":{"message":"X-102 scripted error","type":"invalid_request_error"}}).to_string();
+    let rows = [
+        header.to_string(),
+        json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"U-err1 will fail"}}).to_string(),
+        json!({"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn1",
+            "last_agent_message":null,"error":{"message":inner,"codex_error_info":"other"}}}).to_string(),
+    ];
+    fs::write(dir.join(NAME), rows.join("\n") + "\n").unwrap();
+    let session = &read(temp.path())[0].sessions[0];
+    let system = session.messages.iter().find(|m| m.role == "system").expect("the failure is visible");
+    assert!(system.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("X-102 scripted error"))));
+    assert_eq!(session.session.turns, 1);
 }

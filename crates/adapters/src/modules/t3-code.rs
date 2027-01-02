@@ -197,7 +197,8 @@ pub fn read_with(
         let reader = Reader { limits, adapter, source, context, boundary, relative };
         // The last batch stands for the database: it carries what is wrong with it as a whole, and a
         // good one takes an earlier notice away.
-        let last = match reader.read(&path, known, take) {
+        let read = shared::guarded(|| reader.read(&path, known, take)).and_then(|read| read);
+        let last = match read {
             Ok(Some(problems)) => reader.database_batch(problems),
             Ok(None) => return,
             Err(e) => reader.failed(relative, &e),

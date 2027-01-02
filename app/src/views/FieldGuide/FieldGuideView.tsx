@@ -13,7 +13,7 @@ import {
   type AgentFamily as DesignAgentFamily,
 } from "@orrery/design";
 import { AgentWithInstall, agentsList, isCoreAvailable } from "../../api/agents";
-import { importDiagnostics, importNow, onImportProgress } from "../../api/archive";
+import { aiderProjectFilesStatus, importDiagnostics, importNow, onImportProgress, setAiderProjectFiles } from "../../api/archive";
 import { useDisplayPath } from "../../api/paths";
 import "./FieldGuide.css";
 import { NO_ACCESS, NoAccessNotice, isConsentRequired } from "../../access";
@@ -207,7 +207,7 @@ function errorText(err: unknown): string {
 }
 
 /** The diagnostics about history files that this view shows; their messages are plain words. */
-const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict"];
+const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict", "reader_panic"];
 
 /** Keep the newest notice of each kind in the short list, then fill it with recent files. */
 async function keptNotices() {
@@ -243,6 +243,8 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [aiderProjectFiles, setAiderProjectFilesState] = useState<boolean | null>(null);
+  const [aiderProjectBusy, setAiderProjectBusy] = useState(false);
   const [fileNotices, setFileNotices] = useState<{ all: string[]; brief: string[] }>({ all: [], brief: [] });
   const [showAllNotices, setShowAllNotices] = useState(false);
   const noticeRequest = useRef(0);
@@ -366,6 +368,22 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     if (isCoreAvailable()) readNotices();
   }, [readNotices]);
 
+  useEffect(() => {
+    if (!isCoreAvailable()) return;
+    let mounted = true;
+    aiderProjectFilesStatus().then(
+      (allowed) => {
+        if (mounted) setAiderProjectFilesState(allowed === true);
+      },
+      () => {
+        if (mounted) setAiderProjectFilesState(false);
+      },
+    );
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   // Global keyboard shortcut '/' to focus the quick filter
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -417,6 +435,21 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
       setIsImporting(false);
       setImportProgress(null);
       setImportFraction(null);
+    }
+  };
+
+  const handleAiderProjectFiles = async () => {
+    if (aiderProjectFiles === null) return;
+    setAiderProjectBusy(true);
+    setImportError(null);
+    try {
+      const allowed = await setAiderProjectFiles(!aiderProjectFiles);
+      setAiderProjectFilesState(allowed === true);
+    } catch (err) {
+      if (isConsentRequired(err)) setLoadError(NO_ACCESS);
+      else setImportError(errorText(err));
+    } finally {
+      setAiderProjectBusy(false);
     }
   };
 
@@ -737,6 +770,31 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                         {agent.detection_note && <p className="fg-entry__note">{agent.detection_note}</p>}
 
                         <CoverageScale id={agent.id} coverage={agent.coverage} />
+
+                        {agent.id === "aider" && (
+                          <div className="fg-entry__note">
+                            <p>
+                              {aiderProjectFiles
+                                ? "Reads only .aider.chat.history.md in projects already named by other imported chats. Skips projects in protected macOS document folders."
+                                : "Aider's chat files in project folders are not read. Chats already copied stay in the archive."}
+                            </p>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={handleAiderProjectFiles}
+                              disabled={!hasCore || aiderProjectFiles === null || aiderProjectBusy}
+                              data-testid="aider-project-files-button"
+                            >
+                              {aiderProjectFiles ? "Stop reading Aider's chat file in my projects" : "Read Aider's chat file in my projects"}
+                            </Button>
+                          </div>
+                        )}
+
+                        {agent.id === "pi" && (
+                          <p className="fg-entry__note">
+                            Reads only ~/.pi/agent/sessions, the sessions folder of PI_CODING_AGENT_DIR, or PI_CODING_AGENT_SESSION_DIR. Pi is not in the live Orrery. Folders chosen only with flags or project settings are not found. Thinking and pictures are not copied.
+                          </p>
+                        )}
 
                         {location && (
                           <p className="fg-entry__where">

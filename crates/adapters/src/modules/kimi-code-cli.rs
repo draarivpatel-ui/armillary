@@ -29,7 +29,7 @@ use crate::model::{
 use super::{completion_from_native, shared::{extract_files_from_value, parse_timestamp_val}};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -74,24 +74,24 @@ pub fn process(
                 .to_string_lossy()
                 .replace('\\', "/");
 
+            let one = super::shared::guarded(|| {
             let source_bytes = match boundary.read(path) {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(_) => return None,
             };
 
             // The messages are in agents/main/wire.jsonl, a log that only grows, so its length is the
             // extent of the source: a shorter one is another file, and takes nothing from what was
             // accepted. The digest covers state.json too.
             let wire_path = path.with_file_name("agents/main/wire.jsonl");
-            let wire_name = wire_path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let wire_name = wire_path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
             // The checkpoint belongs to state.json, and so does a failure: the next good read clears it.
             let wire = match boundary.read(&wire_path) {
                 Ok(bytes) => Some(bytes),
                 Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     boundary.forget_refusal(&wire_path);
-                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
-                    continue;
+                    return Some(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                 }
             };
             let mut digest = crate::boundary::digest(&source_bytes.bytes);
@@ -127,15 +127,13 @@ pub fn process(
                 Ok(state_doc) => state_doc,
                 Err(e) => {
                     let e = ReaderError::DamagedLine(e.to_string());
-                    batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
-                    continue;
+                    return Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
                 }
             };
             let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
                 Ok(records) => records,
                 Err(e) => {
-                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
-                    continue;
+                    return Some(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                 }
             };
 
@@ -146,20 +144,24 @@ pub fn process(
             // Without an id in it, only the log beside it says that the file is about a session.
             let id = if forked { folder.or(own) } else { own.or(folder.filter(|_| wire_content.is_some())) };
             let Some(id) = id else {
-                continue;
+                return None;
             };
             if forked {
-                forks.insert(relative);
+                forks.insert(relative.clone());
             }
             let session = parse_kimi_session(adapter, &provenance, id, &state_doc, wire_content.as_deref().unwrap_or(&[]));
-            batches.push(ImportBatch {
+            Some(ImportBatch {
                 source: provenance,
                 mode: ImportMode::Snapshot,
                 read_status: ReadStatus::Complete,
                 sessions: vec![session],
                 diagnostics: vec![],
                 live_updates: vec![],
-            });
+            })
+            }).unwrap_or_else(|e| Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e)));
+            if let Some(batch) = one {
+                batches.push(batch);
+            }
         }
     }
 
@@ -235,6 +237,8 @@ fn parse_kimi_session(
 
     let mut messages: Vec<Message> = Vec::new();
     let mut observations: Vec<UsageObservation> = Vec::new();
+    let mut prompt_messages: HashMap<String, usize> = HashMap::new();
+    let mut turn_prompts: HashMap<String, String> = HashMap::new();
     let mut count_tokens = |semantics, input_tokens: Option<u64>, output_tokens: Option<u64>, at| {
         if input_tokens.is_some() || output_tokens.is_some() {
             let event_id = normalized_usage_id(
@@ -253,6 +257,7 @@ fn parse_kimi_session(
 
     for (index, event) in wire.iter().enumerate() {
         let at = event.get("time").and_then(Value::as_i64);
+        let mut context_prompt_id = None;
         // An archived call needs an id, also one that came without it.
         let call_id = |value: &Value, key: &str| {
             text(value, key).unwrap_or_else(|| stable_id("tool", &[&format!("{}:record:{index}", provenance.key())]))
@@ -272,6 +277,7 @@ fn parse_kimi_session(
             }
             "context.append_message" => {
                 let Some(message) = event.get("message") else { continue };
+                context_prompt_id = text(message, "id");
                 model = model.or_else(|| text(message, "model"));
                 if let Some(u) = message.get("usage") {
                     let count = |key| u.get(key).and_then(Value::as_u64);
@@ -327,6 +333,27 @@ fn parse_kimi_session(
                     _ => continue,
                 }
             }
+            "turn.prompt" => {
+                if let (Some(turn), Some(prompt)) = (event.get("turnId"), text(event, "promptId")) {
+                    turn_prompts.insert(turn.to_string(), prompt);
+                }
+                continue;
+            }
+            "turn.ended" => {
+                if event.get("reason").and_then(Value::as_str) == Some("failed") {
+                    let message = event.pointer("/error/message").and_then(Value::as_str).filter(|m| !m.is_empty());
+                    if let Some(message) = message {
+                        let turn = event.get("turnId").map(ToString::to_string);
+                        let prompt = text(event, "promptId").or_else(|| turn.and_then(|t| turn_prompts.get(&t).cloned()));
+                        let at = prompt.and_then(|p| prompt_messages.get(&p).copied()).or_else(|| messages.len().checked_sub(1));
+                        if let Some(at) = at {
+                            let code = event.pointer("/error/code").and_then(Value::as_str).map(str::to_owned);
+                            messages[at].blocks.push(ContentBlock::Error { message: message.to_string(), code });
+                        }
+                    }
+                }
+                continue;
+            }
             // The messages before it are still in the log.
             "context.apply_compaction" => {
                 ("system", text(event, "summary").map(|text| ContentBlock::Text { text }).into_iter().collect())
@@ -363,6 +390,9 @@ fn parse_kimi_session(
             at: at.or(if seq == 1 { started_at } else { None }),
             blocks,
         });
+        if let Some(prompt) = context_prompt_id {
+            prompt_messages.insert(prompt, messages.len() - 1);
+        }
     }
 
     let turns = messages
@@ -376,6 +406,10 @@ fn parse_kimi_session(
         .count() as u32;
 
     let usage = Usage::from_observations(observations).unwrap_or_default();
+    let native_parent_id = text(state, "forkedFrom");
+    let parent_id = native_parent_id.as_deref().map(|parent| {
+        normalized_session_id(&provenance.store.id, Some(parent), &provenance.source_path)
+    });
 
     NormalizedSession {
         session: Session {
@@ -393,8 +427,8 @@ fn parse_kimi_session(
             completion: completion_from_native(status, ended_at, "session archived in Kimi Code"),
             turns,
             usage,
-            parent_id: None,
-            native_parent_id: None,
+            parent_id,
+            native_parent_id,
         },
         messages,
     }

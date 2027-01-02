@@ -52,6 +52,25 @@ fn gemini_reply_that_is_saved_again_is_one_message() {
     assert_eq!(session.session.model.as_deref(), Some("gemini-3-pro"));
 }
 
+/// google-gemini/gemini-cli, packages/core/src/services/chatRecordingService.ts (read 2026-12-31):
+/// a subagent recording is its own file below the parent session's folder. The reader uses that
+/// folder only for the parent name; it does not join or copy the parent's records.
+#[test]
+fn gemini_subagent_chat_names_its_parent_and_counts_its_own_records() {
+    let adapter = get_builtin_adapter("gemini-cli").unwrap();
+    assert!(adapter.children_count_own_usage);
+    let session = read("gemini-cli", "tmp/abc/chats/parent-session/child-session.jsonl", &[
+        json!({"sessionId": "child-session", "projectHash": "abc", "startTime": "2026-12-24T15:00:00.000Z", "kind": "subagent"}),
+        json!({"id": "m1", "timestamp": "2026-12-24T15:00:01.000Z", "type": "user", "content": [{"text": "inspect one part"}]}),
+        json!({"id": "m2", "timestamp": "2026-12-24T15:00:02.000Z", "type": "gemini", "content": "Done.",
+               "model": "gemini-3-pro", "tokens": {"input": 30, "output": 4}}),
+    ])
+    .unwrap();
+    assert_eq!(session.session.native_parent_id.as_deref(), Some("parent-session"));
+    assert!(session.session.parent_id.is_some());
+    assert_eq!(tokens(&session), (Some(30), Some(4)));
+}
+
 /// A part of a Gemini message is text, a file, or the other half of a tool call that `toolCalls` has too.
 #[test]
 fn gemini_parts_that_are_not_text_do_not_refuse_the_session() {

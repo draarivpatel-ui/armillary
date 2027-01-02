@@ -91,6 +91,11 @@ fn test_golden_aider() {
 }
 
 #[test]
+fn test_golden_pi() {
+    run_golden("pi");
+}
+
+#[test]
 fn test_golden_goose() {
     run_golden("goose");
 }

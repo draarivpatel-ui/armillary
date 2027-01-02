@@ -3,8 +3,8 @@
 #   https://aider.chat/docs/config/options.html (chat-history-file, input-history-file defaults)
 #   https://aider.chat/docs/config/aider_conf.html (config file resolution, home ~/.aider.conf.yml)
 #   https://aider.chat/docs/install.html (installers, binary name "aider")
-#   https://github.com/Aider-AI/aider/blob/main/aider/utils.py (split_chat_history_markdown, checked 2026-10-12)
-#   https://github.com/Aider-AI/aider/blob/main/aider/io.py (append_chat_history)
+#   https://github.com/Aider-AI/aider/blob/v0.86.2/aider/utils.py (split_chat_history_markdown, checked 2026-12-31)
+#   https://github.com/Aider-AI/aider/blob/v0.86.2/aider/io.py (append_chat_history)
 # Aider keeps chat history inside each Git repository as <git-root>/.aider.chat.history.md,
 # a single append-only Markdown file holding MANY sessions. Session boundaries are the
 # header line "# aider chat started at YYYY-MM-DD HH:MM:SS"; user turns are "#### " lines,
@@ -12,13 +12,21 @@
 # other line is the assistant's reply (aider's utils.split_chat_history_markdown). The dedicated
 # Rust module reads each history file as its own batch, walks the headers, parses prompts,
 # SEARCH/REPLACE edit blocks and token reports, and synthesizes per-session records.
+# Aider keeps no list of projects. Armillary reads exactly <project>/.aider.chat.history.md
+# in project folders already known from other imported chats after the separate project-file
+# choice; it never searches the disk. The legacy ~/.aider folder keeps the recursive shapes 0.1.11 read.
+# The Markdown file has no ids or escaping. User input lines are prefixed by Aider, but an
+# assistant reply can contain text indistinguishable from a session header or marker, so such a
+# reply can still be split or classified wrongly; that limitation is inherent in the format.
 # 1.1.0 (RV-ADP): roles corrected (they were reversed), one batch per history file.
+# 1.4.0: exact session headers only, first-line assistant headings kept, legacy recursive files restored.
+# 1.5.0: project origin decides recursion, token reports end open replies, user spaces are kept.
 id = "aider"
 name = "Aider"
 vendor = "Paul Gauthier (Aider-AI)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "1.2.0"
+adapter_version = "1.5.2"
 store_namespace = "aider-history"
 coverage = "history"
 homepage = "https://aider.chat"
@@ -59,17 +67,12 @@ module = "aider"
 fixture_paths = ["**/.aider.chat.history.md"]
 
 [history_sources.paths]
-default = [".aider.chat.history.md"]
 macos = [
-    "~/.aider/.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "~/.aider/.aider.chat.history.md"
 ]
 linux = [
-    "~/.aider/.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "~/.aider/.aider.chat.history.md"
 ]
 windows = [
-    "%USERPROFILE%\\.aider\\.aider.chat.history.md",
-    ".aider.chat.history.md"
+    "%USERPROFILE%\\.aider\\.aider.chat.history.md"
 ]
-

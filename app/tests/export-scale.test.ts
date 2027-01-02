@@ -39,6 +39,7 @@ describe("export loading scale measurement", () => {
   scaleIt("measures loading 60,000 messages through the page loop", async () => {
     const client: ArchiveClient = {
       sessions_query: async () => ({ items: [], total: 0, limit: 50, offset: 0 }),
+      usage_report: async () => ({ rows: [], input_tokens: null, output_tokens: null, sessions_with_usage: 0, sessions_total: 0, sessions_without_usage: 0 }),
       projects_list: async () => [],
       search: async () => ({ items: [], limit: 50, offset: 0, has_more: false }),
       session_get: async () => null,

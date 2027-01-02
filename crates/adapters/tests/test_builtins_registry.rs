@@ -84,10 +84,39 @@ fn a6_adapters() -> Vec<(String, AdapterDef)> {
 }
 
 fn mock_env(os: TargetOs) -> MockEnvironment {
-    match os {
+    let env = match os {
         TargetOs::Macos => MockEnvironment::new(TargetOs::Macos, "/Users/testuser"),
         TargetOs::Linux => MockEnvironment::new(TargetOs::Linux, "/home/testuser"),
         TargetOs::Windows => MockEnvironment::new(TargetOs::Windows, "C:\\Users\\testuser"),
+    };
+    // Documented moved-home variables are optional in real use. The expansion invariant test
+    // gives each one a valid absolute value so every pattern can still be checked.
+    let root = if os == TargetOs::Windows { "C:\\moved" } else { "/moved" };
+    orrery_adapters::path_expansion::MOVED_HOME_VARS.iter().fold(env, |env, name| {
+        env.with_var(name, &format!("{root}/{}", name.to_lowercase()))
+    })
+}
+
+
+#[test]
+fn documented_moved_home_variables_are_listed() {
+    for (id, variable) in [
+        ("claude-code", "CLAUDE_CONFIG_DIR"),
+        ("codex-cli", "CODEX_HOME"),
+        ("gemini-cli", "GEMINI_CLI_HOME"),
+        ("qwen-code", "QWEN_HOME"),
+        ("qwen-code", "QWEN_RUNTIME_DIR"),
+        ("opencode", "XDG_DATA_HOME"),
+        ("goose", "GOOSE_PATH_ROOT"),
+        ("crush", "CRUSH_DATA_DIR"),
+        ("kimi-code-cli", "KIMI_CODE_HOME"),
+        ("hermes-agent-cli", "HERMES_HOME"),
+        ("pi-go", "PI_SESSIONS_DIR"),
+        ("open-interpreter", "INTERPRETER_HOME"),
+        ("qoder-cli", "QODER_CONFIG_DIR"),
+    ] {
+        let toml = orrery_adapters::builtin_toml(id).unwrap_or_else(|| panic!("builtin {id}"));
+        assert!(toml.contains(variable), "{id} does not list its documented moved-home variable {variable}");
     }
 }
 

@@ -1,0 +1,284 @@
+// The first answer of the live model must say whether a real scan has finished yet,
+// so the Orrery never claims "No agent is running" before the first look.
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { watchLiveModel, resetLiveCaches, type LiveListResult } from "./live";
+
+const { mockCall, mockSubscribe, core } = vi.hoisted(() => ({
+  mockCall: vi.fn(),
+  mockSubscribe: vi.fn(),
+  core: { value: true },
+}));
+
+vi.mock("./client", () => ({
+  call: (...args: unknown[]) => mockCall(...args),
+  subscribe: (...args: unknown[]) => mockSubscribe(...args),
+  isCoreAvailable: () => core.value,
+}));
+
+function answerScanReady(ready: boolean) {
+  mockCall.mockImplementation(async (cmd: string) => {
+    if (cmd === "live_scan_ready") return ready;
+    if (cmd === "live_list") return [];
+    if (cmd === "agents_list") return [];
+    return null;
+  });
+}
+
+async function settle() {
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+describe("watchLiveModel scan completeness", () => {
+  beforeEach(() => {
+    mockCall.mockReset();
+    mockSubscribe.mockReset();
+    resetLiveCaches();
+    core.value = true;
+    mockSubscribe.mockResolvedValue(() => {});
+  });
+
+  it("is not complete while the first scan has not finished", async () => {
+    answerScanReady(false);
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(false);
+  });
+
+  it("asks once more when the first readiness question fails", async () => {
+    let readinessCalls = 0;
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "live_scan_ready") {
+        readinessCalls += 1;
+        if (readinessCalls === 1) throw new Error("core busy");
+        return true;
+      }
+      if (cmd === "live_list") return [];
+      if (cmd === "agents_list") return [];
+      return null;
+    });
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(true);
+    expect(readinessCalls).toBe(2);
+  });
+
+  it("stays incomplete when the readiness question fails twice", async () => {
+    mockCall.mockImplementation(async (cmd: string) => {
+      if (cmd === "live_scan_ready") throw new Error("core busy");
+      if (cmd === "live_list") return [];
+      if (cmd === "agents_list") return [];
+      return null;
+    });
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(false);
+  });
+
+  it("is complete when the scan already ran before the view opened", async () => {
+    answerScanReady(true);
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models.length).toBeGreaterThan(0);
+    expect(models[0].scanComplete).toBe(true);
+  });
+
+  it("becomes complete when the first live update arrives", async () => {
+    answerScanReady(false);
+    let handler: ((lives: never[]) => void) | null = null;
+    mockSubscribe.mockImplementation(async (_event: string, cb: (lives: never[]) => void) => {
+      handler = cb;
+      return () => {};
+    });
+    const models: LiveListResult[] = [];
+    await watchLiveModel((m) => models.push(m), () => {});
+    await settle();
+    expect(models[0].scanComplete).toBe(false);
+    handler!([]);
+    await settle();
+    expect(models[models.length - 1].scanComplete).toBe(true);
+  });
+});
+
+describe("watchLiveModel while the archive is busy", () => {
+  const live = (id: string, state: string) => ({ session_id: id, state, since: 1, observed_at: 1, evidence: [], confidence: "high", process: null, expires_at: null });
+  const row = (id: string) => ({ id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" });
+  let update: (lives: unknown[]) => void;
+  let held: Map<string, (row: unknown) => void>;
+  let failedLookups: Map<string, unknown>;
+  let models: LiveListResult[];
+  let off: () => void;
+  const removed = (id: string) => ({ ...live(id, "waiting"), evidence: [{ kind: "removed_from_archive" }] });
+  const titles = () => models[models.length - 1]?.sessions.map((s) => s.title);
+  const answer = async (id: string, value: unknown = row(id)) => {
+    held.get(id)!(value);
+    await vi.advanceTimersByTimeAsync(1);
+  };
+  const shown = () => models[models.length - 1]?.sessions.map((s) => [s.id, s.state, s.archived]);
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    mockCall.mockReset();
+    mockSubscribe.mockReset();
+    resetLiveCaches();
+    core.value = true;
+    held = new Map();
+    failedLookups = new Map();
+    models = [];
+    mockSubscribe.mockImplementation(async (_event: string, cb: (lives: unknown[]) => void) => {
+      update = cb;
+      return () => {};
+    });
+    mockCall.mockImplementation((cmd: string, args?: { id?: string }) => {
+      if (cmd === "live_scan_ready") return Promise.resolve(true);
+      if (cmd === "session_get") {
+        const id = args?.id ?? "";
+        if (failedLookups.has(id)) return Promise.reject(failedLookups.get(id));
+        return new Promise((resolve) => held.set(id, resolve));
+      }
+      return Promise.resolve([]);
+    });
+    off = await watchLiveModel((m) => models.push(m), () => {});
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("shows that a chat needs you before its title is there", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "waiting", false]]);
+    const before = models.length;
+    held.get("one")!(row("one"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shown()).toEqual([["one", "waiting", true]]);
+    expect(models.length).toBe(before + 1);
+    // The next list has the title at once, also while the archive is busy again.
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "working", true]]);
+  });
+
+  it("shows a list once when the archive answers soon, and never an older list", async () => {
+    const before = models.length;
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(100);
+    update([live("two", "working")]);
+    await vi.advanceTimersByTimeAsync(50);
+    await answer("one");
+    expect(models.length).toBe(before);
+    await answer("two");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(models.length).toBe(before + 1);
+    expect(shown()).toEqual([["two", "working", true]]);
+  });
+
+  it("looks titles up for one list at a time, and then for the newest", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([live("two", "working")]);
+    update([live("three", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect([...held.keys()]).toEqual(["one"]);
+    expect(shown()).toEqual([["three", "working", false]]);
+    await answer("one");
+    expect([...held.keys()]).toEqual(["one", "three"]);
+    await answer("three");
+    expect(titles()).toEqual(["Title of three"]);
+  });
+
+  it("keeps titles from a slow older lookup when no later list removed the chat", async () => {
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([live("one", "working")]);
+    await answer("one");
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Title of one"]);
+  });
+
+  it("never brings back a removed title from an older lookup", async () => {
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(titles()).toEqual(["Title of one"]);
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    update([removed("one")]);
+    await answer("one");
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session"]);
+  });
+
+  it("forgets the title of a removed chat at once", async () => {
+    update([live("gone", "idle"), live("kept", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    held.get("gone")!(row("gone"));
+    await answer("kept");
+    expect(titles()).toEqual(["Title of gone", "Title of kept"]);
+    update([removed("gone"), live("kept", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Removed chat", "Title of kept"]);
+    // The mark can come late for the next list. The title is not shown again for it.
+    update([live("gone", "working"), live("kept", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session", "Title of kept"]);
+  });
+
+  it("keeps no title for the next view after it is closed", async () => {
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(titles()).toEqual(["Title of one"]);
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(1);
+    off();
+    const before = models.length;
+    await answer("one");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(models.length, "a closed view is not told anything").toBe(before);
+    await watchLiveModel((m) => models.push(m), () => {});
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session"]);
+  });
+  it("forgets archive fields when the lookup says session_removed, and learns them again later", async () => {
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    expect(shown()).toEqual([["one", "working", true]]);
+
+    failedLookups.set("one", { code: "archive_busy", message: "busy" });
+    update([live("one", "idle")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "idle", true]]);
+
+    update([]);
+    await vi.advanceTimersByTimeAsync(1);
+    failedLookups.set("one", { code: "session_removed", message: "removed" });
+    update([live("one", "waiting")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "waiting", false]]);
+    const returned = models[models.length - 1].sessions[0];
+    expect([returned.title, returned.project_root, returned.turns]).toEqual(["Untitled session", "", 0]);
+
+    update([removed("one")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Removed chat"]);
+
+    failedLookups.delete("one");
+    update([live("one", "working")]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("one");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shown()).toEqual([["one", "working", true]]);
+    expect(titles()).toEqual(["Title of one"]);
+  });
+
+});

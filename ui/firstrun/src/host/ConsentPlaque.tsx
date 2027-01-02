@@ -12,14 +12,16 @@ export interface ConsentPlaqueProps {
 
 const READS = [
   "Session histories your agents already keep",
+  "The one Aider history file in projects already named by imported chats",
+  "When you open Armillary from the Dock or Finder, it asks your login shell where your agents keep their folders. This runs your shell's startup files.",
   "Agent settings, rules and MCP config files",
   "Which agents are installed (it checks for their apps and commands)",
-  "Running agent processes, for the live Orrery",
+  "Running agent processes and Claude Code's session status files, for the live Orrery",
 ];
 
 const NEVER = [
   "Opens credential files, keys or tokens",
-  "Changes your agents' files without asking",
+  "Changes your agents' files",
   "Sends anything off this machine",
 ];
 
@@ -129,7 +131,7 @@ export const ConsentPlaque: React.FC<ConsentPlaqueProps> = ({ plan, interactive,
             <div className="fr-plaque__folders">
               <h3 className="fr-plaque__head fr-plaque__head--where">Where it looks</h3>
               <p className="fr-plaque__folders-head">
-                Only in the folders each agent keeps on {where}, as listed in Armillary's catalogue of {agents} agents. For example:
+                Only in the folders each agent keeps on {where}, as listed in Armillary's catalogue of {agents} agents. For Aider, Armillary opens only .aider.chat.history.md in a project already named by another imported chat, and never in a macOS protected document folder. For example:
               </p>
               <dl className="fr-plaque__agents">
                 {featured.map((e) => (

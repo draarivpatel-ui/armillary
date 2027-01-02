@@ -178,6 +178,7 @@ describe("Orrery data", () => {
   function orreryCore(initial: Live[]) {
     return core((command, args) => {
       if (command === "live_list") return initial;
+      if (command === "live_scan_ready") return true;
       if (command === "session_get") {
         return session(String(args.id), { title: `Real work ${String(args.id).slice(-1)}`, project_root: "/work/realproj" });
       }
@@ -271,6 +272,18 @@ describe("Orrery data", () => {
     render(<OrreryView />);
     expect(await screen.findByText("No agent is running right now.")).toBeInTheDocument();
     expect(screen.queryByTestId("orrery-canvas")).not.toBeInTheDocument();
+  });
+
+  it("says Looking for agents until the first scan finishes", async () => {
+    core((command) => {
+      if (command === "live_list") return [];
+      if (command === "live_scan_ready") return false;
+      if (command === "agents_list") return [];
+      return null;
+    });
+    render(<OrreryView />);
+    expect(await screen.findByText("Looking for agents")).toBeInTheDocument();
+    expect(screen.queryByText("No agent is running right now.")).not.toBeInTheDocument();
   });
 
   it("selecting a planet keeps its summary and offers one Open in Folio button", async () => {

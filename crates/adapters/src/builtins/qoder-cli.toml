@@ -18,7 +18,7 @@ vendor = "Bright Zenith Private Limited (Qoder)"
 family = "Chinese labs"
 kind = "cli"
 homepage = "https://qoder.com/cli"
-adapter_version = "0.3.0-unverified"
+adapter_version = "0.4.1-unverified"
 docs_url = "https://docs.qoder.com"
 
 [detection]
@@ -72,6 +72,7 @@ linux = [
     "$QODER_CONFIG_DIR/projects/*/*.jsonl"
 ]
 windows = [
+    "%QODER_CONFIG_DIR%\\projects\\*\\*.jsonl",
     "%USERPROFILE%\\.qoder\\projects\\*\\*.jsonl"
 ]
 
