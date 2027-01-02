@@ -1972,7 +1972,7 @@ impl LiveDetector {
                         running_processes
                             .iter()
                             .filter(|p| agent.binaries.iter().any(|binary| binary.eq_ignore_ascii_case(&p.binary)))
-                            .flat_map(|p| std::iter::once(p.clone()).chain(p.dropped_children.iter().cloned()))
+                            .flat_map(|p| std::iter::once(p).chain(p.dropped_children.iter()))
                             .any(|p| {
                                 p.started_at.is_some_and(|start| start < question_ms)
                                     && probed
