@@ -99,6 +99,31 @@ fn service_namespaces_search_statistics_and_live_are_independent() {
 }
 
 #[test]
+fn paste_and_speech_are_searchable_but_named_file_contents_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let db = Archive::in_memory().unwrap();
+    let data = json!([
+        {"uuid":"p","chat_messages":[{"uuid":"q","sender":"human","attachments":[
+            {"file_name":"","extracted_content":"  pastedneedle\n"},
+            {"file_name":"notes.txt","extracted_content":"documentneedle"}]}]},
+        {"id":"v","current_node":"q","mapping":{"q":{"parent":null,"message":{
+            "author":{"role":"user"},"content":{"content_type":"multimodal_text",
+                "parts":[{"content_type":"audio_transcription","direction":"in","text":"spokenneedle"}]}
+        }}}},
+        {"uuid":"empty","chat_messages":[]},
+        {"uuid":"large","chat_messages":[{"sender":"human","text":"x".repeat(8 * 1024 * 1024)}]}
+    ]);
+    let first = run(&db, &file, data);
+    assert_eq!((first.added, first.damaged, first.too_large), (2, 0, 1));
+    let second = import_export(&db, &file, &|| false, &|_| {}).unwrap();
+    assert_eq!((second.existing, second.changed, second.added), (2, 0, 0));
+    for (query, hits) in [("pastedneedle", 1), ("spokenneedle", 1), ("documentneedle", 0)] {
+        assert_eq!(db.search(query, &SearchFilter::default()).unwrap().len(), hits);
+    }
+}
+
+#[test]
 fn another_source_for_the_same_service_does_not_duplicate_the_chat() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.json");

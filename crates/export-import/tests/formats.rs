@@ -144,6 +144,25 @@ fn tool_steps_without_a_recipient_are_not_answers() {
 }
 
 #[test]
+fn ordinary_text_objects_and_voice_notes_survive_while_progress_notes_do_not() {
+    let (_, chats) = scan(json!([
+        {"id":"answer","current_node":"a","mapping":{
+            "progress":{"parent":null,"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["checking"]}}},
+            "thinking":{"parent":"progress","message":{"author":{"role":"assistant"},"content":{"content_type":"thoughts"}}},
+            "a":{"parent":"thinking","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":[
+                {"content_type":"text","text":"ordinary words"}, {"content_type":"other","text":"not a known part"}
+            ]}}}
+        }},
+        {"uuid":"note","chat_messages":[{"sender":"human","content":[{"type":"voice_note","text":"ordinary words"}]}]}
+    ]));
+    assert_eq!(chats.len(), 2);
+    for chat in chats {
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].blocks, [words("ordinary words")]);
+    }
+}
+
+#[test]
 fn named_image_does_not_get_an_extra_label() {
     let (_, chats) = scan(json!([{"id":"photo","current_node":"q","mapping":{
         "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[

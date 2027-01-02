@@ -47,7 +47,7 @@ fn attachment(name: String, mime_type: Option<String>) -> ContentBlock {
     ContentBlock::Attachment { reference: name.clone(), label: Some(name), mime_type }
 }
 
-fn chatgpt_message(m: &Value, before_tool: bool) -> Option<ExportMessage> {
+fn chatgpt_message(m: &Value, before_internal_step: bool) -> Option<ExportMessage> {
     let role = m["author"]["role"].as_str()?;
     if !matches!(role, "user" | "assistant")
         || m["hidden"] == true
@@ -55,7 +55,7 @@ fn chatgpt_message(m: &Value, before_tool: bool) -> Option<ExportMessage> {
         || m["metadata"]["is_thinking_preamble_message"] == true
         || m["channel"] == "analysis"
         || m["recipient"].as_str().is_some_and(|to| to != "all")
-        || (role == "assistant" && m["recipient"].is_null() && before_tool)
+        || (role == "assistant" && m["recipient"].is_null() && before_internal_step)
     {
         return None;
     }
@@ -74,7 +74,10 @@ fn chatgpt_message(m: &Value, before_tool: bool) -> Option<ExportMessage> {
                 }
             }
             for part in content["parts"].as_array()? {
-                let body = if part["content_type"] == "audio_transcription" { &part["text"] } else { part };
+                let body = match part["content_type"].as_str() {
+                    Some("audio_transcription" | "text") => &part["text"],
+                    _ => part,
+                };
                 if let Some(text) = text(body) {
                     blocks.push(ContentBlock::Text { text });
                 } else if part["content_type"] == "image_asset_pointer" {
@@ -214,7 +217,8 @@ fn claude_messages(v: &Value) -> Option<(Vec<ExportMessage>, u32)> {
         // Keep full timestamp precision for retries. Later file order breaks ties
         // and decides between leaves when a time is absent.
         let time = |m: &Value| chrono::DateTime::parse_from_rfc3339(m["created_at"].as_str()?).ok();
-        let latest = list.iter()
+        let latest = list
+            .iter()
             .filter(|m| !parents.contains(m["uuid"].as_str().unwrap_or_default()))
             .reduce(|a, b| match (time(a), time(b)) {
                 (Some(x), Some(y)) if x > y => a,
@@ -230,12 +234,20 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
         ExportService::ChatGpt => {
             let mapping = v["mapping"].as_object()?;
             let nodes = mapping.iter().map(|(id, n)| (id.as_str(), n)).collect();
-            // Some exports omit recipient. A tool result still identifies its request by parent.
-            let requests: HashSet<_> = mapping.values()
-                .filter(|n| n["message"]["author"]["role"] == "tool")
-                .filter_map(|n| n["parent"].as_str()).collect();
-            let (messages, other_answers) = active_messages(nodes, v["current_node"].as_str()?, "parent",
-                |id, n| chatgpt_message(&n["message"], requests.contains(id)))?;
+            // Exports may strip recipient and preamble flags. Use the next step's
+            // parent, not adjacency in the map, to identify requests and preambles.
+            let internal: HashSet<_> = mapping
+                .values()
+                .filter(|n| {
+                    let m = &n["message"];
+                    m["author"]["role"] == "tool"
+                        || matches!(m["content"]["content_type"].as_str(), Some("thoughts" | "reasoning_recap"))
+                })
+                .filter_map(|n| n["parent"].as_str())
+                .collect();
+            let (messages, other_answers) = active_messages(nodes, v["current_node"].as_str()?, "parent", |id, n| {
+                chatgpt_message(&n["message"], internal.contains(id))
+            })?;
             ParsedConversation {
                 native_id: text(&v["conversation_id"]).or_else(|| text(&v["id"]))?,
                 title: text(&v["title"]),
