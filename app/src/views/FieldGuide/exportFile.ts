@@ -4,6 +4,8 @@ import { cancelExportFileImport, importExportFile, onExportImportProgress, type 
 // The native job outlives this view when the reader switches to Search and back.
 type State = { phase: "idle" | "choosing" | "reading" | "stopping"; note: string };
 let state: State = { phase: "idle", note: "" };
+// Goes up when the archive is deleted, so an import that was still ending cannot report into the new one.
+let archiveRun = 0;
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -36,6 +38,12 @@ export function useExportFile() {
   return useSyncExternalStore(subscribe, () => state);
 }
 
+/** The archive was deleted: what an earlier import said about it no longer holds. */
+export function forgetExportFile() {
+  archiveRun += 1;
+  update("idle", "");
+}
+
 export async function chooseOrCancel() {
   if (state.phase === "reading") {
     const stopping = update("stopping", "Stopping after this conversation.");
@@ -47,18 +55,21 @@ export async function chooseOrCancel() {
     return;
   }
   if (state.phase !== "idle") return;
+  const run = archiveRun;
+  const finish = (note: string) => { if (run === archiveRun) update("idle", note); };
   update("choosing", "Choose a ChatGPT or Claude JSON or ZIP file.");
   let off: (() => void) | undefined;
   try {
     off = await onExportImportProgress((count) => {
+      if (run !== archiveRun) return;
       if (state.phase === "choosing" || state.phase === "reading") {
         update("reading", count ? `${count.toLocaleString()} conversations read.` : "Reading conversations...");
       }
     });
     const result = await importExportFile();
-    update("idle", result ? resultLine(result) : "No file chosen.");
+    finish(result ? resultLine(result) : "No file chosen.");
   } catch (error) {
-    update("idle", error instanceof Error ? error.message : "The import stopped.");
+    finish(error instanceof Error ? error.message : "The import stopped.");
   } finally {
     off?.();
   }

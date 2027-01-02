@@ -4,6 +4,7 @@ import { installIpcShim, type IpcShim } from "../src/presentation/ipcShim";
 import { resetClientState } from "../src/api/client";
 import { FirstRunGate } from "../src/firstrun/FirstRunGate";
 import { App } from "../src/App";
+import { chooseOrCancel, useExportFile } from "../src/views/FieldGuide/exportFile";
 
 // The real FirstRun needs WebGL; this stub only marks that the plaque is showing.
 vi.mock("@orrery/firstrun", async (importOriginal) => {
@@ -134,6 +135,31 @@ describe("Delete archive and reset (R2-REV-3)", () => {
     expect(commands()).not.toContain("firstrun_reset");
     expect(localStorage.getItem("armillary:recent_launches")).toBeNull();
     expect(localStorage.getItem("armillary.theme")).toBeNull();
+  });
+
+  it("forgets what an import said about the deleted archive, also one that ends later", async () => {
+    let end!: (reason: unknown) => void;
+    const note = () => render(<Note />).container.textContent;
+    const Note = () => <p>{useExportFile().note}</p>;
+    for (const late of [false, true]) {
+      core({ consented: true, completed: true }, {
+        export_file_import: () => late ? new Promise((_, reject) => { end = reject; })
+          : { added: 51, existing: 0, grown: 0, removed: 0, damaged: 0, tooLarge: 0, changed: 0, otherAnswers: 0 },
+      });
+      const importing = chooseOrCancel();
+      if (!late) await importing;
+      else await waitFor(() => expect(commands()).toContain("export_file_import"));
+      expect(note()).toBe(late ? "Choose a ChatGPT or Claude JSON or ZIP file." : "51 new chats.");
+      const view = mount();
+      fireEvent.click(await screen.findByRole("button", { name: "Delete archive and reset" }));
+      fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete archive" }));
+      expect(await screen.findByTestId("firstrun-stub")).toBeInTheDocument();
+      if (late) end({ code: "cancelled", message: "Import cancelled. Finished conversations stay in the archive." });
+      await importing;
+      expect(note()).toBe("");
+      view.unmount();
+      shim!.uninstall();
+    }
   });
 
   it("a failed delete says so and stays put", async () => {
