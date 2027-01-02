@@ -1391,7 +1391,10 @@ jobs:
           import re
           from pathlib import Path
           
-          core = Path('app/node_modules/@tauri-apps/api/core.js')
+          candidates = [Path('app/node_modules/@tauri-apps/api/core.js'), Path('node_modules/@tauri-apps/api/core.js')]
+          core = next((path for path in candidates if path.is_file()), None)
+          if core is None:
+              raise SystemExit('@tauri-apps/api/core.js not found')
           s = core.read_text()
           old_transform = re.compile(r'function transformCallback\(callback, once = false\) \{\s*return window\.__TAURI_INTERNALS__\.transformCallback\(callback, once\);\s*\}')
           new_transform = '''function transformCallback(callback, once = false) {
@@ -1410,6 +1413,20 @@ jobs:
             while ((window.__armInvokePending || 0) > 0) {
               await new Promise((resolve) => setTimeout(resolve, 20));
             }
+          };
+          window.__armillaryScaleFolioEnd = async function () {
+            const el = document.querySelector('[data-folio-scroll]');
+            if (!el) throw new Error('folio scroll element is missing');
+            el.scrollTop = el.scrollHeight;
+            for (let i = 0; i < 6; i += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
+          };
+          window.__armillaryScaleChoose = async function (index, value) {
+            const el = document.querySelectorAll('select')[index];
+            if (!el) throw new Error(`select ${index} is missing`);
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, value);
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            await window.__armillaryScaleWaitIdle();
           };
           async function invoke(cmd, args = {}, options) {
             window.__armInvokePending += 1;
@@ -1456,6 +1473,15 @@ jobs:
           fs.mkdirSync(outdir, { recursive: true });
           fs.rmSync(path.join(outdir, "report.json"), { force: true });
           
+          function rssMb(pid) {
+            try {
+              const line = fs.readFileSync(`/proc/${pid}/status`, "utf8").split("\n").find((x) => x.startsWith("VmRSS:"));
+              return line ? Math.round((Number(line.split(/\s+/)[1]) / 1024) * 10) / 10 : null;
+            } catch {
+              return null;
+            }
+          }
+          
           const server = spawn(serverBin, [archive, dist, outdir, tour], { stdio: ["ignore", "pipe", "pipe"] });
           let serverOut = "";
           server.stdout.on("data", (d) => { serverOut += d; });
@@ -1485,6 +1511,10 @@ jobs:
             await page.waitForTimeout(300);
             const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
             report.browserConsoleErrors = errors;
+            report.processes = {
+              webServerRssMb: rssMb(server.pid),
+              browserMainRssMb: browser.process?.()?.pid ? rssMb(browser.process().pid) : null,
+            };
             fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
             console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, steps: report.steps }, null, 2));
             if (!report.ok) status = 1;
@@ -1514,6 +1544,10 @@ jobs:
                 "timeoutMs": 180000
               },
               {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
                 "op": "key",
                 "key": "End",
                 "selector": "[data-testid=\"almanac-session-item\"]"
@@ -1521,6 +1555,30 @@ jobs:
               {
                 "op": "waitFrames",
                 "frames": 5
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  0,
+                  "claude-code"
+                ]
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  1,
+                  "/Users/fictional-dev/projects/project-000"
+                ]
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  2,
+                  "claude-opus-4"
+                ]
               },
               {
                 "op": "navigate",
@@ -1570,7 +1628,7 @@ jobs:
               {
                 "op": "type",
                 "selector": "input[type=\"search\"]",
-                "text": "\u661f\u7a7a",
+                "text": "星空",
                 "clear": true
               },
               {
@@ -1596,6 +1654,14 @@ jobs:
                 "op": "waitFor",
                 "selector": ".folio-row",
                 "timeoutMs": 180000
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleFolioEnd"
               },
               {
                 "op": "waitFrames",
@@ -1751,17 +1817,13 @@ jobs:
 
       - name: Measure the real web interface
         run: |
-          cd app
           npm ci --no-audit --no-fund
-          cd ..
           python3 /tmp/patch-web-bridge.py
-          cd app
-          VITE_ARMILLARY_CAPTURE=1 npm run build
-          cd ..
+          VITE_ARMILLARY_CAPTURE=1 npm run build --workspace orrery-app
           if command -v google-chrome >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"; fi
           if command -v chromium >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v chromium)" >> "$GITHUB_ENV"; fi
           if [ -z "${CHROME_PATH:-}" ]; then (cd app && npx playwright install chromium); fi
-          ln -sfn "$PWD/app/node_modules" /tmp/node_modules
+          ln -sfn "$PWD/node_modules" /tmp/node_modules
           node /tmp/measure-web.mjs /tmp/arm_web_bin /tmp/arm-scale-archive-preremove.sqlite3 app/dist /tmp/arm-scale-web /tmp/arm-scale-tour.json
           cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json
 

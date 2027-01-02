@@ -1,3 +1,8 @@
+# Unreleased
+
+- **Importing a large chat library uses much less memory.**
+- **A start with no changes finishes sooner and does not decode every chat again.**
+
 # Armillary 0.2.2
 
 9 January 2027
