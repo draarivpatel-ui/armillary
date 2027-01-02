@@ -48,7 +48,7 @@ impl Archive {
 
     /// Sets what fits the number of imports. Without it an import is only slower.
     fn set_room(&self) {
-        let Ok(conn) = self.conn.lock() else { return };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // Counted under the lock, so that the last guard to come or go decides.
         if self.imports.load(Ordering::SeqCst) != 0 && has_space(free_space(&conn)) {
             let _ = conn.execute_batch(IMPORTING);
@@ -112,11 +112,12 @@ impl Archive {
             return Ok(Step::Retry);
         }
         let Some((db, copies)) = worker else {
-            let path = match self.conn.try_lock() {
-                Ok(guard) => guard.path().map(str::to_owned),
+            let guard = match self.conn.try_lock() {
+                Ok(guard) => guard,
                 Err(TryLockError::WouldBlock) => return Ok(Step::Retry),
-                Err(TryLockError::Poisoned(_)) => return Ok(Step::Done),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             };
+            let path = guard.path().map(str::to_owned);
             let Some(path) = path.filter(|p| !p.is_empty()) else {
                 return Ok(Step::Done);
             };

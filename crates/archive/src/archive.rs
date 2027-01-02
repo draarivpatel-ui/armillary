@@ -1885,6 +1885,102 @@ fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result
     Ok(())
 }
 
+const MASKED_KEY: &str = "[masked key]";
+/// Prefixes that identify a key or token by shape alone. This is the archive's small title mask;
+/// export still applies its own wider redaction pass.
+const TITLE_SECRET_PREFIXES: &[&str] = &[
+    "tskey-", "sk-", "sk_", "sk_live", "sk_test", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "xox", "ya29.", "AIza", "AKIA", "ASIA", "glpat-", "sbpat-", "dck_", "dck-", "pat_", "tok_",
+    "key-", "hf_", "sgp_", "xai-", "aws_access", "figd_", "ntn_", "shpat_",
+];
+
+fn title_entropy(value: &str) -> f64 {
+    let mut counts = std::collections::BTreeMap::new();
+    for byte in value.as_bytes() {
+        *counts.entry(*byte).or_insert(0usize) += 1;
+    }
+    let total = value.len() as f64;
+    counts
+        .values()
+        .map(|count| {
+            let p = *count as f64 / total;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Whether a word in a title has the shape of a key or token. The shape is read directly,
+/// without calling any service or reading anything outside the title.
+fn looks_like_title_secret(word: &str) -> bool {
+    let word = word.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '.'));
+    if word.is_empty() {
+        return false;
+    }
+    if TITLE_SECRET_PREFIXES.iter().any(|prefix| word.starts_with(prefix)) {
+        return true;
+    }
+    if word.len() >= 16
+        && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && word.chars().filter(|c| c.is_ascii_digit()).count() >= 2
+        && word.chars().filter(|c| c.is_ascii_uppercase()).count() >= 4
+    {
+        return true;
+    }
+    if word.len() < 24 {
+        return false;
+    }
+    let allowed = word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '='));
+    if !allowed {
+        return false;
+    }
+    let has_digit = word.chars().any(|c| c.is_ascii_digit());
+    let has_letter = word.chars().any(|c| c.is_ascii_alphabetic());
+    let hex_digits = word.chars().filter(|c| c.is_ascii_hexdigit()).count();
+    if has_digit
+        && has_letter
+        && hex_digits >= 32
+        && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    let mixed_case = word.chars().any(|c| c.is_ascii_uppercase()) && word.chars().any(|c| c.is_ascii_lowercase());
+    has_digit && has_letter && mixed_case && title_entropy(word) >= 3.0
+}
+
+fn title_word_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (at, c) in line.char_indices() {
+        if c.is_whitespace() {
+            if let Some(s) = start.take() {
+                spans.push((s, at));
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, line.len()));
+    }
+    spans
+}
+
+/// Masks key-shaped words in a title line before the line is shortened. A cut through a key
+/// otherwise leaves a piece that later redaction can no longer recognise.
+fn mask_title_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    for (start, end) in title_word_spans(line) {
+        if looks_like_title_secret(&line[start..end]) {
+            out.push_str(&line[copied..start]);
+            out.push_str(MASKED_KEY);
+            copied = end;
+        }
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
     if session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
         put_archive_rows_behind(tx, &session.id, 0)?;
@@ -1905,8 +2001,14 @@ fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
             _ => None,
         });
         session.title = Some(match asked {
-            Some(line) if line.chars().count() > 60 => format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end()),
-            Some(line) => format!("Taken back: {line}"),
+            Some(line) => {
+                let line = mask_title_secrets(line);
+                if line.chars().count() > 60 {
+                    format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
+                } else {
+                    format!("Taken back: {line}")
+                }
+            }
             None => "Taken back turns".into(),
         });
     }
