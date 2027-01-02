@@ -67,7 +67,7 @@ Where public consumers differ, the importer should accept both rather than pick 
 ## Interface and archive integration
 
 - Registry ids should be `chatgpt-export` and `claude-export`, distinct from detection-only desktop entries. Their display names are ChatGPT export and Claude export.
-- The existing agents list, filters, search grouping, family glyphs, and archive export then need no contract change. Archive export continues to carry the stable agent id.
+- The existing agents list, filters, search grouping, statistics labels, family glyphs, and archive export then need no contract change. Archive export continues to carry the stable agent id.
 - Commands must be declared in the Tauri command manifest and capability list. Import can run only after a successful picker preview for the same canonical path, which prevents the webview from naming an arbitrary file directly.
 - The presentation bridge needs typed answers for the new commands so browser presentation mode never reports an unknown command.
 
