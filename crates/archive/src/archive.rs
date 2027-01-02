@@ -1885,9 +1885,8 @@ fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result
     Ok(())
 }
 
-/// Shortens a line for a title. A run of plain letters and digits that crosses the cut is left out
-/// whole, so that every one in the title is complete for what reads it later. A link or path is cut
-/// behind a slash. None when nothing is left.
+/// Shortens a line for a title. A run of plain letters, digits and `_-+.` that crosses the cut is
+/// left out whole, so a title does not end in half of one. None when nothing is left.
 fn short_line(line: &str) -> Option<String> {
     if line.chars().count() <= 60 {
         return Some(line.to_owned());
