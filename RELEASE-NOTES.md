@@ -9,6 +9,7 @@ Unreleased.
 - **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
 - **A long Folio title ends after three lines** instead of filling the window above the paper, the whole text on hover and for screen readers as before. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
 - **The Orrery and The Almanac give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
+- **A question Codex asks in a terminal window, the kind with choices to pick one, reads needs you within one look.** It is claimed only while the very window that asked it is proven to be there: the window, or the native program behind its npm launcher, still holds the chat's file open for writing and started before the question was written. Without that proof, in a window of the same folder, in the app server or resumed later, the chat reads as before. Codex 0.88.0 or newer.
 
 # Armillary 0.1.14
 

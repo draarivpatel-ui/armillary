@@ -11,6 +11,78 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
 
+/// The files a process holds open, each with whether it is open for writing, for the one proof
+/// that the very writer of a question is still there: Codex owns the rollout file handle for the
+/// whole session, so a live writer has the file open for writing. None means it cannot be told
+/// (the process is gone, the call is refused, or the system has no way). Looked at only for a
+/// chat with an open question, never for all chats.
+#[cfg(target_os = "macos")]
+fn open_files_of(pid: u32) -> Option<Vec<(PathBuf, bool)>> {
+    extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, buffersize: i32) -> i32;
+        fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buffer: *mut u8, buffersize: i32) -> i32;
+    }
+    const PROC_PIDLISTFDS: i32 = 1;
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    const PROX_FDTYPE_VNODE: u32 = 1;
+    // struct vnode_fdinfowithpath of xnu bsd/sys/proc_info.h: proc_fileinfo (24) and vnode_info
+    // (152), then the path of at most 1024 bytes. proc_fileinfo begins with fi_openflags, where
+    // FWRITE is the bit of value 2 (xnu bsd/sys/fcntl.h), and the path begins at byte 176 of 1200.
+    const INFO_SIZE: i32 = 1200;
+    const PATH_AT: usize = 176;
+    const FWRITE: u32 = 2;
+
+    // Room for 4096 descriptors, far past what a chat window holds: the call writes what fits.
+    let mut fds = vec![0u8; 4096 * 8];
+    let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDLISTFDS, 0, fds.as_mut_ptr(), fds.len() as i32) };
+    if got <= 0 {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in fds[..got as usize].chunks_exact(8) {
+        let fd = i32::from_ne_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        if u32::from_ne_bytes([entry[4], entry[5], entry[6], entry[7]]) != PROX_FDTYPE_VNODE {
+            continue;
+        }
+        let mut info = vec![0u8; INFO_SIZE as usize];
+        let wrote = unsafe { proc_pidfdinfo(pid as i32, fd, PROC_PIDFDVNODEPATHINFO, info.as_mut_ptr(), INFO_SIZE) };
+        if wrote < INFO_SIZE {
+            continue;
+        }
+        let flags = u32::from_ne_bytes([info[0], info[1], info[2], info[3]]);
+        let end = info[PATH_AT..].iter().position(|byte| *byte == 0).unwrap_or(INFO_SIZE as usize - PATH_AT);
+        if end > 0 {
+            files.push((PathBuf::from(String::from_utf8_lossy(&info[PATH_AT..PATH_AT + end]).into_owned()), flags & FWRITE != 0));
+        }
+    }
+    Some(files)
+}
+
+/// Linux: the links of /proc/<pid>/fd name the open files and fdinfo their flags, where the two
+/// low bits are the access mode and anything but O_RDONLY (0) means writing. None when the
+/// process or the permission is missing.
+#[cfg(target_os = "linux")]
+fn open_files_of(pid: u32) -> Option<Vec<(PathBuf, bool)>> {
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(path) = fs::read_link(entry.path()) else { continue };
+        let write = fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", entry.file_name().to_string_lossy()))
+            .ok()
+            .and_then(|text| text.lines().find_map(|line| line.strip_prefix("flags:").and_then(|rest| u32::from_str_radix(rest.trim(), 8).ok())))
+            .is_some_and(|flags| flags & 3 != 0);
+        files.push((path, write));
+    }
+    Some(files)
+}
+
+/// Everywhere else there is no proof, and the chat stays what it was before questions were read.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn open_files_of(_pid: u32) -> Option<Vec<(PathBuf, bool)>> {
+    None
+}
+
+
 pub const BUILTIN_CLAUDE_CODE: &str = include_str!("../../../crates/adapters/src/builtins/claude-code.toml");
 pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/builtins/codex-cli.toml");
 
@@ -38,6 +110,10 @@ pub struct ProcessInfo {
     pub resume: Option<ResumeTarget>,
     /// The command line has an exact `exec`, `e` or `review` argument before `--`.
     pub may_exec: bool,
+    /// The same-agent children in the same folder the row filter drops, with their own starts:
+    /// an npm launcher spawns the native binary as such a child, and the child is what holds
+    /// the rollout file open. Empty for anything but a wrapper.
+    pub dropped_children: Vec<ProcessInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +522,7 @@ enum Turn {
 }
 
 /// The last turn of a rollout, as far as its whole lines were read.
+#[derive(Clone)]
 struct CodexTurn {
     turn: Turn,
     /// The calls of an open turn that have no output yet.
@@ -455,6 +532,8 @@ struct CodexTurn {
     /// The end of the last turn is written down, not only missing: a chat that never names a turn
     /// reads as not known, never as ended, however the missing end is counted.
     end_written: bool,
+    /// The newest question call without an answer: its id, and the time its own line was written.
+    question: Option<(String, i64)>,
     /// The end of the last whole line, and what stands right before it. Empty without a whole line.
     read_to: u64,
     mark: Vec<u8>,
@@ -466,6 +545,7 @@ struct TailScan {
     calls: Vec<String>,
     exec: bool,
     end_written: bool,
+    question: Option<(String, i64)>,
 }
 
 impl CodexTurn {
@@ -483,6 +563,7 @@ impl CodexTurn {
             calls: Vec::new(),
             exec: false,
             end_written: false,
+            question: None,
             read_to: 0,
             mark: Vec::new(),
         });
@@ -504,6 +585,7 @@ impl CodexTurn {
                 calls: found.calls,
                 exec: found.exec,
                 end_written: found.end_written,
+                question: found.question,
                 read_to: from + lines.len() as u64,
                 mark,
             });
@@ -525,14 +607,18 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
 /// The state of the last turn in these lines, its calls without an output, and whether it is one
 /// of `codex exec`. `before` is what is known of the lines in front of them, if anything is.
 fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
+    let question_call = |name: Option<&str>| {
+        name.is_some_and(|name| name == "request_user_input" || name.ends_with(".request_user_input"))
+    };
     let mut answered: HashSet<String> = HashSet::new();
-    // The calls without an output, as met backwards.
-    let mut open: Vec<String> = Vec::new();
+    // The calls without an output, as met backwards, each with the time its line was written when
+    // the call is a question.
+    let mut open: Vec<(String, Option<i64>)> = Vec::new();
     let mut end_seen = false;
     let mut hit_start = false;
     let mut exec = false;
     for line in lines.rsplit(|byte| *byte == b'\n') {
-        let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
+        let Ok(RecordTypeProbe { record_type: Some(record), timestamp, payload: Some(payload) }) = serde_json::from_slice(line) else {
             continue;
         };
         let kind = payload.payload_type.as_deref().unwrap_or_default();
@@ -543,13 +629,7 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
                 hit_start = true;
                 break;
             }
-            "event_msg" if kind == "task_complete" || kind == "turn_complete" => {
-                if end_seen {
-                    break;
-                }
-                end_seen = true;
-            }
-            "event_msg" if kind == "turn_aborted" => {
+            "event_msg" if kind == "task_complete" || kind == "turn_complete" || kind == "turn_aborted" => {
                 if end_seen {
                     break;
                 }
@@ -561,7 +641,12 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
                 }
                 Some(id) if kind.ends_with("_call") => {
                     if !answered.contains(id) {
-                        open.push(id.clone());
+                        let at = question_call(payload.name.as_deref()).then(|| {
+                            timestamp
+                                .as_deref()
+                                .and_then(|stamp| orrery_adapters::mapping::parse_timestamp(&serde_json::Value::String(stamp.to_string()), None))
+                        }).flatten();
+                        open.push((id.clone(), at));
                     }
                 }
                 _ => {}
@@ -569,25 +654,35 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
             _ => {}
         }
     }
+    let question_of = |open: &[(String, Option<i64>)]| {
+        open.iter().find(|(_, at)| at.is_some()).map(|(id, at)| (id.clone(), at.unwrap_or_default()))
+    };
     if hit_start && !end_seen {
+        let question = question_of(&open);
         return TailScan {
             turn: Turn::Open,
-            calls: open,
+            calls: open.into_iter().map(|(id, _)| id).collect(),
             exec,
             end_written: false,
+            question,
         };
     }
     if end_seen {
-        return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: true };
+        return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: true, question: None };
     }
     match before {
         Some(before) if before.turn == Turn::Open => {
-            open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).cloned());
+            open.extend(before.calls.iter().filter(|id| !answered.contains(*id)).map(|id| {
+                let at = before.question.as_ref().filter(|(question_id, _)| question_id == id).map(|(_, at)| *at);
+                (id.clone(), at)
+            }));
+            let question = question_of(&open);
             TailScan {
                 turn: Turn::Open,
-                calls: open,
+                calls: open.into_iter().map(|(id, _)| id).collect(),
                 exec: before.exec,
                 end_written: false,
+                question,
             }
         }
         Some(before) if before.turn == Turn::Ended => TailScan {
@@ -595,18 +690,21 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
             calls: Vec::new(),
             exec: false,
             end_written: before.end_written,
+            question: None,
         },
         Some(before) => TailScan {
             turn: before.turn,
             calls: Vec::new(),
             exec: before.exec,
             end_written: before.end_written,
+            question: before.question.clone(),
         },
         None => TailScan {
             turn: Turn::NotKnown,
             calls: Vec::new(),
             exec: false,
             end_written: false,
+            question: None,
         },
     }
 }
@@ -1062,6 +1160,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                                 started_at,
                                 resume: None,
                                 may_exec: false,
+                                dropped_children: Vec::new(),
                             };
                             candidates.push((server, None));
                         }
@@ -1083,6 +1182,7 @@ impl ProcessScanner for SysinfoProcessScanner {
                             started_at,
                             resume,
                             may_exec,
+                            dropped_children: Vec::new(),
                         },
                         process.parent().map(|p| p.as_u32()),
                     ));
@@ -1106,11 +1206,22 @@ impl ProcessScanner for SysinfoProcessScanner {
             .map(|(info, _)| (info.pid, (info.binary.clone(), info.cwd.clone())))
             .collect();
         pass_may_exec_to_same_binary_ancestors(&mut candidates, &candidates_by_pid);
-        candidates
-            .into_iter()
-            .filter(|(info, parent)| !same_agent_child_in_same_folder(info, *parent, &candidates_by_pid))
-            .map(|(info, _)| info)
-            .collect()
+        let mut rows = Vec::new();
+        let mut children_of: HashMap<u32, Vec<ProcessInfo>> = HashMap::new();
+        for (info, parent) in candidates {
+            match parent {
+                Some(parent_pid) if same_agent_child_in_same_folder(&info, Some(parent_pid), &candidates_by_pid) => {
+                    children_of.entry(parent_pid).or_default().push(info);
+                }
+                _ => rows.push(info),
+            }
+        }
+        for row in &mut rows {
+            if let Some(children) = children_of.remove(&row.pid) {
+                row.dropped_children = children;
+            }
+        }
+        rows
     }
 }
 
@@ -1431,6 +1542,8 @@ pub struct LiveDetector {
     path_cache: RefCell<CanonicalPathCache>,
     /// By agent and file, and only for files the last look found.
     learned: HashMap<(usize, PathBuf), Learned>,
+    /// Which files a process holds open for writing. In tests a fake answers.
+    open_files_of: Box<dyn Fn(u32) -> Option<Vec<(PathBuf, bool)>>>,
 }
 
 impl LiveDetector {
@@ -1447,6 +1560,7 @@ impl LiveDetector {
             reads_claude_status: false,
             path_cache: RefCell::new(CanonicalPathCache::default()),
             learned: HashMap::new(),
+            open_files_of: Box::new(open_files_of),
         };
         detector.load_builtins();
         detector
@@ -1819,8 +1933,13 @@ impl LiveDetector {
                 let codex = agent.agent_id == "codex-cli";
                 let turn_read = (codex && is_alive).then(|| {
                     files_seen[index].1.read_codex_turn(&file_path);
-                    let end_written = files_seen[index].1.turn.as_ref().is_some_and(|read| read.end_written);
-                    (files_seen[index].1.codex_turn(&file_path), end_written)
+                    let (end_written, question) = files_seen[index]
+                        .1
+                        .turn
+                        .as_ref()
+                        .map(|read| (read.end_written, read.question.clone()))
+                        .unwrap_or((false, None));
+                    (files_seen[index].1.codex_turn(&file_path), end_written, question)
                 });
                 let is_quiet = codex && is_alive && quiet_ms >= idle_threshold_ms;
                 let exec_is_gone = is_quiet
@@ -1839,6 +1958,30 @@ impl LiveDetector {
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
                         && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
+                // A question that waits is claimed only when all of it is proven: a Codex terminal
+                // window (the server is never its binary, and an exec turn asks nothing), or the
+                // native child its npm launcher dropped, has this rollout file open FOR WRITING,
+                // and that process started before the question line's own time, so the writer that
+                // asked is the process that still holds the file. Anything less, another window of
+                // the folder, a reader, a server, a system that cannot tell, reads as before.
+                let asking = turn_read
+                    .and_then(|(_, _, question)| question)
+                    .is_some_and(|(_, question_ms)| {
+                        let canonical = fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+                        let mut probed: HashMap<u32, Option<Vec<(PathBuf, bool)>>> = HashMap::new();
+                        running_processes
+                            .iter()
+                            .filter(|p| agent.binaries.iter().any(|binary| binary.eq_ignore_ascii_case(&p.binary)))
+                            .flat_map(|p| std::iter::once(p.clone()).chain(p.dropped_children.iter().cloned()))
+                            .any(|p| {
+                                p.started_at.is_some_and(|start| start < question_ms)
+                                    && probed
+                                        .entry(p.pid)
+                                        .or_insert_with(|| (self.open_files_of)(p.pid))
+                                        .as_ref()
+                                        .is_some_and(|files| files.iter().any(|(open, write)| *write && (open == &canonical || open == &file_path)))
+                            })
+                    });
                 let (state, confidence, evidence) = if !self.process_scan {
                     (
                         LiveState::Unknown,
@@ -1884,6 +2027,17 @@ impl LiveDetector {
                             at: Some(mtime_ms),
                         }],
                     )
+                } else if asking {
+                    (
+                        LiveState::Waiting,
+                        Confidence::High,
+                        vec![Evidence {
+                            kind: "codex_question".to_string(),
+                            detail: "Codex asked a question in a terminal window and no answer is written yet".to_string(),
+                            native_event_id: None,
+                            at: Some(mtime_ms),
+                        }],
+                    )
                 } else if own_status.is_none() && clock_was_set_back {
                     (
                         LiveState::Unknown,
@@ -1895,7 +2049,7 @@ impl LiveDetector {
                             at: Some(mtime_ms),
                         }],
                     )
-                } else if turn_read.is_some_and(|(turn, end_written)| turn == Turn::Ended && end_written) {
+                } else if turn_read.is_some_and(|(turn, end_written, _)| turn == Turn::Ended && end_written) {
                     // The file says the last turn is ended for sure, so nothing of it runs: not while
                     // the writes of its end are still fresh, and not in the server or in `codex exec`.
                     // A turn that goes on, a helper chat still at work, a new turn that began and a
@@ -2567,6 +2721,7 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> Option<SessionHeade
 struct RecordTypeProbe {
     #[serde(rename = "type")]
     record_type: Option<String>,
+    timestamp: Option<String>,
     payload: Option<PayloadTypeProbe>,
 }
 
@@ -3211,7 +3366,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 60_000),
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3254,7 +3410,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3517,7 +3674,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -3564,7 +3722,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/workspace/frontend")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 2002,
@@ -3572,7 +3731,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/workspace/backend")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 2003,
@@ -3580,7 +3740,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/workspace/cli-tool")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 2004,
@@ -3588,7 +3749,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/workspace/docs-site")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             // /workspace/finished-project has no process running
         ];
@@ -3660,7 +3822,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/projects/engine")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 3002,
@@ -3668,7 +3831,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/projects/parser")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 3003,
@@ -3676,7 +3840,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/projects/db-migrator")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             ProcessInfo {
                 pid: 3004,
@@ -3684,7 +3849,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/projects/indexer")),
                 started_at: None,
                 resume: None,
-                may_exec: false
+                may_exec: false,
+                dropped_children: Vec::new(),
             },
             // /projects/old-task has no process running
         ];
@@ -4040,7 +4206,8 @@ mod tests {
             cwd: None,
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -4068,7 +4235,8 @@ mod tests {
             cwd: cwd.map(PathBuf::from),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }
     }
 
@@ -4324,7 +4492,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config, scanner);
@@ -4429,7 +4598,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: Some(mtime_ms - 20_000),
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
 
         let mut detector = LiveDetector::new(config.clone(), scanner);
@@ -4514,7 +4684,8 @@ mod tests {
             cwd: Some(PathBuf::from("/app")),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }]));
         let mut detector = LiveDetector::new(config, scanner);
 
@@ -4575,7 +4746,8 @@ mod tests {
             cwd: Some(PathBuf::from(cwd)),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         }
     }
 
@@ -4667,7 +4839,8 @@ mod tests {
             cwd: Some(PathBuf::from("/proj")),
             started_at: None,
             resume: None,
-            may_exec: false
+            may_exec: false,
+            dropped_children: Vec::new(),
         };
         let mut detector = claim_detector(dir.path(), vec![codex]);
         let list = detector.scan(ms(now));
@@ -5625,6 +5798,41 @@ mod tests {
         assert!(
             output.status.success(),
             "test sleeper did not compile: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::rename(built, &binary).unwrap();
+        binary
+    }
+
+    /// A program that opens the file ARM_HOLD names for appending and holds it while it sleeps,
+    /// as the Codex recorder holds its rollout file.
+    #[cfg(unix)]
+    fn compile_holder_program(dir: &Path, binary_name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let source = dir.join(format!("{binary_name}-holder.rs"));
+        let built = dir.join(format!("{binary_name}-holder.build"));
+        let binary = dir.join(binary_name);
+        fs::write(
+            &source,
+            r#"fn main() {
+                let path = std::env::var("ARM_HOLD").expect("hold path");
+                let _hold = std::fs::OpenOptions::new().append(true).open(path).expect("open hold");
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }"#,
+        ).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("--crate-name")
+            .arg("arm_holder")
+            .arg("-o")
+            .arg(&built)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "test holder did not compile: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         fs::rename(built, &binary).unwrap();
@@ -7236,6 +7444,302 @@ mod tests {
 
     fn codex_call(kind: &str, id: &str) -> String {
         format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"{kind}\",\"call_id\":\"{id}\"}}}}\n")
+    }
+
+    /// A SystemTime as the rollout lines write it, second precision, always UTC.
+    fn rfc3339(t: SystemTime) -> String {
+        let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let days = secs.div_euclid(86400);
+        let day_secs = secs.rem_euclid(86400);
+        // Howard Hinnant's civil-from-days algorithm.
+        let z = days + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 456) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { year + 1 } else { year };
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            day_secs / 3600,
+            day_secs % 3600 / 60,
+            day_secs % 60
+        )
+    }
+
+    /// Codex's own question with choices, as the rollout of openai/codex writes it (tag rust-v0.180.0,
+    /// core/src/tools/handlers/request_user_input.rs): a function call in the namespace `message_user`,
+    /// written before the question is shown, answered only when the person answers. Every rollout
+    /// line carries its own writing time.
+    fn codex_question_at(id: &str, at: SystemTime) -> String {
+        format!("{{\"timestamp\":\"{}\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"namespace\":\"message_user\",\"name\":\"request_user_input\",\"arguments\":\"{{}}\",\"call_id\":\"{id}\"}}}}\n", rfc3339(at))
+    }
+
+    fn codex_output_at(id: &str, at: SystemTime) -> String {
+        format!("{{\"timestamp\":\"{}\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"{id}\",\"output\":\"{{}}\"}}}}\n", rfc3339(at))
+    }
+
+    /// A question Codex asks in a terminal window needs the person at once, not after two quiet
+    /// minutes, when all of it is proven: the very window started before the question was written
+    /// and still holds the rollout file open for writing, as every live writer does. The answer
+    /// lets the turn go on.
+    #[test]
+    fn a_codex_question_with_a_proven_writer_needs_the_person_within_one_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", now), now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(held.clone(), true)]));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        // The answer is written, and the turn goes on: working again, within one look.
+        add_text(&path, &codex_output_at("q1", now), now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// `codex resume` of a chat with an old question that was never answered is not a question that
+    /// waits: the window holding the file open for writing started after the question line's own
+    /// time, so the writer that asked is dead and the question died with it (U1).
+    #[test]
+    fn a_resumed_chat_with_an_old_question_is_not_waiting() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 30, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", before(now, 30)), before(now, 30));
+        // The window began after the question was written, as a resume does. It even holds the file.
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 10))]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(held.clone(), true)]));
+        assert_ne!(detector.scan(ms(now))[0].state, LiveState::Waiting, "the writer that asked is dead");
+    }
+
+    /// A process holding the rollout file only for reading proves nothing: another Codex listing
+    /// its chats is not the writer (S1). And the app server never proves a question, however long
+    /// it has held the file: it is not a terminal window, and its long life would make every dead
+    /// question look live (U3).
+    #[test]
+    fn a_codex_question_is_not_claimed_by_a_reader_or_the_server() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 20, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", before(now, 20)), before(now, 20));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(held.clone(), false)]));
+        assert_ne!(detector.scan(ms(now))[0].state, LiveState::Waiting, "a reader never wrote it");
+
+        let dir = tempdir().unwrap();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 20, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", before(now, 20)), before(now, 20));
+        let server = codex_server(dir.path(), before(now, 3600));
+        let mut detector = codex_claim_detector(dir.path(), vec![server]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |_| Some(vec![(held.clone(), true)]));
+        assert_ne!(detector.scan(ms(now))[0].state, LiveState::Waiting, "the server is never a terminal window");
+    }
+
+    /// The proof holds when the rollout file stands behind a link: the system answers with the
+    /// canonical name, the same one the scan canonicalizes for the comparison.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_question_is_proven_through_a_path_with_a_link() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let path = codex_home(&real, "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", now), now);
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        assert_ne!(link.join("sessions").join("rollout-chat.jsonl"), canonical, "the test really goes through a link");
+        let mut detector = codex_claim_detector(&link, vec![codex_window("/proj", before(now, 600))]);
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(canonical.clone(), true)]));
+        let list = detector.scan(ms(now));
+        assert!(list.iter().any(|live| live.state == LiveState::Waiting), "the canonical name is the same file");
+    }
+
+    /// Where open files cannot be told at all, a call refused or a system without a way, the chat
+    /// stays exactly what it was before questions were read: unknown after two quiet minutes.
+    #[test]
+    fn a_codex_question_without_proof_stays_what_it_was_before_questions_were_read() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 150, &["task_started"]);
+        add_text(&path, &codex_question_at("q1", before(now, 150)), before(now, 150));
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        detector.open_files_of = Box::new(|_| None);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Unknown);
+    }
+
+    /// The question never waits when the person broke the turn off, and never when the turn went
+    /// past it with an answer.
+    #[test]
+    fn a_codex_question_is_not_waiting_when_the_turn_went_past_it_or_died_with_it() {
+        // Answered, and the turn went on past the question to its end: idle, never waiting.
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &(codex_question_at("q1", now) + &codex_output_at("q1", now)), now);
+        add_codex_events(&path, &["task_complete"], now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(held.clone(), true)]));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle, "the turn went past the question");
+        // Broken off while the question stood open: nothing waits any more.
+        let dir = tempdir().unwrap();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &codex_question_at("q2", now), now);
+        add_codex_events(&path, &["turn_aborted"], now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let held = path.clone();
+        detector.open_files_of = Box::new(move |pid| (pid == 78).then(|| vec![(held.clone(), true)]));
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle, "broken off");
+    }
+
+    /// The turn is read where the file grew, so a question and its answer are seen right even when
+    /// one look carries only a part of the file.
+    #[test]
+    fn a_codex_turn_read_in_parts_sees_a_question_and_its_answer() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        let first = CodexTurn::read(&path, None).unwrap();
+        assert_eq!(first.question, None);
+        add_text(&path, &codex_question_at("q1", now), now);
+        let asked = CodexTurn::read(&path, Some(first.clone())).unwrap();
+        assert!(asked.question.is_some(), "the question is read in the grown part");
+        let whole = CodexTurn::read(&path, None).unwrap();
+        assert_eq!(asked.question, whole.question, "in parts or at once");
+        add_text(&path, &codex_output_at("q1", now), now);
+        let answered = CodexTurn::read(&path, Some(asked)).unwrap();
+        assert_eq!(answered.question, None, "the answer closes the question");
+    }
+
+    /// The probe itself: a process holding a file open for writing is seen as a writer, one holding
+    /// it only for reading is not. The shell execs sleep so the one process holds the file itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_holding_a_file_open_is_seen_by_the_real_probe() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("held.jsonl");
+        fs::write(&path, "x").unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let writer = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exec 9>>'{}'; exec sleep 30", canonical.display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let reader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exec 8<'{}'; exec sleep 30", canonical.display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen_write = false;
+        let mut seen_read = false;
+        while std::time::Instant::now() < deadline && !(seen_write && seen_read) {
+            if let Some(files) = open_files_of(writer.id()) {
+                seen_write = files.iter().any(|(open, write)| *open == canonical && *write);
+            }
+            if let Some(files) = open_files_of(reader.id()) {
+                seen_read = files.iter().any(|(open, write)| *open == canonical) && files.iter().all(|(open, write)| *open != canonical || !*write);
+            }
+            if seen_write && seen_read {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut writer = writer;
+        let mut reader = reader;
+        let _ = writer.kill();
+        let _ = reader.kill();
+        assert!(seen_write, "the writer is seen holding the file for writing");
+        assert!(seen_read, "the reader is seen holding it, never for writing");
+        assert_eq!(open_files_of(u32::MAX - 1), None, "a process that is not there cannot be told");
+    }
+
+    /// An npm-installed Codex is a node launcher whose native child holds the rollout file, and the
+    /// row filter drops that child. The claim still stands within one look, because the row keeps
+    /// the child and the proof looks at it: a real tree of compiled programs, the real scanner and
+    /// the real probe, end to end (U2).
+    #[cfg(unix)]
+    #[test]
+    fn a_question_behind_an_npm_launcher_is_proven_by_the_native_child() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let leaf_dir = dir.path().join("leaf");
+        fs::create_dir(&leaf_dir).unwrap();
+        let leaf = compile_holder_program(&leaf_dir, "codex");
+        let node = compile_tree_parent_program(&dir.path().join("node-bin"), "node");
+        let script = write_npm_script(dir.path(), "@openai/codex", "bin/codex.js");
+        let path = codex_home(dir.path(), "sessions", "chat", project.to_str().unwrap(), 0, &["task_started"]);
+        let canonical = fs::canonicalize(&path).unwrap();
+        // The tree starts first: node codex.js, and under it the native codex holding the rollout.
+        let child_pid_file = dir.path().join("child.pid");
+        let wrapper = std::process::Command::new(&node)
+            .arg(&script)
+            .current_dir(&project)
+            .env("ARM_PID_FILE", &child_pid_file)
+            .env("ARM_CHILD", format!("{}", leaf.display()))
+            .env("ARM_HOLD", &canonical)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut wrapper = wrapper;
+        // The question is written only once the child is there and holds the file, so the writer
+        // really started before the question line's own time.
+        let rule = npm_process_rule("codex", "@openai/codex");
+        let scanner = SysinfoProcessScanner::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut row_shape = false;
+        let mut child_holds = false;
+        while std::time::Instant::now() < deadline && !(row_shape && child_holds) {
+            let rows = scanner.scan(std::slice::from_ref(&rule));
+            if let Some(row) = rows.iter().find(|row| row.pid == wrapper.id()) {
+                row_shape = row.dropped_children.len() == 1;
+                if row_shape {
+                    let child = &row.dropped_children[0];
+                    child_holds = open_files_of(child.pid)
+                        .is_some_and(|files| files.iter().any(|(open, write)| *open == canonical && *write));
+                }
+            }
+            if row_shape && child_holds {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(row_shape, "the row keeps the native child the filter drops");
+        assert!(child_holds, "the native child holds the rollout file open for writing");
+        // Both the child's start and the question's time are kept to the second, so the question
+        // is written only once a second boundary lies between them.
+        std::thread::sleep(Duration::from_millis(1100));
+        let now = SystemTime::now();
+        add_text(&path, &codex_question_at("q1", now), now);
+        // End to end: the real scanner, the real probe, and the chat reads needs you within one look.
+        let mut roots = HashMap::new();
+        roots.insert("codex-cli".to_string(), dir.path().to_path_buf());
+        let config = LiveDetectorConfig {
+            history_roots: roots,
+            active_window_secs: 600,
+            idle_threshold_secs: 120,
+            min_emit_interval: Duration::from_millis(250),
+        };
+        let mut detector = LiveDetector::new(config, Box::new(SysinfoProcessScanner::new()));
+        let list = detector.scan(ms(now));
+        let _ = wrapper.kill();
+        let chat = list.iter().find(|live| live.session_id == expected_codex_session_id(&detector, &path, "chat"));
+        assert_eq!(chat.map(|live| &live.state), Some(&LiveState::Waiting), "the question behind the launcher needs the person");
     }
 
     /// A finished chat in an open window reads idle within one look, not working for two minutes.

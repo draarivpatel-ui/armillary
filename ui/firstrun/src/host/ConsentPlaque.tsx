@@ -17,6 +17,7 @@ const READS = [
   "Agent settings, rules and MCP config files",
   "Which agents are installed (it checks for their apps and commands)",
   "Running agent processes and Claude Code's session status files, for the live Orrery",
+  "While a Codex chat has an unanswered question: which files your Codex processes hold open, compared in memory and not kept",
 ];
 
 const NEVER = [
