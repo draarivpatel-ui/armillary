@@ -7302,9 +7302,12 @@ mod tests {
     fn three_hundred_codex_chats_are_looked_at_cheaply() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
+        let mut file_bytes = 0;
         for i in 0..300 {
             let events: &[&str] = if i % 2 == 0 { &["task_started"] } else { &["task_started", "task_complete"] };
-            codex_home(dir.path(), "sessions", &format!("chat{i}"), "/proj", 0, events);
+            let path = codex_home(dir.path(), "sessions", &format!("chat{i}"), "/proj", 0, events);
+            add_text(&path, &format!("{}\n", "x".repeat(150_000)), now);
+            file_bytes += fs::metadata(&path).unwrap().len() as usize;
         }
         let server = codex_server(dir.path(), before(now, 600));
         let mut detector = codex_claim_detector(dir.path(), vec![server]);
@@ -7321,11 +7324,99 @@ mod tests {
         detector.scan(ms(now));
         let third_took = third_start.elapsed();
         eprintln!(
-            "scan of 300 invented chats: first {first_took:?}, unchanged {second_took:?}, one grown {third_took:?}, rows {}",
-            first.len()
+            "scan of 300 invented chats: first {first_took:?}, unchanged {second_took:?}, one grown {third_took:?}, rows {}, file MB {:.1}",
+            first.len(),
+            file_bytes as f64 / 1_000_000.0
         );
         assert_eq!(first.len(), second.len());
         assert!(second_took < Duration::from_secs(2), "a look that reads nothing new took {second_took:?}");
+    }
+
+    /// The records Codex 0.50 to 0.99 write when a turn goes on after one Esc: no start or end
+    /// event is persisted there, only the input, the context of the model request and its items.
+    fn old_codex_records_after_a_breakoff() -> String {
+        [
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"go on"}}"#,
+            r#"{"type":"turn_context","payload":{"cwd":"/proj","approval_policy":"on-request","sandbox_policy":{"mode":"workspace-write"},"model":"gpt-5","summary":"auto"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","call_id":"after-esc"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"after-esc"}}"#,
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    /// Codex 0.50 to 0.99 write no start of the new turn after one Esc. The written break-off
+    /// must not hide the lines of the turn that goes on, here at the first look in the middle of it.
+    #[test]
+    fn an_old_codex_turn_after_a_breakoff_reads_working_at_first_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["turn_aborted"]);
+        add_text(&path, &old_codex_records_after_a_breakoff(), now);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// The same when the detector first knew the break-off as an end and the records of the new
+    /// turn come between two looks.
+    #[test]
+    fn an_old_codex_turn_after_a_breakoff_reads_working_between_two_looks() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["turn_aborted"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle);
+        add_text(&path, &old_codex_records_after_a_breakoff(), now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// Fresh writes are not what keeps it out of idle. Once the input and context are older than
+    /// the two-minute quiet line, the unproven turn still reads working inside the active window.
+    #[test]
+    fn an_old_codex_turn_after_a_breakoff_stays_out_of_idle_when_quiet() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let written = before(now, 130);
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 130, &["turn_aborted"]);
+        add_text(&path, &old_codex_records_after_a_breakoff(), written);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// The scanner-level fact behind both: input or context after the break-off begins a new
+    /// turn even when older Codex writes no start event for it.
+    #[test]
+    fn an_old_codex_breakoff_before_new_work_is_no_written_end() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["turn_aborted"]);
+        add_text(&path, &old_codex_records_after_a_breakoff(), now);
+        let read = CodexTurn::read(&path, None).unwrap();
+        assert!(!read.end_written);
+    }
+
+    /// A file whose stamp is still fresh is looked at again because a coarse clock can hide a write.
+    /// That check reads only the last 64 KB. Once the stamp is old the wider look can find the start.
+    #[test]
+    fn a_fresh_codex_file_is_not_read_past_its_last_64_kb() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
+        add_text(&path, &format!("{}\n", "x".repeat(70_000)), now);
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let mut fresh = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert!(fresh.fresh);
+        assert_eq!(fresh.codex_turn(&path), Turn::NotKnown);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(4))
+            .unwrap();
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let mut older = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert!(!older.fresh);
+        assert_eq!(older.codex_turn(&path), Turn::Open);
     }
 
     fn add_text(path: &Path, text: &str, mtime: SystemTime) {
