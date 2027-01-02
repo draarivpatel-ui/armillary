@@ -158,7 +158,7 @@ export function UsageTable({ filter, refreshKey = 0 }: UsageTableProps) {
                     </tr>
                     {modelRows.map((row) => (
                       <tr key={`${agent.agentId}-${row.model ?? "unknown"}`} className="almanac-usage__model-row" data-testid="almanac-usage-model">
-                        <th scope="row" title={row.model ?? undefined}>{row.model ?? "Model unknown"}</th>
+                        <th scope="row">{row.model ?? "Model unknown"}</th>
                         <td className="almanac-usage__numeric">{tokenText(row.input_tokens, row.approximate)}</td>
                         <td className="almanac-usage__numeric">{tokenText(row.output_tokens, row.approximate)}</td>
                         <td className="almanac-usage__numeric">{row.sessions.toLocaleString()}</td>

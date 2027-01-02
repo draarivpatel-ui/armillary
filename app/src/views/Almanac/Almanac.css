@@ -399,9 +399,7 @@
 }
 .almanac-usage__col-input, .almanac-usage__col-output { width: 154px; }
 .almanac-usage__col-chats { width: 120px; }
-.almanac-usage__table tbody th {
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
+.almanac-usage__table tbody th { overflow-wrap: anywhere; }
 .almanac-usage__table th, .almanac-usage__table td {
   padding: 7px 12px 7px 0; text-align: left; font-weight: 400;
 }
