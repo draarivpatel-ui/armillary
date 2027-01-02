@@ -408,7 +408,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
             ) : (
               <span />
             )}
-            <span className="rail__version">v0.2.1</span>
+            <span className="rail__version">v0.2.2</span>
           </div>
         </div>
       </aside>
