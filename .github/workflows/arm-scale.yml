@@ -1621,8 +1621,10 @@ jobs:
       - name: Prove the importer regression test red then green
         run: |
           cp crates/adapters/src/engine.rs /tmp/arm-scale-engine-repaired.rs
+          cp crates/adapters/src/watched.rs /tmp/arm-scale-watched-repaired.rs
           git fetch --depth=5 origin proof/arm-scale-1
           git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/engine.rs > crates/adapters/src/engine.rs
+          git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/watched.rs > crates/adapters/src/watched.rs
           if cargo test -p orrery-adapters --test arm_scale_regressions > /tmp/arm-scale-test-red.log 2>&1; then
             echo 'the regression test unexpectedly passed on the base importer'
             cat /tmp/arm-scale-test-red.log
@@ -1632,6 +1634,7 @@ jobs:
           grep -q 'an unchanged file was normalized again' /tmp/arm-scale-test-red.log
           grep -q 'the whole history arrived in one part' /tmp/arm-scale-test-red.log
           cp /tmp/arm-scale-engine-repaired.rs crates/adapters/src/engine.rs
+          cp /tmp/arm-scale-watched-repaired.rs crates/adapters/src/watched.rs
           cargo test -p orrery-adapters --test arm_scale_regressions 2>&1 | tee /tmp/arm-scale-test-green.log
 
       - name: Build the measurement harness

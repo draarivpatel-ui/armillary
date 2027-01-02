@@ -47,7 +47,7 @@ impl WatchedFiles {
         }
         let files = AdapterEngine::source_files(source, context, env)?;
         let pass = Pass { watch: self, known, codex: adapter.id == "codex-cli" };
-        AdapterEngine::manifest(adapter, source, context, env, &files, Some(pass))
+        AdapterEngine::manifest(adapter, source, context, env, &files, Some(pass), None, None, false)
     }
 
     /// No empty stand-in batches: a concurrent request for a reread must never
