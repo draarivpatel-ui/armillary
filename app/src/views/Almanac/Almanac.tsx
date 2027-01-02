@@ -623,7 +623,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     onScroll(e);
   };
 
-  const sessionsLabel = truncated ? "sessions loaded" : "sessions";
+  const sessionsLabel = truncated ? "sessions loaded" : sessions.length === 1 ? "session" : "sessions";
 
   return (
     <section className="view almanac" aria-labelledby="almanac-title">
