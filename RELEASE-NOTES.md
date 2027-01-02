@@ -1,7 +1,14 @@
-# Unreleased
+# Armillary 0.2.0
+
+7 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.2.0.dmg` or `Armillary-0.2.0.app.zip` from the [v0.2.0 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.2.0). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
+
+## What changed since 0.1.16
 
 - The Field Guide can import ChatGPT and Claude conversations from a ZIP or JSON file. A later export adds new messages only if the saved part still matches. If an earlier message changed, Armillary keeps the first copy and tells you how many chats changed.
 - **Every view starts with its title alone.** The small labels above the titles and the helper lines under them are gone.
+- **The Field Guide buttons stay at the right edge when they move below the title.** Counts of one now use singular words.
 
 # Armillary 0.1.16
 

@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "orrery-app"
-version = "0.1.16"
+version = "0.2.0"
 dependencies = [
  "armillary-model",
  "block2",

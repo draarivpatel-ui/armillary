@@ -9,7 +9,7 @@ Every AI agent you use, in one observatory.
 
 Armillary is a Mac app that finds the AI coding agents on your computer, gathers the session history each one already keeps into one private archive on that Mac, and shows it back to you: what is running now, what happened on any day, any past session read as a document, and one search across all of them.
 
-Armillary is a working name. This is an early release (version 0.1.16). Builds are unsigned and for macOS only (see [Install](#install)). Everything in the screenshots is invented sample data.
+Armillary is a working name. This is an early release (version 0.2.0). Builds are unsigned and for macOS only (see [Install](#install)). Everything in the screenshots is invented sample data.
 
 ![The Orrery: projects as suns, live sessions as planets, two sessions that need you](docs/screenshots/orrery-dark.png)
 
@@ -80,7 +80,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ## Install
 
-Download `Armillary-0.1.16.dmg` or `Armillary-0.1.16.app.zip` from the [v0.1.16 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.16) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
+Download `Armillary-0.2.0.dmg` or `Armillary-0.2.0.app.zip` from the [v0.2.0 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.2.0) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
 
 Either way the app is **unsigned**: not signed with an Apple Developer ID and not notarized, so macOS will refuse to open it on the first try. These are the standard macOS steps for an unsigned app you downloaded or built and trust:
 
@@ -130,7 +130,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.16, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. Version 0.2.0, macOS only, unsigned builds, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 
