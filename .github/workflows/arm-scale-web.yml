@@ -3,6 +3,7 @@ name: arm-scale web pages
 on:
   push:
     branches: [proof/arm-scale-*]
+  workflow_dispatch:
 
 permissions:
   actions: read
@@ -546,8 +547,11 @@ jobs:
           try {
             const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
             const errors = [];
-            page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
-            page.on("console", (m) => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
+            const remember = (line) => { if (errors.length < 100) errors.push(line); };
+            page.on("pageerror", (e) => remember(`pageerror: ${e.message}`));
+            page.on("console", (m) => { if (m.type() === "error") remember(`console: ${m.text()}`); });
+            page.on("requestfailed", (r) => remember(`requestfailed: ${r.url()} ${r.failure()?.errorText || ""}`));
+            page.on("response", (r) => { if (r.status() >= 400) remember(`http ${r.status()}: ${r.url()}`); });
             await page.goto("http://127.0.0.1:8787/", { waitUntil: "domcontentloaded", timeout: 30000 });
             const reportPath = path.join(outdir, "report.json");
             const start = Date.now();
@@ -562,8 +566,23 @@ jobs:
               webServerRssMb: rssMb(server.pid),
               browserMainRssMb: browser.process?.()?.pid ? rssMb(browser.process().pid) : null,
             };
+            try {
+              report.domState = await page.evaluate(() => {
+                const folio = document.querySelector(".folio-view");
+                return {
+                  folioState: folio?.getAttribute("data-folio-state") ?? null,
+                  folioText: folio?.textContent?.slice(0, 1200) ?? null,
+                  folioRows: document.querySelectorAll(".folio-row").length,
+                  almanacRows: document.querySelectorAll('[data-testid="almanac-session-item"]').length,
+                  rootChildren: document.querySelector("#root")?.children.length ?? 0,
+                  bodyText: document.body?.innerText?.slice(0, 1200) ?? null,
+                };
+              });
+            } catch (error) {
+              report.domStateError = String(error);
+            }
             fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
-            console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, steps: report.steps }, null, 2));
+            console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, steps: report.steps, browserConsoleErrors: report.browserConsoleErrors, domState: report.domState }, null, 2));
             if (!report.ok) status = 1;
           } catch (error) {
             console.error(error.stack || String(error));
@@ -700,7 +719,7 @@ jobs:
               {
                 "op": "waitFor",
                 "selector": ".folio-row",
-                "timeoutMs": 180000
+                "timeoutMs": 90000
               },
               {
                 "op": "hook",
@@ -768,8 +787,10 @@ jobs:
           if command -v chromium >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v chromium)" >> "$GITHUB_ENV"; fi
           if [ -z "${CHROME_PATH:-}" ]; then npx playwright install chromium; fi
           ln -sfn "$PWD/node_modules" /tmp/node_modules
-          node /tmp/measure-web.mjs target/release/examples/arm_web /tmp/arm-scale-web-archive.sqlite3 app/dist /tmp/arm-scale-web /tmp/arm-scale-tour.json
-          cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json
+          measure_status=0
+          node /tmp/measure-web.mjs target/release/examples/arm_web /tmp/arm-scale-web-archive.sqlite3 app/dist /tmp/arm-scale-web /tmp/arm-scale-tour.json || measure_status=$?
+          if [ -f /tmp/arm-scale-web/report.json ]; then cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json; fi
+          exit "$measure_status"
 
       - name: Upload the web measurement
         if: always()
