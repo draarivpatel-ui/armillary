@@ -83,6 +83,31 @@ describe("Folio presentation (DS)", () => {
     expect(title.tabIndex).toBe(0);
   });
 
+  it("folds an open title when the reader right-clicks outside it", () => {
+    const { container } = renderFolio(mockSessions.refactor);
+    const title = container.querySelector<HTMLElement>(".folio-head__title")!;
+    title.style.lineHeight = "35px";
+    Object.defineProperty(title, "clientHeight", { value: 105 });
+    Object.defineProperty(title, "scrollHeight", { value: 140 });
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    act(() => { title.focus(); });
+    expect(title).toHaveClass("is-open");
+    title.scrollTop = 40;
+
+    fireEvent.contextMenu(document.body);
+
+    expect(title).not.toHaveClass("is-open");
+    expect(title.scrollTop).toBe(0);
+  });
+
+  it("keeps the export status with the export controls", () => {
+    const { container } = renderFolio(mockSessions.refactor);
+    const groups = container.querySelector(".folio-tools__groups");
+    const status = container.querySelector(".folio-tools .folio-status");
+    expect(status).not.toBeNull();
+    expect(groups?.contains(status!)).toBe(true);
+  });
+
   it("shows the whole title in the exported file and its print, however long it is", () => {
     // the clamp is for the window; the paper and its print carry every letter, as in 0.1.14
     const exportRule = FOLIO_CSS.match(/\.folio-export-doc \.folio-head__title \{([^}]*)\}/);

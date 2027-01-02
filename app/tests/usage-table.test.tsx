@@ -64,4 +64,13 @@ describe("UsageTable agent totals", () => {
       "because a complete count of their own tokens is not certain",
     );
   });
+
+  it("keeps the whole model name in a title when the visible cell is shortened", async () => {
+    const model = "claude-sonnet-5-5-extra-long-model-name-for-narrow-window-measurement";
+    show(report([row(model, 100, 20)]));
+    await waitFor(() => expect(screen.getByTestId("almanac-usage-model")).toBeInTheDocument(), { timeout: 1000 });
+    const cell = screen.getByTestId("almanac-usage-model").querySelector("th");
+    expect(cell).toHaveTextContent(model);
+    expect(cell).toHaveAttribute("title", model);
+  });
 });
