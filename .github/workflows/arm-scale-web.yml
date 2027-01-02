@@ -713,8 +713,8 @@ jobs:
                 "name": "__armillaryScaleWaitIdle"
               },
               {
-                "op": "navigate",
-                "view": "folio"
+                "op": "click",
+                "selector": "[data-view-key=\"folio\"]"
               },
               {
                 "op": "waitFor",
