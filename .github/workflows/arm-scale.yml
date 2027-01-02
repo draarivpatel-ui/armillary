@@ -1,0 +1,1884 @@
+name: arm-scale measurement
+
+on:
+  push:
+    branches: [proof/arm-scale-*]
+
+permissions: {}
+
+concurrency:
+  group: arm-scale-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    name: make and measure the two year archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show room and tools
+        run: |
+          set -x
+          df -k /tmp /
+          rustc -V
+          cargo -V
+          python3 --version
+          avail_kb=$(df -k /tmp | tail -1 | awk '{print $4}')
+          echo "available_bytes=$((avail_kb*1024))"
+          test "$avail_kb" -gt 13600000
+
+      - name: Write the measurement programs
+        run: |
+          mkdir -p crates/archive/examples
+          cat > /tmp/make-heavy-home.py <<'MAKEPY'
+          #!/usr/bin/env python3
+          """Make the invented heavy Armillary home for arm-scale. Fixed seed, no real data."""
+          import argparse
+          import datetime as dt
+          import hashlib
+          import json
+          import multiprocessing as mp
+          import os
+          import sqlite3
+          import sys
+          import uuid
+          from pathlib import Path
+          
+          BASE = "/Users/fictional-dev/projects"
+          END = dt.datetime(2026, 12, 30, 18, 0, tzinfo=dt.timezone.utc)
+          START = dt.datetime(2025, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+          SPAN_MS = int((END - START).total_seconds() * 1000)
+          AGENTS = ("claude", "codex", "gemini")
+          COUNTS = {"claude": 6499, "codex": 6499, "gemini": 3999}
+          SQLITE_CHATS = {"goose": 1500, "opencode": 1500}
+          SQLITE_MESSAGES = 20
+          HUGE_MESSAGES = 20000
+          REGULAR_BASE_MESSAGES = 79
+          REGULAR_PLUS_TWO = True
+          EXTRA_SINGLE_CHATS = 3243
+          
+          
+          def dumps(obj):
+              return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+          
+          
+          def det_uuid(text):
+              return str(uuid.uuid5(uuid.NAMESPACE_URL, "arm-scale/" + text))
+          
+          
+          def iso(ms):
+              return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+          
+          
+          def iso_day(ms):
+              return iso(ms)[:10]
+          
+          
+          def project_cwd(n):
+              return f"{BASE}/project-{n:03d}"
+          
+          
+          def claude_slug(cwd):
+              return cwd.replace("/", "-")
+          
+          
+          def stable_token(agent, chat, i):
+              return hashlib.sha256(f"arm-scale-token-{agent}-{chat}-{i}".encode()).hexdigest()[:10]
+          
+          
+          def filler(agent, chat, i, long=False):
+              seed = int(hashlib.sha256(f"arm-scale-{agent}-{chat}-{i}".encode()).hexdigest()[:12], 16)
+              project = chat % 300
+              rare = "zqxrareneedle " if agent == "claude" and chat == 17 and i == 3 else ""
+              phrase = "silver lattice orbit " if (chat + i) % 4000 == 0 else ""
+              chinese = "星空の観測 " if (chat + i) % 97 == 0 else ""
+              japanese = "東京の記録 " if (chat + i) % 131 == 0 else ""
+              first = (f"{rare}{phrase}{chinese}{japanese}the orbital ledger for project {project} "
+                       f"message {i} in chat {chat} uses ably plain words and the careful note ")
+              words = ("cache orbit compiler border packet measure lattice memory thread browser render "
+                       "archive silver index the ab test vector kernel query result ")
+              parts = [first]
+              size = 2500 if long else 700
+              word_list = words.split()
+              n = 0
+              current = len(first) + 1
+              while current < size:
+                  pos = (seed + n * 17) % len(word_list)
+                  word = word_list[pos]
+                  parts.append(word)
+                  current += len(word) + 1
+                  if n % 11 == 5:
+                      parts.append("the")
+                      current += 4
+                  if n % 23 == 7:
+                      parts.append("ab")
+                      current += 3
+                  n += 1
+              return " ".join(parts)
+          
+          
+          def chat_start(agent, chat):
+              span = SPAN_MS - 8 * 24 * 3600 * 1000
+              mixed = (chat * 7919 + len(agent) * 104729) % span
+              return int(START.timestamp() * 1000) + mixed
+          
+          
+          def usage(i):
+              return {
+                  "input_tokens": 900 + (i * 37) % 700,
+                  "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": (i * 11) % 300,
+                  "output_tokens": 160 + (i * 13) % 420,
+                  "service_tier": "standard",
+              }
+          
+          
+          def write_jsonl(path, records):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with open(path, "w", encoding="utf-8", newline="\n") as f:
+                  for rec in records:
+                      f.write(dumps(rec) + "\n")
+          
+          
+          def claude_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"claude/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              records = []
+              prev = None
+          
+              def add_record(produced, kind, content, model=None):
+                  nonlocal prev
+                  uid = det_uuid(f"claude/{chat}/{huge}/{produced}")
+                  base = {"parentUuid": prev, "isSidechain": False, "userType": "external", "cwd": cwd,
+                          "sessionId": sid, "version": "2.1.4", "gitBranch": "main", "uuid": uid,
+                          "timestamp": iso(start + produced * 1000)}
+                  prev = uid
+                  if kind == "user":
+                      return {**base, "type": "user", "message": {"role": "user", "content": content}}
+                  return {**base, "type": "assistant", "requestId": "req_" + stable_token("claude", chat, produced),
+                          "message": {"id": "msg_" + stable_token("claude", chat, produced), "type": "message", "role": "assistant",
+                                      "model": model or ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"][chat % 3],
+                                      "content": content, "stop_reason": "end_turn", "stop_sequence": None,
+                                      "usage": usage(produced)}}
+          
+              produced = 0
+              step = 0
+              while produced < nmessages:
+                  make_tool_pair = step % 19 == 5 and produced + 2 <= nmessages
+                  if make_tool_pair:
+                      text = filler("claude", chat, step, False)
+                      call_id = "toolu_" + stable_token("claude", chat, step)
+                      records.append(add_record(produced, "assistant", [
+                          {"type": "text", "text": text},
+                          {"type": "tool_use", "id": call_id, "name": "Bash",
+                           "input": {"command": f"python3 check.py --case {step}", "description": "run the invented check"}}
+                      ]))
+                      produced += 1
+                      output = filler("claude", chat, step + 100000, True)
+                      records.append(add_record(produced, "user", [
+                          {"type": "tool_result", "tool_use_id": call_id, "content": output, "is_error": False}
+                      ]))
+                      produced += 1
+                  else:
+                      text = filler("claude", chat, step, step % 17 == 6)
+                      if produced % 2 == 0:
+                          records.append(add_record(produced, "user", text))
+                      else:
+                          records.append(add_record(produced, "assistant", [{"type": "text", "text": text}]))
+                      produced += 1
+                  step += 1
+              return sid, cwd, records
+          
+          
+          def codex_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"codex/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              model = ["gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex"][chat % 3]
+              records = [{"timestamp": iso(start), "type": "session_meta",
+                          "payload": {"session_id": sid, "id": sid, "timestamp": iso(start), "cwd": cwd, "originator": "codex_cli_rs",
+                                      "cli_version": "0.180.0", "model_provider": "openai", "source": "cli"}},
+                         {"timestamp": iso(start + 1), "type": "turn_context", "payload": {"cwd": cwd, "model": model}}]
+              produced = 0
+              step = 0
+              while produced < nmessages:
+                  at = iso(start + (produced + 1) * 1000)
+                  make_tool_pair = step % 19 == 5 and produced + 2 <= nmessages
+                  if make_tool_pair:
+                      call_id = "call_" + stable_token("codex", chat, step)
+                      records.append({"timestamp": at, "type": "response_item",
+                                      "payload": {"type": "function_call", "name": "exec_command",
+                                                  "arguments": dumps({"cmd": f"python3 check.py --case {step}"}), "call_id": call_id}})
+                      produced += 1
+                      at = iso(start + (produced + 1) * 1000)
+                      output = filler("codex", chat, step + 100000, True)
+                      records.append({"timestamp": at, "type": "response_item",
+                                      "payload": {"type": "function_call_output", "call_id": call_id, "output": output}})
+                      produced += 1
+                  else:
+                      text = filler("codex", chat, step, step % 17 == 6)
+                      if produced % 2 == 0:
+                          payload = {"type": "user_message", "message": text, "images": None, "local_images": [], "text_elements": []}
+                      else:
+                          payload = {"type": "agent_message", "message": text}
+                      records.append({"timestamp": at, "type": "event_msg", "payload": payload})
+                      produced += 1
+                  step += 1
+              end_at = iso(start + (nmessages + 1) * 1000)
+              records.append({"timestamp": end_at, "type": "event_msg",
+                              "payload": {"type": "token_count", "info": {"total_token_usage": {
+                                  "input_tokens": 2000 + chat, "cached_input_tokens": chat % 100,
+                                  "output_tokens": 500 + chat % 300, "reasoning_output_tokens": 0,
+                                  "total_tokens": 2500 + chat}}}})
+              records.append({"timestamp": end_at, "type": "event_msg",
+                              "payload": {"type": "session_completed", "timestamp": end_at}})
+              return sid, cwd, records
+          
+          
+          def gemini_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"gemini/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              phash = hashlib.sha256(cwd.encode()).hexdigest()
+              records = [{"sessionId": sid, "projectHash": phash, "startTime": iso(start), "lastUpdated": iso(start + nmessages * 1000),
+                          "kind": "main", "cwd": cwd, "model": ["gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash"][chat % 3]}]
+              for i in range(nmessages):
+                  text = filler("gemini", chat, i, i % 17 == 6)
+                  typ = "user" if i % 2 == 0 else "gemini"
+                  content = [{"text": text}] if typ == "user" else text
+                  rec = {"id": det_uuid(f"gemini/{chat}/{huge}/{i}"), "timestamp": iso(start + (i + 1) * 1000),
+                         "type": typ, "content": content}
+                  if typ == "gemini":
+                      rec["model"] = ["gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash"][chat % 3]
+                      rec["tokens"] = {"input": 1000 + i % 500, "output": 180 + i % 300, "cached": i % 100,
+                                       "thoughts": 20, "tool": 0, "total": 1180 + i % 800}
+                      if i % 19 == 5:
+                          rec["toolCalls"] = [{"id": "call_" + stable_token("gemini", chat, i), "name": "run_shell_command",
+                                               "args": {"command": f"python3 check.py --case {i}", "description": "run the invented check"},
+                                               "result": [{"functionResponse": {"id": "call_" + stable_token("gemini", chat, i),
+                                                                                "name": "run_shell_command", "response": {"output": text}}}],
+                                               "status": "success", "timestamp": iso(start + (i + 1) * 1000),
+                                               "displayName": "Run Shell Command"}]
+                  records.append(rec)
+              return sid, cwd, phash, records
+          
+          
+          def regular_plan():
+              for agent in AGENTS:
+                  for chat in range(COUNTS[agent]):
+                      yield agent, chat
+          
+          
+          def write_file_chat(job):
+              agent, chat, nmessages, huge = job
+              start = chat_start(agent, chat) if not huge else int((END - dt.timedelta(days=4)).timestamp() * 1000)
+              if agent == "claude":
+                  sid, cwd, records = claude_records(agent, chat, nmessages, start, huge)
+                  path = Path(sys.argv[1]) / ".claude" / "projects" / claude_slug(cwd) / f"{sid}.jsonl"
+              elif agent == "codex":
+                  sid, cwd, records = codex_records(agent, chat, nmessages, start, huge)
+                  stamp = iso(start)[:19].replace(":", "-")
+                  path = Path(sys.argv[1]) / ".codex" / "sessions" / stamp[:4] / stamp[5:7] / stamp[8:10] / f"rollout-{stamp}-{sid}.jsonl"
+              else:
+                  sid, cwd, phash, records = gemini_records(agent, chat, nmessages, start, huge)
+                  stamp = iso(start)[:16].replace(":", "-")
+                  path = Path(sys.argv[1]) / ".gemini" / "tmp" / phash / "chats" / f"session-{stamp}-{sid[:8]}.jsonl"
+              write_jsonl(path, records)
+              return {"agent": agent, "chat": chat, "huge": huge, "native_id": sid, "path": str(path), "messages": nmessages,
+                      "start": start, "cwd": cwd}
+          
+          
+          def create_goose(home, entries, count):
+              d = home / ".local" / "share" / "goose" / "sessions"
+              d.mkdir(parents=True, exist_ok=True)
+              path = d / "sessions.sqlite"
+              conn = sqlite3.connect(path)
+              conn.execute("""CREATE TABLE sessions (id TEXT PRIMARY KEY, thread_id TEXT, execution_name TEXT,
+                  working_dir TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                  accumulated_input_tokens INTEGER NOT NULL DEFAULT 0, accumulated_output_tokens INTEGER NOT NULL DEFAULT 0,
+                  accumulated_total_cost_usd REAL, provider_name TEXT NOT NULL, model_config_json TEXT NOT NULL,
+                  recipe_run_id TEXT, name TEXT, user_set_name TEXT, description TEXT, scheduler_job_id TEXT,
+                  archived_at TEXT, session_type TEXT DEFAULT 'user', parent_session_id TEXT, session_source TEXT,
+                  recipe_text_inputs_json TEXT, session_summary TEXT, summary_is_draft INTEGER)""")
+              conn.execute("""CREATE TABLE messages (message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL
+                  REFERENCES sessions(id), id INTEGER NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL,
+                  tool_calls_json TEXT, created_at TEXT NOT NULL)""")
+              conn.execute("CREATE INDEX idx_messages_session ON messages(session_id, id)")
+              for chat in range(count):
+                  start = chat_start("goose", chat)
+                  sid = "20" + str(start)[:8] + "_" + f"{chat:04d}"
+                  cwd = project_cwd(chat % 300)
+                  conn.execute("""INSERT INTO sessions (id, working_dir, created_at, updated_at, accumulated_input_tokens,
+                      accumulated_output_tokens, provider_name, model_config_json, name, session_type)
+                      VALUES (?,?,?,?,?,?,?,?,?, 'user')""",
+                      (sid, cwd, iso(start)[:19].replace("T", " "), iso(start + 60000)[:19].replace("T", " "),
+                       2000 + chat, 900 + chat, "anthropic", json.dumps({"model_name": "goose-test-model", "model": "goose-test-model"}),
+                       f"Goose invented chat {chat}"))
+                  for i in range(SQLITE_MESSAGES):
+                      text = filler("goose", chat, i, False)[:700]
+                      content = [{"type": "text", "text": text}]
+                      conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
+                                   (f"msg_{sid}_{i}", sid, i + 1, "user" if i % 2 == 0 else "assistant", json.dumps(content), None,
+                                    iso(start + i * 1000)[:19].replace("T", " ")))
+                  entries.append({"agent": "goose", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
+              conn.commit()
+              conn.close()
+          
+          
+          def create_opencode(home, entries, count):
+              d = home / ".local" / "share" / "opencode"
+              d.mkdir(parents=True, exist_ok=True)
+              path = d / "opencode.db"
+              conn = sqlite3.connect(path)
+              conn.execute("""CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                  directory TEXT, time_created INTEGER, time_updated INTEGER, model TEXT, tokens_input INTEGER, tokens_output INTEGER)""")
+              conn.execute("""CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
+              conn.execute("""CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
+          
+              conn.execute("CREATE INDEX idx_message_session ON message(session_id, time_created)")
+              conn.execute("CREATE INDEX idx_part_message ON part(message_id)")
+              conn.execute("CREATE INDEX idx_part_session ON part(session_id, time_created)")
+              for chat in range(count):
+                  start = chat_start("opencode", chat)
+                  sid = "ses_" + hashlib.sha256(f"arm-scale-opencode-{chat}".encode()).hexdigest()[:22]
+                  cwd = project_cwd(chat % 300)
+                  conn.execute("INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?)",
+                               (sid, "prj_scale", None, f"OpenCode invented chat {chat}", cwd, start, start + 60000,
+                                "opencode-test-model", 2000 + chat, 800 + chat))
+                  for i in range(SQLITE_MESSAGES):
+                      mid = f"msg_{sid}_{i}"
+                      ms = start + i * 1000
+                      role = "user" if i % 2 == 0 else "assistant"
+                      conn.execute("INSERT INTO message VALUES (?,?,?,?)", (mid, sid, ms, dumps({"role": role, "time": {"created": ms}})))
+                      text = filler("opencode", chat, i, False)[:700]
+                      conn.execute("INSERT INTO part VALUES (?,?,?,?,?)",
+                                   (f"prt_{sid}_{i}", mid, sid, ms, dumps({"type": "text", "text": text})))
+                  entries.append({"agent": "opencode", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
+              conn.commit()
+              conn.close()
+          
+          
+          def append_live(home):
+              manifest = json.loads((home / "heavy-manifest.json").read_text())
+              item = next(e for e in manifest["sessions"] if e.get("append_target"))
+              path = Path(item["path"])
+              lines = path.read_text(encoding="utf-8").splitlines()
+              last = json.loads(lines[-1])
+              i = item["messages"]
+              uid = det_uuid(f"claude/{item['chat']}/append/{i}")
+              text = "zqxappendednewmessage the appended answer is now searchable " + filler("claude", item["chat"], i, False)
+              rec = {"parentUuid": last.get("uuid"), "isSidechain": False, "userType": "external", "cwd": item["cwd"],
+                     "sessionId": item["native_id"], "version": "2.1.4", "gitBranch": "main", "uuid": uid,
+                     "timestamp": iso(int((END + dt.timedelta(minutes=3)).timestamp() * 1000)), "type": "assistant",
+                     "requestId": "req_append_scale", "message": {"id": "msg_append_scale", "type": "message", "role": "assistant",
+                     "model": "claude-opus-4", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                     "stop_sequence": None, "usage": usage(i)}}
+              with open(path, "a", encoding="utf-8", newline="\n") as f:
+                  f.write(dumps(rec) + "\n")
+              print(path)
+          
+          
+          def generate(home, small=False):
+              home.mkdir(parents=True, exist_ok=True)
+              entries = []
+              jobs = []
+              if small:
+                  for agent in AGENTS:
+                      for chat in range(3):
+                          jobs.append((agent, chat, 12, False))
+                  jobs.append(("claude", 0, 30, True))
+              else:
+                  number = 0
+                  for agent, chat in regular_plan():
+                      n = REGULAR_BASE_MESSAGES + 2 + (1 if number < EXTRA_SINGLE_CHATS else 0)
+                      jobs.append((agent, chat, n, False))
+                      number += 1
+                  jobs.extend([("claude", 0, HUGE_MESSAGES, True), ("codex", 0, HUGE_MESSAGES, True), ("gemini", 0, HUGE_MESSAGES, True)])
+              oldargv = sys.argv[:]
+              sys.argv[1] = str(home)
+              try:
+                  with mp.Pool(1 if small else min(4, os.cpu_count() or 2)) as pool:
+                      for entry in pool.imap(write_file_chat, jobs, chunksize=20):
+                          entries.append(entry)
+              finally:
+                  sys.argv[:] = oldargv
+              sqlite_count = 3 if small else SQLITE_CHATS["goose"]
+              create_goose(home, entries, sqlite_count)
+              create_opencode(home, entries, sqlite_count)
+              for entry in entries:
+                  if entry["agent"] == "claude" and entry["huge"]:
+                      entry["append_target"] = True
+              manifest = {"seed": "arm-scale-fixed-1", "projects": 300, "sessions": entries,
+                          "expected_file_messages": sum(e["messages"] for e in entries)}
+              (home / "heavy-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+              print(json.dumps({"home": str(home), "sessions": len(entries), "source_messages": manifest["expected_file_messages"]}))
+          
+          
+          def main():
+              p = argparse.ArgumentParser()
+              p.add_argument("home")
+              p.add_argument("--small", action="store_true")
+              p.add_argument("--append-live", action="store_true")
+              args = p.parse_args()
+              home = Path(args.home).resolve()
+              if args.append_live:
+                  append_live(home)
+              else:
+                  generate(home, args.small)
+          
+          
+          if __name__ == "__main__":
+              main()
+          MAKEPY
+          cat > crates/archive/examples/arm_scale.rs <<'ARMRS'
+          //! Scale measurement harness for the arm-scale proof. This file is written into
+          //! crates/archive/examples by the measuring workflow; it is not part of the app.
+          use armillary_model::{normalized_message_id, stable_session_id, Agent, ImportBatch, StoreIdentity};
+          use orrery_adapters::engine::{AdapterEngine, SourceContext};
+          use orrery_adapters::{get_builtin_adapter, MockEnvironment, TargetOs};
+          use orrery_archive::{Archive, Page, SearchFilter, SessionFilter};
+          use serde_json::{json, Map, Value};
+          use std::error::Error;
+          use std::fs;
+          use std::path::{Path, PathBuf};
+          use std::sync::Arc;
+          use std::time::{Duration, Instant};
+          
+          type AnyResult<T> = Result<T, Box<dyn Error>>;
+          const END_MS: i64 = 1_798_653_600_000;
+          const HUGE_OFFSET: u32 = 19_800;
+          
+          fn main() {
+              if let Err(e) = run() {
+                  eprintln!("arm-scale: {e}");
+                  std::process::exit(1);
+              }
+          }
+          
+          fn run() -> AnyResult<()> {
+              let args: Vec<String> = std::env::args().collect();
+              if args.len() < 4 {
+                  return Err("usage: arm-scale <import|unchanged|measure|update|remove|fingerprint> <home> <archive> [out]".into());
+              }
+              let command = args[1].as_str();
+              let home = PathBuf::from(&args[2]);
+              let archive_path = PathBuf::from(&args[3]);
+              let out = args.get(4).map(PathBuf::from);
+              let result = match command {
+                  "import" => import_all(&home, &archive_path)?,
+                  "unchanged" => import_all(&home, &archive_path)?,
+                  "measure" => measure(&home, &archive_path)?,
+                  "update" => update_one(&home, &archive_path)?,
+                  "remove" => remove_one(&home, &archive_path)?,
+                  "fingerprint" => fingerprint(&home, &archive_path)?,
+                  other => return Err(format!("unknown command {other}").into()),
+              };
+              let text = serde_json::to_string_pretty(&result)?;
+              if let Some(path) = out {
+                  fs::write(path, text)?;
+              } else {
+                  println!("{text}");
+              }
+              Ok(())
+          }
+          
+          fn rss_mb() -> Option<f64> {
+              let status = fs::read_to_string("/proc/self/status").ok()?;
+              let kb = status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().nth(0)?.parse::<f64>().ok())?;
+              Some(kb / 1024.0)
+          }
+          
+          fn hwm_mb() -> Option<f64> {
+              let status = fs::read_to_string("/proc/self/status").ok()?;
+              let kb = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().nth(0)?.parse::<f64>().ok())?;
+              Some(kb / 1024.0)
+          }
+          
+          fn file_size(path: &Path) -> u64 {
+              fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+          }
+          
+          fn timing(times: &[f64]) -> Value {
+              let mut sorted = times.to_vec();
+              sorted.sort_by(|a, b| a.total_cmp(b));
+              let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+              json!({
+                  "times_ms": times,
+                  "min_ms": sorted.first().copied().unwrap_or(0.0),
+                  "median_ms": median,
+                  "max_ms": sorted.last().copied().unwrap_or(0.0),
+                  "runs": times.len(),
+              })
+          }
+          
+          fn root_for(home: &Path, agent: &str) -> PathBuf {
+              match agent {
+                  "claude-code" => home.join(".claude/projects"),
+                  "codex-cli" => home.join(".codex/sessions"),
+                  "gemini-cli" => home.join(".gemini/tmp"),
+                  "goose" => home.join(".local/share/goose/sessions"),
+                  "opencode" => home.join(".local/share/opencode"),
+                  other => panic!("no root for {other}"),
+              }
+          }
+          
+          fn context_for(adapter: &orrery_adapters::AdapterDef, root: &Path) -> SourceContext {
+              let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+              let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
+              SourceContext {
+                  store: StoreIdentity::new(namespace, &canonical.to_string_lossy(), "default"),
+                  approved_roots: vec![canonical],
+                  installation_id: None,
+                  generation: 1,
+                  revision: 1,
+              }
+          }
+          
+          fn prepare_batch(archive: &Archive, batch: &mut ImportBatch) -> AnyResult<bool> {
+              let key = batch.source.key();
+              let mut unchanged = false;
+              if let Some(old) = archive.source_checkpoint(&key)? {
+                  let file_unchanged = batch.source.adapter_version == old.adapter_version
+                      && batch.source.checkpoint.offset == old.checkpoint.offset
+                      && batch.source.checkpoint.records == old.checkpoint.records
+                      && batch.source.checkpoint.digest == old.checkpoint.digest
+                      && batch.source.file_identity == old.file_identity;
+                  if file_unchanged {
+                      unchanged = true;
+                      batch.source.generation = old.generation;
+                      batch.source.checkpoint.revision = old.checkpoint.revision;
+                  } else {
+                      let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
+                          || batch.source.checkpoint.records < old.checkpoint.records;
+                      let rotated_or_truncated = batch.source.file_identity != old.file_identity || shorter;
+                      if rotated_or_truncated {
+                          batch.source.generation = old.generation + 1;
+                          batch.source.checkpoint.revision = 1;
+                      } else {
+                          batch.source.generation = old.generation;
+                          batch.source.checkpoint.revision = old.checkpoint.revision + 1;
+                      }
+                  }
+                  for s in &mut batch.sessions {
+                      s.session.provenance = batch.source.clone();
+                      for m in &mut s.messages {
+                          m.id = normalized_message_id(
+                              &s.session.id,
+                              m.native_id.as_deref(),
+                              &key,
+                              batch.source.generation,
+                              m.seq,
+                          );
+                      }
+                  }
+              }
+              Ok(unchanged)
+          }
+          
+          fn import_agent(archive: &Arc<Archive>, home: &Path, agent_id: &str, env: &MockEnvironment) -> AnyResult<Value> {
+              let adapter = get_builtin_adapter(agent_id).ok_or_else(|| format!("missing adapter {agent_id}"))?;
+              archive.register_agent(&Agent {
+                  id: adapter.id.clone(),
+                  name: adapter.name.clone(),
+                  vendor: adapter.vendor.clone(),
+                  family: adapter.family.clone(),
+                  kind: adapter.kind.clone(),
+              })?;
+              archive.register_adapter_usage_rule(&adapter.id, &adapter.adapter_version, adapter.children_count_own_usage)?;
+              let root = root_for(home, agent_id);
+              let context = context_for(&adapter, &root);
+              let started = Instant::now();
+              let mut events: Vec<(u64, f64, u64)> = Vec::new();
+              let mut imported_messages = 0u64;
+              let mut imported_sessions = 0u64;
+              let mut batches_seen = 0u64;
+              let mut failure: Option<String> = None;
+              let known = |key: &str| archive.source_checkpoint(key).ok().flatten();
+              let mut take = |batches: Vec<ImportBatch>| {
+                  if failure.is_some() {
+                      return false;
+                  }
+                  for mut batch in batches {
+                      batches_seen += 1;
+                      let unchanged = match prepare_batch(archive, &mut batch) {
+                          Ok(unchanged) => unchanged,
+                          Err(e) => {
+                              failure = Some(format!("prepare batch: {e}"));
+                              return false;
+                          }
+                      };
+                      let messages: u64 = batch.sessions.iter().map(|s| s.messages.len() as u64).sum();
+                      if unchanged && batch.sessions.is_empty() && batch.diagnostics.is_empty() {
+                          continue;
+                      }
+                      let write_started = Instant::now();
+                      match archive.import_batch(&batch) {
+                          Ok(outcome) => {
+                              imported_sessions += outcome.stored_sessions.len() as u64;
+                              imported_messages += messages;
+                              events.push((imported_messages, started.elapsed().as_secs_f64() * 1000.0, messages));
+                              if outcome.reason.as_deref() != Some("replay") {
+                                  let _ = write_started.elapsed();
+                              }
+                          }
+                          Err(e) => {
+                              failure = Some(format!("import {}: {e}", batch.source.source_path));
+                              return false;
+                          }
+                      }
+                  }
+                  true
+              };
+              for source in &adapter.history_sources {
+                  AdapterEngine::source_batches_in_parts(&adapter, source, &context, env, &known, &mut take)?;
+              }
+              if let Some(e) = failure {
+                  return Err(e.into());
+              }
+              let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+              let first_1000 = events.iter().find(|(n, _, _)| *n >= 1000).map(|(_, t, _)| *t).unwrap_or(elapsed);
+              let mut last_messages = 0u64;
+              let mut last_index = events.len();
+              for index in (0..events.len()).rev() {
+                  last_messages += events[index].2;
+                  last_index = index;
+                  if last_messages >= 1000 {
+                      break;
+                  }
+              }
+              let last_started = if last_index == 0 { 0.0 } else { events.get(last_index.wrapping_sub(1)).map(|(_, t, _)| *t).unwrap_or(0.0) };
+              let last_1000 = if last_messages == 0 { 0.0 } else { (elapsed - last_started) * 1000.0 / last_messages as f64 };
+              Ok(json!({
+                  "agent": agent_id,
+                  "elapsed_ms": elapsed,
+                  "batches": batches_seen,
+                  "sessions_stored_or_counted": imported_sessions,
+                  "messages_read": imported_messages,
+                  "messages_per_second": if elapsed > 0.0 { imported_messages as f64 / (elapsed / 1000.0) } else { 0.0 },
+                  "first_1000_ms_from_start": first_1000,
+                  "last_1000_ms_window_normalised": last_1000,
+                  "rss_mb_after": rss_mb(),
+                  "hwm_mb_so_far": hwm_mb(),
+              }))
+          }
+          
+          fn import_all(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let started = Instant::now();
+              let archive = Arc::new(Archive::open(archive_path)?);
+              let _priority = archive.prioritize_import();
+              let env = MockEnvironment::new(TargetOs::current(), &home.to_string_lossy());
+              let mut agents = Map::new();
+              for agent in ["claude-code", "codex-cli", "gemini-cli", "goose", "opencode"] {
+                  let one = import_agent(&archive, home, agent, &env)?;
+                  agents.insert(agent.to_string(), one);
+              }
+              drop(_priority);
+              let stats = archive.stats()?;
+              let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+              Ok(json!({
+                  "elapsed_ms": elapsed,
+                  "agents": agents,
+                  "stats": {
+                      "sessions": stats.sessions,
+                      "messages": stats.messages,
+                      "search_rows": stats.search_rows,
+                      "tool_calls": stats.tool_calls,
+                  },
+                  "archive_bytes": file_size(archive_path),
+                  "wal_bytes": file_size(&PathBuf::from(format!("{}-wal", archive_path.display()))),
+                  "rss_mb_after": rss_mb(),
+                  "hwm_mb_so_far": hwm_mb(),
+              }))
+          }
+          
+          fn load_sessions_all(archive: &Archive, filter: &SessionFilter, max: u32) -> AnyResult<Page<armillary_model::Session>> {
+              let mut items = Vec::new();
+              let mut total = 0u64;
+              loop {
+                  let mut page_filter = filter.clone();
+                  page_filter.limit = Some(200);
+                  page_filter.offset = Some(items.len() as u32);
+                  let page = archive.sessions_query(&page_filter)?;
+                  total = page.total;
+                  let n = page.items.len();
+                  items.extend(page.items);
+                  if n == 0 || items.len() as u64 >= total || items.len() as u32 >= max {
+                      break;
+                  }
+              }
+              Ok(Page { items, total, limit: 200, offset: 0 })
+          }
+          
+          fn search_json(hits: &orrery_archive::SearchHits) -> Value {
+              json!({"newest_first": hits.newest_first, "hits": &hits.hits})
+          }
+          
+          fn search_case(archive: &Archive, query: &str, filter: &SearchFilter, runs: usize) -> AnyResult<Value> {
+              let mut times = Vec::new();
+              let mut answer = None;
+              for _ in 0..runs {
+                  let started = Instant::now();
+                  let hits = archive.search_hits(query, filter)?;
+                  times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  answer = Some(search_json(&hits));
+              }
+              Ok(json!({"timing": timing(&times), "answer": answer.unwrap_or(Value::Null)}))
+          }
+          
+          fn sessions_case(archive: &Archive, filter: &SessionFilter, runs: usize) -> AnyResult<Value> {
+              let mut times = Vec::new();
+              let mut count = 0usize;
+              let mut total = 0u64;
+              for _ in 0..runs {
+                  let started = Instant::now();
+                  let page = load_sessions_all(archive, filter, 20_000)?;
+                  times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  count = page.items.len();
+                  total = page.total;
+              }
+              Ok(json!({"timing": timing(&times), "loaded": count, "total": total}))
+          }
+          
+          fn huge_session_id(home: &Path) -> AnyResult<String> {
+              let manifest: Value = serde_json::from_slice(&fs::read(home.join("heavy-manifest.json"))?)?;
+              let entry = manifest["sessions"].as_array().and_then(|sessions| {
+                  sessions.iter().find(|e| e["agent"].as_str() == Some("claude") && e["huge"].as_bool() == Some(true))
+              }).ok_or("no huge claude session in manifest")?;
+              let native = entry["native_id"].as_str().ok_or("huge session has no native id")?;
+              let adapter = get_builtin_adapter("claude-code").ok_or("missing claude adapter")?;
+              let context = context_for(&adapter, &root_for(home, "claude-code"));
+              Ok(stable_session_id(&context.store.id, native))
+          }
+          
+          fn measure(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let mut open_times = Vec::new();
+              let mut first_page_times = Vec::new();
+              let mut open_rss = Vec::new();
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let archive = Archive::open(archive_path)?;
+                  let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+                  let first_started = Instant::now();
+                  let page = archive.sessions_query(&SessionFilter { limit: Some(50), ..Default::default() })?;
+                  first_page_times.push(first_started.elapsed().as_secs_f64() * 1000.0);
+                  open_times.push(open_ms);
+                  open_rss.push(rss_mb().unwrap_or(0.0));
+                  assert_eq!(page.limit, 50);
+                  drop(archive);
+              }
+          
+              let archive = Archive::open(archive_path)?;
+              let rss_after_open = rss_mb();
+              let project0 = "/Users/fictional-dev/projects/project-000".to_string();
+              let mut searches = Map::new();
+              let cases: Vec<(&str, &str, SearchFilter)> = vec![
+                  ("rare", "zqxrareneedle", SearchFilter::default()),
+                  ("rare_filtered", "zqxrareneedle", SearchFilter { agent: Some("claude-code".into()), project: Some(project0.clone()), ..Default::default() }),
+                  ("common_the", "the", SearchFilter::default()),
+                  ("common_the_filtered", "the", SearchFilter { agent: Some("claude-code".into()), ..Default::default() }),
+                  ("two_letters", "ab", SearchFilter::default()),
+                  ("two_letters_filtered", "ab", SearchFilter { agent: Some("codex-cli".into()), ..Default::default() }),
+                  ("quoted_phrase", "\"silver lattice orbit\"", SearchFilter::default()),
+                  ("chinese", "星空", SearchFilter::default()),
+                  ("chinese_filtered", "星空", SearchFilter { project: Some(project0.clone()), ..Default::default() }),
+              ];
+              for (name, query, filter) in cases {
+                  searches.insert(name.to_string(), search_case(&archive, query, &filter, 5)?);
+              }
+              let mut typing = Map::new();
+              for prefix in ["z", "zq", "zqx", "zqxr", "zqxra", "zqxrar", "zqxrare", "zqxraren", "zqxrarene", "zqxrarenee"] {
+                  typing.insert(prefix.to_string(), search_case(&archive, prefix, &SearchFilter::default(), 5)?);
+              }
+          
+              let mut almanac = Map::new();
+              let filter_cases: Vec<(&str, SessionFilter)> = vec![
+                  ("all", SessionFilter::default()),
+                  ("agent", SessionFilter { agent: Some("claude-code".into()), ..Default::default() }),
+                  ("project", SessionFilter { project: Some(project0.clone()), ..Default::default() }),
+                  ("model", SessionFilter { model: Some("claude-opus-4".into()), ..Default::default() }),
+                  ("last_30_days", SessionFilter { from: Some(END_MS - 30 * 24 * 3600 * 1000), to: Some(END_MS), ..Default::default() }),
+              ];
+              for (name, filter) in filter_cases {
+                  almanac.insert(name.to_string(), sessions_case(&archive, &filter, 5)?);
+              }
+              let mut oldest_times = Vec::new();
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let page = archive.sessions_query(&SessionFilter { limit: Some(200), offset: Some(19_800), ..Default::default() })?;
+                  oldest_times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  assert!(page.items.len() <= 200);
+              }
+          
+              let mut usage_times = Vec::new();
+              let mut usage_answer = Value::Null;
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let report = archive.usage_report(&SessionFilter::default())?;
+                  usage_times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  usage_answer = serde_json::to_value(&report)?;
+              }
+          
+              let huge = huge_session_id(home)?;
+              let mut folio_first = Vec::new();
+              let mut folio_end = Vec::new();
+              let mut folio_all = Vec::new();
+              let mut huge_total = 0u64;
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let first = archive.messages_page(&huge, 200, 0)?;
+                  folio_first.push(started.elapsed().as_secs_f64() * 1000.0);
+                  huge_total = first.total;
+                  let end_offset = (first.total as u32).saturating_sub(200);
+                  let started = Instant::now();
+                  let end = archive.messages_page(&huge, 200, end_offset)?;
+                  folio_end.push(started.elapsed().as_secs_f64() * 1000.0);
+                  assert_eq!(end.offset, end_offset);
+              }
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let mut read = 0u32;
+                  loop {
+                      let page = archive.messages_page(&huge, 200, read)?;
+                      read += page.items.len() as u32;
+                      if page.items.is_empty() || u64::from(read) >= page.total {
+                          break;
+                      }
+                  }
+                  folio_all.push(started.elapsed().as_secs_f64() * 1000.0);
+              }
+          
+              Ok(json!({
+                  "archive_bytes": file_size(archive_path),
+                  "open_core": {"timing": timing(&open_times), "rss_mb_each": open_rss},
+                  "almanac_first_page": {"timing": timing(&first_page_times)},
+                  "rss_mb_after_open": rss_after_open,
+                  "search": searches,
+                  "typing_prefixes": typing,
+                  "almanac_full_loads": almanac,
+                  "oldest_page": {"timing": timing(&oldest_times)},
+                  "usage_report": {"timing": timing(&usage_times), "answer": usage_answer},
+                  "folio": {
+                      "session_id": huge,
+                      "total_messages": huge_total,
+                      "first_page": {"timing": timing(&folio_first)},
+                      "end_page_direct": {"timing": timing(&folio_end)},
+                      "all_pages_as_ui_loads": {"timing": timing(&folio_all)},
+                      "jump_end_offset": HUGE_OFFSET,
+                  },
+                  "rss_mb_end": rss_mb(),
+              }))
+          }
+          
+          fn update_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Arc::new(Archive::open(archive_path)?);
+              let _priority = archive.prioritize_import();
+              let manifest: Value = serde_json::from_slice(&fs::read(home.join("heavy-manifest.json"))?)?;
+              let entry = manifest["sessions"].as_array().and_then(|sessions| {
+                  sessions.iter().find(|e| e["append_target"].as_bool() == Some(true))
+              }).ok_or("no append target")?;
+              let path = PathBuf::from(entry["path"].as_str().ok_or("append target has no path")?);
+              let adapter = get_builtin_adapter("claude-code").ok_or("missing claude adapter")?;
+              let context = context_for(&adapter, &root_for(home, "claude-code"));
+              let source = adapter.history_sources.first().ok_or("claude adapter has no source")?;
+              let env = MockEnvironment::new(TargetOs::current(), &home.to_string_lossy());
+              let started = Instant::now();
+              let batches = AdapterEngine::read_manifest(&adapter, source, &context, &env, &[path])?;
+              let mut imported_messages = 0u64;
+              for mut batch in batches {
+                  imported_messages += batch.sessions.iter().map(|s| s.messages.len() as u64).sum::<u64>();
+                  let _ = prepare_batch(&archive, &mut batch)?;
+                  let outcome = archive.import_batch(&batch)?;
+                  if !outcome.applied {
+                      return Err(format!("append batch was not applied: {:?}", outcome.reason).into());
+                  }
+              }
+              let import_ms = started.elapsed().as_secs_f64() * 1000.0;
+              drop(_priority);
+              let search_started = Instant::now();
+              let hits = archive.search("zqxappendednewmessage", &SearchFilter::default())?;
+              let search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+              Ok(json!({
+                  "import_ms": import_ms,
+                  "search_ms": search_ms,
+                  "until_searchable_ms": import_ms + search_ms,
+                  "hits": hits.len(),
+                  "messages_in_rewritten_file": imported_messages,
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+          
+          fn remove_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Archive::open(archive_path)?;
+              let huge = huge_session_id(home)?;
+              let before_bytes = file_size(archive_path);
+              let started = Instant::now();
+              let removed = archive.remove_session(&huge)?;
+              let remove_ms = started.elapsed().as_secs_f64() * 1000.0;
+              let count = archive.session_message_count(&huge).unwrap_or(0);
+              let hits = archive.search("zqxappendednewmessage", &SearchFilter::default())?.len();
+              let sweep_started = Instant::now();
+              let stop_at = sweep_started;
+              let stopped = move || stop_at.elapsed() > Duration::from_secs(180);
+              archive.sweep_removed(stopped)?;
+              let sweep_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
+              let after_bytes = file_size(archive_path);
+              let mut sweep_row = Value::Null;
+              if let Ok(conn) = rusqlite::Connection::open(archive_path) {
+                  if let Ok(row) = conn.query_row("SELECT asked,done,ids FROM removed_sweep", [], |r| {
+                      Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                  }) {
+                      sweep_row = json!({"asked": row.0, "done": row.1, "ids": row.2});
+                  }
+              }
+              Ok(json!({
+                  "session_id": huge,
+                  "removed": removed,
+                  "remove_ms": remove_ms,
+                  "messages_left": count,
+                  "appended_hits_left": hits,
+                  "sweep_ms_limited_to_180s": sweep_ms,
+                  "archive_bytes_before": before_bytes,
+                  "archive_bytes_after": after_bytes,
+                  "removed_sweep_row": sweep_row,
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+          
+          fn fingerprint(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Archive::open(archive_path)?;
+              let project0 = "/Users/fictional-dev/projects/project-000".to_string();
+              let mut searches = Map::new();
+              for (name, query, filter) in [
+                  ("rare", "zqxrareneedle", SearchFilter::default()),
+                  ("common", "the", SearchFilter::default()),
+                  ("two", "ab", SearchFilter::default()),
+                  ("phrase", "\"silver lattice orbit\"", SearchFilter::default()),
+                  ("chinese", "星空", SearchFilter::default()),
+                  ("filtered", "the", SearchFilter { agent: Some("claude-code".into()), project: Some(project0), ..Default::default() }),
+              ] {
+                  searches.insert(name.to_string(), search_json(&archive.search_hits(query, &filter)?));
+              }
+              let usage = archive.usage_report(&SessionFilter::default())?;
+              let first = archive.sessions_query(&SessionFilter { limit: Some(200), ..Default::default() })?;
+              let last = archive.sessions_query(&SessionFilter { limit: Some(200), offset: Some(19_800), ..Default::default() })?;
+              let huge = huge_session_id(home)?;
+              let huge_first = archive.messages_page(&huge, 200, 0)?;
+              let huge_end = archive.messages_page(&huge, 200, HUGE_OFFSET)?;
+              let stats = archive.stats()?;
+              Ok(json!({
+                  "stats": {"sessions": stats.sessions, "messages": stats.messages, "search_rows": stats.search_rows, "tool_calls": stats.tool_calls},
+                  "searches": searches,
+                  "usage_report": usage,
+                  "sessions_first_page": first,
+                  "sessions_last_page": last,
+                  "huge_first_page": huge_first,
+                  "huge_end_page": huge_end,
+              }))
+          }
+          ARMRS
+          cat > crates/archive/examples/arm_web.rs <<'ARMWEB'
+          use armillary_model::Session;
+          use orrery_archive::{Archive, SearchFilter, SessionFilter, HIT_END, HIT_START};
+          use serde::Serialize;
+          use serde_json::{json, Value};
+          use std::collections::{BTreeSet, HashMap};
+          use std::error::Error;
+          use std::fs;
+          use std::io::{BufRead, BufReader, Read, Write};
+          use std::net::{TcpListener, TcpStream};
+          use std::path::{Component, Path, PathBuf};
+          use std::sync::Arc;
+          
+          type AnyResult<T> = Result<T, Box<dyn Error>>;
+          
+          #[derive(Serialize)]
+          struct SessionRowOut {
+              #[serde(flatten)]
+              session: Session,
+              display_title: Option<String>,
+              title_source: Option<String>,
+              first_activity_at: Option<i64>,
+              last_activity_at: Option<i64>,
+              pinned: bool,
+          }
+          
+          fn collapse_ws(s: &str) -> String {
+              s.split_whitespace().collect::<Vec<_>>().join(" ")
+          }
+          
+          fn derive_display_title(text: &str) -> Option<String> {
+              let trimmed = text.trim();
+              if trimmed.is_empty() {
+                  return None;
+              }
+              let line = collapse_ws(trimmed.lines().next().unwrap_or(""));
+              let whole = collapse_ws(trimmed);
+              let chars: Vec<char> = whole.chars().collect();
+              let sentence_end = chars
+                  .iter()
+                  .enumerate()
+                  .find(|(i, c)| matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace()))
+                  .map(|(i, _)| i + 1)
+                  .unwrap_or(chars.len());
+              let sentence: String = chars[..sentence_end].iter().collect();
+              let chosen = if line.chars().count() <= sentence.chars().count() { line } else { sentence };
+              let chosen: Vec<char> = chosen.chars().collect();
+              if chosen.len() <= 70 {
+                  return Some(chosen.into_iter().collect());
+              }
+              let budget = 67;
+              let cut = if chosen[budget].is_whitespace() {
+                  budget
+              } else {
+                  chosen[..budget].iter().rposition(|c| c.is_whitespace()).unwrap_or(budget)
+              };
+              let head: String = chosen[..cut].iter().collect();
+              Some(format!("{}...", head.trim_end()))
+          }
+          
+          fn display_titles(archive: &Archive, sessions: &[Session]) -> AnyResult<HashMap<String, (String, String)>> {
+              let mut titles = HashMap::new();
+              let mut need = Vec::new();
+              for session in sessions {
+                  if let Some(title) = session.title.as_ref().filter(|title| !title.trim().is_empty()) {
+                      titles.insert(session.id.clone(), (title.clone(), "native".to_string()));
+                  } else {
+                      need.push(session.id.clone());
+                  }
+              }
+              let refs: Vec<&str> = need.iter().map(String::as_str).collect();
+              for (id, text) in archive.first_user_texts(&refs)? {
+                  if let Some(title) = derive_display_title(&text) {
+                      titles.insert(id, (title, "first_prompt".to_string()));
+                  }
+              }
+              Ok(titles)
+          }
+          
+          fn enrich(archive: &Archive, sessions: Vec<Session>) -> AnyResult<Vec<SessionRowOut>> {
+              let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+              let activity = archive.session_activity(&ids)?;
+              let pinned = archive.pinned_sessions(&ids)?;
+              let mut titles = display_titles(archive, &sessions)?;
+              Ok(sessions
+                  .into_iter()
+                  .map(|session| {
+                      let (display_title, title_source) = titles.remove(&session.id).unzip();
+                      let span = activity.get(&session.id).copied().unwrap_or_default();
+                      SessionRowOut {
+                          pinned: pinned.contains(&session.id),
+                          first_activity_at: span.first_at,
+                          last_activity_at: span.last_at,
+                          display_title,
+                          title_source,
+                          session,
+                      }
+                  })
+                  .collect())
+          }
+          
+          fn split_snippet(snippet: &str) -> (String, Vec<[u32; 2]>) {
+              let mut text = String::with_capacity(snippet.len());
+              let mut ranges = Vec::new();
+              let mut pos = 0u32;
+              let mut open = None;
+              for c in snippet.chars() {
+                  if c == HIT_START {
+                      if open.is_none() {
+                          open = Some(pos);
+                      }
+                  } else if c == HIT_END {
+                      if let Some(start) = open.take() {
+                          if pos > start {
+                              ranges.push([start, pos]);
+                          }
+                      }
+                  } else {
+                      text.push(c);
+                      pos += c.len_utf16() as u32;
+                  }
+              }
+              if let Some(start) = open {
+                  if pos > start {
+                      ranges.push([start, pos]);
+                  }
+              }
+              (text, ranges)
+          }
+          
+          fn opt_string(value: &Value, key: &str) -> Option<String> {
+              value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+          }
+          
+          fn opt_i64(value: &Value, key: &str) -> Option<i64> {
+              value.get(key).and_then(Value::as_i64)
+          }
+          
+          fn opt_u32(value: &Value, key: &str) -> Option<u32> {
+              value.get(key).and_then(Value::as_u64).map(|n| n as u32)
+          }
+          
+          fn opt_bool(value: &Value, key: &str) -> Option<bool> {
+              value.get(key).and_then(Value::as_bool)
+          }
+          
+          fn session_filter(args: &Value) -> AnyResult<SessionFilter> {
+              let empty = json!({});
+              let query = args.get("query").unwrap_or(&empty);
+              let statuses = query.get("statuses").and_then(Value::as_array).map(|items| {
+                  items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+              });
+              Ok(SessionFilter {
+                  agent: opt_string(query, "agent"),
+                  project: opt_string(query, "project"),
+                  from: opt_i64(query, "from"),
+                  to: opt_i64(query, "to"),
+                  status: opt_string(query, "status"),
+                  statuses,
+                  model: opt_string(query, "model"),
+                  limit: opt_u32(query, "limit"),
+                  offset: opt_u32(query, "offset"),
+                  pinned: opt_bool(query, "pinned"),
+              })
+          }
+          
+          fn sessions_answer(archive: &Archive, args: &Value) -> AnyResult<Value> {
+              let filter = session_filter(args)?;
+              let mut page = archive.sessions_query(&filter)?;
+              for session in &mut page.items {
+                  session.usage.observations = Vec::new();
+              }
+              let items = enrich(archive, page.items)?;
+              Ok(json!({"items": items, "total": page.total, "limit": page.limit, "offset": page.offset}))
+          }
+          
+          fn session_get_answer(archive: &Archive, args: &Value) -> AnyResult<Value> {
+              let id = args.get("id").and_then(Value::as_str).ok_or("missing id")?;
+              let session = archive.get_session(id)?.ok_or_else(|| format!("session not found: {id}"))?;
+              Ok(serde_json::to_value(enrich(archive, vec![session])?.remove(0))?)
+          }
+          
+          fn search_answer(archive: &Archive, args: &Value) -> AnyResult<Value> {
+              let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
+              let query = input.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
+              let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 200) as u32;
+              let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as u32;
+              let filter = SearchFilter {
+                  agent: opt_string(&input, "agent"),
+                  project: opt_string(&input, "project"),
+                  from: opt_i64(&input, "from"),
+                  to: opt_i64(&input, "to"),
+                  limit: Some(limit + 1),
+                  offset: Some(offset),
+              };
+              let found = archive.search_hits(&query, &filter)?;
+              let mut rows = found.hits;
+              let has_more = rows.len() > limit as usize;
+              rows.truncate(limit as usize);
+              let idset: BTreeSet<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
+              let ids: Vec<&str> = idset.into_iter().collect();
+              let sessions = archive.session_heads(&ids)?;
+              let pinned = archive.pinned_sessions(&ids)?;
+              let full: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+              let fullrefs: Vec<&str> = full.iter().map(String::as_str).collect();
+              let prompts = archive.first_user_texts(&fullrefs).unwrap_or_default();
+              let mut items = Vec::new();
+              for row in rows {
+                  let row_session_id = row.session_id.clone();
+                  let row_pinned = pinned.contains(&row_session_id);
+                  let session = sessions.get(&row_session_id);
+                  let (text, highlights) = split_snippet(&row.snippet);
+                  let native = session.and_then(|s| s.title.clone()).filter(|title| !title.trim().is_empty());
+                  let display = native.clone().or_else(|| prompts.get(&row.session_id).and_then(|text| derive_display_title(text)));
+                  items.push(json!({
+                      "session_id": row_session_id,
+                      "message_id": row.message_id,
+                      "seq": row.seq,
+                      "block_index": row.block_index,
+                      "kind": row.kind,
+                      "at": row.at,
+                      "score": row.score,
+                      "text": text,
+                      "highlights": highlights,
+                      "agent_id": session.map(|s| s.agent_id.clone()).unwrap_or_default(),
+                      "project_root": session.and_then(|s| s.project_root.clone()),
+                      "session_title": session.and_then(|s| s.title.clone()),
+                      "session_display_title": display,
+                      "session_started_at": session.and_then(|s| s.started_at),
+                      "pinned": row_pinned,
+                  }));
+              }
+              Ok(json!({"items": items, "limit": limit, "offset": offset, "has_more": has_more, "newest_first": found.newest_first}))
+          }
+          
+          fn invoke_answer(archive: &Archive, outdir: &Path, tour: &str, command: &str, args: &Value) -> AnyResult<Value> {
+              match command {
+                  "capture_config" => Ok(Value::String(tour.to_string())),
+                  "capture_snapshot" => {
+                      let name = args.get("name").and_then(Value::as_str).unwrap_or("snapshot");
+                      let path = outdir.join(format!("{name}.png"));
+                      fs::write(&path, b"armillary-scale-no-picture")?;
+                      Ok(Value::String(path.to_string_lossy().into_owned()))
+                  }
+                  "capture_report" => {
+                      let text = args.get("json").and_then(Value::as_str).unwrap_or("{}");
+                      fs::write(outdir.join("report.json"), text)?;
+                      Ok(Value::Null)
+                  }
+                  "capture_resize" | "capture_quit" | "ui_trace" | "services_start" | "firstrun_fps_report" => Ok(Value::Null),
+                  "sessions_query" => sessions_answer(archive, args),
+                  "usage_report" => {
+                      let mut filter = session_filter(args)?;
+                      filter.limit = None;
+                      filter.offset = None;
+                      Ok(serde_json::to_value(archive.usage_report(&filter)?)?)
+                  }
+                  "projects_list" => Ok(serde_json::to_value(archive.projects()?)?),
+                  "search" => search_answer(archive, args),
+                  "session_get" => session_get_answer(archive, args),
+                  "session_pin_set" => Ok(Value::Null),
+                  "messages_page" => {
+                      let id = args.get("id").and_then(Value::as_str).ok_or("missing id")?;
+                      let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as u32;
+                      let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as u32;
+                      Ok(serde_json::to_value(archive.messages_page(id, limit, offset)?)?)
+                  }
+                  "agents_list" => Ok(serde_json::to_value(archive.agents()?)?),
+                  "config_list" => Ok(json!({"agents": []})),
+                  "live_list" => Ok(json!([])),
+                  "live_scan_ready" => Ok(Value::Bool(true)),
+                  "archive_status" => Ok(json!({"ok": true, "message": null, "canMoveAside": false})),
+                  "display_context" => Ok(json!({"home": null, "home_canonical": null})),
+                  "import_diagnostics" => Ok(json!([])),
+                  "aider_project_files_status" => Ok(Value::Bool(false)),
+                  "firstrun_status" => Ok(json!({"consented": true, "completed": true})),
+                  "firstrun_fps_enabled" => Ok(Value::Bool(false)),
+                  other if other.starts_with("plugin:") => Ok(Value::Null),
+                  other => Err(format!("unknown command {other}").into()),
+              }
+          }
+          
+          
+          fn url_decode(input: &str) -> String {
+              let bytes = input.as_bytes();
+              let mut out = Vec::with_capacity(bytes.len());
+              let mut index = 0;
+              while index < bytes.len() {
+                  if bytes[index] == b'%' && index + 2 < bytes.len() {
+                      if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                          if let Ok(value) = u8::from_str_radix(hex, 16) {
+                              out.push(value);
+                              index += 3;
+                              continue;
+                          }
+                      }
+                  }
+                  out.push(bytes[index]);
+                  index += 1;
+              }
+              String::from_utf8_lossy(&out).into_owned()
+          }
+          
+          fn response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) -> AnyResult<()> {
+              let head = format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+              stream.write_all(head.as_bytes())?;
+              stream.write_all(body)?;
+              Ok(())
+          }
+          
+          fn static_path(dist: &Path, raw: &str) -> Option<PathBuf> {
+              let raw = raw.split('?').next().unwrap_or(raw);
+              let raw = if raw == "/" { "/index.html" } else { raw };
+              let mut out = dist.to_path_buf();
+              for part in Path::new(raw.trim_start_matches('/')).components() {
+                  match part {
+                      Component::Normal(part) => out.push(part),
+                      _ => return None,
+                  }
+              }
+              if out.is_file() {
+                  Some(out)
+              } else {
+                  let index = dist.join("index.html");
+                  index.is_file().then_some(index)
+              }
+          }
+          
+          fn handle(stream: TcpStream, archive: &Arc<Archive>, dist: &Path, outdir: &Path, tour: &str) -> AnyResult<()> {
+              let mut write = stream.try_clone()?;
+              let mut reader = BufReader::new(stream);
+              let mut request = String::new();
+              reader.read_line(&mut request)?;
+              let mut parts = request.split_whitespace();
+              let method = parts.next().unwrap_or("");
+              let path = parts.next().unwrap_or("/");
+              let mut length = 0usize;
+              loop {
+                  let mut line = String::new();
+                  reader.read_line(&mut line)?;
+                  if line.trim().is_empty() {
+                      break;
+                  }
+                  if let Some((name, value)) = line.split_once(':') {
+                      if name.eq_ignore_ascii_case("content-length") {
+                          length = value.trim().parse().unwrap_or(0);
+                      }
+                  }
+              }
+              let mut body = vec![0u8; length];
+              reader.read_exact(&mut body)?;
+              if method == "POST" {
+                  if let Some(command) = path.strip_prefix("/__invoke/") {
+                      let command = &url_decode(command);
+                      let args: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                      return match invoke_answer(archive, outdir, tour, command, &args) {
+                          Ok(value) => response(&mut write, "200 OK", "application/json", value.to_string().as_bytes()),
+                          Err(error) => response(&mut write, "500 Internal Server Error", "application/json", json!({"code":"error","message":error.to_string()}).to_string().as_bytes()),
+                      };
+                  }
+              }
+              if method == "GET" {
+                  if let Some(file) = static_path(dist, path) {
+                      let bytes = fs::read(&file)?;
+                      let content_type = match file.extension().and_then(|e| e.to_str()) {
+                          Some("html") => "text/html",
+                          Some("js") => "application/javascript",
+                          Some("css") => "text/css",
+                          Some("svg") => "image/svg+xml",
+                          Some("png") => "image/png",
+                          Some("woff2") => "font/woff2",
+                          _ => "application/octet-stream",
+                      };
+                      return response(&mut write, "200 OK", content_type, &bytes);
+                  }
+              }
+              response(&mut write, "404 Not Found", "text/plain", b"not found")
+          }
+          
+          fn main() -> AnyResult<()> {
+              let args: Vec<String> = std::env::args().collect();
+              if args.len() != 5 {
+                  return Err("usage: arm_web ARCHIVE DIST OUTDIR TOURJSON".into());
+              }
+              let archive = Arc::new(Archive::open(Path::new(&args[1]))?);
+              let dist = PathBuf::from(&args[2]);
+              let outdir = PathBuf::from(&args[3]);
+              fs::create_dir_all(&outdir)?;
+              let tour = fs::read_to_string(&args[4])?;
+              let listener = TcpListener::bind("127.0.0.1:8787")?;
+              println!("ready 127.0.0.1:8787");
+              for stream in listener.incoming() {
+                  match stream {
+                      Ok(stream) => {
+                          let archive = archive.clone();
+                          let dist = dist.clone();
+                          let outdir = outdir.clone();
+                          let tour = tour.clone();
+                          std::thread::spawn(move || {
+                              let _ = handle(stream, &archive, &dist, &outdir, &tour);
+                          });
+                      }
+                      Err(_) => break,
+                  }
+              }
+              Ok(())
+          }
+          ARMWEB
+          cat > /tmp/patch-web-bridge.py <<'PATCHWEB'
+          import re
+          from pathlib import Path
+          
+          candidates = [Path('app/node_modules/@tauri-apps/api/core.js'), Path('node_modules/@tauri-apps/api/core.js')]
+          core = next((path for path in candidates if path.is_file()), None)
+          if core is None:
+              raise SystemExit('@tauri-apps/api/core.js not found')
+          s = core.read_text()
+          old_transform = re.compile(r'function transformCallback\(callback, once = false\) \{\s*return window\.__TAURI_INTERNALS__\.transformCallback\(callback, once\);\s*\}')
+          new_transform = '''function transformCallback(callback, once = false) {
+            const id = Math.floor(Math.random() * 2000000000);
+            const key = `_${id}`;
+            window[key] = (...args) => {
+              if (once) delete window[key];
+              callback(...args);
+            };
+            return id;
+          }'''
+          s, n1 = old_transform.subn(new_transform, s, count=1)
+          old_invoke = re.compile(r'async function invoke\(cmd, args = \{\}, options\) \{\s*return window\.__TAURI_INTERNALS__\.invoke\(cmd, args, options\);\s*\}')
+          new_invoke = '''window.__armInvokePending = window.__armInvokePending || 0;
+          window.__armillaryScaleWaitIdle = async function () {
+            while ((window.__armInvokePending || 0) > 0) {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+          };
+          window.__armillaryScaleFolioEnd = async function () {
+            const el = document.querySelector('[data-folio-scroll]');
+            if (!el) throw new Error('folio scroll element is missing');
+            el.scrollTop = el.scrollHeight;
+            for (let i = 0; i < 6; i += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
+          };
+          window.__armillaryScaleChoose = async function (index, value) {
+            const el = document.querySelectorAll('select')[index];
+            if (!el) throw new Error(`select ${index} is missing`);
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, value);
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            await window.__armillaryScaleWaitIdle();
+          };
+          async function invoke(cmd, args = {}, options) {
+            window.__armInvokePending += 1;
+            try {
+              const response = await fetch(`/__invoke/${encodeURIComponent(cmd)}`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(args || {}),
+              });
+              const text = await response.text();
+              const data = text ? JSON.parse(text) : null;
+              if (!response.ok) throw data;
+              return data;
+            } finally {
+              window.__armInvokePending -= 1;
+            }
+          }'''
+          s, n2 = old_invoke.subn(new_invoke, s, count=1)
+          if n1 != 1 or n2 != 1:
+              raise SystemExit(f'core.js patch failed transform={n1} invoke={n2}')
+          core.write_text(s)
+          
+          index = Path('app/index.html')
+          s = index.read_text()
+          needle = '<script type="module" src="/src/main.tsx"></script>'
+          inject = '<script>window.__TAURI_INTERNALS__={invoke:function(){},transformCallback:function(){return 0}};window.__ARMILLARY_NOW__=1798653600000;</script>\n    ' + needle
+          if '__TAURI_INTERNALS__' not in s:
+              if needle not in s:
+                  raise SystemExit('index.html module script not found')
+              s = s.replace(needle, inject, 1)
+              index.write_text(s)
+          print('web bridge patched')
+          PATCHWEB
+          cat > /tmp/measure-web.mjs <<'MEASUREWEB'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { spawn } from "node:child_process";
+          
+          const [serverBin, archive, dist, outdir, tour] = process.argv.slice(2);
+          if (!serverBin || !archive || !dist || !outdir || !tour) {
+            console.error("usage: node measure-web.mjs SERVER ARCHIVE DIST OUTDIR TOUR");
+            process.exit(64);
+          }
+          fs.mkdirSync(outdir, { recursive: true });
+          fs.rmSync(path.join(outdir, "report.json"), { force: true });
+          
+          function rssMb(pid) {
+            try {
+              const line = fs.readFileSync(`/proc/${pid}/status`, "utf8").split("\n").find((x) => x.startsWith("VmRSS:"));
+              return line ? Math.round((Number(line.split(/\s+/)[1]) / 1024) * 10) / 10 : null;
+            } catch {
+              return null;
+            }
+          }
+          
+          const server = spawn(serverBin, [archive, dist, outdir, tour], { stdio: ["ignore", "pipe", "pipe"] });
+          let serverOut = "";
+          server.stdout.on("data", (d) => { serverOut += d; });
+          server.stderr.on("data", (d) => { serverOut += d; });
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`web server did not start: ${serverOut}`)), 10000);
+            server.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+            server.once("exit", (code) => { clearTimeout(timer); reject(new Error(`web server exited ${code}: ${serverOut}`)); });
+          });
+          
+          const { chromium } = await import("playwright");
+          const executablePath = process.env.CHROME_PATH || undefined;
+          const browser = await chromium.launch({ headless: true, executablePath });
+          let status = 0;
+          try {
+            const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+            const errors = [];
+            const remember = (line) => { if (errors.length < 100) errors.push(line); };
+            page.on("pageerror", (e) => remember(`pageerror: ${e.message}`));
+            page.on("console", (m) => { if (m.type() === "error") remember(`console: ${m.text()}`); });
+            page.on("requestfailed", (r) => remember(`requestfailed: ${r.url()} ${r.failure()?.errorText || ""}`));
+            page.on("response", (r) => { if (r.status() >= 400) remember(`http ${r.status()}: ${r.url()}`); });
+            const navigationStarted = Date.now();
+            await page.goto("http://127.0.0.1:8787/", { waitUntil: "domcontentloaded", timeout: 30000 });
+            const domContentLoadedMs = Date.now() - navigationStarted;
+            const reportPath = path.join(outdir, "report.json");
+            const start = Date.now();
+            while (!fs.existsSync(reportPath)) {
+              if (Date.now() - start > 600000) throw new Error("timed out waiting for the capture report");
+              await page.waitForTimeout(500);
+            }
+            await page.waitForTimeout(300);
+            const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+            report.browserConsoleErrors = errors;
+            try {
+              const browserNowMs = await page.evaluate(() => performance.now());
+              const captureStartMs = browserNowMs - report.totalMs;
+              const firstRowsMs = captureStartMs + (report.steps?.[0]?.ms || 0) + (report.steps?.[1]?.ms || 0);
+              report.startup = {
+                domContentLoadedMs,
+                captureStartMs: Math.round(captureStartMs),
+                navigationToFirstAlmanacRowsMs: Math.round(firstRowsMs),
+              };
+            } catch (error) {
+              report.startupError = String(error);
+            }
+            report.processes = {
+              webServerRssMb: rssMb(server.pid),
+              browserMainRssMb: browser.process?.()?.pid ? rssMb(browser.process().pid) : null,
+            };
+            try {
+              report.domState = await page.evaluate(() => {
+                const folio = document.querySelector(".folio-view");
+                return {
+                  folioState: folio?.getAttribute("data-folio-state") ?? null,
+                  folioText: folio?.textContent?.slice(0, 1200) ?? null,
+                  folioRows: document.querySelectorAll(".folio-row").length,
+                  almanacRows: document.querySelectorAll('[data-testid="almanac-session-item"]').length,
+                  rootChildren: document.querySelector("#root")?.children.length ?? 0,
+                  bodyText: document.body?.innerText?.slice(0, 1200) ?? null,
+                };
+              });
+            } catch (error) {
+              report.domStateError = String(error);
+            }
+            fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
+            console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, startup: report.startup, steps: report.steps, browserConsoleErrors: report.browserConsoleErrors, domState: report.domState }, null, 2));
+            if (!report.ok) status = 1;
+          } catch (error) {
+            console.error(error.stack || String(error));
+            status = 1;
+          } finally {
+            await browser.close().catch(() => {});
+            server.kill("SIGKILL");
+          }
+          process.exit(status);
+          MEASUREWEB
+          cat > /tmp/arm-scale-tour.json <<'WEBTOUR'
+          {
+            "version": 1,
+            "name": "arm-scale-web",
+            "timeoutMs": 600000,
+            "readySelector": "#root > *",
+            "steps": [
+              {
+                "op": "navigate",
+                "view": "almanac"
+              },
+              {
+                "op": "waitFor",
+                "selector": "[data-testid=\"almanac-session-item\"]",
+                "timeoutMs": 180000
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "key",
+                "key": "End",
+                "selector": "[data-testid=\"almanac-session-item\"]"
+              },
+              {
+                "op": "waitFrames",
+                "frames": 5
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  0,
+                  "claude-code"
+                ]
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  1,
+                  "/Users/fictional-dev/projects/project-000"
+                ]
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleChoose",
+                "args": [
+                  2,
+                  "claude-opus-4"
+                ]
+              },
+              {
+                "op": "navigate",
+                "view": "search"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "zqxrareneedle",
+                "delayMs": 5,
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "the",
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "ab",
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "\"silver lattice orbit\"",
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "星空",
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "type",
+                "selector": "input[type=\"search\"]",
+                "text": "zqxrarene",
+                "delayMs": 20,
+                "clear": true
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "click",
+                "selector": "[data-view-key=\"folio\"]"
+              },
+              {
+                "op": "waitFor",
+                "selector": ".folio-row",
+                "timeoutMs": 90000
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleWaitIdle"
+              },
+              {
+                "op": "hook",
+                "name": "__armillaryScaleFolioEnd"
+              },
+              {
+                "op": "waitFrames",
+                "frames": 5
+              },
+              {
+                "op": "quit",
+                "code": 0
+              }
+            ]
+          }
+          WEBTOUR
+          python3 - <<'PY'
+          import ast
+          ast.parse(open('/tmp/make-heavy-home.py').read())
+          print('maker syntax ok')
+          PY
+
+      - name: Prove the importer regression test red then green
+        run: |
+          cp crates/adapters/src/engine.rs /tmp/arm-scale-engine-repaired.rs
+          cp crates/adapters/src/watched.rs /tmp/arm-scale-watched-repaired.rs
+          git fetch --depth=12 origin proof/arm-scale-1
+          git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/engine.rs > crates/adapters/src/engine.rs
+          git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/watched.rs > crates/adapters/src/watched.rs
+          if cargo test -p orrery-adapters --test arm_scale_regressions > /tmp/arm-scale-test-red.log 2>&1; then
+            echo 'the regression test unexpectedly passed on the base importer'
+            cat /tmp/arm-scale-test-red.log
+            exit 1
+          fi
+          cat /tmp/arm-scale-test-red.log
+          grep -q 'an unchanged file was normalized again' /tmp/arm-scale-test-red.log
+          grep -q 'the whole history arrived in one part' /tmp/arm-scale-test-red.log
+          cp /tmp/arm-scale-engine-repaired.rs crates/adapters/src/engine.rs
+          cp /tmp/arm-scale-watched-repaired.rs crates/adapters/src/watched.rs
+          cargo test -p orrery-adapters --test arm_scale_regressions 2>&1 | tee /tmp/arm-scale-test-green.log
+
+      - name: Build the measurement harness
+        run: cargo build --release -p orrery-archive --example arm_scale --example arm_web
+
+      - name: Smoke import a small invented home
+        run: |
+          rm -rf /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke.sqlite3-wal /tmp/arm-scale-smoke.sqlite3-shm
+          python3 /tmp/make-heavy-home.py /tmp/arm-scale-smoke-home --small
+          ./target/release/examples/arm_scale import /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke-import.json
+          cat /tmp/arm-scale-smoke-import.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-smoke-import.json'))
+          assert d['stats']['sessions'] > 0, d
+          assert d['stats']['messages'] > 0, d
+          print('smoke import ok')
+          PY
+          rm -rf /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke.sqlite3-wal /tmp/arm-scale-smoke.sqlite3-shm /tmp/arm-scale-smoke-import.json
+
+      - name: Make the two year invented home
+        run: |
+          rm -rf /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive.sqlite3-wal /tmp/arm-scale-archive.sqlite3-shm
+          df -k /tmp
+          /usr/bin/time -v python3 /tmp/make-heavy-home.py /tmp/arm-scale-heavy-home 2>/tmp/arm-scale-generate.time | tee /tmp/arm-scale-generate.out
+          cat /tmp/arm-scale-generate.time
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-heavy-home/heavy-manifest.json'))
+          print('sessions in manifest', len(d['sessions']))
+          print('messages in manifest', d['expected_file_messages'])
+          assert len(d['sessions']) == 20000, len(d['sessions'])
+          assert d['expected_file_messages'] == 1500000, d['expected_file_messages']
+          PY
+          du -sh /tmp/arm-scale-heavy-home
+          df -k /tmp
+          avail_kb=$(df -k /tmp | tail -1 | awk '{print $4}')
+          test "$avail_kb" -gt 9000000
+
+      - name: First import
+        run: |
+          /usr/bin/time -v ./target/release/examples/arm_scale import /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-import.json 2>/tmp/arm-scale-import.time
+          cat /tmp/arm-scale-import.time
+          cat /tmp/arm-scale-import.json
+          python3 - <<'PY'
+          import json, os
+          d=json.load(open('/tmp/arm-scale-import.json'))
+          print('stats', d['stats'])
+          assert d['stats']['sessions'] == 20000, d['stats']
+          assert d['stats']['messages'] == 1500000, d['stats']
+          size=os.path.getsize('/tmp/arm-scale-archive.sqlite3')
+          print('archive bytes', size)
+          assert 4_000_000_000 <= size <= 6_500_000_000, size
+          PY
+          df -k /tmp
+
+      - name: Measure a start where nothing changed
+        run: |
+          /usr/bin/time -v ./target/release/examples/arm_scale unchanged /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-unchanged.json 2>/tmp/arm-scale-unchanged.time
+          cat /tmp/arm-scale-unchanged.time
+          cat /tmp/arm-scale-unchanged.json
+
+      - name: Measure the base archive
+        run: |
+          ./target/release/examples/arm_scale measure /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-measure.json
+          cat /tmp/arm-scale-measure.json
+
+      - name: Append one message and measure its import
+        run: |
+          python3 /tmp/make-heavy-home.py /tmp/arm-scale-heavy-home --append-live
+          ./target/release/examples/arm_scale update /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-update.json
+          cat /tmp/arm-scale-update.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-update.json'))
+          assert d['hits'] >= 1, d
+          PY
+
+      - name: Write the result fingerprint
+        run: |
+          ./target/release/examples/arm_scale fingerprint /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-fingerprint.json
+          python3 - <<'PY'
+          import json, os
+          d=json.load(open('/tmp/arm-scale-fingerprint.json'))
+          print('fingerprint stats', d['stats'], 'bytes', os.path.getsize('/tmp/arm-scale-fingerprint.json'))
+          PY
+
+      - name: Remove the large input before the cleanup measurement
+        run: |
+          cp target/release/examples/arm_scale /tmp/arm_scale_bin
+          cp target/release/examples/arm_web /tmp/arm_web_bin
+          python3 - <<'PY'
+          import sqlite3
+          conn = sqlite3.connect('/tmp/arm-scale-archive.sqlite3')
+          print('checkpoint', conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall())
+          conn.close()
+          PY
+          cp /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive-preremove.sqlite3
+          rm -rf target /tmp/arm-scale-heavy-home/.claude /tmp/arm-scale-heavy-home/.codex /tmp/arm-scale-heavy-home/.gemini /tmp/arm-scale-heavy-home/.local
+          df -k /tmp
+
+      - name: Measure removing one chat and the cleanup
+        run: |
+          /usr/bin/time -v /tmp/arm_scale_bin remove /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-remove.json 2>/tmp/arm-scale-remove.time || { status=$?; cat /tmp/arm-scale-remove.time; exit $status; }
+          cat /tmp/arm-scale-remove.time
+          cat /tmp/arm-scale-remove.json
+          df -k /tmp
+
+      - name: Compress the archive for later runs
+        run: |
+          if command -v zstd >/dev/null 2>&1; then
+            zstd -q -T0 -3 -f /tmp/arm-scale-archive-preremove.sqlite3 -o /tmp/arm-scale-archive.sqlite3.zst
+          else
+            gzip -c -3 /tmp/arm-scale-archive-preremove.sqlite3 > /tmp/arm-scale-archive.sqlite3.zst
+          fi
+          ls -l /tmp/arm-scale-archive-preremove.sqlite3 /tmp/arm-scale-archive.sqlite3.zst
+          df -k /tmp
+
+      - name: Measure the real web interface
+        run: |
+          npm ci --no-audit --no-fund
+          python3 /tmp/patch-web-bridge.py
+          VITE_ARMILLARY_CAPTURE=1 npm run build --workspace orrery-app
+          if command -v google-chrome >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"; fi
+          if command -v chromium >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v chromium)" >> "$GITHUB_ENV"; fi
+          if [ -z "${CHROME_PATH:-}" ]; then (cd app && npx playwright install chromium); fi
+          ln -sfn "$PWD/node_modules" /tmp/node_modules
+          measure_status=0
+          node /tmp/measure-web.mjs /tmp/arm_web_bin /tmp/arm-scale-archive-preremove.sqlite3 app/dist /tmp/arm-scale-web /tmp/arm-scale-tour.json || measure_status=$?
+          if [ -f /tmp/arm-scale-web/report.json ]; then cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json; fi
+          exit "$measure_status"
+
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-scale-measurements
+          path: |
+            /tmp/arm-scale-*.json
+            /tmp/arm-scale-*.time
+            /tmp/arm-scale-generate.out
+            /tmp/arm-scale-web-report.json
+            /tmp/arm-scale-test-red.log
+            /tmp/arm-scale-test-green.log
+          if-no-files-found: error
+
+      - name: Upload the compressed archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-scale-archive-zst
+          path: /tmp/arm-scale-archive.sqlite3.zst
+          if-no-files-found: error
