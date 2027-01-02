@@ -552,7 +552,9 @@ jobs:
             page.on("console", (m) => { if (m.type() === "error") remember(`console: ${m.text()}`); });
             page.on("requestfailed", (r) => remember(`requestfailed: ${r.url()} ${r.failure()?.errorText || ""}`));
             page.on("response", (r) => { if (r.status() >= 400) remember(`http ${r.status()}: ${r.url()}`); });
+            const navigationStarted = Date.now();
             await page.goto("http://127.0.0.1:8787/", { waitUntil: "domcontentloaded", timeout: 30000 });
+            const domContentLoadedMs = Date.now() - navigationStarted;
             const reportPath = path.join(outdir, "report.json");
             const start = Date.now();
             while (!fs.existsSync(reportPath)) {
@@ -562,6 +564,18 @@ jobs:
             await page.waitForTimeout(300);
             const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
             report.browserConsoleErrors = errors;
+            try {
+              const browserNowMs = await page.evaluate(() => performance.now());
+              const captureStartMs = browserNowMs - report.totalMs;
+              const firstRowsMs = captureStartMs + (report.steps?.[0]?.ms || 0) + (report.steps?.[1]?.ms || 0);
+              report.startup = {
+                domContentLoadedMs,
+                captureStartMs: Math.round(captureStartMs),
+                navigationToFirstAlmanacRowsMs: Math.round(firstRowsMs),
+              };
+            } catch (error) {
+              report.startupError = String(error);
+            }
             report.processes = {
               webServerRssMb: rssMb(server.pid),
               browserMainRssMb: browser.process?.()?.pid ? rssMb(browser.process().pid) : null,
@@ -582,7 +596,7 @@ jobs:
               report.domStateError = String(error);
             }
             fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
-            console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, steps: report.steps, browserConsoleErrors: report.browserConsoleErrors, domState: report.domState }, null, 2));
+            console.log(JSON.stringify({ ok: report.ok, error: report.error, totalMs: report.totalMs, startup: report.startup, steps: report.steps, browserConsoleErrors: report.browserConsoleErrors, domState: report.domState }, null, 2));
             if (!report.ok) status = 1;
           } catch (error) {
             console.error(error.stack || String(error));
