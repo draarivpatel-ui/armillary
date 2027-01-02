@@ -220,6 +220,28 @@ describe("watchLiveModel while the archive is busy", () => {
     expect(models.at(-1)?.sessions[1].turns).toBe(9);
   });
 
+  it("retries a missing title on that chat's next state change without polling the others", async () => {
+    const list = Array.from({ length: 300 }, (_, i) => ({ ...live(`chat-${i}`, "working"), expires_at: 900001 }));
+    for (const chat of list) failedLookups.set(chat.session_id, { code: "not_found" });
+    const requests = () => mockCall.mock.calls.filter(([cmd]) => cmd === "session_get").length;
+    update(list);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(300);
+    // A second app imported this chat. Local replay of the same file sends no notice.
+    failedLookups.delete("chat-0");
+    update(list.map((chat) => ({ ...chat, observed_at: 2 })));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(300);
+    update([{ ...list[0], state: "idle" }, ...list.slice(1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(301);
+    await answer("chat-0", { ...row("chat-0"), turns: 1 });
+    expect(models.at(-1)?.sessions[0]).toMatchObject({ title: "Title of chat-0", turns: 1, archived: true });
+    update([{ ...list[0], state: "waiting" }, ...list.slice(1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(301);
+  });
+
   it("does not cache a late answer across an import or a removal", async () => {
     const chat = { ...live("one", "done"), expires_at: 900001 };
     update([chat]);
