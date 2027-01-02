@@ -28,19 +28,16 @@ fn open_paths_of(pid: u32) -> Option<Vec<PathBuf>> {
     const INFO_SIZE: i32 = 1200;
     const PATH_AT: usize = 176;
 
-    let needed = unsafe { proc_pidinfo(pid as i32, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return None;
-    }
-    let mut fds = vec![0u8; needed as usize];
-    let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDLISTFDS, 0, fds.as_mut_ptr(), needed) };
+    // Room for 4096 descriptors, far past what a chat window holds: the call writes what fits.
+    let mut fds = vec![0u8; 4096 * 8];
+    let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDLISTFDS, 0, fds.as_mut_ptr(), fds.len() as i32) };
     if got <= 0 {
         return None;
     }
     let mut paths = Vec::new();
     for entry in fds[..got as usize].chunks_exact(8) {
-        let fd = i32::from_ne_bytes(entry[0..4].try_into().ok()?);
-        let fd_type = u32::from_ne_bytes(entry[4..8].try_into().ok()?);
+        let fd = i32::from_ne_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let fd_type = u32::from_ne_bytes([entry[4], entry[5], entry[6], entry[7]]);
         if fd_type != PROX_FDTYPE_VNODE {
             continue;
         }
@@ -7428,8 +7425,7 @@ mod tests {
         let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
         add_text(&path, &codex_question("q1"), now);
         let mut window = codex_window("/proj", before(now, 600));
-        let native = expected_codex_session_id(&codex_claim_detector(dir.path(), vec![]), &path, "chat");
-        window.resume = Some(ResumeTarget::Session(native));
+        window.resume = Some(ResumeTarget::Session("chat".to_string()));
         let mut detector = codex_claim_detector(dir.path(), vec![window]);
         detector.open_files_of = Box::new(|_| None);
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
@@ -7459,7 +7455,7 @@ mod tests {
         assert_ne!(detector.scan(ms(now))[0].state, LiveState::Waiting, "the server only began earlier");
     }
 
-    /// Where open files cannot be told at all — a call refused, a system without a way — the chat
+    /// Where open files cannot be told at all, a call refused or a system without a way, the chat
     /// stays exactly what it was before questions were read: unknown after two quiet minutes.
     #[test]
     fn a_codex_question_without_proof_stays_what_it_was_before_questions_were_read() {
@@ -7486,9 +7482,15 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        // Give the shell a moment to open the file before the probe looks.
-        std::thread::sleep(Duration::from_millis(300));
-        let paths = open_paths_of(child.id());
+        // The shell needs a moment to open the file; look again until it has had it.
+        let mut paths = None;
+        for _ in 0..20 {
+            paths = open_paths_of(child.id());
+            if paths.as_ref().is_some_and(|paths| paths.iter().any(|open| *open == canonical)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let mut child = child;
         let _ = child.kill();
         assert!(paths.as_ref().is_some_and(|paths| paths.iter().any(|open| *open == canonical)), "the held file is seen");
@@ -7555,8 +7557,13 @@ mod tests {
         add_text(&compacted, "{\"type\":\"compacted\",\"payload\":{\"replacement_history\":[]}}\n", now);
         add_codex_events(&compacted, &["task_started"], now);
         // A helper chat still at work beside a finished one: a turn of codex exec, open while it runs.
-        let helper = codex_home(dir.path(), "sessions", "helper", "/proj", 0, &[]);
-        add_text(&helper, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_attribution\":{\"turn_trigger\":\"exec\"}}}\n", now);
+        let helper = codex_home(dir.path(), "sessions", "helper", "/proj", 0, &["task_started"]);
+        let mut text = fs::read_to_string(&helper).unwrap();
+        text = text.replace(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_attribution\":{\"turn_trigger\":\"exec\"}}}",
+        );
+        fs::write(&helper, text).unwrap();
         let window = codex_window("/proj", before(now, 600));
         let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), window]);
         let list = detector.scan(ms(now));
