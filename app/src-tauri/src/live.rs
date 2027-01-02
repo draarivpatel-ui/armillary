@@ -10,7 +10,6 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
-
 pub const BUILTIN_CLAUDE_CODE: &str = include_str!("../../../crates/adapters/src/builtins/claude-code.toml");
 pub const BUILTIN_CODEX_CLI: &str = include_str!("../../../crates/adapters/src/builtins/codex-cli.toml");
 
@@ -472,6 +471,17 @@ impl CodexTurn {
     /// Long output can lie between the start and now, so a larger part of the file is read when the
     /// end of it names neither. `before` is the place in a file that only grew since.
     fn read(path: &Path, before: Option<Self>) -> Option<Self> {
+        Self::read_with_widening(path, before, true)
+    }
+
+    /// The fresh-file check at a look never goes past the last 64 KB. An unchanged fresh file is
+    /// read again because a coarse clock can hide a write, and the wide look would cost up to
+    /// 16 MB every two seconds for no new fact. Once the stamp is old the wide look runs once.
+    fn read_at_look(path: &Path, before: Option<Self>, fresh: bool) -> Option<Self> {
+        Self::read_with_widening(path, before, !fresh)
+    }
+
+    fn read_with_widening(path: &Path, before: Option<Self>, widening: bool) -> Option<Self> {
         let mut file = open_history_file(path)?;
         let len = file.metadata().ok()?.len();
         let before = before.filter(|before| {
@@ -486,12 +496,13 @@ impl CodexTurn {
             read_to: 0,
             mark: Vec::new(),
         });
-        for window in [64 << 10, 1 << 20, 16 << 20] {
+        let windows: &[u64] = if widening { &[64 << 10, 1 << 20, 16 << 20] } else { &[64 << 10] };
+        for &window in windows {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
             let found = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
-                scan if scan.turn == Turn::NotKnown && from > start.read_to && window < 16 << 20 => continue,
+                scan if scan.turn == Turn::NotKnown && widening && from > start.read_to && window < 16 << 20 => continue,
                 scan => scan,
             };
             let mark = if lines.is_empty() && from == start.read_to {
@@ -525,60 +536,47 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
 /// The state of the last turn in these lines, its calls without an output, and whether it is one
 /// of `codex exec`. `before` is what is known of the lines in front of them, if anything is.
 fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
-    let mut answered: HashSet<String> = HashSet::new();
-    // The calls without an output, as met backwards.
-    let mut open: Vec<String> = Vec::new();
-    let mut end_seen = false;
-    let mut hit_start = false;
-    let mut exec = false;
+    let mut answered = HashSet::new();
+    let mut open = Vec::new();
+    // Input or context means a turn began, even when Codex 0.50 to 0.99 write no start event.
+    // Whether it has ended can be unknowable then; the open reading is the safe side.
+    let mut implicit_turn = false;
     for line in lines.rsplit(|byte| *byte == b'\n') {
         let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
             continue;
         };
-        let kind = payload.payload_type.as_deref().unwrap_or_default();
+        let PayloadTypeProbe { payload_type, call_id, turn_attribution, .. } = payload;
+        let kind = payload_type.as_deref().unwrap_or_default();
         match record.as_str() {
             "event_msg" if kind == "task_started" || kind == "turn_started" => {
-                let trigger = payload.turn_attribution.as_ref().and_then(|turn| turn.get("turn_trigger"));
-                exec = trigger.is_some_and(|trigger| trigger == "exec");
-                hit_start = true;
-                break;
+                let trigger = turn_attribution.as_ref().and_then(|turn| turn.get("turn_trigger"));
+                return TailScan {
+                    turn: Turn::Open,
+                    calls: open,
+                    exec: trigger.is_some_and(|trigger| trigger == "exec"),
+                    end_written: false,
+                };
             }
-            "event_msg" if kind == "task_complete" || kind == "turn_complete" => {
-                if end_seen {
-                    break;
+            "event_msg" if kind == "user_message" => implicit_turn = true,
+            "event_msg" if kind == "task_complete" || kind == "turn_complete" || kind == "turn_aborted" => {
+                if implicit_turn {
+                    return TailScan { turn: Turn::Open, calls: open, exec: false, end_written: false };
                 }
-                end_seen = true;
+                return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: true };
             }
-            "event_msg" if kind == "turn_aborted" => {
-                if end_seen {
-                    break;
-                }
-                end_seen = true;
-            }
-            "response_item" => match payload.call_id.as_ref() {
+            "turn_context" => implicit_turn = true,
+            "response_item" => match call_id {
                 Some(id) if kind.ends_with("_output") => {
-                    answered.insert(id.clone());
+                    answered.insert(id);
                 }
-                Some(id) if kind.ends_with("_call") => {
-                    if !answered.contains(id) {
-                        open.push(id.clone());
-                    }
-                }
+                Some(id) if kind.ends_with("_call") && !answered.contains(&id) => open.push(id),
                 _ => {}
             },
             _ => {}
         }
     }
-    if hit_start && !end_seen {
-        return TailScan {
-            turn: Turn::Open,
-            calls: open,
-            exec,
-            end_written: false,
-        };
-    }
-    if end_seen {
-        return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: true };
+    if implicit_turn {
+        return TailScan { turn: Turn::Open, calls: open, exec: false, end_written: false };
     }
     match before {
         Some(before) if before.turn == Turn::Open => {
@@ -1232,8 +1230,7 @@ impl Learned {
     fn is_short(&self) -> bool {
         let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
         let calls = self.turn.iter().flat_map(|turn| &turn.calls);
-        let text: usize = header.chain(calls).map(|text| text.len()).sum::<usize>();
-        text <= MAX_LEARNED_TEXT
+        header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
     }
 
     fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
@@ -1262,7 +1259,7 @@ impl Learned {
 
     fn read_codex_turn(&mut self, path: &Path) {
         if !self.turn_is_read {
-            self.turn = CodexTurn::read(path, self.turn.take());
+            self.turn = CodexTurn::read_at_look(path, self.turn.take(), self.fresh);
             self.turn_is_read = self.turn.is_some();
         }
     }
@@ -1275,7 +1272,6 @@ impl Learned {
             None => Turn::NotKnown,
         }
     }
-
 }
 
 struct SessionFile {
@@ -1898,8 +1894,8 @@ impl LiveDetector {
                 } else if turn_read.is_some_and(|(turn, end_written)| turn == Turn::Ended && end_written) {
                     // The file says the last turn is ended for sure, so nothing of it runs: not while
                     // the writes of its end are still fresh, and not in the server or in `codex exec`.
-                    // A turn that goes on, a helper chat still at work, a new turn that began and a
-                    // compaction all have no end in the file, and never read idle.
+                    // A turn that goes on, a `codex exec` turn still at work, a new turn that began and a
+                    // compaction either have no end or make an old end count for nothing, and never read idle.
                     (
                         LiveState::Idle,
                         Confidence::High,
@@ -2575,7 +2571,6 @@ struct PayloadTypeProbe {
     #[serde(rename = "type")]
     payload_type: Option<String>,
     call_id: Option<String>,
-    name: Option<String>,
     item: Option<ItemTypeProbe>,
     turn_attribution: Option<serde_json::Value>,
 }
@@ -7252,7 +7247,7 @@ mod tests {
     }
 
     /// What must never read idle: a turn that goes on, a new turn that began after one ended, a
-    /// compaction, and a helper chat still at work beside a finished one.
+    /// compaction, and a `codex exec` turn still at work beside a finished chat.
     #[test]
     fn a_codex_chat_at_work_never_reads_idle() {
         let dir = tempdir().unwrap();
@@ -7261,20 +7256,20 @@ mod tests {
         codex_home(dir.path(), "sessions", "open", "/proj", 0, &["task_started"]);
         // A turn that ended, and a new turn that began.
         codex_home(dir.path(), "sessions", "again", "/proj", 0, &["task_started", "task_complete", "task_started"]);
-        // A compaction, as openai/codex writes it (tag rust-v0.180.0, core/src/rollout/recorder.rs):
+        // A compaction, as openai/codex writes it (tag rust-v0.180.0, codex-rs/rollout/src/recorder.rs):
         // the end of the turn, a compacted record with the replacement history, and the turn that
         // goes on after it.
         let compacted = codex_home(dir.path(), "sessions", "compacted", "/proj", 0, &["task_started", "task_complete"]);
         add_text(&compacted, "{\"type\":\"compacted\",\"payload\":{\"replacement_history\":[]}}\n", now);
         add_codex_events(&compacted, &["task_started"], now);
-        // A helper chat still at work beside a finished one: a turn of codex exec, open while it runs.
-        let helper = codex_home(dir.path(), "sessions", "helper", "/proj", 0, &["task_started"]);
-        let mut text = fs::read_to_string(&helper).unwrap();
+        // A turn of `codex exec`, open while it runs beside a finished chat.
+        let exec_turn = codex_home(dir.path(), "sessions", "helper", "/proj", 0, &["task_started"]);
+        let mut text = fs::read_to_string(&exec_turn).unwrap();
         text = text.replace(
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_attribution\":{\"turn_trigger\":\"exec\"}}}",
         );
-        fs::write(&helper, text).unwrap();
+        fs::write(&exec_turn, text).unwrap();
         let window = codex_window("/proj", before(now, 600));
         // The helper runs while its exec process runs: without one there is nothing at work.
         let mut exec_process = started_process(79, "/proj", before(now, 120));
@@ -7291,9 +7286,8 @@ mod tests {
         assert_eq!(by_name("open"), Some(LiveState::Working), "a turn that goes on");
         assert_eq!(by_name("again"), Some(LiveState::Working), "a new turn after one ended");
         assert_eq!(by_name("compacted"), Some(LiveState::Working), "a compaction");
-        assert_eq!(by_name("helper"), Some(LiveState::Working), "a helper chat still at work");
+        assert_eq!(by_name("helper"), Some(LiveState::Working), "a `codex exec` turn still at work");
     }
-
 
     /// The two-second look with 300 invented chats: how long the first look and the next ones take.
     /// The numbers are printed for the report of the repair; the bound is a wide one so a slow machine
