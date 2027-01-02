@@ -1,13 +1,15 @@
 # Armillary 0.1.15
 
-Unreleased.
+5 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.1.15.dmg` or `Armillary-0.1.15.app.zip` from the [v0.1.15 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.15). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
 
 ## What changed since 0.1.14
 
-- **When Codex writes the end of a turn, as 0.102.0 and 0.180.0 do, a finished Codex chat in an open window reads idle within one look**, instead of working for up to two minutes. One you broke off reads the same in every checked version. Codex 0.50.0 to 0.99.0 do not write that end, so a finished chat there can still show as working for up to two quiet minutes. A turn that goes on after one Esc, a new turn after one ended, a compaction and a `codex exec` turn still at work do not read idle while they are being written.
+- **When Codex writes the end of a turn, as 0.102.0 and 0.180.0 do, a finished Codex chat in an open window reads idle within a couple of seconds**, instead of working for up to two minutes. One you broke off reads the same in every checked version. Codex 0.50.0 to 0.99.0 do not write that end, so a finished chat there can still show as working for up to two quiet minutes. A turn that goes on after one Esc, a new turn after one ended, a compaction and a `codex exec` turn still at work do not read idle while they are being written.
 - **A window that runs a `codex exec` for another folder no longer counts as an exec for its own folder while that run lives.** The run's own row in the other folder still does.
 - **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
-- **A long Folio title ends after three lines** instead of filling the window above the paper, the whole text on hover and for screen readers as before. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
+- **A long Folio title ends after three lines** instead of filling the window above the paper, with the whole text on hover. Screen readers and exports still get all of it. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
 - **The Orrery, The Almanac, Field Guide, Switchboard and Launchpad give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
 
 # Armillary 0.1.14

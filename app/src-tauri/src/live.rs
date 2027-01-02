@@ -1792,11 +1792,11 @@ impl LiveDetector {
                 let expires_at = Some(mtime_ms + active_window_ms);
 
                 // What the chat says of its last turn is read at every look, not only after two quiet
-                // minutes: when the turn is ended for sure the chat is idle within one look. The look
-                // stays cheap, because a file that did not grow is not read again and one that did is
-                // read only where it grew. A turn that was left open before this window and this server
-                // began is not running any more, and one of `codex exec` runs only while such a process
-                // is there. A window beside it never had it.
+                // minutes: when the turn is ended for sure the chat is idle within one look. A look
+                // reads only what came since the last one, and once a file has been still for three
+                // seconds its tail one more time. A turn that was left open before this window and this
+                // server began is not running any more, and one of `codex exec` runs only while such a
+                // process is there. A window beside it never had it.
                 let codex = agent.agent_id == "codex-cli";
                 let turn_read = (codex && is_alive).then(|| {
                     files_seen[index].1.read_codex_turn(&file_path);
@@ -1813,10 +1813,11 @@ impl LiveDetector {
                     && !running_processes.iter().any(|p| {
                         matches!(&p.resume, Some(ResumeTarget::Session(id)) if id == &native_id)
                     });
-                let owns_the_turn = matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
-                    || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
-                        && files_seen[index].1.may_run_in_server(&file_path));
-                let quiet_turn = (is_quiet && !exec_is_gone && owns_the_turn).then(|| files_seen[index].1.codex_turn(&file_path));
+                let quiet_turn = (is_quiet && !exec_is_gone
+                    && (matching_process.is_some_and(|p| started_before(p, mtime_ms) || starts_later(p, now_ms))
+                        || (codex_server_of(&running_processes, &file_path, mtime_ms, now_ms).is_some()
+                            && files_seen[index].1.may_run_in_server(&file_path))))
+                    .then(|| files_seen[index].1.codex_turn(&file_path));
                 let clock_was_set_back = (mtime_ms > now_ms && quiet_ms >= idle_threshold_ms)
                     || (matching_process.is_some_and(|p| starts_later(p, now_ms))
                         && (in_server || quiet_turn.is_some_and(|turn| turn != Turn::Ended)));
@@ -7237,16 +7238,16 @@ mod tests {
     fn a_codex_chat_at_work_never_reads_idle() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
-        // A turn that goes on, written just now.
-        codex_home(dir.path(), "sessions", "open", "/proj", 0, &["task_started"]);
+        // A turn that goes on, written a second ago.
+        codex_home(dir.path(), "sessions", "open", "/proj", 1, &["task_started"]);
         // A turn that ended, and a new turn that began.
-        codex_home(dir.path(), "sessions", "again", "/proj", 0, &["task_started", "task_complete", "task_started"]);
+        codex_home(dir.path(), "sessions", "again", "/proj", 1, &["task_started", "task_complete", "task_started"]);
         // A compaction, as openai/codex writes it (tag rust-v0.180.0, codex-rs/rollout/src/recorder.rs):
         // the end of the turn, a compacted record with the replacement history, and the turn that
         // goes on after it.
-        let compacted = codex_home(dir.path(), "sessions", "compacted", "/proj", 0, &["task_started", "task_complete"]);
-        add_text(&compacted, "{\"type\":\"compacted\",\"payload\":{\"replacement_history\":[]}}\n", now);
-        add_codex_events(&compacted, &["task_started"], now);
+        let compacted = codex_home(dir.path(), "sessions", "compacted", "/proj", 1, &["task_started", "task_complete"]);
+        add_text(&compacted, "{\"type\":\"compacted\",\"payload\":{\"replacement_history\":[]}}\n", before(now, 1));
+        add_codex_events(&compacted, &["task_started"], before(now, 1));
         // A turn of `codex exec`, open while it runs beside a finished chat.
         let exec_turn = codex_home(dir.path(), "sessions", "helper", "/proj", 0, &["task_started"]);
         let mut text = fs::read_to_string(&exec_turn).unwrap();
@@ -7255,6 +7256,8 @@ mod tests {
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_attribution\":{\"turn_trigger\":\"exec\"}}}",
         );
         fs::write(&exec_turn, text).unwrap();
+        // The newest of the four, also where a file time is only as fine as a clock tick.
+        fs::OpenOptions::new().write(true).open(&exec_turn).unwrap().set_modified(now).unwrap();
         let window = codex_window("/proj", before(now, 600));
         // The helper runs while its exec process runs: without one there is nothing at work.
         let mut exec_process = started_process(79, "/proj", before(now, 120));
