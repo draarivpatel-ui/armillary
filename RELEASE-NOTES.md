@@ -1,4 +1,8 @@
-# Unreleased
+# Armillary 0.2.1
+
+8 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.2.1.dmg` or `Armillary-0.2.1.app.zip` from the [v0.2.1 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.2.1). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
 
 ## What changed since 0.2.0
 
