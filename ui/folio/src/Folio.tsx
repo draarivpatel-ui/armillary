@@ -378,7 +378,7 @@ export function Folio(props: FolioProps) {
       <header className="folio-head">
         <div>
           {props.eyebrow && <p className="folio-head__eyebrow">{props.eyebrow}</p>}
-          <h1 className="folio-head__title">{titleLabel(session)}</h1>
+          <h1 className="folio-head__title" title={titleLabel(session)}>{titleLabel(session)}</h1>
           <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${session.turns === 1 ? "turn" : "turns"}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
         </div>
         <FindBar

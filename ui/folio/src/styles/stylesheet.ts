@@ -106,6 +106,11 @@ const RULES = `
   margin: 0;
   color: var(--star);
   overflow-wrap: anywhere;
+  /* a first prompt can be the whole title: three lines at most, so reading keeps the window */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }
