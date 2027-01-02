@@ -101,6 +101,35 @@ pub struct SourceBytes {
     pub bytes: Vec<u8>,
     pub file_identity: String,
 }
+
+/// A hint for this watcher only, never an archive checkpoint. Without Unix file
+/// identity and change time, or inside a coarse timestamp tick, always read.
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let cutoff = SystemTime::now().checked_sub(Duration::from_secs(2))?;
+        let modified = meta.modified().ok()?;
+        let changed = (meta.ctime(), meta.ctime_nsec());
+        let time = UNIX_EPOCH.checked_add(Duration::new(changed.0.try_into().ok()?, changed.1.try_into().ok()?))?;
+        (meta.is_file() && modified < cutoff && time < cutoff).then(|| Self {
+            device: meta.dev(), inode: meta.ino(), size: meta.len(), modified, changed,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &std::fs::Metadata) -> Option<Self> { None }
+}
 /// A source file that passed the boundary's checks, open for reading.
 pub struct SourceFile {
     pub file: File,
@@ -199,7 +228,17 @@ impl ReadBoundary {
         self.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
     }
     pub fn read(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
-        self.unless_stopped(path, || self.read_checked(path))
+        self.read_stamped(path, &mut None)
+    }
+    pub(crate) fn read_stamped(&self, path: &Path, stamp: &mut Option<FileStamp>) -> Result<SourceBytes, ReaderError> {
+        self.unless_stopped(path, || self.read_checked(path, stamp))
+    }
+    pub(crate) fn unchanged(&self, path: &Path, stamp: &FileStamp) -> bool {
+        !read_stopped()
+            && self.refuse(path).is_ok()
+            && self.roots.iter().any(|(root, _)| path.starts_with(root))
+            && path.canonicalize().is_ok_and(|p| p == path)
+            && path.symlink_metadata().ok().and_then(|m| FileStamp::of(&m)).as_ref() == Some(stamp)
     }
     /// Open a source file without reading it, after the same checks as `read` and with the same
     /// no-follow opens. For a caller that clones a file too large to be read whole.
@@ -260,8 +299,9 @@ impl ReadBoundary {
         let file_identity = canonical.to_string_lossy().into_owned();
         Ok(SourceFile { file, metadata, file_identity })
     }
-    fn read_checked(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
+    fn read_checked(&self, path: &Path, stamp: &mut Option<FileStamp>) -> Result<SourceBytes, ReaderError> {
         let SourceFile { mut file, metadata: before, file_identity } = self.open_checked(path)?;
+        let opened = FileStamp::of(&before);
         if before.len() > MAX_SOURCE_BYTES {
             return Err(ReaderError::Limit("source exceeds 64 MiB".into()));
         }
@@ -280,6 +320,10 @@ impl ReadBoundary {
             || bytes.len() as u64 != after.len()
         {
             return Err(ReaderError::Changed("source changed during read".into()));
+        }
+        // An unterminated JSONL record can be silently incomplete even on a successful parse.
+        if bytes.ends_with(b"\n") && opened == FileStamp::of(&after) {
+            *stamp = opened;
         }
         Ok(SourceBytes {
             bytes,

@@ -28,7 +28,7 @@ pub(crate) fn decompress(bytes: &[u8]) -> Result<Vec<u8>, ReaderError> {
 
 /// Codex paginated forks name a rollout, not a path. A revert adds a second
 /// UUID after the thread ID. Resolve only names in this store's checked manifest.
-fn rollout(path: &Path) -> Option<(&str, &str)> {
+pub(crate) fn rollout(path: &Path) -> Option<(&str, &str)> {
     let name = path.file_name()?.to_str()?;
     let name = name.strip_suffix(".zst").unwrap_or(name);
     let tail = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?.get(19..)?.strip_prefix('-')?;

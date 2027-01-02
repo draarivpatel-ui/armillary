@@ -65,14 +65,18 @@ fn one_append_reads_just_the_growing_file() {
     std::thread::sleep(Duration::from_secs(3));
     let (archive, importer) = reader();
     let (control, full) = reader();
-    let pass = |reader: &Importer| {
+    let pass = |watch: bool| {
         take_read_work();
         let start = thread_seconds();
-        reader.run_after_change(&targets, false, &|p| assert_eq!(p.error, None));
+        if watch {
+            importer.run_after_change(&targets, false, &|p| assert_eq!(p.error, None));
+        } else {
+            full.run_reporting_inferred(&targets, None, &|p| assert_eq!(p.error, None)).unwrap();
+        }
         (take_read_work(), thread_seconds() - start)
     };
-    assert_eq!(pass(&importer).0, (5, initial));
-    assert_eq!(pass(&full).0, (5, initial));
+    assert_eq!(pass(true).0, (5, initial));
+    assert_eq!(pass(false).0, (5, initial));
     let mut before = 0.0;
     let mut after = 0.0;
     let mut size = initial;
@@ -80,9 +84,13 @@ fn one_append_reads_just_the_growing_file() {
         let line = appended_user_record_with_uuid("another turn", &format!("a{n}"));
         append_record(&active, &line);
         size += line.len() + 1;
-        // A fresh importer has no watcher state, just like the original full pass.
-        let (all, cold) = pass(&Importer::new(control.clone()));
-        let (changed, warm) = pass(&importer);
+        // Same files, separate archives. Alternate who gets the first read.
+        let ((all, cold), (changed, warm)) = if n % 2 == 0 {
+            (pass(false), pass(true))
+        } else {
+            let warm = pass(true);
+            (pass(false), warm)
+        };
         assert_eq!(all, (5, size));
         assert_eq!(changed, (1, fs::metadata(&active).unwrap().len() as usize), "full {all:?}");
         assert_eq!(archive.stats().unwrap().messages, 6 + n);
@@ -210,4 +218,32 @@ fn a_fork_notices_when_only_its_archived_parent_changes() {
     read();
     assert!(!archive.recent_diagnostics(20).unwrap().iter().any(|d| d.code == "fork_boundary"));
     assert_eq!(archive.stats().unwrap().messages, 3);
+}
+
+#[test]
+fn an_archived_extension_can_hide_and_then_reveal_the_original() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut targets, _, _) = history(home.path(), 1, 8);
+    let sessions = &targets[1].data_dirs[0];
+    let archived = sessions.with_file_name("archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    let original = fs::read_dir(sessions.join("2026/10/12")).unwrap().next().unwrap().unwrap().path();
+    let copy = archived.join(original.file_name().unwrap());
+    targets[1].data_dirs.push(archived);
+    std::thread::sleep(Duration::from_secs(3));
+    let (archive, importer) = reader();
+    let read = || {
+        take_read_work();
+        importer.run_after_change(&targets[1..], false, &|_| {});
+        take_read_work().0
+    };
+    assert_eq!(read(), 1);
+    assert_eq!(read(), 0);
+    fs::copy(original, &copy).unwrap();
+    append_record(&copy, r#"{"type":"event_msg","payload":{"type":"user_message","message":"longer"}}"#);
+    assert!(read() >= 3);
+    assert_eq!(archive.stats().unwrap().messages, 2);
+    fs::remove_file(copy).unwrap();
+    assert!(read() >= 1);
+    assert_eq!(archive.stats().unwrap().messages, 2);
 }
