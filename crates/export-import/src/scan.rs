@@ -186,7 +186,7 @@ pub fn scan_export(
         }
         let mut chosen = Vec::new();
         for index in 0..archive.len() {
-            let Some(name) = archive.name_for_index(index) else { continue };
+            let Some(Ok(name)) = archive.name_for_index(index) else { continue };
             let base = name.replace('\\', "/");
             let base = base.rsplit('/').next().unwrap_or(base.as_str()).to_string();
             if base == "conversations.json" {
@@ -206,11 +206,10 @@ pub fn scan_export(
             if cancel() {
                 return Err(ExportError::cancelled());
             }
-            let size = archive.by_index(index).map_err(|_| ExportError::plain("This zip is not a ChatGPT or Claude export."))?.size();
-            if size > 1024 * 1024 * 1024 {
+            let reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
+            if reader.size() > 1024 * 1024 * 1024 {
                 return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
             }
-            let reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
             scan_json(reader, &mut state, cancel, &mut visit)?;
         }
     } else {
