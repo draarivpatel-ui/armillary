@@ -102,7 +102,6 @@ export const ConsentPlaque: React.FC<ConsentPlaqueProps> = ({ plan, interactive,
           <span className="fr-eyelet fr-eyelet--left" aria-hidden="true" />
           <span className="fr-eyelet fr-eyelet--right" aria-hidden="true" />
           <div className="fr-plaque__inner">
-            <p className="fr-plaque__eyebrow">Before the first observation</p>
             <h2 className="fr-plaque__title" id={titleId}>
               What Armillary reads
             </h2>

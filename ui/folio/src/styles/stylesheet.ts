@@ -88,15 +88,6 @@ const RULES = `
 
 .folio-head > div:first-child { min-width: 0; }
 
-.folio-head__eyebrow {
-  margin: 0 0 8px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--gilt-text);
-}
-
 .folio-head__title {
   font-family: var(--font-display);
   font-size: 32px;

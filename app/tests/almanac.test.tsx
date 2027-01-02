@@ -76,7 +76,7 @@ describe("Almanac view", () => {
   });
 
   describe("head", () => {
-    it("uses the shell chrome: History eyebrow, one h2, a lede and honest figures, no pills", async () => {
+    it("uses the shell chrome: one h2, a plain title and honest figures, no pills", async () => {
       useFixture();
       const { container } = render(<AlmanacView />);
       await loaded();
@@ -86,8 +86,8 @@ describe("Almanac view", () => {
       expect(container.querySelector("main")).toBeNull();
       expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(1);
       expect(screen.getByRole("heading", { name: "The Almanac", level: 2 })).toBeInTheDocument();
-      expect(section!.querySelector(".view-eyebrow")?.textContent).toBe("History");
-      expect(section!.querySelector(".view-lede")?.textContent).toBe("Every session with every agent, day by day.");
+      expect(section!.querySelector(".view-eyebrow")).toBeNull();
+      expect(section!.querySelector(".view-lede")).toBeNull();
 
       const figures = screen.getByRole("group", { name: "Summary" });
       const labels = Array.from(figures.querySelectorAll(".obs-figure")).map((f) => [

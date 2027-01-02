@@ -87,10 +87,8 @@ describe("Search View (SPEC 2.7)", () => {
     render(<SearchView initialQuery="design" />);
 
     expect(screen.getByRole("heading", { level: 2, name: "Search" })).toBeInTheDocument();
-    expect(screen.getByText("Archive")).toBeInTheDocument();
-    expect(
-      screen.getByText("One box over every prompt, reply, tool call and file path you have archived."),
-    ).toBeInTheDocument();
+    expect(document.querySelector(".view-eyebrow")).toBeNull();
+    expect(document.querySelector(".view-lede")).toBeNull();
 
     const box = screen.getByRole("searchbox", { name: /Search/i });
     expect(box).toHaveValue("design");

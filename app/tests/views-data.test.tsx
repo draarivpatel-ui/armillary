@@ -297,7 +297,6 @@ describe("Orrery data", () => {
     expect(screen.queryByRole("button", { name: "Open in Folio" })).not.toBeInTheDocument();
 
     fireEvent.click(await screen.findByRole("button", { name: `planet ${A}` }));
-    expect(screen.getByText(/Selected session/)).toBeInTheDocument();
     expect(screen.getByText(/Real work 1/)).toBeInTheDocument();
     const buttons = screen.getAllByRole("button", { name: "Open in Folio" });
     expect(buttons).toHaveLength(1);

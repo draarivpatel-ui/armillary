@@ -629,11 +629,9 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     <section className="view almanac" aria-labelledby="almanac-title">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">History</p>
           <h2 id="almanac-title" className="view-title">
             The Almanac
           </h2>
-          <p className="view-lede">Every session with every agent, day by day.</p>
         </div>
         {loaded && !loadError && (
           <FigureGroup className="view-figures" aria-label="Summary">

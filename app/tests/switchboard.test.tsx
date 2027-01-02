@@ -57,13 +57,11 @@ describe("Switchboard Acceptance Tests", () => {
       expect(diffOnly).toHaveAttribute("data-switchboard-differences-only");
     });
 
-    it("heads the view with a calm eyebrow, lede, plain figures and a read-only mark", () => {
+    it("heads the view with a plain title, plain figures and a read-only mark", () => {
       render(<SwitchboardView />);
       expect(screen.getByRole("heading", { name: "The Switchboard", level: 2 })).toBeInTheDocument();
-      expect(screen.getByText("Configuration")).toHaveClass("view-eyebrow");
-      expect(
-        screen.getByText("MCP servers and rules files across your agents, side by side."),
-      ).toBeInTheDocument();
+      expect(document.querySelector(".view-eyebrow")).toBeNull();
+      expect(document.querySelector(".view-lede")).toBeNull();
       expect(screen.getByText("Read only")).toBeInTheDocument();
       expect(
         screen.getByText("Secret values are never shown: only the names of variables and headers."),

@@ -152,14 +152,6 @@
 .fr-chain--right {
   right: calc(18% + 3px);
 }
-.fr-plaque__eyebrow {
-  margin: 0 0 6px;
-  text-align: center;
-  font: 600 calc(10.5 * var(--fr-u)) / 1.2 "Instrument Sans", system-ui, sans-serif;
-  letter-spacing: 0.24em;
-  text-transform: uppercase;
-  color: var(--fr-gilt-deep);
-}
 .fr-plaque__title {
   margin: 0;
   text-align: center;

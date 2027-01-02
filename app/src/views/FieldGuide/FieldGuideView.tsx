@@ -561,13 +561,9 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     <section className="view field-guide" aria-labelledby="field-guide-title">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Agents</p>
           <h2 id="field-guide-title" className="view-title">
             The Field Guide
           </h2>
-          <p className="view-lede">
-            Every agent Armillary knows, whether it is on this machine, and what Armillary can read from it.
-          </p>
         </div>
         <div className="fg-head-side">
           {loaded && (

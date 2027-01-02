@@ -203,9 +203,7 @@ export const OrreryView: React.FC = () => {
     <section className="view view--orrery" aria-labelledby="orrery-title">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Live</p>
           <h2 id="orrery-title" className="view-title">The Orrery</h2>
-          <p className="view-lede">Sessions running now, each circling the project it works in.</p>
         </div>
         <div className="orrery-head__aside">
           {mode === "mock" && (
@@ -271,7 +269,6 @@ export const OrreryView: React.FC = () => {
             style={{ color: `var(--family-${FAMILY[selectedSession.family] ?? "other"})` }}
           />
           <div className="orrery-selection__text">
-            <p className="orrery-selection__eyebrow">Selected session</p>
             <p className="orrery-selection__title">{selectedSession.title}</p>
             <p className="orrery-selection__meta">
               {[

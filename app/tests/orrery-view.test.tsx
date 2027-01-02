@@ -59,7 +59,7 @@ describe("Orrery Live View & Client Integration", () => {
       await act(async () => { shim.emit("live:update", [{ ...waiting, state: "working" }]); });
       expect.soft(screen.queryByText("Working")).toBeInTheDocument();
       await act(async () => { shim.emit("live:update", []); });
-      expect(screen.queryByText("Selected session")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Open in Folio" })).toBeNull();
     } finally {
       view.unmount();
       shim.uninstall();

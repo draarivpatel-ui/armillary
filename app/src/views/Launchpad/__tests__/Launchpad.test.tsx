@@ -118,12 +118,10 @@ describe("Launchpad View", () => {
 
   it("heads the view with the shell chrome, one h2, and no demo or PTY pills", async () => {
     render(<Launchpad />);
-    expect(screen.getByText("Terminals")).toBeInTheDocument();
+    expect(document.querySelector(".view-eyebrow")).toBeNull();
     expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(1);
     expect(screen.getByRole("heading", { name: /^The Launchpad$/i, level: 2 })).toBeInTheDocument();
-    expect(
-      screen.getByText("Start an installed agent in a terminal, inside one of your projects."),
-    ).toBeInTheDocument();
+    expect(document.querySelector(".view-lede")).toBeNull();
     await screen.findByRole("radio", { name: /Claude Code/ });
     const text = document.body.textContent ?? "";
     expect(text).not.toMatch(/demo data|PTY|pseudoterminal|About the Launchpad/i);

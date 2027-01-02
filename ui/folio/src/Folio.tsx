@@ -77,8 +77,6 @@ export interface FolioProps {
   /** Message seq to bring into view: the last row whose seq is at or before it (the first row if none). */
   anchorSeq?: number | null;
   anchorPart?: AnchorPart;
-  /** A small-caps line above the title (the app shows "Folio" there, like every view's eyebrow). */
-  eyebrow?: string;
 }
 
 export function Folio(props: FolioProps) {
@@ -422,7 +420,6 @@ export function Folio(props: FolioProps) {
 
       <header className="folio-head">
         <div>
-          {props.eyebrow && <p className="folio-head__eyebrow">{props.eyebrow}</p>}
           <h1
             ref={titleRef}
             className={`folio-head__title${titleOpen ? " is-open" : ""}`}
