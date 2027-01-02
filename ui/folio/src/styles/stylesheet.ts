@@ -109,6 +109,7 @@ const RULES = `
   /* a first prompt can be the whole title: three lines at most, so reading keeps the window */
   display: -webkit-box;
   -webkit-line-clamp: 3;
+  line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
