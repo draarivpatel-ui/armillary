@@ -1885,15 +1885,17 @@ fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result
     Ok(())
 }
 
-/// Shortens a line for a title without leaving a piece of a word, so that every word in it is still
-/// whole for what reads the title later. None when the line is one long word.
+/// Shortens a line for a title. A run of plain letters and digits that crosses the cut is left out
+/// whole, so that every one in the title is complete for what reads it later. A link or path is cut
+/// behind a slash. None when nothing is left.
 fn short_line(line: &str) -> Option<String> {
     if line.chars().count() <= 60 {
         return Some(line.to_owned());
     }
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.');
     let cut: String = line.chars().take(57).collect();
-    let in_word = line.chars().nth(57).is_some_and(|c| c.is_ascii_graphic());
-    let whole = if in_word { cut.trim_end_matches(|c: char| c.is_ascii_graphic()) } else { &cut }.trim_end();
+    let crosses = line.chars().nth(57).is_some_and(|c| part(c) && c != '.');
+    let whole = if crosses { cut.trim_end_matches(part) } else { &cut }.trim_end();
     (!whole.is_empty()).then(|| format!("{whole}..."))
 }
 

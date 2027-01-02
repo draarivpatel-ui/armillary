@@ -435,7 +435,7 @@ fn a_long_chat_does_not_take_long() {
 }
 
 #[test]
-fn a_taken_back_title_never_ends_in_a_piece_of_a_word() {
+fn a_long_taken_back_title_is_cut_between_words_and_parts_of_a_link() {
     let key = ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"].concat();
     let forty = "x".repeat(40);
     for (line, title) in [
@@ -443,6 +443,9 @@ fn a_taken_back_title_never_ends_in_a_piece_of_a_word() {
         (format!("{key}{key}"), "Taken back turns".into()),
         (format!("{} and more words", "x".repeat(57)), format!("Taken back: {}...", "x".repeat(57))),
         ("\u{8a71}".repeat(70), format!("Taken back: {}...", "\u{8a71}".repeat(57))),
+        ("https://github.com/example-org/example-repo/pull/1234/files#diff-0a1b2c please look".into(), "Taken back: https://github.com/example-org/example-repo/pull/1234/...".into()),
+        ("fix /Users/sam/projects/sample-app/src/components/settings/AccountPanel.tsx".into(), "Taken back: fix /Users/sam/projects/sample-app/src/components/...".into()),
+        ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy say hello, then go on with it".into(), "Taken back: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy say hello...".into()),
         ("short words stay".into(), "Taken back: short words stay".into()),
     ] {
         let archive = archive();

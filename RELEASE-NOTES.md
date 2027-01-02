@@ -7,7 +7,8 @@ This release is for Apple silicon Macs. Download `Armillary-0.2.2.dmg` or `Armil
 ## What changed since 0.2.1
 
 - **The Almanac date filter shows a long range in full.** Before, the end of a range such as Dec 28, 2026 to Jan 2, 2027 was cut off.
-- **The title of taken back turns is no longer cut in the middle of a word.**
+- **A long title of taken back turns is cut between words.** A link or path is cut behind a slash. In text with letters outside A to Z the cut can still fall inside a word.
+- **The search index keeps refreshing** after a fault inside the app while the archive was in use. Before, it could stop until the next start.
 
 # Armillary 0.2.1
 
