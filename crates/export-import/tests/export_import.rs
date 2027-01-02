@@ -68,6 +68,36 @@ fn chatgpt_active_branch_and_attachments_are_normalized() {
 }
 
 #[test]
+fn private_steps_are_neither_messages_nor_alternate_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let chats: Vec<_> = [
+        serde_json::json!({"hidden":true}),
+        serde_json::json!({"channel":"analysis"}),
+        serde_json::json!({"recipient":"python"}),
+        serde_json::json!({"metadata":{"is_thinking_preamble_message":true}}),
+    ]
+    .into_iter()
+    .map(|flags| {
+        let mut chat = chatgpt_export()[0].clone();
+        for node in ["n2", "a1"] {
+            let message = chat["mapping"][node]["message"].as_object_mut().unwrap();
+            message.extend(flags.as_object().unwrap().clone());
+        }
+        chat
+    })
+    .collect();
+    std::fs::write(&file, serde_json::to_vec(&chats).unwrap()).unwrap();
+    let summary = scan_export(&file, &|| false, |item| {
+        assert_eq!(item.parsed.messages.len(), 2);
+        assert!(item.parsed.messages.iter().all(|m| m.role == "user"));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((summary.conversations, summary.other_answers), (4, 0));
+}
+
+#[test]
 fn claude_export_prefers_content_and_keeps_file_names_only() {
     let document = serde_json::json!([{
         "uuid":"claude-1","name":"Invented Claude chat","created_at":"2026-03-15T10:00:00.000000Z",

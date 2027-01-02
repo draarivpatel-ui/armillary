@@ -1,5 +1,7 @@
 # Import an export file
 
+For personal accounts on the web, request a download in [ChatGPT](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data) under Settings > Data controls > Export data, or in [Claude](https://support.claude.com/en/articles/9450526-export-your-claude-data) under Settings > Privacy > Export data.
+
 In the Field Guide, pick a ZIP or one JSON file. A ZIP may hold `conversations.json` or numbered parts such as `conversations-000.json`. If a ZIP contains another ZIP, choose the inner file yourself.
 
 Armillary reads visible questions and answers from the current ChatGPT branch and from Claude message lists. It follows Claude's current branch when one is named. It counts other visible answers without saving them. It skips damaged conversations, ambiguous branches and ChatGPT chats with no current message. It leaves out system messages, thinking, tool records and file contents.

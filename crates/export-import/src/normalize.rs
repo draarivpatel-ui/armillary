@@ -49,7 +49,13 @@ fn attachment(name: String, mime_type: Option<String>) -> ContentBlock {
 
 fn chatgpt_message(m: &Value) -> Option<ExportMessage> {
     let role = m["author"]["role"].as_str()?;
-    if !matches!(role, "user" | "assistant") || m["metadata"]["is_visually_hidden_from_conversation"] == true {
+    if !matches!(role, "user" | "assistant")
+        || m["hidden"] == true
+        || m["metadata"]["is_visually_hidden_from_conversation"] == true
+        || m["metadata"]["is_thinking_preamble_message"] == true
+        || m["channel"] == "analysis"
+        || m["recipient"].as_str().is_some_and(|to| to != "all")
+    {
         return None;
     }
     let content = &m["content"];
