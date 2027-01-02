@@ -2133,6 +2133,10 @@ impl Importer {
     }
 }
 
+#[cfg(all(test, unix, debug_assertions))]
+#[path = "watched_files.rs"]
+mod watched_files;
+
 /// T3 Code files most of its sessions under the agent it ran, and its database changes all the time.
 const T3_CODE: &str = "t3-code";
 

@@ -25,10 +25,19 @@ pub struct ReadBoundary {
     aider_legacy_home: bool,
 }
 thread_local! {
+    #[cfg(debug_assertions)]
+    static READ_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+
     /// The stop check of the import running on this thread (R-1, r2 fix round 2). Set only by
     /// `with_read_stop`; other readers (the Switchboard scan) never see one.
     static READ_STOP: std::cell::RefCell<Option<std::rc::Rc<dyn Fn() -> bool>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Source opens and bytes read on this thread since the last call, for importer tests.
+#[cfg(debug_assertions)]
+pub fn take_read_work() -> (usize, usize) {
+    READ_WORK.with(|work| work.take())
 }
 
 /// Run `f` with `stop` as this thread's read stop: once `stop` returns true, every later
@@ -236,6 +245,8 @@ impl ReadBoundary {
             .strip_prefix(root)
             .map_err(|e| ReaderError::Boundary(e.to_string()))?;
         let file = open_relative(handle, relative, false)?;
+        #[cfg(debug_assertions)]
+        READ_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(ReaderError::Boundary("source is not a regular file".into()));
@@ -258,6 +269,8 @@ impl ReadBoundary {
         (&mut file)
             .take(MAX_SOURCE_BYTES + 1)
             .read_to_end(&mut bytes)?;
+        #[cfg(debug_assertions)]
+        READ_WORK.with(|work| work.set((work.get().0, work.get().1 + bytes.len())));
         if bytes.len() as u64 > MAX_SOURCE_BYTES {
             return Err(ReaderError::Limit("source exceeds 64 MiB".into()));
         }
