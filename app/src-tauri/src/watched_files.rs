@@ -1,8 +1,17 @@
-use super::testutil::{append_record, appended_user_record_with_uuid};
-use super::*;
+use crate::importer::testutil::{append_record, appended_user_record_with_uuid};
+use crate::importer::{ImportTarget, Importer};
 use orrery_adapters::boundary::take_read_work;
+use orrery_archive::Archive;
 use std::fs;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn reader() -> (Arc<Archive>, Importer) {
+    let archive = Arc::new(Archive::in_memory().unwrap());
+    (archive.clone(), Importer::new(archive))
+}
 
 fn history(home: &Path, pairs: usize, padding: usize) -> (Vec<ImportTarget>, PathBuf, usize) {
     let projects = home.join(".claude/projects");
@@ -54,8 +63,8 @@ fn one_append_reads_just_the_growing_file() {
     let (targets, active, initial) = history(home.path(), 2, 1_000_000);
     // Put the closed histories outside even a two-second filesystem timestamp tick.
     std::thread::sleep(Duration::from_secs(3));
-    let importer = Importer::new(Arc::new(Archive::in_memory().unwrap()));
-    let full = Importer::new(Arc::new(Archive::in_memory().unwrap()));
+    let (archive, importer) = reader();
+    let (control, full) = reader();
     let pass = |reader: &Importer| {
         take_read_work();
         let start = thread_seconds();
@@ -67,18 +76,138 @@ fn one_append_reads_just_the_growing_file() {
     let mut before = 0.0;
     let mut after = 0.0;
     let mut size = initial;
-    for n in 0..5 {
+    for n in 0..20 {
         let line = appended_user_record_with_uuid("another turn", &format!("a{n}"));
         append_record(&active, &line);
         size += line.len() + 1;
         // A fresh importer has no watcher state, just like the original full pass.
-        let (all, cold) = pass(&Importer::new(full.archive.clone()));
+        let (all, cold) = pass(&Importer::new(control.clone()));
         let (changed, warm) = pass(&importer);
         assert_eq!(all, (5, size));
         assert_eq!(changed, (1, fs::metadata(&active).unwrap().len() as usize), "full {all:?}");
-        assert_eq!(importer.archive.stats().unwrap().messages, 6 + n);
+        assert_eq!(archive.stats().unwrap().messages, 6 + n);
+        assert_eq!(control.stats().unwrap().messages, 6 + n);
         before += cold;
         after += warm;
     }
-    writeln!(std::io::stdout(), "import work: 5 appends, full {before:.6} CPU s, watched {after:.6} CPU s").unwrap();
+    writeln!(std::io::stdout(), "import work: 20 appends, full {before:.6} CPU s, watched {after:.6} CPU s").unwrap();
+}
+
+#[test]
+fn copies_failed_reads_and_half_lines_are_not_shortcuts() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut targets, active, _) = history(home.path(), 0, 0);
+    targets.truncate(1);
+    let copy = active.with_file_name("copy.jsonl");
+    let half = active.with_file_name("half.jsonl");
+    let broken = active.with_file_name("broken.jsonl");
+    let complete = appended_user_record_with_uuid("kept", "b").replace("claude-sess-alpha-001", "partial");
+    fs::write(&half, format!("{complete}\n{{\"type\":")).unwrap();
+    fs::write(&broken, "not json\n").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let (archive, importer) = reader();
+    let opens = || {
+        take_read_work();
+        importer.run_after_change(&targets, false, &|_| {});
+        take_read_work().0
+    };
+    assert_eq!(opens(), 3);
+    assert_eq!(opens(), 2);
+    fs::copy(&active, &copy).unwrap();
+    assert_eq!(opens(), 4, "the new copy also brings back its original");
+    append_record(&copy, &appended_user_record_with_uuid("next", "c"));
+    assert!(opens() >= 4);
+    assert_eq!(archive.stats().unwrap().messages, 3);
+    assert!(archive.recent_diagnostics(20).unwrap().iter().any(|d| d.code == "damaged_line"));
+}
+
+#[test]
+fn a_full_import_always_reads_and_removal_invalidates_the_watcher() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut targets, active, initial) = history(home.path(), 0, 0);
+    targets.truncate(1);
+    std::thread::sleep(Duration::from_secs(3));
+    let (archive, importer) = reader();
+    let watch = |targets: &[ImportTarget]| {
+        take_read_work();
+        importer.run_after_change(targets, false, &|_| {});
+        take_read_work()
+    };
+    assert_eq!(watch(&targets), (1, initial));
+    assert_eq!(watch(&targets), (0, 0));
+    importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+    assert_eq!(take_read_work(), (1, initial));
+    targets[0].adapter.adapter_version = "9.9.9".into();
+    assert_eq!(watch(&targets), (1, initial));
+    assert_eq!(watch(&targets), (0, 0));
+    let stored = archive.sessions_query(&Default::default()).unwrap();
+    archive.remove_session(&stored.items[0].id).unwrap();
+    assert_eq!(watch(&targets), (1, initial));
+    append_record(&active, &appended_user_record_with_uuid("more", "c"));
+    assert_eq!(watch(&targets).0, 1);
+    assert_eq!(archive.stats().unwrap().messages, 0);
+}
+
+#[test]
+fn a_replacement_and_a_rewrite_with_restored_mtime_are_both_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (targets, active, size) = history(home.path(), 0, 0);
+    let replacement = home.path().join("other");
+    fs::copy(&active, &replacement).unwrap();
+    let mtime = fs::metadata(&active).unwrap().modified().unwrap();
+    let restore = |file: &Path| fs::File::options().write(true).open(file).unwrap().set_modified(mtime).unwrap();
+    restore(&replacement);
+    std::thread::sleep(Duration::from_secs(3));
+    let (_, importer) = reader();
+    let watch = || {
+        take_read_work();
+        importer.run_after_change(&targets, false, &|_| {});
+        take_read_work()
+    };
+    assert_eq!(watch(), (1, size));
+    assert_eq!(watch(), (0, 0));
+    fs::write(&active, format!("{}\n", appended_user_record_with_uuid("other", "a"))).unwrap();
+    restore(&active);
+    assert_eq!(watch(), (1, size));
+    fs::rename(&replacement, &active).unwrap();
+    assert_eq!(watch(), (1, size));
+}
+
+#[test]
+fn a_fork_notices_when_only_its_archived_parent_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut targets, _, _) = history(home.path(), 0, 0);
+    let sessions = &targets[1].data_dirs[0];
+    let archived = sessions.with_file_name("archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let child = "12345678-1234-4123-8123-123456789def";
+    let name = |id: &str| format!("rollout-2026-10-12T00-00-00-{id}.jsonl");
+    let path = archived.join(name(parent));
+    let prefix = format!(
+        "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"history_mode\":\"paginated\"}}}}\n\
+         {{\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"shared\"}}}}\n"
+    );
+    fs::write(&path, &prefix).unwrap();
+    let header = serde_json::json!({"type":"session_meta", "ordinal":2, "payload":{
+        "id":child, "history_mode":"paginated", "forked_from_id":parent,
+        "history_base":{"thread_id":parent, "end_ordinal_exclusive":2, "end_byte_offset":prefix.len()}
+    }});
+    fs::write(sessions.join("2026/10/12").join(name(child)), format!(
+        "{header}\n{{\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"child\"}}}}\n"
+    )).unwrap();
+    targets[1].data_dirs.push(archived);
+    std::thread::sleep(Duration::from_secs(3));
+    let (archive, importer) = reader();
+    let read = || importer.run_after_change(&targets[1..], false, &|_| {});
+    read();
+    assert_eq!(archive.stats().unwrap().messages, 3);
+    fs::remove_file(&path).unwrap();
+    read();
+    assert!(archive.recent_diagnostics(20).unwrap().iter().any(|d| d.code == "fork_boundary"));
+    assert_eq!(archive.stats().unwrap().messages, 3);
+    fs::write(path, prefix).unwrap();
+    read();
+    assert!(!archive.recent_diagnostics(20).unwrap().iter().any(|d| d.code == "fork_boundary"));
+    assert_eq!(archive.stats().unwrap().messages, 3);
 }

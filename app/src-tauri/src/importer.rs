@@ -1576,7 +1576,7 @@ impl Importer {
     }
 
     /// Only clear notices for the agents the watcher currently knows about.
-    fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
+    pub(crate) fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = shell_system_environment();
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
@@ -2132,10 +2132,6 @@ impl Importer {
         })
     }
 }
-
-#[cfg(all(test, unix, debug_assertions))]
-#[path = "watched_files.rs"]
-mod watched_files;
 
 /// T3 Code files most of its sessions under the agent it ran, and its database changes all the time.
 const T3_CODE: &str = "t3-code";

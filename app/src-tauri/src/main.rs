@@ -9,6 +9,8 @@ pub mod importer;
 pub mod launch;
 pub mod live;
 mod pty;
+#[cfg(all(test, unix, debug_assertions))]
+mod watched_files;
 // Validation is unit-tested in a default `cargo test`; the WKWebView snapshot itself needs `--features capture`.
 #[cfg(any(feature = "capture", test))]
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
