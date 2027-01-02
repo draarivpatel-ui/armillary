@@ -6,12 +6,12 @@ This release is for Apple silicon Macs. Download `Armillary-0.1.15.dmg` or `Armi
 
 ## What changed since 0.1.14
 
-- **A finished Codex chat in an open window reads idle on the next look**, usually within a couple of seconds, when Armillary can read the end of the turn. Codex 0.102.0 and 0.180.0 write that end. Codex 0.50.0 to 0.99.0 only write it for a turn you broke off, so a normal finish there can still show as working for two quiet minutes. An end record over 16 MiB can fall outside the part Armillary reads.
-- **When a Codex helper finishes, the window can show its parent at work again.** This applies when the helper names its parent, both are in the same folder and they share one window.
-- **A stopped `codex exec` no longer looks busy just because a run has its own chat in a subfolder.** A window that starts a run in another folder no longer counts as an exec in its own folder.
-- **Long unbroken words wrap inside the Folio paper and its contents.** Code blocks scroll sideways. File edits wrap.
-- **A long Folio title shows three lines.** Tab to it or click it to read the whole title. You can also hover over it. Screen readers and exports still get all of it. Titles that fit add no tab stop.
-- **The Orrery, The Almanac, Field Guide, Switchboard and Launchpad give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
+- **A finished Codex chat in an open window now reads idle within a few seconds** with Codex 0.102.0 or 0.180.0. With 0.50.0 to 0.99.0 it can still show as working for two minutes, unless you broke the turn off.
+- **When a Codex helper finishes, its window can show the chat that started it again**, if both are in one folder.
+- **A stopped `codex exec` no longer looks busy because of a run in another folder**, or of a run in a subfolder that has its own chat.
+- **Long unbroken words wrap inside the Folio paper and its contents.**
+- **A long Folio title shows three lines.** Click it or Tab to it to read it all. Screen readers and exports keep the whole title.
+- **On The Orrery, The Almanac, Field Guide, Switchboard and Launchpad, the figures beside the title move to their own row** when text is large or the window is narrow.
 
 # Armillary 0.1.14
 

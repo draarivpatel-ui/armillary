@@ -116,8 +116,8 @@ const RULES = `
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }
 
-/* Focus reveals the same full title as the exported file and its print. */
-.folio-shell .folio-head__title:focus,
+/* An open title shows the same full text as the exported file and its print. */
+.folio-shell .folio-head__title.is-open,
 .folio-export-doc .folio-head__title {
   display: block;
   -webkit-line-clamp: unset;
@@ -125,7 +125,7 @@ const RULES = `
   overflow: visible;
 }
 
-.folio-shell .folio-head__title:focus {
+.folio-shell .folio-head__title.is-open {
   outline: 2px solid var(--gilt);
   outline-offset: 4px;
   padding-block: 0.125em;
