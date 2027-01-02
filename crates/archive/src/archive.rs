@@ -117,6 +117,8 @@ pub struct Archive {
     imports: AtomicUsize,
     file_path: Mutex<Option<PathBuf>>,
     removed_sessions_cache: Mutex<Vec<String>>,
+    /// Content-free invalidations for the live window. None means refresh every listed row.
+    changed_sessions: Mutex<Option<HashSet<String>>>,
     /// Held to write, and by the sweep after a removal. Always taken before `conn`.
     turn: Mutex<()>,
     /// Writes that a person waits for. They end a running sweep instead of waiting for it.
@@ -330,6 +332,7 @@ impl Archive {
             imports: AtomicUsize::new(0),
             file_path: Mutex::new(None),
             removed_sessions_cache: Mutex::new(Vec::new()),
+            changed_sessions: Mutex::new(Some(HashSet::new())),
             turn: Mutex::new(()),
             urgent: Arc::default(),
             sweeping: Mutex::new(()),
@@ -506,8 +509,32 @@ impl Archive {
                 request_reading(&tx, &batch.source.key())?;
             }
             tx.commit()?;
+            if let Ok(outcome) = &result {
+                if outcome.applied {
+                    let mut pending = self.changed_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ids) = pending.as_mut() {
+                        for id in &outcome.stored_sessions {
+                            if ids.len() >= 20_000 {
+                                *pending = None;
+                                break;
+                            }
+                            ids.insert(id.clone());
+                        }
+                    }
+                }
+            }
         }
         result
+    }
+    /// One consumer, the background detector. If a writer is adding ids, take them next time.
+    /// Never take the connection or wait for an import here.
+    pub fn take_changed_sessions(&self) -> Option<HashSet<String>> {
+        let mut pending = match self.changed_sessions.try_lock() {
+            Ok(pending) => pending,
+            Err(TryLockError::WouldBlock) => return Some(HashSet::new()),
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        pending.replace(HashSet::new())
     }
     fn apply_batch(
         tx: &Transaction<'_>,
@@ -1457,6 +1484,7 @@ impl Archive {
     }
     fn clear_removed_sessions_cache(&self) {
         self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.changed_sessions.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
         load_messages(&self.to_read(), id)

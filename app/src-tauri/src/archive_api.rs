@@ -2621,6 +2621,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_committed_change_invalidates_a_live_title() {
+        let (archive, mut batch) = synth(&["first prompt", "reply"]);
+        let id = batch.sessions[0].session.id.clone();
+        assert_eq!(archive.take_changed_sessions().unwrap(), std::collections::HashSet::from([id.clone()]));
+        assert!(!archive.import_batch(&batch).unwrap().applied);
+        assert!(archive.take_changed_sessions().unwrap().is_empty());
+        batch.source.checkpoint.revision += 1;
+        batch.sessions[0].session.provenance = batch.source.clone();
+        assert!(archive.import_batch(&batch).unwrap().applied);
+        assert_eq!(archive.take_changed_sessions().unwrap(), std::collections::HashSet::from([id]));
+    }
+
+    #[test]
     fn a_list_carries_the_token_totals_without_the_count_of_every_message() {
         use armillary_model::{UsageObservation, UsageSemantics};
         let (archive, mut batch) = synth(&["first prompt text", "reply", "third"]);
