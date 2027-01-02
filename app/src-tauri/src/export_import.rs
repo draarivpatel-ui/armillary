@@ -1,7 +1,7 @@
 use armillary_model::{Agent, Checkpoint, ImportBatch, ImportMode, ReadStatus, SourceProvenance};
 use orrery_archive::Archive;
 use orrery_export_import::{
-    export_store, normalized_sessions, scan_export, sha256_hex, stable_session_id_for, ExportError, ExportService,
+    export_store, normalized_sessions, scan_export, stable_session_id_for, ExportError, ExportService,
     ScannedConversation, EXPORT_ADAPTER_VERSION, IMPORT_CHUNK,
 };
 use serde::Serialize;

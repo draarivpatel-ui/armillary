@@ -204,12 +204,14 @@ pub fn scan_export(
             return Err(ExportError::plain("This zip is not a ChatGPT or Claude export."));
         }
         state.summary.files = chosen.len() as u32;
+        let mut uncompressed = 0u64;
         for (_, _, index) in chosen {
             if cancel() {
                 return Err(ExportError::cancelled());
             }
             let reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
-            if reader.size() > 1024 * 1024 * 1024 {
+            uncompressed = uncompressed.saturating_add(reader.size());
+            if uncompressed > 1024 * 1024 * 1024 {
                 return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
             }
             scan_json(reader, &mut state, cancel, &mut visit)?;

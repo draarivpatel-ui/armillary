@@ -446,16 +446,15 @@ pub fn normalized_sessions(
     }
     let branch_native = taken_back_id(&parsed.native_id);
     let started = parsed.branch_messages.iter().filter_map(|m| m.at).min().or(parsed.started_at);
-    let mut branch = session_for(
+    let branch = session_for(
         parsed,
         provenance,
         &branch_native,
-        Some((&main.session.id, &parsed.native_id)),
+        Some((main.session.id.as_str(), parsed.native_id.as_str())),
         Some("Branches not current".into()),
         started,
         &parsed.branch_messages,
         service,
     );
-    branch.session.model = branch.session.model.take().or_else(|| parsed.model.clone());
     vec![main, branch]
 }

@@ -81,7 +81,7 @@ fn chatgpt_active_branch_and_attachments_are_normalized() {
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[1].session.title.as_deref(), Some("Branches not current"));
     assert_eq!(sessions[1].session.native_parent_id.as_deref(), Some("conv-1"));
-    assert!(sessions[0].messages[2].blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { reference, .. } if reference == "invented.txt")));
+    assert!(sessions[0].messages[2].blocks.iter().any(|b| matches!(b, ContentBlock::Attachment { label: Some(label), .. } if label == "invented.txt")));
 }
 
 #[test]
