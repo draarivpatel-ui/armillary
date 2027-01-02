@@ -362,8 +362,9 @@
 
 /* The clear control and chip rows should not crowd the pages on a small window. */
 @media (max-width: 1180px) {
+  /* Three of these and the date range fit one row at 960 px, also beside a scroll bar that takes 15 px. */
   .almanac-filter {
-    width: 120px;
+    width: 114px;
   }
 }
 
