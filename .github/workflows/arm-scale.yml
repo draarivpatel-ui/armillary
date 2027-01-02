@@ -1,0 +1,1037 @@
+name: arm-scale measurement
+
+on:
+  push:
+    branches: [proof/arm-scale-*]
+
+permissions: {}
+
+concurrency:
+  group: arm-scale-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    name: make and measure the two year archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show room and tools
+        run: |
+          set -x
+          df -k /tmp /
+          rustc -V
+          cargo -V
+          python3 --version
+          avail_kb=$(df -k /tmp | tail -1 | awk '{print $4}')
+          echo "available_bytes=$((avail_kb*1024))"
+          test "$avail_kb" -gt 13600000
+
+      - name: Write the measurement programs
+        run: |
+          mkdir -p crates/archive/examples
+          cat > /tmp/make-heavy-home.py <<'MAKEPY'
+          #!/usr/bin/env python3
+          """Make the invented heavy Armillary home for arm-scale. Fixed seed, no real data."""
+          import argparse
+          import datetime as dt
+          import hashlib
+          import json
+          import multiprocessing as mp
+          import os
+          import sqlite3
+          import sys
+          import uuid
+          from pathlib import Path
+        
+          BASE = "/Users/fictional-dev/projects"
+          END = dt.datetime(2026, 12, 30, 18, 0, tzinfo=dt.timezone.utc)
+          START = dt.datetime(2025, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+          SPAN_MS = int((END - START).total_seconds() * 1000)
+          AGENTS = ("claude", "codex", "gemini")
+          COUNTS = {"claude": 6499, "codex": 6499, "gemini": 3999}
+          SQLITE_CHATS = {"goose": 1500, "opencode": 1500}
+          SQLITE_MESSAGES = 20
+          HUGE_MESSAGES = 20000
+          REGULAR_BASE_MESSAGES = 79
+          REGULAR_PLUS_TWO = True
+          EXTRA_SINGLE_CHATS = 3243
+        
+        
+          def dumps(obj):
+              return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        
+        
+          def det_uuid(text):
+              return str(uuid.uuid5(uuid.NAMESPACE_URL, "arm-scale/" + text))
+        
+        
+          def iso(ms):
+              return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        
+        
+          def iso_day(ms):
+              return iso(ms)[:10]
+        
+        
+          def project_cwd(n):
+              return f"{BASE}/project-{n:03d}"
+        
+        
+          def claude_slug(cwd):
+              return cwd.replace("/", "-")
+        
+        
+          def stable_token(agent, chat, i):
+              return hashlib.sha256(f"arm-scale-token-{agent}-{chat}-{i}".encode()).hexdigest()[:10]
+        
+        
+          def filler(agent, chat, i, long=False):
+              seed = int(hashlib.sha256(f"arm-scale-{agent}-{chat}-{i}".encode()).hexdigest()[:12], 16)
+              project = chat % 300
+              rare = "zqxrareneedle " if agent == "claude" and chat == 17 and i == 3 else ""
+              phrase = "silver lattice orbit " if (chat + i) % 4000 == 0 else ""
+              chinese = "星空の観測 " if (chat + i) % 97 == 0 else ""
+              japanese = "東京の記録 " if (chat + i) % 131 == 0 else ""
+              first = (f"{rare}{phrase}{chinese}{japanese}the orbital ledger for project {project} "
+                       f"message {i} in chat {chat} uses ably plain words and the careful note ")
+              words = ("cache orbit compiler border packet measure lattice memory thread browser render "
+                       "archive silver index the ab test vector kernel query result ")
+              parts = [first]
+              size = 2500 if long else 1450
+              n = 0
+              while sum(len(p) + 1 for p in parts) < size:
+                  pos = (seed + n * 17) % len(words)
+                  parts.append(words[pos:].split()[0])
+                  if n % 11 == 5:
+                      parts.append("the")
+                  if n % 23 == 7:
+                      parts.append("ab")
+                  n += 1
+              return " ".join(parts)
+        
+        
+          def chat_start(agent, chat):
+              span = SPAN_MS - 8 * 24 * 3600 * 1000
+              mixed = (chat * 7919 + len(agent) * 104729) % span
+              return int(START.timestamp() * 1000) + mixed
+        
+        
+          def usage(i):
+              return {
+                  "input_tokens": 900 + (i * 37) % 700,
+                  "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": (i * 11) % 300,
+                  "output_tokens": 160 + (i * 13) % 420,
+                  "service_tier": "standard",
+              }
+        
+        
+          def write_jsonl(path, records):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with open(path, "w", encoding="utf-8", newline="\n") as f:
+                  for rec in records:
+                      f.write(dumps(rec) + "\n")
+        
+        
+          def claude_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"claude/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              records = []
+              prev = None
+              for i in range(nmessages):
+                  uid = det_uuid(f"claude/{chat}/{huge}/{i}")
+                  base = {"parentUuid": prev, "isSidechain": False, "userType": "external", "cwd": cwd,
+                          "sessionId": sid, "version": "2.1.4", "gitBranch": "main", "uuid": uid,
+                          "timestamp": iso(start + i * 1000)}
+                  prev = uid
+                  long = i % 17 == 6
+                  text = filler("claude", chat, i, long)
+                  if i % 2 == 0:
+                      rec = {**base, "type": "user", "message": {"role": "user", "content": text}}
+                  else:
+                      content = [{"type": "text", "text": text}]
+                      if i % 19 == 5:
+                          content.append({"type": "tool_use", "id": "toolu_" + stable_token("claude", chat, i),
+                                          "name": "Bash", "input": {"command": f"python3 check.py --case {i}", "description": "run the invented check"}})
+                      rec = {**base, "type": "assistant", "requestId": "req_" + stable_token("claude", chat, i),
+                             "message": {"id": "msg_" + stable_token("claude", chat, i), "type": "message", "role": "assistant",
+                                         "model": ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"][chat % 3],
+                                         "content": content, "stop_reason": "end_turn", "stop_sequence": None,
+                                         "usage": usage(i)}}
+                  records.append(rec)
+              return sid, cwd, records
+        
+        
+          def codex_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"codex/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              records = [{"timestamp": iso(start), "type": "session_meta",
+                          "payload": {"id": sid, "timestamp": iso(start), "cwd": cwd, "originator": "codex_cli_rs",
+                                      "cli_version": "0.162.1", "model": ["gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex"][chat % 3],
+                                      "model_provider": "openai", "source": "cli"}}]
+              # The meta record is not an archived message. The loop below writes exactly nmessages event records.
+              for i in range(nmessages):
+                  at = iso(start + (i + 1) * 1000)
+                  long = i % 17 == 6
+                  text = filler("codex", chat, i, long)
+                  if i % 2 == 0:
+                      item = {"id": f"item_{chat}_{i}", "type": "user_message", "content": text}
+                  elif i % 19 == 5:
+                      item = {"id": f"item_{chat}_{i}", "type": "command_execution",
+                              "command": f"python3 check.py --case {i}", "aggregated_output": text,
+                              "exit_code": 0, "stdout": text, "stderr": "", "status": "completed"}
+                  else:
+                      item = {"id": f"item_{chat}_{i}", "type": "agent_message", "text": text}
+                  records.append({"timestamp": at, "type": "event_msg",
+                                  "payload": {"type": "item_completed", "item": item, "timestamp": at}})
+              records.append({"timestamp": iso(start + (nmessages + 1) * 1000), "type": "event_msg",
+                              "payload": {"type": "session_completed", "timestamp": iso(start + (nmessages + 1) * 1000)}})
+              return sid, cwd, records
+        
+        
+          def gemini_records(agent, chat, nmessages, start, huge=False):
+              sid = det_uuid(f"gemini/{chat}/{'huge' if huge else 'chat'}")
+              cwd = project_cwd(chat % 300)
+              phash = hashlib.sha256(cwd.encode()).hexdigest()
+              records = [{"sessionId": sid, "projectHash": phash, "startTime": iso(start), "lastUpdated": iso(start + nmessages * 1000),
+                          "kind": "main", "cwd": cwd, "model": ["gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash"][chat % 3]}]
+              for i in range(nmessages):
+                  text = filler("gemini", chat, i, i % 17 == 6)
+                  typ = "user" if i % 2 == 0 else "gemini"
+                  rec = {"id": det_uuid(f"gemini/{chat}/{huge}/{i}"), "timestamp": iso(start + (i + 1) * 1000),
+                         "type": typ, "content": text}
+                  if typ == "gemini":
+                      rec["model"] = ["gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash"][chat % 3]
+                      rec["tokens"] = {"input": 1000 + i % 500, "output": 180 + i % 300, "cached": i % 100,
+                                       "thoughts": 20, "tool": 0, "total": 1180 + i % 800}
+                      if i % 19 == 5:
+                          rec["toolCalls"] = [{"id": "call_" + stable_token("gemini", chat, i), "name": "run_shell_command",
+                                               "args": {"command": f"python3 check.py --case {i}", "description": "run the invented check"},
+                                               "result": [{"functionResponse": {"id": "call_" + stable_token("gemini", chat, i),
+                                                                                "name": "run_shell_command", "response": {"output": text}}}],
+                                               "status": "success", "timestamp": iso(start + (i + 1) * 1000),
+                                               "displayName": "Run Shell Command"}]
+                  records.append(rec)
+              return sid, cwd, phash, records
+        
+        
+          def regular_plan():
+              for agent in AGENTS:
+                  for chat in range(COUNTS[agent]):
+                      yield agent, chat
+        
+        
+          def write_file_chat(job):
+              agent, chat, nmessages, huge = job
+              start = chat_start(agent, chat) if not huge else int((END - dt.timedelta(days=4)).timestamp() * 1000)
+              if agent == "claude":
+                  sid, cwd, records = claude_records(agent, chat, nmessages, start, huge)
+                  path = Path(sys.argv[1]) / ".claude" / "projects" / claude_slug(cwd) / f"{sid}.jsonl"
+              elif agent == "codex":
+                  sid, cwd, records = codex_records(agent, chat, nmessages, start, huge)
+                  stamp = iso(start)[:19].replace(":", "-")
+                  path = Path(sys.argv[1]) / ".codex" / "sessions" / stamp[:4] / stamp[5:7] / stamp[8:10] / f"rollout-{stamp}-{sid}.jsonl"
+              else:
+                  sid, cwd, phash, records = gemini_records(agent, chat, nmessages, start, huge)
+                  stamp = iso(start)[:16].replace(":", "-")
+                  path = Path(sys.argv[1]) / ".gemini" / "tmp" / phash / "chats" / f"session-{stamp}-{sid[:8]}.jsonl"
+              write_jsonl(path, records)
+              return {"agent": agent, "chat": chat, "huge": huge, "native_id": sid, "path": str(path), "messages": nmessages,
+                      "start": start, "cwd": cwd}
+        
+        
+          def create_goose(home, entries):
+              d = home / ".local" / "share" / "goose" / "sessions"
+              d.mkdir(parents=True, exist_ok=True)
+              path = d / "sessions.sqlite"
+              conn = sqlite3.connect(path)
+              conn.execute("""CREATE TABLE sessions (id TEXT PRIMARY KEY, thread_id TEXT, execution_name TEXT,
+                  working_dir TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                  accumulated_input_tokens INTEGER NOT NULL DEFAULT 0, accumulated_output_tokens INTEGER NOT NULL DEFAULT 0,
+                  accumulated_total_cost_usd REAL, provider_name TEXT NOT NULL, model_config_json TEXT NOT NULL,
+                  recipe_run_id TEXT, name TEXT, user_set_name TEXT, description TEXT, scheduler_job_id TEXT,
+                  archived_at TEXT, session_type TEXT DEFAULT 'user', parent_session_id TEXT, session_source TEXT,
+                  recipe_text_inputs_json TEXT, session_summary TEXT, summary_is_draft INTEGER)""")
+              conn.execute("""CREATE TABLE messages (message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL
+                  REFERENCES sessions(id), id INTEGER NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL,
+                  tool_calls_json TEXT, created_at TEXT NOT NULL)""")
+              for chat in range(SQLITE_CHATS["goose"]):
+                  start = chat_start("goose", chat)
+                  sid = "20" + str(start)[:8] + "_" + f"{chat:04d}"
+                  cwd = project_cwd(chat % 300)
+                  conn.execute("""INSERT INTO sessions (id, working_dir, created_at, updated_at, accumulated_input_tokens,
+                      accumulated_output_tokens, provider_name, model_config_json, name, session_type)
+                      VALUES (?,?,?,?,?,?,?,?,?, 'user')""",
+                      (sid, cwd, iso(start)[:19].replace("T", " "), iso(start + 60000)[:19].replace("T", " "),
+                       2000 + chat, 900 + chat, "anthropic", json.dumps({"model_name": "goose-test-model", "model": "goose-test-model"}),
+                       f"Goose invented chat {chat}"))
+                  for i in range(SQLITE_MESSAGES):
+                      text = filler("goose", chat, i, False)[:700]
+                      content = [{"type": "text", "text": text}]
+                      conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
+                                   (f"msg_{sid}_{i}", sid, i + 1, "user" if i % 2 == 0 else "assistant", json.dumps(content), None,
+                                    iso(start + i * 1000)[:19].replace("T", " ")))
+                  entries.append({"agent": "goose", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
+              conn.commit()
+              conn.close()
+        
+        
+          def create_opencode(home, entries):
+              d = home / ".local" / "share" / "opencode"
+              d.mkdir(parents=True, exist_ok=True)
+              path = d / "opencode.db"
+              conn = sqlite3.connect(path)
+              conn.execute("""CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                  directory TEXT, time_created INTEGER, time_updated INTEGER, model TEXT, tokens_input INTEGER, tokens_output INTEGER)""")
+              conn.execute("""CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
+              conn.execute("""CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)""")
+              for chat in range(SQLITE_CHATS["opencode"]):
+                  start = chat_start("opencode", chat)
+                  sid = "ses_" + hashlib.sha256(f"arm-scale-opencode-{chat}".encode()).hexdigest()[:22]
+                  cwd = project_cwd(chat % 300)
+                  conn.execute("INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?)",
+                               (sid, "prj_scale", None, f"OpenCode invented chat {chat}", cwd, start, start + 60000,
+                                "opencode-test-model", 2000 + chat, 800 + chat))
+                  for i in range(SQLITE_MESSAGES):
+                      mid = f"msg_{sid}_{i}"
+                      ms = start + i * 1000
+                      role = "user" if i % 2 == 0 else "assistant"
+                      conn.execute("INSERT INTO message VALUES (?,?,?,?)", (mid, sid, ms, dumps({"role": role, "time": {"created": ms}})))
+                      text = filler("opencode", chat, i, False)[:700]
+                      conn.execute("INSERT INTO part VALUES (?,?,?,?,?)",
+                                   (f"prt_{sid}_{i}", mid, sid, ms, dumps({"type": "text", "text": text})))
+                  entries.append({"agent": "opencode", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
+              conn.commit()
+              conn.close()
+        
+        
+          def append_live(home):
+              manifest = json.loads((home / "heavy-manifest.json").read_text())
+              item = next(e for e in manifest["sessions"] if e.get("append_target"))
+              path = Path(item["path"])
+              lines = path.read_text(encoding="utf-8").splitlines()
+              last = json.loads(lines[-1])
+              i = item["messages"]
+              uid = det_uuid(f"claude/{item['chat']}/append/{i}")
+              text = "zqxappendednewmessage the appended answer is now searchable " + filler("claude", item["chat"], i, False)
+              rec = {"parentUuid": last.get("uuid"), "isSidechain": False, "userType": "external", "cwd": item["cwd"],
+                     "sessionId": item["native_id"], "version": "2.1.4", "gitBranch": "main", "uuid": uid,
+                     "timestamp": iso(int((END + dt.timedelta(minutes=3)).timestamp() * 1000)), "type": "assistant",
+                     "requestId": "req_append_scale", "message": {"id": "msg_append_scale", "type": "message", "role": "assistant",
+                     "model": "claude-opus-4", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                     "stop_sequence": None, "usage": usage(i)}}
+              with open(path, "a", encoding="utf-8", newline="\n") as f:
+                  f.write(dumps(rec) + "\n")
+              print(path)
+        
+        
+          def generate(home, small=False):
+              home.mkdir(parents=True, exist_ok=True)
+              entries = []
+              jobs = []
+              if small:
+                  for agent in AGENTS:
+                      for chat in range(3):
+                          jobs.append((agent, chat, 12, False))
+                  jobs.append(("claude", 0, 30, True))
+              else:
+                  number = 0
+                  for agent, chat in regular_plan():
+                      n = REGULAR_BASE_MESSAGES + 2 + (1 if number < EXTRA_SINGLE_CHATS else 0)
+                      jobs.append((agent, chat, n, False))
+                      number += 1
+                  jobs.extend([("claude", 0, HUGE_MESSAGES, True), ("codex", 0, HUGE_MESSAGES, True), ("gemini", 0, HUGE_MESSAGES, True)])
+              oldargv = sys.argv[:]
+              sys.argv[1] = str(home)
+              try:
+                  with mp.Pool(1 if small else min(4, os.cpu_count() or 2)) as pool:
+                      for entry in pool.imap(write_file_chat, jobs, chunksize=20):
+                          entries.append(entry)
+              finally:
+                  sys.argv[:] = oldargv
+              if not small:
+                  create_goose(home, entries)
+                  create_opencode(home, entries)
+              for entry in entries:
+                  if entry["agent"] == "claude" and entry["huge"]:
+                      entry["append_target"] = True
+              manifest = {"seed": "arm-scale-fixed-1", "projects": 300, "sessions": entries,
+                          "expected_file_messages": sum(e["messages"] for e in entries)}
+              (home / "heavy-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+              print(json.dumps({"home": str(home), "sessions": len(entries), "source_messages": manifest["expected_file_messages"]}))
+        
+        
+          def main():
+              p = argparse.ArgumentParser()
+              p.add_argument("home")
+              p.add_argument("--small", action="store_true")
+              p.add_argument("--append-live", action="store_true")
+              args = p.parse_args()
+              home = Path(args.home).resolve()
+              if args.append_live:
+                  append_live(home)
+              else:
+                  generate(home, args.small)
+        
+        
+          if __name__ == "__main__":
+              main()
+          MAKEPY
+          cat > crates/archive/examples/arm_scale.rs <<'ARMRS'
+          //! Scale measurement harness for the arm-scale proof. This file is written into
+          //! crates/archive/examples by the measuring workflow; it is not part of the app.
+          use armillary_model::{normalized_message_id, stable_session_id, Agent, ImportBatch, StoreIdentity};
+          use orrery_adapters::engine::{AdapterEngine, SourceContext};
+          use orrery_adapters::{get_builtin_adapter, MockEnvironment, TargetOs};
+          use orrery_archive::{Archive, Page, SearchFilter, SessionFilter};
+          use serde_json::{json, Map, Value};
+          use std::error::Error;
+          use std::fs;
+          use std::path::{Path, PathBuf};
+          use std::sync::Arc;
+          use std::time::{Duration, Instant};
+        
+          type AnyResult<T> = Result<T, Box<dyn Error>>;
+          const END_MS: i64 = 1_798_653_600_000;
+          const HUGE_OFFSET: u32 = 19_800;
+        
+          fn main() {
+              if let Err(e) = run() {
+                  eprintln!("arm-scale: {e}");
+                  std::process::exit(1);
+              }
+          }
+        
+          fn run() -> AnyResult<()> {
+              let args: Vec<String> = std::env::args().collect();
+              if args.len() < 4 {
+                  return Err("usage: arm-scale <import|unchanged|measure|update|remove|fingerprint> <home> <archive> [out]".into());
+              }
+              let command = args[1].as_str();
+              let home = PathBuf::from(&args[2]);
+              let archive_path = PathBuf::from(&args[3]);
+              let out = args.get(4).map(PathBuf::from);
+              let result = match command {
+                  "import" => import_all(&home, &archive_path)?,
+                  "unchanged" => import_all(&home, &archive_path)?,
+                  "measure" => measure(&home, &archive_path)?,
+                  "update" => update_one(&home, &archive_path)?,
+                  "remove" => remove_one(&home, &archive_path)?,
+                  "fingerprint" => fingerprint(&home, &archive_path)?,
+                  other => return Err(format!("unknown command {other}").into()),
+              };
+              let text = serde_json::to_string_pretty(&result)?;
+              if let Some(path) = out {
+                  fs::write(path, text)?;
+              } else {
+                  println!("{text}");
+              }
+              Ok(())
+          }
+        
+          fn rss_mb() -> Option<f64> {
+              let status = fs::read_to_string("/proc/self/status").ok()?;
+              let kb = status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().nth(0)?.parse::<f64>().ok())?;
+              Some(kb / 1024.0)
+          }
+        
+          fn file_size(path: &Path) -> u64 {
+              fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+          }
+        
+          fn timing(times: &[f64]) -> Value {
+              let mut sorted = times.to_vec();
+              sorted.sort_by(|a, b| a.total_cmp(b));
+              let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+              json!({
+                  "times_ms": times,
+                  "min_ms": sorted.first().copied().unwrap_or(0.0),
+                  "median_ms": median,
+                  "max_ms": sorted.last().copied().unwrap_or(0.0),
+                  "runs": times.len(),
+              })
+          }
+        
+          fn root_for(home: &Path, agent: &str) -> PathBuf {
+              match agent {
+                  "claude-code" => home.join(".claude/projects"),
+                  "codex-cli" => home.join(".codex/sessions"),
+                  "gemini-cli" => home.join(".gemini/tmp"),
+                  "goose" => home.join(".local/share/goose/sessions"),
+                  "opencode" => home.join(".local/share/opencode"),
+                  other => panic!("no root for {other}"),
+              }
+          }
+        
+          fn context_for(adapter: &orrery_adapters::AdapterDef, root: &Path) -> SourceContext {
+              let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+              let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
+              SourceContext {
+                  store: StoreIdentity::new(namespace, &canonical.to_string_lossy(), "default"),
+                  approved_roots: vec![canonical],
+                  installation_id: None,
+                  generation: 1,
+                  revision: 1,
+              }
+          }
+        
+          fn prepare_batch(archive: &Archive, batch: &mut ImportBatch) -> AnyResult<()> {
+              let key = batch.source.key();
+              if let Some(old) = archive.source_checkpoint(&key)? {
+                  let file_unchanged = batch.source.adapter_version == old.adapter_version
+                      && batch.source.checkpoint.offset == old.checkpoint.offset
+                      && batch.source.checkpoint.records == old.checkpoint.records
+                      && batch.source.checkpoint.digest == old.checkpoint.digest
+                      && batch.source.file_identity == old.file_identity;
+                  if file_unchanged {
+                      batch.source.generation = old.generation;
+                      batch.source.checkpoint.revision = old.checkpoint.revision;
+                  } else {
+                      let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
+                          || batch.source.checkpoint.records < old.checkpoint.records;
+                      let rotated_or_truncated = batch.source.file_identity != old.file_identity || shorter;
+                      if rotated_or_truncated {
+                          batch.source.generation = old.generation + 1;
+                          batch.source.checkpoint.revision = 1;
+                      } else {
+                          batch.source.generation = old.generation;
+                          batch.source.checkpoint.revision = old.checkpoint.revision + 1;
+                      }
+                  }
+                  for s in &mut batch.sessions {
+                      s.session.provenance = batch.source.clone();
+                      for m in &mut s.messages {
+                          m.id = normalized_message_id(
+                              &s.session.id,
+                              m.native_id.as_deref(),
+                              &key,
+                              batch.source.generation,
+                              m.seq,
+                          );
+                      }
+                  }
+              }
+              Ok(())
+          }
+        
+          fn import_agent(archive: &Arc<Archive>, home: &Path, agent_id: &str, env: &MockEnvironment) -> AnyResult<Value> {
+              let adapter = get_builtin_adapter(agent_id).ok_or_else(|| format!("missing adapter {agent_id}"))?;
+              archive.register_agent(&Agent {
+                  id: adapter.id.clone(),
+                  name: adapter.name.clone(),
+                  vendor: adapter.vendor.clone(),
+                  family: adapter.family.clone(),
+                  kind: adapter.kind.clone(),
+              })?;
+              archive.register_adapter_usage_rule(&adapter.id, &adapter.adapter_version, adapter.children_count_own_usage)?;
+              let root = root_for(home, agent_id);
+              let context = context_for(&adapter, &root);
+              let started = Instant::now();
+              let mut events: Vec<(u64, f64)> = Vec::new();
+              let mut imported_messages = 0u64;
+              let mut imported_sessions = 0u64;
+              let mut batches_seen = 0u64;
+              let mut failure: Option<String> = None;
+              let known = |_: &str| None;
+              let mut take = |batches: Vec<ImportBatch>| {
+                  if failure.is_some() {
+                      return false;
+                  }
+                  for mut batch in batches {
+                      batches_seen += 1;
+                      if let Err(e) = prepare_batch(archive, &mut batch) {
+                          failure = Some(format!("prepare batch: {e}"));
+                          return false;
+                      }
+                      let messages: u64 = batch.sessions.iter().map(|s| s.messages.len() as u64).sum();
+                      let write_started = Instant::now();
+                      match archive.import_batch(&batch) {
+                          Ok(outcome) => {
+                              imported_sessions += outcome.stored_sessions.len() as u64;
+                              imported_messages += messages;
+                              events.push((imported_messages, started.elapsed().as_secs_f64() * 1000.0));
+                              if outcome.reason.as_deref() != Some("replay") {
+                                  let _ = write_started.elapsed();
+                              }
+                          }
+                          Err(e) => {
+                              failure = Some(format!("import {}: {e}", batch.source.source_path));
+                              return false;
+                          }
+                      }
+                  }
+                  true
+              };
+              for source in &adapter.history_sources {
+                  AdapterEngine::source_batches_in_parts(&adapter, source, &context, env, &known, &mut take)?;
+              }
+              if let Some(e) = failure {
+                  return Err(e.into());
+              }
+              let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+              let first_1000 = events.iter().find(|(n, _)| *n >= 1000).map(|(_, t)| *t).unwrap_or(elapsed);
+              let last_start = imported_messages.saturating_sub(1000);
+              let before_last = events.iter().find(|(n, _)| *n >= last_start).map(|(_, t)| *t).unwrap_or(0.0);
+              let last_1000 = elapsed - before_last;
+              Ok(json!({
+                  "agent": agent_id,
+                  "elapsed_ms": elapsed,
+                  "batches": batches_seen,
+                  "sessions_stored_or_counted": imported_sessions,
+                  "messages_read": imported_messages,
+                  "messages_per_second": if elapsed > 0.0 { imported_messages as f64 / (elapsed / 1000.0) } else { 0.0 },
+                  "first_1000_ms_from_start": first_1000,
+                  "last_1000_ms_window": last_1000,
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+        
+          fn import_all(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let started = Instant::now();
+              let archive = Arc::new(Archive::open(archive_path)?);
+              let _priority = archive.prioritize_import();
+              let env = MockEnvironment::new(TargetOs::current(), &home.to_string_lossy());
+              let mut agents = Map::new();
+              for agent in ["claude-code", "codex-cli", "gemini-cli", "goose", "opencode"] {
+                  let one = import_agent(&archive, home, agent, &env)?;
+                  agents.insert(agent.to_string(), one);
+              }
+              drop(_priority);
+              let stats = archive.stats()?;
+              let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+              Ok(json!({
+                  "elapsed_ms": elapsed,
+                  "agents": agents,
+                  "stats": {
+                      "sessions": stats.sessions,
+                      "messages": stats.messages,
+                      "search_rows": stats.search_rows,
+                      "tool_calls": stats.tool_calls,
+                  },
+                  "archive_bytes": file_size(archive_path),
+                  "wal_bytes": file_size(&PathBuf::from(format!("{}-wal", archive_path.display()))),
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+        
+          fn load_sessions_all(archive: &Archive, filter: &SessionFilter, max: u32) -> AnyResult<Page<armillary_model::Session>> {
+              let mut items = Vec::new();
+              let mut total = 0u64;
+              loop {
+                  let mut page_filter = filter.clone();
+                  page_filter.limit = Some(200);
+                  page_filter.offset = Some(items.len() as u32);
+                  let page = archive.sessions_query(&page_filter)?;
+                  total = page.total;
+                  let n = page.items.len();
+                  items.extend(page.items);
+                  if n == 0 || items.len() as u64 >= total || items.len() as u32 >= max {
+                      break;
+                  }
+              }
+              Ok(Page { items, total, limit: 200, offset: 0 })
+          }
+        
+          fn search_json(hits: &orrery_archive::SearchHits) -> Value {
+              json!({"newest_first": hits.newest_first, "hits": &hits.hits})
+          }
+        
+          fn search_case(archive: &Archive, query: &str, filter: &SearchFilter, runs: usize) -> AnyResult<Value> {
+              let mut times = Vec::new();
+              let mut answer = None;
+              for _ in 0..runs {
+                  let started = Instant::now();
+                  let hits = archive.search_hits(query, filter)?;
+                  times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  answer = Some(search_json(&hits));
+              }
+              Ok(json!({"timing": timing(&times), "answer": answer.unwrap_or(Value::Null)}))
+          }
+        
+          fn sessions_case(archive: &Archive, filter: &SessionFilter, runs: usize) -> AnyResult<Value> {
+              let mut times = Vec::new();
+              let mut count = 0usize;
+              let mut total = 0u64;
+              for _ in 0..runs {
+                  let started = Instant::now();
+                  let page = load_sessions_all(archive, filter, 20_000)?;
+                  times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  count = page.items.len();
+                  total = page.total;
+              }
+              Ok(json!({"timing": timing(&times), "loaded": count, "total": total}))
+          }
+        
+          fn huge_session_id(home: &Path) -> AnyResult<String> {
+              let manifest: Value = serde_json::from_slice(&fs::read(home.join("heavy-manifest.json"))?)?;
+              let entry = manifest["sessions"].as_array().and_then(|sessions| {
+                  sessions.iter().find(|e| e["agent"].as_str() == Some("claude") && e["huge"].as_bool() == Some(true))
+              }).ok_or("no huge claude session in manifest")?;
+              let native = entry["native_id"].as_str().ok_or("huge session has no native id")?;
+              let adapter = get_builtin_adapter("claude-code").ok_or("missing claude adapter")?;
+              let context = context_for(&adapter, &root_for(home, "claude-code"));
+              Ok(stable_session_id(&context.store.id, native))
+          }
+        
+          fn measure(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let mut open_times = Vec::new();
+              let mut first_page_times = Vec::new();
+              let mut open_rss = Vec::new();
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let archive = Archive::open(archive_path)?;
+                  let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+                  let first_started = Instant::now();
+                  let page = archive.sessions_query(&SessionFilter { limit: Some(50), ..Default::default() })?;
+                  first_page_times.push(first_started.elapsed().as_secs_f64() * 1000.0);
+                  open_times.push(open_ms);
+                  open_rss.push(rss_mb().unwrap_or(0.0));
+                  assert_eq!(page.limit, 50);
+                  drop(archive);
+              }
+        
+              let archive = Archive::open(archive_path)?;
+              let rss_after_open = rss_mb();
+              let project0 = "/Users/fictional-dev/projects/project-000".to_string();
+              let mut searches = Map::new();
+              let cases: Vec<(&str, &str, SearchFilter)> = vec![
+                  ("rare", "zqxrareneedle", SearchFilter::default()),
+                  ("rare_filtered", "zqxrareneedle", SearchFilter { agent: Some("claude-code".into()), project: Some(project0.clone()), ..Default::default() }),
+                  ("common_the", "the", SearchFilter::default()),
+                  ("common_the_filtered", "the", SearchFilter { agent: Some("claude-code".into()), ..Default::default() }),
+                  ("two_letters", "ab", SearchFilter::default()),
+                  ("two_letters_filtered", "ab", SearchFilter { agent: Some("codex-cli".into()), ..Default::default() }),
+                  ("quoted_phrase", "\"silver lattice orbit\"", SearchFilter::default()),
+                  ("chinese", "星空", SearchFilter::default()),
+                  ("chinese_filtered", "星空", SearchFilter { project: Some(project0.clone()), ..Default::default() }),
+              ];
+              for (name, query, filter) in cases {
+                  searches.insert(name.to_string(), search_case(&archive, query, &filter, 5)?);
+              }
+              let mut typing = Map::new();
+              for prefix in ["z", "zq", "zqx", "zqxr", "zqxra", "zqxrar", "zqxrare", "zqxraren", "zqxrarene", "zqxrarenee"] {
+                  typing.insert(prefix.to_string(), search_case(&archive, prefix, &SearchFilter::default(), 5)?);
+              }
+        
+              let mut almanac = Map::new();
+              let filter_cases: Vec<(&str, SessionFilter)> = vec![
+                  ("all", SessionFilter::default()),
+                  ("agent", SessionFilter { agent: Some("claude-code".into()), ..Default::default() }),
+                  ("project", SessionFilter { project: Some(project0.clone()), ..Default::default() }),
+                  ("model", SessionFilter { model: Some("claude-opus-4".into()), ..Default::default() }),
+                  ("last_30_days", SessionFilter { from: Some(END_MS - 30 * 24 * 3600 * 1000), to: Some(END_MS), ..Default::default() }),
+              ];
+              for (name, filter) in filter_cases {
+                  almanac.insert(name.to_string(), sessions_case(&archive, &filter, 5)?);
+              }
+              let mut oldest_times = Vec::new();
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let page = archive.sessions_query(&SessionFilter { limit: Some(200), offset: Some(19_800), ..Default::default() })?;
+                  oldest_times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  assert!(page.items.len() <= 200);
+              }
+        
+              let mut usage_times = Vec::new();
+              let mut usage_answer = Value::Null;
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let report = archive.usage_report(&SessionFilter::default())?;
+                  usage_times.push(started.elapsed().as_secs_f64() * 1000.0);
+                  usage_answer = serde_json::to_value(&report)?;
+              }
+        
+              let huge = huge_session_id(home)?;
+              let mut folio_first = Vec::new();
+              let mut folio_end = Vec::new();
+              let mut folio_all = Vec::new();
+              let mut huge_total = 0u64;
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let first = archive.messages_page(&huge, 200, 0)?;
+                  folio_first.push(started.elapsed().as_secs_f64() * 1000.0);
+                  huge_total = first.total;
+                  let end_offset = (first.total as u32).saturating_sub(200);
+                  let started = Instant::now();
+                  let end = archive.messages_page(&huge, 200, end_offset)?;
+                  folio_end.push(started.elapsed().as_secs_f64() * 1000.0);
+                  assert_eq!(end.offset, end_offset);
+              }
+              for _ in 0..5 {
+                  let started = Instant::now();
+                  let mut read = 0u32;
+                  loop {
+                      let page = archive.messages_page(&huge, 200, read)?;
+                      read += page.items.len() as u32;
+                      if page.items.is_empty() || u64::from(read) >= page.total {
+                          break;
+                      }
+                  }
+                  folio_all.push(started.elapsed().as_secs_f64() * 1000.0);
+              }
+        
+              Ok(json!({
+                  "archive_bytes": file_size(archive_path),
+                  "open_core": {"timing": timing(&open_times), "rss_mb_each": open_rss},
+                  "almanac_first_page": {"timing": timing(&first_page_times)},
+                  "rss_mb_after_open": rss_after_open,
+                  "search": searches,
+                  "typing_prefixes": typing,
+                  "almanac_full_loads": almanac,
+                  "oldest_page": {"timing": timing(&oldest_times)},
+                  "usage_report": {"timing": timing(&usage_times), "answer": usage_answer},
+                  "folio": {
+                      "session_id": huge,
+                      "total_messages": huge_total,
+                      "first_page": {"timing": timing(&folio_first)},
+                      "end_page_direct": {"timing": timing(&folio_end)},
+                      "all_pages_as_ui_loads": {"timing": timing(&folio_all)},
+                      "jump_end_offset": HUGE_OFFSET,
+                  },
+                  "rss_mb_end": rss_mb(),
+              }))
+          }
+        
+          fn update_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Arc::new(Archive::open(archive_path)?);
+              let _priority = archive.prioritize_import();
+              let manifest: Value = serde_json::from_slice(&fs::read(home.join("heavy-manifest.json"))?)?;
+              let entry = manifest["sessions"].as_array().and_then(|sessions| {
+                  sessions.iter().find(|e| e["append_target"].as_bool() == Some(true))
+              }).ok_or("no append target")?;
+              let path = PathBuf::from(entry["path"].as_str().ok_or("append target has no path")?);
+              let adapter = get_builtin_adapter("claude-code").ok_or("missing claude adapter")?;
+              let context = context_for(&adapter, &root_for(home, "claude-code"));
+              let source = adapter.history_sources.first().ok_or("claude adapter has no source")?;
+              let env = MockEnvironment::new(TargetOs::current(), &home.to_string_lossy());
+              let started = Instant::now();
+              let batches = AdapterEngine::read_manifest(&adapter, source, &context, &env, &[path])?;
+              let mut imported_messages = 0u64;
+              for mut batch in batches {
+                  imported_messages += batch.sessions.iter().map(|s| s.messages.len() as u64).sum::<u64>();
+                  prepare_batch(&archive, &mut batch)?;
+                  let outcome = archive.import_batch(&batch)?;
+                  if !outcome.applied {
+                      return Err(format!("append batch was not applied: {:?}", outcome.reason).into());
+                  }
+              }
+              let import_ms = started.elapsed().as_secs_f64() * 1000.0;
+              drop(_priority);
+              let search_started = Instant::now();
+              let hits = archive.search("zqxappendednewmessage", &SearchFilter::default())?;
+              let search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+              Ok(json!({
+                  "import_ms": import_ms,
+                  "search_ms": search_ms,
+                  "until_searchable_ms": import_ms + search_ms,
+                  "hits": hits.len(),
+                  "messages_in_rewritten_file": imported_messages,
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+        
+          fn remove_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Archive::open(archive_path)?;
+              let huge = huge_session_id(home)?;
+              let before_bytes = file_size(archive_path);
+              let started = Instant::now();
+              let removed = archive.remove_session(&huge)?;
+              let remove_ms = started.elapsed().as_secs_f64() * 1000.0;
+              let count = archive.session_message_count(&huge).unwrap_or(0);
+              let hits = archive.search("zqxappendednewmessage", &SearchFilter::default())?.len();
+              let sweep_started = Instant::now();
+              let stop_at = sweep_started;
+              let stopped = move || stop_at.elapsed() > Duration::from_secs(180);
+              archive.sweep_removed(stopped)?;
+              let sweep_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
+              let after_bytes = file_size(archive_path);
+              let mut sweep_row = Value::Null;
+              if let Ok(conn) = rusqlite::Connection::open(archive_path) {
+                  if let Ok(row) = conn.query_row("SELECT asked,done,ids FROM removed_sweep", [], |r| {
+                      Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                  }) {
+                      sweep_row = json!({"asked": row.0, "done": row.1, "ids": row.2});
+                  }
+              }
+              Ok(json!({
+                  "session_id": huge,
+                  "removed": removed,
+                  "remove_ms": remove_ms,
+                  "messages_left": count,
+                  "appended_hits_left": hits,
+                  "sweep_ms_limited_to_180s": sweep_ms,
+                  "archive_bytes_before": before_bytes,
+                  "archive_bytes_after": after_bytes,
+                  "removed_sweep_row": sweep_row,
+                  "rss_mb_after": rss_mb(),
+              }))
+          }
+        
+          fn fingerprint(home: &Path, archive_path: &Path) -> AnyResult<Value> {
+              let archive = Archive::open(archive_path)?;
+              let project0 = "/Users/fictional-dev/projects/project-000".to_string();
+              let mut searches = Map::new();
+              for (name, query, filter) in [
+                  ("rare", "zqxrareneedle", SearchFilter::default()),
+                  ("common", "the", SearchFilter::default()),
+                  ("two", "ab", SearchFilter::default()),
+                  ("phrase", "\"silver lattice orbit\"", SearchFilter::default()),
+                  ("chinese", "星空", SearchFilter::default()),
+                  ("filtered", "the", SearchFilter { agent: Some("claude-code".into()), project: Some(project0), ..Default::default() }),
+              ] {
+                  searches.insert(name.to_string(), search_json(&archive.search_hits(query, &filter)?));
+              }
+              let usage = archive.usage_report(&SessionFilter::default())?;
+              let first = archive.sessions_query(&SessionFilter { limit: Some(200), ..Default::default() })?;
+              let last = archive.sessions_query(&SessionFilter { limit: Some(200), offset: Some(19_800), ..Default::default() })?;
+              let huge = huge_session_id(home)?;
+              let huge_first = archive.messages_page(&huge, 200, 0)?;
+              let huge_end = archive.messages_page(&huge, 200, HUGE_OFFSET)?;
+              let stats = archive.stats()?;
+              Ok(json!({
+                  "stats": {"sessions": stats.sessions, "messages": stats.messages, "search_rows": stats.search_rows, "tool_calls": stats.tool_calls},
+                  "searches": searches,
+                  "usage_report": usage,
+                  "sessions_first_page": first,
+                  "sessions_last_page": last,
+                  "huge_first_page": huge_first,
+                  "huge_end_page": huge_end,
+              }))
+          }
+          ARMRS
+          python3 - <<'PY'
+          import ast
+          ast.parse(open('/tmp/make-heavy-home.py').read())
+          print('maker syntax ok')
+          PY
+
+      - name: Build the measurement harness
+        run: cargo build --release -p orrery-archive --example arm_scale
+
+      - name: Smoke import a small invented home
+        run: |
+          rm -rf /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke.sqlite3-wal /tmp/arm-scale-smoke.sqlite3-shm
+          python3 /tmp/make-heavy-home.py /tmp/arm-scale-smoke-home --small
+          ./target/release/examples/arm_scale import /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke-import.json
+          cat /tmp/arm-scale-smoke-import.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-smoke-import.json'))
+          assert d['stats']['sessions'] > 0, d
+          assert d['stats']['messages'] > 0, d
+          print('smoke import ok')
+          PY
+          rm -rf /tmp/arm-scale-smoke-home /tmp/arm-scale-smoke.sqlite3 /tmp/arm-scale-smoke.sqlite3-wal /tmp/arm-scale-smoke.sqlite3-shm /tmp/arm-scale-smoke-import.json
+
+      - name: Make the two year invented home
+        run: |
+          rm -rf /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive.sqlite3-wal /tmp/arm-scale-archive.sqlite3-shm
+          df -k /tmp
+          /usr/bin/time -v python3 /tmp/make-heavy-home.py /tmp/arm-scale-heavy-home 2>/tmp/arm-scale-generate.time | tee /tmp/arm-scale-generate.out
+          cat /tmp/arm-scale-generate.time
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-heavy-home/heavy-manifest.json'))
+          print('sessions in manifest', len(d['sessions']))
+          print('messages in manifest', d['expected_file_messages'])
+          assert len(d['sessions']) == 20000, len(d['sessions'])
+          assert d['expected_file_messages'] == 1500000, d['expected_file_messages']
+          PY
+          du -sh /tmp/arm-scale-heavy-home
+          df -k /tmp
+          avail_kb=$(df -k /tmp | tail -1 | awk '{print $4}')
+          test "$avail_kb" -gt 9000000
+
+      - name: First import
+        run: |
+          /usr/bin/time -v ./target/release/examples/arm_scale import /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-import.json 2>/tmp/arm-scale-import.time
+          cat /tmp/arm-scale-import.time
+          cat /tmp/arm-scale-import.json
+          python3 - <<'PY'
+          import json, os
+          d=json.load(open('/tmp/arm-scale-import.json'))
+          print('stats', d['stats'])
+          assert d['stats']['sessions'] == 20000, d['stats']
+          assert d['stats']['messages'] == 1500000, d['stats']
+          size=os.path.getsize('/tmp/arm-scale-archive.sqlite3')
+          print('archive bytes', size)
+          assert 4_000_000_000 <= size <= 6_500_000_000, size
+          PY
+          df -k /tmp
+
+      - name: Measure a start where nothing changed
+        run: |
+          /usr/bin/time -v ./target/release/examples/arm_scale unchanged /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-unchanged.json 2>/tmp/arm-scale-unchanged.time
+          cat /tmp/arm-scale-unchanged.time
+          cat /tmp/arm-scale-unchanged.json
+
+      - name: Measure the base archive
+        run: |
+          ./target/release/examples/arm_scale measure /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-measure.json
+          cat /tmp/arm-scale-measure.json
+
+      - name: Append one message and measure its import
+        run: |
+          python3 /tmp/make-heavy-home.py /tmp/arm-scale-heavy-home --append-live
+          ./target/release/examples/arm_scale update /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-update.json
+          cat /tmp/arm-scale-update.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/arm-scale-update.json'))
+          assert d['hits'] >= 1, d
+          PY
+
+      - name: Write the result fingerprint
+        run: |
+          ./target/release/examples/arm_scale fingerprint /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-fingerprint.json
+          python3 - <<'PY'
+          import json, os
+          d=json.load(open('/tmp/arm-scale-fingerprint.json'))
+          print('fingerprint stats', d['stats'], 'bytes', os.path.getsize('/tmp/arm-scale-fingerprint.json'))
+          PY
+
+      - name: Remove the large input before the cleanup measurement
+        run: |
+          cp target/release/examples/arm_scale /tmp/arm_scale_bin
+          rm -rf target /tmp/arm-scale-heavy-home/.claude /tmp/arm-scale-heavy-home/.codex /tmp/arm-scale-heavy-home/.gemini /tmp/arm-scale-heavy-home/.local
+          df -k /tmp
+
+      - name: Measure removing one chat and the cleanup
+        run: |
+          /usr/bin/time -v /tmp/arm_scale_bin remove /tmp/arm-scale-heavy-home /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-remove.json 2>/tmp/arm-scale-remove.time || { status=$?; cat /tmp/arm-scale-remove.time; exit $status; }
+          cat /tmp/arm-scale-remove.time
+          cat /tmp/arm-scale-remove.json
+          df -k /tmp
+
+      - name: Compress the archive for later runs
+        run: |
+          if command -v zstd >/dev/null 2>&1; then
+            zstd -q -T0 -3 -f /tmp/arm-scale-archive.sqlite3 -o /tmp/arm-scale-archive.sqlite3.zst
+          else
+            gzip -c -3 /tmp/arm-scale-archive.sqlite3 > /tmp/arm-scale-archive.sqlite3.zst
+          fi
+          ls -l /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive.sqlite3.zst
+          df -k /tmp
+
+      - name: Upload measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-scale-measurements
+          path: |
+            /tmp/arm-scale-*.json
+            /tmp/arm-scale-*.time
+            /tmp/arm-scale-generate.out
+          if-no-files-found: error
+
+      - name: Upload the compressed archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-scale-archive-zst
+          path: /tmp/arm-scale-archive.sqlite3.zst
+          if-no-files-found: error
