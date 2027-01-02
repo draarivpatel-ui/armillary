@@ -433,3 +433,24 @@ fn a_long_chat_does_not_take_long() {
     let second = time(&read("a", n, &back, (1, 2), false));
     assert!(second < first * 5, "{first:?}, then {second:?}");
 }
+
+#[test]
+fn a_taken_back_title_masks_a_key_before_cutting_it() {
+    let archive = archive();
+    archive.register_agent(&agent("goose")).unwrap();
+    let mut now = read("a", 3, &[1], (1, 1), true);
+    as_goose(&mut now);
+    let key = ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"].concat();
+    let line = format!("{} {} trailing words", "x".repeat(44), key);
+    now.sessions[1].messages[0].blocks = vec![ContentBlock::Text { text: line }];
+    assert!(archive.import_batch(&now).unwrap().applied);
+
+    let taken = now.sessions[1].session.id.clone();
+    let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+    let session = page.items.iter().find(|s| s.id == taken).unwrap();
+    let title = session.title.as_deref().unwrap_or_default();
+    assert!(title.contains("[masked key]"), "the key is masked before the title is cut: {title}");
+    for piece in ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"] {
+        assert!(!title.contains(piece), "a piece of the key stays readable in {title}");
+    }
+}
