@@ -25,6 +25,25 @@ afterEach(() => {
 const button = () => screen.getByRole("button", { name: "Import an export file" });
 
 describe("chosen export imports", () => {
+  it("keeps file sources out of agent totals, Cloud and kind chips", async () => {
+    render(<FieldGuideView initialAgents={[
+      ...EXPORT_SOURCES, { id: "sample", kind: "cloud", name: "Sample", vendor: "Example", family: "other" },
+    ]} />);
+    expect(screen.getByRole("group", { name: "Registry summary" })).toHaveTextContent(/^1\s*agents/);
+    const cloud = screen.getByRole("button", { name: /^Cloud/ });
+    expect(cloud).toHaveTextContent(/Cloud\s*1$/);
+    expect(screen.queryByRole("button", { name: /^Export files/ })).not.toBeInTheDocument();
+    await userEvent.click(cloud);
+    expect(screen.queryByTestId("agent-card-claude-export")).not.toBeInTheDocument();
+    expect(screen.getByTestId("agent-card-sample")).toBeInTheDocument();
+  });
+
+  it("reports oversized chats separately and omits zero counts", async () => {
+    setup(() => ({ added: 0, existing: 0, grown: 0, removed: 0, damaged: 1, tooLarge: 2, changed: 0, otherAnswers: 0 }));
+    await userEvent.click(button());
+    expect(await screen.findByText("2 too large, 1 could not be read.")).toHaveAttribute("role", "status");
+  });
+
   it("opens only on request and never passes a path to the core", async () => {
     setup(() => ({ added: 2, existing: 1, grown: 3, removed: 1, damaged: 1, otherAnswers: 4 }));
     expect(shim?.calls.some((c) => c.command.startsWith("export_file"))).toBe(false);

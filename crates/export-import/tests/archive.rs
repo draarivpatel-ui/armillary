@@ -72,6 +72,7 @@ fn service_namespaces_search_statistics_and_live_are_independent() {
     duplicate["chat_messages"].as_array_mut().unwrap().push(json!({"uuid":"q","sender":"human","text":"x"}));
     let summary = run(&db, &file, json!([broken, gpt, duplicate, chat("same", text), null]));
     assert_eq!((summary.added, summary.damaged), (2, 3));
+    assert_eq!(db.stats().unwrap().agents, 0, "file sources are not agents");
     assert_eq!(db.stats().unwrap().sessions, 2);
     assert!(db.live_list().unwrap().is_empty());
     for (service, slug, name) in [
