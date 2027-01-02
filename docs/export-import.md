@@ -10,13 +10,15 @@ Choose one ZIP or one JSON file at a time. A ZIP can hold `conversations.json` o
 
 Armillary keeps questions and answers from one branch. For ChatGPT it follows the selected reply. Claude downloads usually do not mark a selection. After an edit or retry, Armillary follows the branch with the newest last message, which may not be the one you saw. File order breaks ties or fills in for missing times. Older lists without links stay in file order. The result counts other answers, not the questions on those branches.
 
-Each service has its own chat IDs. A longer chat grows only if the saved messages still match. If a message changed, Armillary keeps the first copy and **leaves out later messages on the changed branch**. Shorter copies never cut a chat short. Removed chats stay removed. Keep your download. Importing again does not rebuild the first copy.
+Each service has its own chat IDs. Shorter copies never cut a chat short. Removed chats stay removed. Keep your download. A newer reader can add missing parts if the message IDs and speakers still match and every saved part stays in order. It can finish clipped text only from the original, unchanged record.
+
+If a saved part would be lost or replaced, Armillary keeps the first copy and **leaves out later messages on that branch**. Updating Armillary or removing the chat will not repair it. Only starting with an empty archive lets you import it afresh.
 
 ## What is left out
 
-- This is a text archive. Voice transcripts and unnamed Claude pastes are text. Named files keep their names, not their contents. A photo may say "Image". Recordings, video, pictures and generated files are not copied.
-- ChatGPT Canvas documents and Claude artifacts, previews and widgets live outside ordinary replies. Armillary does not rebuild them. It skips tool calls, their output, thinking and hidden instructions so they do not look like your words or an answer. Code in ordinary message text stays.
-- Citations, search cards, charts and interactive controls are not recreated. You may see plain text or the service's own markers instead. Projects, settings, memories, ratings and shared links from other files are not imported.
+- This is a text archive. Voice transcripts and unnamed Claude pastes are text. Named files keep their names, not their contents. A photo may say "Image" and an unnamed Claude upload says "File". Recordings, video, pictures and generated files are not copied.
+- ChatGPT Canvas documents and Claude artifacts, previews and widgets are not rebuilt. Armillary skips tool calls, their output, thinking and hidden instructions where the file shows what they are. Without those labels a progress note or tool request can look like an answer. Code in ordinary message text stays.
+- Interactive ChatGPT replies use the readable text when supplied. Citation markers are removed from answers. Other markers can remain. Citations, search cards, charts and controls are not recreated. Projects, settings, memories, ratings and shared links from other files are not imported.
 - Empty chats and chats with no visible messages are ignored. A broken chain or missing ChatGPT selection cannot be read reliably. Very large or complex chats, including those over 8 MiB, are skipped and counted separately.
 
 The limit is 1 GiB of conversation JSON and 100,000 chats per choice. A ZIP can hold 250,000 entries, including up to 10,000 conversation files. If the ZIP has too many entries, unzip it and pick the conversation JSON files one at a time. Cancel, closing the app or a file error can leave finished chats saved. Choose the file again to continue.

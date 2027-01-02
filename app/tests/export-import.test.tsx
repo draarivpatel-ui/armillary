@@ -41,7 +41,13 @@ describe("chosen export imports", () => {
   it("reports oversized chats separately and omits zero counts", async () => {
     setup(() => ({ added: 0, existing: 0, grown: 0, removed: 0, damaged: 1, tooLarge: 2, changed: 0, otherAnswers: 0 }));
     await userEvent.click(button());
-    expect(await screen.findByText("2 too large, 1 could not be read.")).toHaveAttribute("role", "status");
+    expect(await screen.findByText("2 chats too large, 1 chat could not be read.")).toHaveAttribute("role", "status");
+  });
+
+  it("names chats and groups large counts in the result", async () => {
+    setup(() => ({ added: 3000, existing: 0, grown: 0, removed: 12, damaged: 0, tooLarge: 0, changed: 0, otherAnswers: 1001 }));
+    await userEvent.click(button());
+    expect(await screen.findByText("3,000 new chats, 12 removed chats left out, 1,001 other answers left out.")).toHaveAttribute("role", "status");
   });
 
   it("opens only on request and never passes a path to the core", async () => {
@@ -51,7 +57,7 @@ describe("chosen export imports", () => {
     expect(screen.getByTestId("agent-card-claude-export")).toHaveTextContent("not live");
     button().focus();
     await userEvent.keyboard("{Enter}");
-    const result = await screen.findByText("2 new, 1 already there, 3 extended, 1 changed (first copy kept), 1 kept removed, 1 could not be read, 4 other answers left out.");
+    const result = await screen.findByText("2 new chats, 1 chat already there, 3 chats extended, 1 changed chat (first copy kept), 1 removed chat left out, 1 chat could not be read, 4 other answers left out.");
     expect(result).toHaveAttribute("role", "status");
     expect(button()).toHaveFocus();
     expect(shim?.calls.filter((c) => c.command.startsWith("export_file"))).toEqual([{ command: "export_file_import", args: {} }]);

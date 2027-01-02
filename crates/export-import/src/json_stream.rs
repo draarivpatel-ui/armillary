@@ -6,6 +6,36 @@ use std::io::Read;
 const MAX_ITEM: usize = 8 * 1024 * 1024;
 const MAX_TOKENS: usize = 200_000;
 
+// Retry only failed records. Preserve valid UTF-16 pairs, escaped backslashes
+// and the original bytes used for the checkpoint. Serde still checks the JSON.
+pub fn parse_item(bytes: &[u8]) -> serde_json::Value {
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return value;
+    }
+    let unit = |i: usize| {
+        let escape = bytes.get(i..i + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(escape).ok()?, 16).ok()
+    };
+    let mut repaired = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        match unit(i) {
+            Some(0xd800..=0xdbff) if matches!(unit(i + 6), Some(0xdc00..=0xdfff)) => i += 12,
+            Some(0xd800..=0xdfff) => {
+                let copy = repaired.get_or_insert_with(|| bytes.to_vec());
+                copy[i..i + 6].copy_from_slice(b"\\ufffd");
+                i += 6;
+            }
+            _ => i += 2,
+        }
+    }
+    repaired.and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+}
+
 pub fn read_array(
     mut input: impl Read,
     remaining: &mut u64,

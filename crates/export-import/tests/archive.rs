@@ -23,6 +23,100 @@ fn run(db: &Archive, file: &Path, data: Value) -> ImportResult {
 }
 
 #[test]
+fn scheduled_reports_remain_separate_when_the_next_run_starts_thinking() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let db = Archive::in_memory().unwrap();
+    let mut task = json!({"id":"weather","current_node":"a","mapping":{
+        "a":{"parent":null,"message":{"id":"m1","author":{"role":"assistant"},"metadata":{"automation_id":"weekly"},
+            "content":{"content_type":"text","parts":["Monday rain"]}}}
+    }});
+    assert_eq!(run(&db, &file, json!([task])).added, 1);
+    task["current_node"] = json!("b");
+    task["mapping"]["t"] = json!({"parent":"a","message":{"author":{"role":"assistant"},
+        "content":{"content_type":"thoughts","thoughts":[{"summary":"Check","content":"internal"}]}}});
+    task["mapping"]["b"] = json!({"parent":"t","message":{"id":"m2","author":{"role":"assistant"},
+        "metadata":{"automation_id":"weekly","is_thinking_preamble_message":true},
+        "content":{"content_type":"text","parts":["Tuesday sun"]}}});
+    let result = run(&db, &file, json!([task]));
+    assert_eq!((result.grown, result.changed), (1, 0));
+    let messages = db.session_messages(&stable_session_id_for(ExportService::ChatGpt, "weather")).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].blocks, [ContentBlock::Text { text: "Monday rain".into() }]);
+    assert_eq!(messages[1].blocks, [ContentBlock::Text { text: "Tuesday sun".into() }]);
+}
+
+fn older_import(file: &Path, clipped: bool) -> (Archive, String) {
+    let seed = Archive::in_memory().unwrap();
+    let first = chat("report", "Keep these words");
+    let id = stable_session_id_for(ExportService::Claude, "report");
+    run(&seed, file, json!([first]));
+    let mut session = seed.get_session(&id).unwrap().unwrap();
+    session.provenance.adapter_version = "1.0.0".into();
+    let mut saved = seed.session_messages(&id).unwrap();
+    // Simulate an older reader stopping early inside a text block.
+    if clipped {
+        saved[0].blocks = vec![ContentBlock::Text { text: "Keep".into() }];
+    }
+    let db = Archive::in_memory().unwrap();
+    db.register_agent(&ExportService::Claude.agent()).unwrap();
+    db.import_batch(&ImportBatch {
+        source: session.provenance.clone(),
+        sessions: vec![NormalizedSession { session, messages: saved }],
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        diagnostics: vec![],
+        live_updates: vec![],
+    })
+    .unwrap();
+    (db, id)
+}
+
+#[test]
+fn only_identical_source_bytes_can_fill_out_an_older_readers_clipped_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let (db, id) = older_import(&file, true);
+    let saved = db.session_messages(&id).unwrap();
+    assert_eq!(run(&db, &file, json!([chat("report", "Keep a different ending")])).changed, 1);
+    assert_eq!(db.session_messages(&id).unwrap(), saved);
+    let original = json!([chat("report", "Keep these words")]);
+    assert_eq!(run(&db, &file, original.clone()).grown, 1);
+    assert_eq!(run(&db, &file, original).existing, 1);
+    let restored = db.session_messages(&id).unwrap();
+    assert_eq!(restored[0].blocks, [ContentBlock::Text { text: "Keep these words".into() }]);
+    assert_eq!(db.search("these", &SearchFilter::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn older_import_can_gain_a_file_and_new_tail_only_with_an_intact_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let (db, id) = older_import(&file, false);
+    let saved = db.session_messages(&id).unwrap();
+    let mut fuller = chat("report", "Keep these words");
+    fuller["chat_messages"][0]["files"] = json!([{"file_uuid":"photo","file_name":"sketch.png"}]);
+    fuller["chat_messages"].as_array_mut().unwrap().push(json!({"uuid":"a","sender":"assistant","text":"New tail"}));
+    for (field, value) in [("text", "Different and longer words"), ("uuid", "q2"), ("sender", "assistant")] {
+        let mut edited = fuller.clone();
+        edited["chat_messages"][0][field] = json!(value);
+        assert_eq!(run(&db, &file, json!([edited])).changed, 1);
+        assert_eq!(db.session_messages(&id).unwrap(), saved);
+    }
+    assert_eq!(run(&db, &file, json!([fuller])).grown, 1);
+    let upgraded = db.session_messages(&id).unwrap();
+    assert_eq!(upgraded.len(), 2);
+    assert_eq!(upgraded[0].blocks[0], saved[0].blocks[0]);
+    assert_eq!(upgraded[0].blocks.len(), 2);
+    assert_eq!(run(&db, &file, json!([fuller])).existing, 1);
+    fuller["chat_messages"][0]["files"].as_array_mut().unwrap().push(json!({"file_uuid":"another","file_name":"map.png"}));
+    assert_eq!(run(&db, &file, json!([fuller])).changed, 1);
+    assert_eq!(db.session_messages(&id).unwrap(), upgraded);
+    assert!(db.remove_session(&id).unwrap());
+    assert_eq!(run(&db, &file, json!([fuller])).removed, 1);
+}
+
+#[test]
 fn reordered_exports_grow_only_matching_prefixes_and_never_restore_removed_chats() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.json");

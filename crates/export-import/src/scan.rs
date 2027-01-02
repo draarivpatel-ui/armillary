@@ -1,8 +1,7 @@
-use crate::json_stream::read_array;
+use crate::json_stream::{parse_item, read_array};
 use crate::normalize::{parse, ParsedConversation};
 use armillary_model::Agent;
 use orrery_adapters::boundary::{digest, ReadBoundary};
-use serde_json::Value;
 use std::fs::Metadata;
 use std::io::Read;
 use std::path::Path;
@@ -136,7 +135,7 @@ pub fn scan_export(
                 summary.too_large += 1;
                 return Ok(());
             };
-            let value = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+            let value = parse_item(bytes);
             let service = if value["mapping"].is_object() {
                 Some(ExportService::ChatGpt)
             } else if value["chat_messages"].is_array() {

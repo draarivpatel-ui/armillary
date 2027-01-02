@@ -6,9 +6,13 @@ use std::fs;
 // Invented records in the shapes documented by convoviz (6487652), agentsview
 // (054e6cd) and chatgpt-exporter (0a3fb59). Do not derive inputs from the reader.
 fn scan(data: Value) -> (ScanSummary, Vec<ParsedConversation>) {
+    scan_json(&data.to_string())
+}
+
+fn scan_json(data: &str) -> (ScanSummary, Vec<ParsedConversation>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("conversations.json");
-    fs::write(&path, data.to_string()).unwrap();
+    fs::write(&path, data).unwrap();
     let mut chats = Vec::new();
     let result = scan_export(&path, &|| false, |item| {
         chats.push(item.parsed);
@@ -20,6 +24,75 @@ fn scan(data: Value) -> (ScanSummary, Vec<ParsedConversation>) {
 
 fn words(s: &str) -> ContentBlock {
     ContentBlock::Text { text: s.into() }
+}
+
+#[test]
+fn exporter_root_may_omit_parent_or_use_null_or_empty_string() {
+    // chatgpt-exporter tests/official-export.test.ts, chain(). Only the root omits parent.
+    let mut chat = json!({"id":"tree","current_node":"n1","mapping":{
+        "root":{"id":"root","children":["n1"]},
+        "n1":{"id":"n1","parent":"root","children":[],"message":{"id":"q","author":{"role":"user","name":null},
+            "content":{"content_type":"text","parts":["Where?"]},"metadata":{}}}
+    }});
+    let mut cases = vec![chat.clone()];
+    for parent in [Value::Null, json!(""), json!("missing"), json!(42)] {
+        chat["mapping"]["root"]["parent"] = parent;
+        cases.push(chat.clone());
+    }
+    let (summary, chats) = scan(json!(cases));
+    assert_eq!((chats.len(), summary.damaged), (3, 2));
+    assert!(chats.iter().all(|c| c.messages[0].blocks == [words("Where?")]));
+}
+
+#[test]
+fn interactive_reply_uses_readable_markdown_not_widget_code() {
+    let (_, chats) = scan(json!([{"id":"widget","current_node":"b","mapping":{
+        "a":{"parent":null,"message":{"author":{"role":"assistant"},
+            "content":{"content_type":"text","parts":["<box>DIL.useState(1)</box>"]},
+            "metadata":{"model_dil_v2":{"fallbackMarkdown":"  **one** <escape><</escape> two\n"}}}},
+        "b":{"parent":"a","message":{"author":{"role":"assistant"},
+            "content":{"content_type":"text","parts":["ordinary"]},"metadata":{"model_dil_v2":{"fallbackMarkdown":" \t"}}}}
+    }}]));
+    assert_eq!(chats[0].messages[0].blocks, [words("  **one** < two\n")]);
+    assert_eq!(chats[0].messages[1].blocks, [words("ordinary")]);
+}
+
+#[test]
+fn only_complete_assistant_citations_are_removed() {
+    let cite = "\u{e200}cite\u{e202}turn0search3\u{e202}turn2news1\u{e201}";
+    let file = "\u{e200}filecite\u{e202}turn1file0\u{e201}";
+    let other = "\u{e200}entity\u{e202}[\"place\",\"Lake\"]\u{e201}\u{e200}cite\u{e202}unfinished";
+    let (_, chats) = scan(json!([{"id":"sources","current_node":"a","mapping":{
+        "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":[cite]}}},
+        "a":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text",
+            "parts":[format!("A{cite}{file} B\n{other}"),cite]}}}
+    }}]));
+    assert_eq!(chats[0].messages[0].blocks, [words(cite)]);
+    assert_eq!(chats[0].messages[1].blocks, [words(&format!("A B\n{other}"))]);
+}
+
+#[test]
+fn unnamed_files_keep_a_file_only_question() {
+    let (_, chats) = scan(json!([{"uuid":"upload","chat_messages":[
+        {"uuid":"q","sender":"human","files":[{"file_uuid":"f1"},{"file_name":"","file_uuid":"f2"}]},
+        {"uuid":"a","sender":"assistant","text":"Two files"}
+    ]}]));
+    let question = &chats[0].messages[0];
+    assert_eq!(question.role, "user");
+    assert_eq!(question.blocks.len(), 2);
+    assert!(question.blocks.iter().all(|b| matches!(b, ContentBlock::Attachment { reference, .. } if reference == "File")));
+}
+
+#[test]
+fn lone_surrogates_do_not_break_pairs_or_literal_backslashes() {
+    let (summary, chats) = scan_json(r#"[
+        {"id":"halves","current_node":"q","mapping":{"q":{"parent":null,"message":{"author":{"role":"user"},
+          "content":{"content_type":"text","parts":["a\ud800\ud83d\uDE03b\uDC00c\\ud800"]}}}}},
+        {"uuid":"bad","chat_messages":[{"sender":"human","text":"\ud80z"}]},
+        {"uuid":"next","chat_messages":[{"sender":"human","text":"next"}]}
+    ]"#);
+    assert_eq!((summary.damaged, chats.len()), (1, 2));
+    assert_eq!(chats[0].messages[0].blocks, [words("a\u{fffd}\u{1f603}b\u{fffd}c\\ud800")]);
 }
 
 #[test]
@@ -144,10 +217,11 @@ fn tool_steps_without_a_recipient_are_not_answers() {
 }
 
 #[test]
-fn ordinary_text_objects_and_voice_notes_survive_while_progress_notes_do_not() {
+fn ordinary_text_objects_and_voice_notes_survive_while_flagged_progress_notes_do_not() {
     let (_, chats) = scan(json!([
         {"id":"answer","current_node":"a","mapping":{
-            "progress":{"parent":null,"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["checking"]}}},
+            "progress":{"parent":null,"message":{"author":{"role":"assistant"},"metadata":{"is_thinking_preamble_message":true},
+                "content":{"content_type":"text","parts":["checking"]}}},
             "thinking":{"parent":"progress","message":{"author":{"role":"assistant"},"content":{"content_type":"thoughts"}}},
             "a":{"parent":"thinking","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":[
                 {"content_type":"text","text":"ordinary words"}, {"content_type":"other","text":"not a known part"}
@@ -160,6 +234,18 @@ fn ordinary_text_objects_and_voice_notes_survive_while_progress_notes_do_not() {
         assert_eq!(chat.messages.len(), 1);
         assert_eq!(chat.messages[0].blocks, [words("ordinary words")]);
     }
+}
+
+#[test]
+fn thinking_is_not_evidence_that_the_previous_answer_was_a_progress_note() {
+    let (_, chats) = scan(json!([{"id":"runs","current_node":"b","mapping":{
+        "a":{"parent":null,"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["First"]}}},
+        "t":{"parent":"a","message":{"author":{"role":"assistant"},"content":{"content_type":"reasoning_recap"}}},
+        "b":{"parent":"t","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Second"]}}},
+        "tool":{"parent":"a","message":{"author":{"role":"tool"},"content":{"content_type":"execution_output"}}}
+    }}]));
+    assert_eq!(chats[0].messages.len(), 2);
+    assert_eq!(chats[0].messages[0].blocks, [words("First")]);
 }
 
 #[test]

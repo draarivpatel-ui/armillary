@@ -47,23 +47,57 @@ fn attachment(name: String, mime_type: Option<String>) -> ContentBlock {
     ContentBlock::Attachment { reference: name.clone(), label: Some(name), mime_type }
 }
 
-fn chatgpt_message(m: &Value, before_internal_step: bool) -> Option<ExportMessage> {
+fn answer_text(body: &str) -> String {
+    if !body.contains('\u{e200}') {
+        return body.to_owned();
+    }
+    // Only complete citation spans are disposable. Other marker kinds can carry visible words.
+    let mut answer = String::with_capacity(body.len());
+    for span in body.split_inclusive('\u{e201}') {
+        if let Some((before, marker)) = span.rsplit_once('\u{e200}') {
+            let citation = marker.starts_with("cite\u{e202}") || marker.starts_with("filecite\u{e202}");
+            if citation && marker.ends_with('\u{e201}') {
+                answer.push_str(before);
+                continue;
+            }
+        }
+        answer.push_str(span);
+    }
+    answer
+}
+
+fn chatgpt_message(m: &Value, next: Option<&Value>) -> Option<ExportMessage> {
     let role = m["author"]["role"].as_str()?;
+    let content = &m["content"];
+    let assistant = role == "assistant";
+    let markdown = m["metadata"]["model_dil_v2"]["fallbackMarkdown"].as_str().filter(|s| !s.trim().is_empty());
+    // Consecutive task reports can start with thinking. Only a tool on this path
+    // identifies an unaddressed text request, never reasoning or a sibling branch.
+    let to_tool = assistant
+        && content["content_type"] == "text"
+        && markdown.is_none()
+        && m["recipient"].is_null()
+        && next.is_some_and(|n| n["message"]["author"]["role"] == "tool");
+    let preamble = m["metadata"]["is_thinking_preamble_message"] == true;
     if !matches!(role, "user" | "assistant")
         || m["hidden"] == true
         || m["metadata"]["is_visually_hidden_from_conversation"] == true
-        || m["metadata"]["is_thinking_preamble_message"] == true
+        || (m["metadata"]["automation_id"].is_null() && (preamble || to_tool))
         || m["channel"] == "analysis"
         || m["recipient"].as_str().is_some_and(|to| to != "all")
-        || (role == "assistant" && m["recipient"].is_null() && before_internal_step)
     {
         return None;
     }
-    let content = &m["content"];
     let mut blocks = Vec::new();
     let files = m["metadata"]["attachments"].as_array().into_iter().flatten();
-    match content["content_type"].as_str()? {
-        "text" | "multimodal_text" => {
+    match (content["content_type"].as_str()?, markdown) {
+        ("text", Some(markdown)) if assistant => {
+            let text = answer_text(markdown).replace("<escape>", "").replace("</escape>", "");
+            if !text.is_empty() {
+                blocks.push(ContentBlock::Text { text });
+            }
+        }
+        ("text" | "multimodal_text", _) => {
             let mut named = HashSet::new();
             let mut unnamed_ids = 0;
             for file in files.clone().filter(|f| f["name"].as_str().is_some_and(|s| !s.is_empty())) {
@@ -78,8 +112,11 @@ fn chatgpt_message(m: &Value, before_internal_step: bool) -> Option<ExportMessag
                     Some("audio_transcription" | "text") => &part["text"],
                     _ => part,
                 };
-                if let Some(text) = text(body) {
-                    blocks.push(ContentBlock::Text { text });
+                if let Some(body) = body.as_str() {
+                    let text = if assistant { answer_text(body) } else { body.to_owned() };
+                    if !text.is_empty() {
+                        blocks.push(ContentBlock::Text { text });
+                    }
                 } else if part["content_type"] == "image_asset_pointer" {
                     let id = part["asset_pointer"].as_str().and_then(|s| s.rsplit('/').next());
                     if id.is_some_and(|id| named.contains(id)) {
@@ -94,7 +131,7 @@ fn chatgpt_message(m: &Value, before_internal_step: bool) -> Option<ExportMessag
             }
         }
         // Assistant code records are tool requests. Visible Markdown code lives in text parts.
-        "code" if role == "user" => {
+        ("code", _) if role == "user" => {
             blocks.push(ContentBlock::Code { code: text(&content["text"])?, language: text(&content["language"]) })
         }
         _ => return None,
@@ -142,6 +179,8 @@ fn claude_message(m: &Value) -> Option<ExportMessage> {
                 if let Some(text) = text(&file["extracted_content"]) {
                     blocks.push(ContentBlock::Text { text });
                 }
+            } else if key == "files" && file["file_uuid"].as_str().is_some_and(|s| !s.is_empty()) {
+                blocks.push(attachment("File".into(), None));
             }
         }
     }
@@ -167,10 +206,12 @@ fn branch<'a>(nodes: &HashMap<&'a str, &'a Value>, leaf: &'a str, parent: &str) 
         if path.len() > nodes.len() {
             return None;
         }
-        match node.get(parent)? {
-            Value::Null => break,
-            Value::String(p) if parent == "parent_message_uuid" && claude_root(p) => break,
-            Value::String(p) => id = p,
+        match node.as_object()?.get(parent) {
+            None if parent == "parent" => break,
+            Some(Value::Null) => break,
+            Some(Value::String(p)) if parent == "parent" && p.is_empty() => break,
+            Some(Value::String(p)) if parent == "parent_message_uuid" && claude_root(p) => break,
+            Some(Value::String(p)) => id = p,
             _ => return None,
         }
     }
@@ -182,14 +223,18 @@ fn active_messages<'a>(
     nodes: HashMap<&'a str, &'a Value>,
     leaf: &'a str,
     parent: &str,
-    read: impl Fn(&str, &Value) -> Option<ExportMessage>,
+    read: impl Fn(&Value, Option<&Value>) -> Option<ExportMessage>,
 ) -> Option<(Vec<ExportMessage>, u32)> {
     let path = branch(&nodes, leaf, parent)?;
-    let messages = path.iter().filter_map(|id| read(id, nodes[id])).collect();
+    let messages = path
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| read(nodes[id], path.get(i + 1).map(|next| nodes[next])))
+        .collect();
     let active: HashSet<_> = path.into_iter().collect();
     let other = nodes
         .into_iter()
-        .filter(|(id, node)| !active.contains(id) && read(id, node).is_some_and(|m| m.role == "assistant"))
+        .filter(|(id, node)| !active.contains(id) && read(node, None).is_some_and(|m| m.role == "assistant"))
         .count();
     Some((messages, other as u32))
 }
@@ -226,7 +271,7 @@ fn claude_messages(v: &Value) -> Option<(Vec<ExportMessage>, u32)> {
             })?;
         latest["uuid"].as_str()?
     };
-    active_messages(nodes, leaf, "parent_message_uuid", |_, m| claude_message(m))
+    active_messages(nodes, leaf, "parent_message_uuid", |m, _| claude_message(m))
 }
 
 pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversation> {
@@ -234,19 +279,8 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
         ExportService::ChatGpt => {
             let mapping = v["mapping"].as_object()?;
             let nodes = mapping.iter().map(|(id, n)| (id.as_str(), n)).collect();
-            // Exports may strip recipient and preamble flags. Use the next step's
-            // parent, not adjacency in the map, to identify requests and preambles.
-            let internal: HashSet<_> = mapping
-                .values()
-                .filter(|n| {
-                    let m = &n["message"];
-                    m["author"]["role"] == "tool"
-                        || matches!(m["content"]["content_type"].as_str(), Some("thoughts" | "reasoning_recap"))
-                })
-                .filter_map(|n| n["parent"].as_str())
-                .collect();
-            let (messages, other_answers) = active_messages(nodes, v["current_node"].as_str()?, "parent", |id, n| {
-                chatgpt_message(&n["message"], internal.contains(id))
+            let (messages, other_answers) = active_messages(nodes, v["current_node"].as_str()?, "parent", |n, next| {
+                chatgpt_message(&n["message"], next)
             })?;
             ParsedConversation {
                 native_id: text(&v["conversation_id"]).or_else(|| text(&v["id"]))?,
