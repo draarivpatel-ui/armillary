@@ -333,12 +333,57 @@ export function Folio(props: FolioProps) {
     setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
+  const title = titleLabel(session);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const [titleOpen, setTitleOpen] = useState(false);
+  const pointerDown = useRef(false);
+  const measureTitle = useCallback(() => {
+    const heading = titleRef.current;
+    // An open title shows every line, so measure again after it folds back up.
+    if (!heading || heading.matches(":focus, .is-open")) return;
+    // Chromium can count a few pixels of ink below the last line. Look for a missing line.
+    const halfLine = parseFloat(getComputedStyle(heading).lineHeight) / 2 || 0;
+    setClipped(heading.scrollHeight > heading.clientHeight + halfLine);
+  }, []);
+  useLayoutEffect(measureTitle, [measureTitle, title, titleOpen]);
+
+  useEffect(() => {
+    const track = (event: Event) => { pointerDown.current = event.type === "pointerdown"; };
+    const kinds = ["pointerdown", "pointerup", "pointercancel"];
+    for (const kind of kinds) document.addEventListener(kind, track, true);
+    return () => { for (const kind of kinds) document.removeEventListener(kind, track, true); };
+  }, []);
+
+  const foldTitle = () => {
+    const heading = titleRef.current;
+    if (!heading || heading.matches(":focus")) return;
+    heading.scrollTop = 0;
+    setTitleOpen(false);
+  };
+  // The press that takes the focus away must end on the button it began on,
+  // so nothing below the title moves until the pointer is up and its click is out.
+  const onTitleBlur = () => {
+    if (!pointerDown.current) return foldTitle();
+    const release = () => {
+      document.removeEventListener("pointerup", release);
+      document.removeEventListener("pointercancel", release);
+      setTimeout(foldTitle);
+    };
+    document.addEventListener("pointerup", release);
+    document.addEventListener("pointercancel", release);
+  };
+
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {
-    const onResize = () => relayout();
+    const onResize = () => {
+      measureTitle();
+      relayout();
+    };
     window.addEventListener("resize", onResize);
     const page = pageRef.current;
     const watcher = typeof ResizeObserver === "undefined" || !page ? null : new ResizeObserver(onResize);
+    if (watcher && titleRef.current) watcher.observe(titleRef.current);
     if (watcher && page) {
       watcher.observe(page);
       const scroller = page.closest(".folio-scroll");
@@ -356,7 +401,7 @@ export function Folio(props: FolioProps) {
       watcher?.disconnect();
       query?.removeEventListener?.("change", onResize);
     };
-  }, [relayout, enabled]);
+  }, [relayout, enabled, measureTitle]);
 
   return (
     <div
@@ -378,7 +423,16 @@ export function Folio(props: FolioProps) {
       <header className="folio-head">
         <div>
           {props.eyebrow && <p className="folio-head__eyebrow">{props.eyebrow}</p>}
-          <h1 className="folio-head__title" title={titleLabel(session)}>{titleLabel(session)}</h1>
+          <h1
+            ref={titleRef}
+            className={`folio-head__title${titleOpen ? " is-open" : ""}`}
+            title={title}
+            tabIndex={clipped ? 0 : undefined}
+            onFocus={() => setTitleOpen(true)}
+            onBlur={onTitleBlur}
+          >
+            {title}
+          </h1>
           <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${session.turns === 1 ? "turn" : "turns"}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
         </div>
         <FindBar
