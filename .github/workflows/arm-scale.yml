@@ -103,7 +103,7 @@ jobs:
               words = ("cache orbit compiler border packet measure lattice memory thread browser render "
                        "archive silver index the ab test vector kernel query result ")
               parts = [first]
-              size = 2500 if long else 1450
+              size = 2500 if long else 700
               word_list = words.split()
               n = 0
               current = len(first) + 1
@@ -486,6 +486,12 @@ jobs:
               Some(kb / 1024.0)
           }
           
+          fn hwm_mb() -> Option<f64> {
+              let status = fs::read_to_string("/proc/self/status").ok()?;
+              let kb = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().nth(0)?.parse::<f64>().ok())?;
+              Some(kb / 1024.0)
+          }
+          
           fn file_size(path: &Path) -> u64 {
               fs::metadata(path).map(|m| m.len()).unwrap_or(0)
           }
@@ -526,8 +532,9 @@ jobs:
               }
           }
           
-          fn prepare_batch(archive: &Archive, batch: &mut ImportBatch) -> AnyResult<()> {
+          fn prepare_batch(archive: &Archive, batch: &mut ImportBatch) -> AnyResult<bool> {
               let key = batch.source.key();
+              let mut unchanged = false;
               if let Some(old) = archive.source_checkpoint(&key)? {
                   let file_unchanged = batch.source.adapter_version == old.adapter_version
                       && batch.source.checkpoint.offset == old.checkpoint.offset
@@ -535,6 +542,7 @@ jobs:
                       && batch.source.checkpoint.digest == old.checkpoint.digest
                       && batch.source.file_identity == old.file_identity;
                   if file_unchanged {
+                      unchanged = true;
                       batch.source.generation = old.generation;
                       batch.source.checkpoint.revision = old.checkpoint.revision;
                   } else {
@@ -562,7 +570,7 @@ jobs:
                       }
                   }
               }
-              Ok(())
+              Ok(unchanged)
           }
           
           fn import_agent(archive: &Arc<Archive>, home: &Path, agent_id: &str, env: &MockEnvironment) -> AnyResult<Value> {
@@ -578,7 +586,7 @@ jobs:
               let root = root_for(home, agent_id);
               let context = context_for(&adapter, &root);
               let started = Instant::now();
-              let mut events: Vec<(u64, f64)> = Vec::new();
+              let mut events: Vec<(u64, f64, u64)> = Vec::new();
               let mut imported_messages = 0u64;
               let mut imported_sessions = 0u64;
               let mut batches_seen = 0u64;
@@ -590,17 +598,23 @@ jobs:
                   }
                   for mut batch in batches {
                       batches_seen += 1;
-                      if let Err(e) = prepare_batch(archive, &mut batch) {
-                          failure = Some(format!("prepare batch: {e}"));
-                          return false;
-                      }
+                      let unchanged = match prepare_batch(archive, &mut batch) {
+                          Ok(unchanged) => unchanged,
+                          Err(e) => {
+                              failure = Some(format!("prepare batch: {e}"));
+                              return false;
+                          }
+                      };
                       let messages: u64 = batch.sessions.iter().map(|s| s.messages.len() as u64).sum();
+                      if unchanged && batch.sessions.is_empty() && batch.diagnostics.is_empty() {
+                          continue;
+                      }
                       let write_started = Instant::now();
                       match archive.import_batch(&batch) {
                           Ok(outcome) => {
                               imported_sessions += outcome.stored_sessions.len() as u64;
                               imported_messages += messages;
-                              events.push((imported_messages, started.elapsed().as_secs_f64() * 1000.0));
+                              events.push((imported_messages, started.elapsed().as_secs_f64() * 1000.0, messages));
                               if outcome.reason.as_deref() != Some("replay") {
                                   let _ = write_started.elapsed();
                               }
@@ -620,10 +634,18 @@ jobs:
                   return Err(e.into());
               }
               let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-              let first_1000 = events.iter().find(|(n, _)| *n >= 1000).map(|(_, t)| *t).unwrap_or(elapsed);
-              let last_start = imported_messages.saturating_sub(1000);
-              let before_last = events.iter().find(|(n, _)| *n >= last_start).map(|(_, t)| *t).unwrap_or(0.0);
-              let last_1000 = elapsed - before_last;
+              let first_1000 = events.iter().find(|(n, _, _)| *n >= 1000).map(|(_, t, _)| *t).unwrap_or(elapsed);
+              let mut last_messages = 0u64;
+              let mut last_index = events.len();
+              for index in (0..events.len()).rev() {
+                  last_messages += events[index].2;
+                  last_index = index;
+                  if last_messages >= 1000 {
+                      break;
+                  }
+              }
+              let last_started = if last_index == 0 { 0.0 } else { events.get(last_index.wrapping_sub(1)).map(|(_, t, _)| *t).unwrap_or(0.0) };
+              let last_1000 = if last_messages == 0 { 0.0 } else { (elapsed - last_started) * 1000.0 / last_messages as f64 };
               Ok(json!({
                   "agent": agent_id,
                   "elapsed_ms": elapsed,
@@ -632,8 +654,9 @@ jobs:
                   "messages_read": imported_messages,
                   "messages_per_second": if elapsed > 0.0 { imported_messages as f64 / (elapsed / 1000.0) } else { 0.0 },
                   "first_1000_ms_from_start": first_1000,
-                  "last_1000_ms_window": last_1000,
+                  "last_1000_ms_window_normalised": last_1000,
                   "rss_mb_after": rss_mb(),
+                  "hwm_mb_so_far": hwm_mb(),
               }))
           }
           
@@ -662,6 +685,7 @@ jobs:
                   "archive_bytes": file_size(archive_path),
                   "wal_bytes": file_size(&PathBuf::from(format!("{}-wal", archive_path.display()))),
                   "rss_mb_after": rss_mb(),
+                  "hwm_mb_so_far": hwm_mb(),
               }))
           }
           
@@ -860,7 +884,7 @@ jobs:
               let mut imported_messages = 0u64;
               for mut batch in batches {
                   imported_messages += batch.sessions.iter().map(|s| s.messages.len() as u64).sum::<u64>();
-                  prepare_batch(&archive, &mut batch)?;
+                  let _ = prepare_batch(&archive, &mut batch)?;
                   let outcome = archive.import_batch(&batch)?;
                   if !outcome.applied {
                       return Err(format!("append batch was not applied: {:?}", outcome.reason).into());
@@ -1044,6 +1068,13 @@ jobs:
       - name: Remove the large input before the cleanup measurement
         run: |
           cp target/release/examples/arm_scale /tmp/arm_scale_bin
+          python3 - <<'PY'
+          import sqlite3
+          conn = sqlite3.connect('/tmp/arm-scale-archive.sqlite3')
+          print('checkpoint', conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall())
+          conn.close()
+          PY
+          cp /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive-preremove.sqlite3
           rm -rf target /tmp/arm-scale-heavy-home/.claude /tmp/arm-scale-heavy-home/.codex /tmp/arm-scale-heavy-home/.gemini /tmp/arm-scale-heavy-home/.local
           df -k /tmp
 
@@ -1057,11 +1088,11 @@ jobs:
       - name: Compress the archive for later runs
         run: |
           if command -v zstd >/dev/null 2>&1; then
-            zstd -q -T0 -3 -f /tmp/arm-scale-archive.sqlite3 -o /tmp/arm-scale-archive.sqlite3.zst
+            zstd -q -T0 -3 -f /tmp/arm-scale-archive-preremove.sqlite3 -o /tmp/arm-scale-archive.sqlite3.zst
           else
-            gzip -c -3 /tmp/arm-scale-archive.sqlite3 > /tmp/arm-scale-archive.sqlite3.zst
+            gzip -c -3 /tmp/arm-scale-archive-preremove.sqlite3 > /tmp/arm-scale-archive.sqlite3.zst
           fi
-          ls -l /tmp/arm-scale-archive.sqlite3 /tmp/arm-scale-archive.sqlite3.zst
+          ls -l /tmp/arm-scale-archive-preremove.sqlite3 /tmp/arm-scale-archive.sqlite3.zst
           df -k /tmp
 
       - name: Upload measurements
