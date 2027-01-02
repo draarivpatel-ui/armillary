@@ -7276,7 +7276,11 @@ mod tests {
         );
         fs::write(&helper, text).unwrap();
         let window = codex_window("/proj", before(now, 600));
-        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), window]);
+        // The helper runs while its exec process runs: without one there is nothing at work.
+        let mut exec_process = started_process(79, "/proj", before(now, 120));
+        exec_process.binary = "codex".to_string();
+        exec_process.may_exec = true;
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_server(dir.path(), before(now, 600)), window, exec_process]);
         let list = detector.scan(ms(now));
         let id_of = |name: &str| format!("{name}");
         let by_name = |name: &str| {
