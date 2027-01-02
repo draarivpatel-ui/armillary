@@ -1618,7 +1618,7 @@ jobs:
         run: |
           cp crates/adapters/src/engine.rs /tmp/arm-scale-engine-repaired.rs
           cp crates/adapters/src/watched.rs /tmp/arm-scale-watched-repaired.rs
-          git fetch --depth=5 origin proof/arm-scale-1
+          git fetch --depth=12 origin proof/arm-scale-1
           git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/engine.rs > crates/adapters/src/engine.rs
           git show feeb8e8b9841902595cce8c5c2e1c56472a8f831:crates/adapters/src/watched.rs > crates/adapters/src/watched.rs
           if cargo test -p orrery-adapters --test arm_scale_regressions > /tmp/arm-scale-test-red.log 2>&1; then
@@ -1761,6 +1761,7 @@ jobs:
           if command -v google-chrome >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"; fi
           if command -v chromium >/dev/null 2>&1; then echo "CHROME_PATH=$(command -v chromium)" >> "$GITHUB_ENV"; fi
           if [ -z "${CHROME_PATH:-}" ]; then (cd app && npx playwright install chromium); fi
+          ln -sfn "$PWD/app/node_modules" /tmp/node_modules
           node /tmp/measure-web.mjs /tmp/arm_web_bin /tmp/arm-scale-archive-preremove.sqlite3 app/dist /tmp/arm-scale-web /tmp/arm-scale-tour.json
           cp /tmp/arm-scale-web/report.json /tmp/arm-scale-web-report.json
 
