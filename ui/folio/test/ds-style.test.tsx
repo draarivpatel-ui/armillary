@@ -100,6 +100,12 @@ describe("Folio presentation (DS)", () => {
     expect(title.scrollTop).toBe(0);
   });
 
+  it("lets a long export error wrap inside the window", () => {
+    const rule = FOLIO_CSS.match(/\n\.folio-status \{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(/overflow-wrap: anywhere/);
+    expect(rule).not.toMatch(/nowrap|flex: none/);
+  });
+
   it("keeps the export status with the export controls", () => {
     const { container } = renderFolio(mockSessions.refactor);
     const groups = container.querySelector(".folio-tools__groups");

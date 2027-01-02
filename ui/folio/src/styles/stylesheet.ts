@@ -206,11 +206,10 @@ const RULES = `
 .folio-button--icon { width: 30px; padding: 0; }
 
 .folio-status {
-  flex: none;
   color: var(--dust);
   font-size: 12px;
   min-width: 48px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums lining-nums;
 }
 
