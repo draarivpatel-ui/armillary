@@ -175,6 +175,29 @@ describe("watchLiveModel while the archive is busy", () => {
     expect(requests.slice(200)).toEqual(["chat-0"]);
   });
 
+  it("gets the waiting chat's first title while four earlier chats keep changing", async () => {
+    const busy = ["a", "b", "c", "d"];
+    const waiting = { ...live("last", "waiting"), expires_at: 900001 };
+    let active = 0;
+    let peak = 0;
+    mockCall.mockImplementation(async (cmd: string, args: { id: string }) => {
+      if (cmd !== "session_get") return [];
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      active -= 1;
+      return row(args.id);
+    });
+    for (let i = 0; i < 5; i++) {
+      if (i) imported(busy);
+      await vi.advanceTimersByTimeAsync(10);
+      update([...busy.map((id) => ({ ...live(id, "working"), expires_at: 950000 + i * 2010 })), waiting]);
+      await vi.advanceTimersByTimeAsync(2000);
+    }
+    expect(peak).toBe(4);
+    expect(titles().at(-1)).toBe("Title of last");
+    off();
+  });
+
   it("catches up when an import finishes after the file stopped changing", async () => {
     const list = ["late", "early"].map((id) => ({ ...live(id, "done"), expires_at: 900001 }));
     update(list);

@@ -420,7 +420,7 @@ function isSessionRemoved(error: unknown): boolean {
 /** Archive rows can change between observations, even when the session ID stays the same. */
 async function lookupSessions(
   lives: Live[],
-  revisionOf: (id: string) => number,
+  beginLookup: (id: string) => number,
   current = () => true,
 ): Promise<SessionLookupAnswer[]> {
   const ids = new Set(lives.map((live) => live.session_id));
@@ -433,7 +433,7 @@ async function lookupSessions(
       const next = pending.next();
       if (next.done) return;
       const id = next.value;
-      const revision = revisionOf(id);
+      const revision = beginLookup(id);
       try {
         const row = await sessionGet(id);
         answers.push({ id, revision, outcome: "row", row });
@@ -498,6 +498,13 @@ export async function watchLiveModel(
   let nextRevision = 0;
   const archiveRevisions = new Map<string, number>();
   const revisionOf = (id: string) => archiveRevisions.get(id) ?? 0;
+  // Count starts, not answers: a busy chat can invalidate every answer before it arrives.
+  let order = 0;
+  const lastAsked = new Map<string, number>();
+  const beginLookup = (id: string) => {
+    lastAsked.set(id, ++order);
+    return revisionOf(id);
+  };
   const forgetArchiveRow = (id: string) => {
     archiveRevisions.set(id, ++nextRevision);
     joined.delete(id);
@@ -513,6 +520,7 @@ export async function watchLiveModel(
     for (const id of listed.keys()) {
       if (!snapshot.has(id)) {
         archiveRevisions.delete(id);
+        lastAsked.delete(id);
         joined.delete(id);
         titles.delete(id);
       }
@@ -526,7 +534,9 @@ export async function watchLiveModel(
     join = join.then(async () => {
       if (generation !== latest) return;
       const needed = lives.filter((live) => live.expires_at == null || joined.get(live.session_id) !== live.expires_at);
-      const [answers] = await Promise.all([lookupSessions(needed, revisionOf, () => generation === latest), familiesFor()]);
+      // First requests before refreshes, then the least recently asked first across restarts.
+      needed.sort((a, b) => (lastAsked.get(a.session_id) ?? 0) - (lastAsked.get(b.session_id) ?? 0));
+      const [answers] = await Promise.all([lookupSessions(needed, beginLookup, () => generation === latest), familiesFor()]);
       for (const answer of answers) {
         if (answer.outcome === "unknown" || revisionOf(answer.id) !== answer.revision) continue;
         if (answer.outcome === "removed") forgetArchiveRow(answer.id);
@@ -566,6 +576,7 @@ export async function watchLiveModel(
   return () => {
     latest += 1;
     listed.clear();
+    lastAsked.clear();
     archiveRevisions.clear();
     joined.clear();
     titles.clear();
