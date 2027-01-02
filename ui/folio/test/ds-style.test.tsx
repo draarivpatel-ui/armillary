@@ -36,6 +36,38 @@ describe("Folio presentation (DS)", () => {
     expect(FOLIO_CSS).toMatch(/\.folio-head__title \{[^}]*overflow-wrap: anywhere/);
   });
 
+  it("keeps at least half of an ordinary window for reading, however long the title is", () => {
+    // real measurements at the ordinary window of the complaint, 1130 by 750 in the app:
+    // the title column there is the window without the app rail (230), the contents rail
+    // (220) and the head padding (80), so 600 px. A first prompt of 200 characters in the
+    // display serif, at a worst width of 0.55 em a letter, takes six lines of it.
+    const block = (name: string) => {
+      const found = FOLIO_CSS.match(new RegExp(`\\${name} \\{([^}]*)\\}`));
+      expect(found, `rule ${name}`).not.toBeNull();
+      return found![1];
+    };
+    const px = (rules: string, property: string) => {
+      const found = rules.match(new RegExp(`${property}: (\\d+(?:\\.\\d+)?)px`));
+      return found ? parseFloat(found[1]) : 0;
+    };
+    const title = block(".folio-head__title");
+    const titleSize = px(title, "font-size");
+    const titleHeight = parseFloat((title.match(/line-height: ([\d.]+)/) ?? [])[1] ?? "1") * titleSize;
+    const clamp = parseInt((title.match(/-webkit-line-clamp: (\d+)/) ?? [])[1] ?? "0", 10);
+    const column = 1130 - 230 - 220 - 80;
+    const lettersPerLine = Math.floor(column / (titleSize * 0.55));
+    const titleLines = Math.ceil(200 / lettersPerLine);
+    const shownLines = clamp > 0 ? Math.min(titleLines, clamp) : titleLines;
+
+    const headPad = (FOLIO_CSS.match(/\.folio-head \{[^}]*padding: (\d+)px 40px (\d+)px/) ?? []).slice(1).map(Number);
+    const head = headPad[0] + headPad[1] + (12 * 1.5 + 8) + shownLines * titleHeight + (14 * 1.5 + 6);
+    const tools = 30 + 14;
+    const foot = 10 + 10 + 12 * 1.5 + 1;
+    const reading = 750 - head - tools - foot;
+    expect(titleLines).toBeGreaterThan(3);
+    expect(reading).toBeGreaterThanOrEqual(750 / 2);
+  });
+
   it("breaks unbroken words in the reading text and the contents instead of running past the paper", () => {
     // one long token is wider than the reading column and the rail; anywhere breaks it inside both
     expect(FOLIO_CSS).toMatch(/\.folio-body \{[^}]*overflow-wrap: anywhere/);
