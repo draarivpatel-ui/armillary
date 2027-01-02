@@ -11,7 +11,7 @@ This release is for Apple silicon Macs. Download `Armillary-0.1.16.dmg` or `Armi
 
 ## What changed since 0.1.15
 
-- When no agent is seen and the live view is empty, Armillary checks old chats less often. A finished chat from an agent it cannot see, for example in a container, can take up to ten seconds to appear.
+- When no agent is seen and the live view is empty, Armillary checks old chats less often. A finished chat from an agent it cannot see, for example in a container, can take up to ten seconds to appear, or never appear in the live view if it syncs just before the 15-minute window ends.
 - The live view loads a few chat titles at a time, and reloads one only when its chat changes.
 - While one chat is busy, Armillary no longer rereads your finished main Claude Code and Codex chats. Side chats, copies, other agents and moved Claude or Codex folders are read as before.
 

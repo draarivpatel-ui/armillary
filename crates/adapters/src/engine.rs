@@ -449,6 +449,11 @@ impl AdapterEngine {
                 }
                 match source.format.as_str() {
                     "jsonl" => {
+                        // Only decoded bytes tell us whether the last record is complete.
+                        // An unterminated line can still parse successfully.
+                        if !bytes.bytes.ends_with(b"\n") {
+                            *stamp = None;
+                        }
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
                         if let Some(sidecars) = &qwen_sidecars {
                             qwen::apply_sidecars(&mut rows, sidecars);

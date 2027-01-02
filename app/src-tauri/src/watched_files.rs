@@ -87,6 +87,39 @@ fn one_append_reads_just_the_growing_file() {
     }
 }
 
+#[test]
+fn a_finished_compressed_rollout_is_skipped_but_an_unterminated_one_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    let (targets, active, _) = history(home.path(), 1, 0);
+    let day = targets[1].data_dirs[0].join("2026/10/12");
+    let plain = fs::read_dir(day).unwrap().next().unwrap().unwrap().path();
+    let compressed = plain.with_extension("jsonl.zst");
+    let mut text = fs::read_to_string(&plain).unwrap();
+    text.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+    fs::write(&compressed, zstd::encode_all(text.as_bytes(), 1).unwrap()).unwrap();
+    fs::remove_file(plain).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let (archive, importer) = reader();
+    let opens = |targets: &[ImportTarget]| {
+        take_read_work();
+        importer.run_after_change(targets, false, &|p| assert_eq!(p.error, None));
+        take_read_work().0
+    };
+    assert_eq!(opens(&targets), 3);
+    for n in 1..=4 {
+        append_record(&active, &appended_user_record_with_uuid("more", &format!("a{n}")));
+        assert_eq!(opens(&targets), 1);
+    }
+    assert_eq!(archive.stats().unwrap().messages, 7);
+
+    text.push_str(r#"{"type":"event_msg","payload":{"type":"user_message","message":"again"}}"#);
+    fs::write(compressed, zstd::encode_all(text.as_bytes(), 1).unwrap()).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(opens(&targets[1..]), 1, "the changed rollout");
+    assert_eq!(archive.stats().unwrap().messages, 8);
+    assert_eq!(opens(&targets[1..]), 1, "a valid last record without a newline is still read");
+}
+
 /// A skipped file's key still goes into this pass. When the archive asks for it again after
 /// the retry half of that pass, the notice survives the pass and the next pass reads the file.
 #[test]

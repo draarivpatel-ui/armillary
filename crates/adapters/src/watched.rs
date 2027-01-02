@@ -19,6 +19,7 @@ pub struct WatchedFiles {
 pub(super) struct Pass<'a> {
     watch: &'a mut WatchedFiles,
     known: &'a dyn Fn(&str) -> Option<SourceProvenance>,
+    codex: bool,
 }
 
 impl WatchedFiles {
@@ -45,7 +46,8 @@ impl WatchedFiles {
             self.settings = Some(settings);
         }
         let files = AdapterEngine::source_files(source, context, env)?;
-        AdapterEngine::manifest(adapter, source, context, env, &files, Some(Pass { watch: self, known }))
+        let pass = Pass { watch: self, known, codex: adapter.id == "codex-cli" };
+        AdapterEngine::manifest(adapter, source, context, env, &files, Some(pass))
     }
 
     /// No empty stand-in batches: a concurrent request for a reread must never
@@ -87,8 +89,10 @@ impl Pass<'_> {
         };
         let mut slots = Vec::new();
         for (file, relative) in manifest {
-            let independent = file.extension().is_some_and(|ext| ext == "jsonl")
-                && !codex::rollout(file).is_some_and(|(thread, _)| linked.contains(thread));
+            let rollout = codex::rollout(file);
+            let independent = (file.extension().is_some_and(|ext| ext == "jsonl")
+                || (self.codex && rollout.is_some()))
+                && !rollout.is_some_and(|(thread, _)| linked.contains(thread));
             if let Some(entry) = old.remove(&relative).filter(|e| {
                 independent && e.accepted && boundary.unchanged(file, &e.stamp)
                     && (self.known)(&e.source.key()).as_ref() == Some(&e.source)

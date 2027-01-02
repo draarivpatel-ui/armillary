@@ -175,6 +175,29 @@ describe("watchLiveModel while the archive is busy", () => {
     expect(requests.slice(200)).toEqual(["chat-0"]);
   });
 
+  it("gets the waiting chat's first title while four earlier chats keep changing", async () => {
+    const busy = ["a", "b", "c", "d"];
+    const waiting = { ...live("last", "waiting"), expires_at: 900001 };
+    let active = 0;
+    let peak = 0;
+    mockCall.mockImplementation(async (cmd: string, args: { id: string }) => {
+      if (cmd !== "session_get") return [];
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      active -= 1;
+      return row(args.id);
+    });
+    for (let i = 0; i < 5; i++) {
+      if (i) imported(busy);
+      await vi.advanceTimersByTimeAsync(10);
+      update([...busy.map((id) => ({ ...live(id, "working"), expires_at: 950000 + i * 2010 })), waiting]);
+      await vi.advanceTimersByTimeAsync(2000);
+    }
+    expect(peak).toBe(4);
+    expect(titles().at(-1)).toBe("Title of last");
+    off();
+  });
+
   it("catches up when an import finishes after the file stopped changing", async () => {
     const list = ["late", "early"].map((id) => ({ ...live(id, "done"), expires_at: 900001 }));
     update(list);
@@ -195,6 +218,28 @@ describe("watchLiveModel while the archive is busy", () => {
     await vi.advanceTimersByTimeAsync(1);
     await answer("early", { ...row("early"), turns: 9 });
     expect(models.at(-1)?.sessions[1].turns).toBe(9);
+  });
+
+  it("retries a missing title on that chat's next state change without polling the others", async () => {
+    const list = Array.from({ length: 300 }, (_, i) => ({ ...live(`chat-${i}`, "working"), expires_at: 900001 }));
+    for (const chat of list) failedLookups.set(chat.session_id, { code: "not_found" });
+    const requests = () => mockCall.mock.calls.filter(([cmd]) => cmd === "session_get").length;
+    update(list);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(300);
+    // A second app imported this chat. Local replay of the same file sends no notice.
+    failedLookups.delete("chat-0");
+    update(list.map((chat) => ({ ...chat, observed_at: 2 })));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(300);
+    update([{ ...list[0], state: "idle" }, ...list.slice(1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(301);
+    await answer("chat-0", { ...row("chat-0"), turns: 1 });
+    expect(models.at(-1)?.sessions[0]).toMatchObject({ title: "Title of chat-0", turns: 1, archived: true });
+    update([{ ...list[0], state: "waiting" }, ...list.slice(1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests()).toBe(301);
   });
 
   it("does not cache a late answer across an import or a removal", async () => {

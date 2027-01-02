@@ -420,7 +420,7 @@ function isSessionRemoved(error: unknown): boolean {
 /** Archive rows can change between observations, even when the session ID stays the same. */
 async function lookupSessions(
   lives: Live[],
-  revisionOf: (id: string) => number,
+  beginLookup: (id: string) => number,
   current = () => true,
 ): Promise<SessionLookupAnswer[]> {
   const ids = new Set(lives.map((live) => live.session_id));
@@ -433,7 +433,7 @@ async function lookupSessions(
       const next = pending.next();
       if (next.done) return;
       const id = next.value;
-      const revision = revisionOf(id);
+      const revision = beginLookup(id);
       try {
         const row = await sessionGet(id);
         answers.push({ id, revision, outcome: "row", row });
@@ -458,6 +458,12 @@ async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
 let familyCache: Map<string, string> | null = null;
 /** A busy archive can hold the titles back. The states are shown without them after this time. */
 const STATES_ALONE_MS = 200;
+
+// Another app can import a missing chat without a local notice. Retry on changes to
+// this row only, ignoring the poll time just like the detector's live_lists_equivalent.
+function missingRowKey(live: Live): string {
+  return JSON.stringify([live.state, live.since, live.confidence, live.process, live.evidence, live.expires_at]);
+}
 
 async function familiesFor(): Promise<Map<string, string>> {
   if (familyCache) return familyCache;
@@ -493,11 +499,18 @@ export async function watchLiveModel(
   const titles = new Map<string, Session>();
   // expires_at is the file's last write plus the fixed live window, not the time of the poll.
   // A committed import invalidates it separately: the archive can lag behind the last write.
-  const joined = new Map<string, number>();
+  const joined = new Map<string, number | string>();
   let listed = new Map<string, Live>();
   let nextRevision = 0;
   const archiveRevisions = new Map<string, number>();
   const revisionOf = (id: string) => archiveRevisions.get(id) ?? 0;
+  // Count starts, not answers: a busy chat can invalidate every answer before it arrives.
+  let order = 0;
+  const lastAsked = new Map<string, number>();
+  const beginLookup = (id: string) => {
+    lastAsked.set(id, ++order);
+    return revisionOf(id);
+  };
   const forgetArchiveRow = (id: string) => {
     archiveRevisions.set(id, ++nextRevision);
     joined.delete(id);
@@ -513,6 +526,7 @@ export async function watchLiveModel(
     for (const id of listed.keys()) {
       if (!snapshot.has(id)) {
         archiveRevisions.delete(id);
+        lastAsked.delete(id);
         joined.delete(id);
         titles.delete(id);
       }
@@ -525,15 +539,26 @@ export async function watchLiveModel(
     const early = setTimeout(() => show(titles), STATES_ALONE_MS);
     join = join.then(async () => {
       if (generation !== latest) return;
-      const needed = lives.filter((live) => live.expires_at == null || joined.get(live.session_id) !== live.expires_at);
-      const [answers] = await Promise.all([lookupSessions(needed, revisionOf, () => generation === latest), familiesFor()]);
+      const needed = lives.filter((live) => {
+        const key = joined.get(live.session_id);
+        if (typeof key === "string") return key !== missingRowKey(live);
+        return live.expires_at == null || key !== live.expires_at;
+      });
+      // First requests before refreshes, then the least recently asked first across restarts.
+      needed.sort((a, b) => (lastAsked.get(a.session_id) ?? 0) - (lastAsked.get(b.session_id) ?? 0));
+      const [answers] = await Promise.all([lookupSessions(needed, beginLookup, () => generation === latest), familiesFor()]);
       for (const answer of answers) {
         if (answer.outcome === "unknown" || revisionOf(answer.id) !== answer.revision) continue;
         if (answer.outcome === "removed") forgetArchiveRow(answer.id);
         else {
-          if (answer.row) titles.set(answer.id, answer.row);
-          const stamp = snapshot.get(answer.id)?.expires_at;
-          if (stamp != null) joined.set(answer.id, stamp);
+          const live = snapshot.get(answer.id)!;
+          if (answer.row) {
+            titles.set(answer.id, answer.row);
+            if (live.expires_at != null) joined.set(answer.id, live.expires_at);
+            else joined.delete(answer.id);
+          } else {
+            joined.set(answer.id, missingRowKey(live));
+          }
         }
       }
       show(titles);
@@ -566,6 +591,7 @@ export async function watchLiveModel(
   return () => {
     latest += 1;
     listed.clear();
+    lastAsked.clear();
     archiveRevisions.clear();
     joined.clear();
     titles.clear();
