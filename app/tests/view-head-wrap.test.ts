@@ -17,4 +17,18 @@ describe("The view head at 200 percent text size", () => {
     expect(head).toMatch(/display:\s*flex/);
     expect(head).toMatch(/align-items:\s*flex-end/);
   });
+
+  it("never moves anything at 100 percent text in a window of 960 pixels or wider", () => {
+    // measured in a browser with the real styles and real figures: the Almanac's three figures at
+    // their widest real counting ("1,284 sessions / 89 days / 23 projects") take 349 pixels, and the
+    // window gives the head 960 - 232 (the rail) - 80 (the view's padding) - 24 (the gap) = 624 for
+    // the title column. 18rem = 288 pixels leaves 11 more, so nothing wraps; the 24rem that came
+    // before wanted 384 and sent the figures a row below even at 1000 pixels.
+    const basis = css.match(/\.view-head > :first-child \{[^}]*flex:\s*1 1 ([\d.]+)rem/);
+    expect(basis, "the title column's room is measured in rem").not.toBeNull();
+    const roomPx = parseFloat(basis![1]) * 16;
+    const widestRealFiguresPx = 349;
+    const headRoomAt960Px = 960 - 232 - 80 - 24;
+    expect(roomPx + widestRealFiguresPx).toBeLessThanOrEqual(headRoomAt960Px);
+  });
 });
