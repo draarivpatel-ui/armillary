@@ -538,9 +538,9 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
 fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
     let mut answered = HashSet::new();
     let mut open = Vec::new();
-    // Input or context means a turn began, even when Codex 0.50 to 0.99 write no start event.
-    // Whether it has ended can be unknowable then; the open reading is the safe side.
-    let mut implicit_turn = false;
+    // Input or context met before the first end on the way back stands after that end. Codex
+    // 0.50 to 0.99 write no start of the turn it belongs to, so the end is no proof then.
+    let mut work_after_end = false;
     for line in lines.rsplit(|byte| *byte == b'\n') {
         let Ok(RecordTypeProbe { record_type: Some(record), payload: Some(payload) }) = serde_json::from_slice(line) else {
             continue;
@@ -557,14 +557,11 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
                     end_written: false,
                 };
             }
-            "event_msg" if kind == "user_message" => implicit_turn = true,
+            "event_msg" if kind == "user_message" => work_after_end = true,
             "event_msg" if kind == "task_complete" || kind == "turn_complete" || kind == "turn_aborted" => {
-                if implicit_turn {
-                    return TailScan { turn: Turn::Open, calls: open, exec: false, end_written: false };
-                }
-                return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: true };
+                return TailScan { turn: Turn::Ended, calls: Vec::new(), exec: false, end_written: !work_after_end };
             }
-            "turn_context" => implicit_turn = true,
+            "turn_context" => work_after_end = true,
             "response_item" => match call_id {
                 Some(id) if kind.ends_with("_output") => {
                     answered.insert(id);
@@ -574,9 +571,6 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
             },
             _ => {}
         }
-    }
-    if implicit_turn {
-        return TailScan { turn: Turn::Open, calls: open, exec: false, end_written: false };
     }
     match before {
         Some(before) if before.turn == Turn::Open => {
@@ -592,7 +586,7 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
             turn: Turn::Ended,
             calls: Vec::new(),
             exec: false,
-            end_written: before.end_written,
+            end_written: before.end_written && !work_after_end,
         },
         Some(before) => TailScan {
             turn: before.turn,
@@ -1895,7 +1889,7 @@ impl LiveDetector {
                     // The file says the last turn is ended for sure, so nothing of it runs: not while
                     // the writes of its end are still fresh, and not in the server or in `codex exec`.
                     // A turn that goes on, a `codex exec` turn still at work, a new turn that began and a
-                    // compaction either have no end or make an old end count for nothing, and never read idle.
+                    // compaction never let the end of an older turn count here, and never read idle.
                     (
                         LiveState::Idle,
                         Confidence::High,
@@ -7364,21 +7358,8 @@ mod tests {
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
     }
 
-    /// Fresh writes are not what keeps it out of idle. Once the input and context are older than
-    /// the two-minute quiet line, the unproven turn still reads working inside the active window.
-    #[test]
-    fn an_old_codex_turn_after_a_breakoff_stays_out_of_idle_when_quiet() {
-        let dir = tempdir().unwrap();
-        let now = SystemTime::now();
-        let written = before(now, 130);
-        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 130, &["turn_aborted"]);
-        add_text(&path, &old_codex_records_after_a_breakoff(), written);
-        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
-        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
-    }
-
-    /// The scanner-level fact behind both: input or context after the break-off begins a new
-    /// turn even when older Codex writes no start event for it.
+    /// The scanner-level fact behind both: input or context after the break-off means that the
+    /// break-off is not the written end of the last turn.
     #[test]
     fn an_old_codex_breakoff_before_new_work_is_no_written_end() {
         let dir = tempdir().unwrap();

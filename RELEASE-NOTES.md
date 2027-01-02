@@ -4,7 +4,7 @@ Unreleased.
 
 ## What changed since 0.1.14
 
-- **When Codex writes the end of a turn, as 0.102.0 and 0.180.0 do, a finished Codex chat in an open window reads idle within one look**, instead of working for up to two minutes. One you broke off reads the same in every checked version. Codex 0.50.0 to 0.99.0 do not write that end, so a finished chat there can still show as working for up to 15 minutes, then unknown rather than idle. A turn that goes on after one Esc, a new turn after one ended, a compaction and a `codex exec` turn still at work never read idle.
+- **When Codex writes the end of a turn, as 0.102.0 and 0.180.0 do, a finished Codex chat in an open window reads idle within one look**, instead of working for up to two minutes. One you broke off reads the same in every checked version. Codex 0.50.0 to 0.99.0 do not write that end, so a finished chat there can still show as working for up to two quiet minutes. A turn that goes on after one Esc, a new turn after one ended, a compaction and a `codex exec` turn still at work do not read idle while they are being written.
 - **A window that runs a `codex exec` for another folder no longer counts as an exec for its own folder while that run lives.** The run's own row in the other folder still does.
 - **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
 - **A long Folio title ends after three lines** instead of filling the window above the paper, the whole text on hover and for screen readers as before. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
