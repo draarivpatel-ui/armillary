@@ -12,6 +12,7 @@ pub mod modules;
 pub mod path_expansion;
 pub mod probe;
 pub mod readers;
+pub mod shell_env;
 
 pub use adapter_spec::AdapterDef;
 pub use builtins::{builtin_adapters, builtin_toml, get_builtin_adapter, BUILTINS};

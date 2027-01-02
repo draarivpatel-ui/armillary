@@ -143,6 +143,12 @@ impl<F: FileSystem> HomeScopedFileSystem<F> {
 }
 
 impl<F: FileSystem> FileSystem for HomeScopedFileSystem<F> {
+    fn allows(&self, path: &Path) -> bool {
+        // This is only whether the entry may be considered at all. The file operations still use
+        // `inside`, so a symlink cannot make them leave the home scope.
+        lexically_under(path, &self.home)
+    }
+
     fn exists(&self, path: &Path) -> bool {
         self.inside(path) && self.inner.exists(path)
     }
@@ -161,6 +167,17 @@ impl<F: FileSystem> FileSystem for HomeScopedFileSystem<F> {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::NotFound,
+                "path is outside the home scope",
+            ))
+        }
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, io::Error> {
+        if self.inside(path) {
+            self.inner.read_file(path)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
                 "path is outside the home scope",
             ))
         }
@@ -224,7 +241,7 @@ where
 pub fn detection_env() -> (Box<dyn Environment>, Box<dyn FileSystem>) {
     detection_pair(
         std::env::var(SCOPE_VAR).ok().as_deref(),
-        SystemEnvironment,
+        orrery_adapters::shell_env::ShellPathEnvironment::new(SystemEnvironment),
         SystemFileSystem,
     )
 }

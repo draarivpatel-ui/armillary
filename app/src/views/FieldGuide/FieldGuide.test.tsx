@@ -234,7 +234,9 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     const figures = screen.getByRole("group", { name: "Registry summary" });
     expect(figures).toHaveTextContent(/5\s*agents/);
     expect(figures).toHaveTextContent(/2\s*installed/);
-    expect(screen.getByText("Agents", { selector: ".view-eyebrow" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("The Field Guide");
+    expect(document.querySelector(".view-eyebrow")).toBeNull();
+    expect(document.querySelector(".view-lede")).toBeNull();
     expect(screen.queryByText(/Total Agents/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/\(Demo\)/)).not.toBeInTheDocument();
   });
@@ -409,9 +411,9 @@ describe("Field Guide View (Acceptance Criteria)", () => {
 
     render(<FieldGuideView />);
 
-    // Should fetch and render all 21 registry entries from agents.ts
+    // Should fetch and render every registry entry from agents.ts
     const cards = await screen.findAllByTestId(/^agent-card-/);
-    expect(cards.length).toBe(21);
+    expect(cards.length).toBe(23);
   });
 
   it("shows one neutral Demo data mark in the header only when running without the core", async () => {
@@ -495,6 +497,52 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     delete (window as any).__TAURI_INTERNALS__;
   });
 
+  it("turns Aider project files on and off from the Aider entry", async () => {
+    const calls: Array<{ cmd: string; args: any }> = [];
+    let allowed = false;
+    (window as any).__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any) => {
+        calls.push({ cmd, args });
+        if (cmd === "agents_list") {
+          return [
+            {
+              id: "aider",
+              name: "Aider",
+              vendor: "Paul Gauthier (Aider-AI)",
+              family: "open-source-clis",
+              kind: "cli",
+              installed: true,
+              data_paths: ["/mock/.aider"],
+              coverage: ["detect", "history"],
+            },
+          ];
+        }
+        if (cmd === "aider_project_files_status") return allowed;
+        if (cmd === "aider_project_files_set") {
+          allowed = args.allowed === true;
+          return allowed;
+        }
+        if (cmd === "import_diagnostics") return [];
+        return null;
+      },
+    };
+
+    render(<FieldGuideView />);
+    const button = await screen.findByTestId("aider-project-files-button");
+    expect(button).toHaveTextContent("Read Aider's chat file in my projects");
+    expect(screen.getByText("Aider's chat files in project folders are not read. Chats already copied stay in the archive.")).toBeInTheDocument();
+
+    await userEvent.click(button);
+    expect(calls.some((call) => call.cmd === "aider_project_files_set" && call.args.allowed === true)).toBe(true);
+    expect(await screen.findByText("Stop reading Aider's chat file in my projects")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId("aider-project-files-button"));
+    expect(calls.some((call) => call.cmd === "aider_project_files_set" && call.args.allowed === false)).toBe(true);
+    expect(await screen.findByText("Read Aider's chat file in my projects")).toBeInTheDocument();
+
+    delete (window as any).__TAURI_INTERNALS__;
+  });
+
   it("disables Import now button when core is not available", () => {
     delete (window as any).__TAURI_INTERNALS__;
     delete (window as any).__TAURI__;
@@ -510,4 +558,3 @@ describe("Field Guide View (Acceptance Criteria)", () => {
     );
   });
 });
-

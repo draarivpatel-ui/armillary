@@ -104,15 +104,14 @@ export const Switchboard: React.FC<SwitchboardProps> = ({ initialSnapshot }) => 
       <section className="view sb" aria-labelledby="sb-title">
         <header className="view-head">
           <div>
-            <p className="view-eyebrow">Configuration</p>
             <h2 id="sb-title" className="view-title">
               The Switchboard
             </h2>
-            <p className="view-lede" role="status">
-              {loadError ? `Could not load agent configuration: ${loadError}` : "Loading agent configuration..."}
-            </p>
           </div>
         </header>
+        <p className="sb-empty" role="status">
+          {loadError ? `Could not load agent configuration: ${loadError}` : "Loading agent configuration..."}
+        </p>
       </section>
     );
   }
@@ -123,34 +122,36 @@ export const Switchboard: React.FC<SwitchboardProps> = ({ initialSnapshot }) => 
     <section className="view sb" aria-labelledby="sb-title" data-view="switchboard">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Configuration</p>
           <h2 id="sb-title" className="view-title">
             The Switchboard
           </h2>
-          <p className="view-lede">MCP servers and rules files across your agents, side by side.</p>
-          <p className="sb-assurance">
-            <Mark tone="neutral" shape="ring">
-              Read only
-            </Mark>
-            {isUsingFixtureData() && (
-              <Mark tone="neutral" shape="diamond">
-                Demo data
-              </Mark>
-            )}
-            <span>Secret values are never shown: only the names of variables and headers.</span>
-          </p>
         </div>
         <FigureGroup className="view-figures" aria-label="Summary">
           <Figure value={snapshot.agents.length} label="agents" />
-          <Figure value={snapshot.serverMatrix.length} label="servers" />
+          <Figure
+            value={snapshot.serverMatrix.length}
+            label={snapshot.serverMatrix.length === 1 ? "MCP server" : "MCP servers"}
+          />
           <Figure
             value={differing}
-            label="differ"
+            label={differing === 1 ? "differs" : "differ"}
             tone={differing > 0 ? "gilt" : "default"}
             title="Servers whose configuration differs across agents"
           />
         </FigureGroup>
       </header>
+
+      <p className="sb-assurance">
+        <Mark tone="neutral" shape="ring">
+          Read only
+        </Mark>
+        {isUsingFixtureData() && (
+          <Mark tone="neutral" shape="diamond">
+            Demo data
+          </Mark>
+        )}
+        <span>Secret values are never shown: only the names of variables and headers.</span>
+      </p>
 
       <Tabs value={activeTab} onChange={(v) => setActiveTab(v as TabKey)}>
         <div className="sb-controls">

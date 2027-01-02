@@ -1,11 +1,35 @@
 import { describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { exportHtml, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
+import { exportHtml, exportHtmlAsync, exportMarkdown, formatDuration, type ExportResult } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
 import { redact } from "../src/redact";
 import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
+
+it.each([["chatgpt-export", "ChatGPT export"], ["claude-export", "Claude export"]])(
+  "names %s and applies the usual export masks", (agent_id, label) => {
+    const text = "Write to example@example.invalid";
+    const chat = {
+      ...refactor, session: { ...refactor.session, agent_id },
+      messages: [{ ...refactor.messages[0], text }], toolCalls: [],
+    };
+    for (const render of [exportMarkdown, exportHtml]) {
+      expect(render(chat)).toContain(label);
+      expect(render(chat)).not.toContain("example@example.invalid");
+      expect(render(chat, { redact: false })).toContain("example@example.invalid");
+    }
+  },
+);
+
+it.each([[1, "1 turn"], [2, "2 turns"]])("writes %i as %s in the reader and both exports", (turns, label) => {
+  const chat = { ...refactor, session: { ...refactor.session, turns } };
+  renderFolio(chat);
+  for (const text of [screen.getByRole("group", { name: "Session details" }).textContent, exportMarkdown(chat), exportHtml(chat)]) {
+    expect(text).toContain(label);
+    expect(text).not.toContain("1 turns");
+  }
+});
 
 const toolOnly = {
   ...refactor,
@@ -129,6 +153,93 @@ describe("export to a self contained HTML file", () => {
     });
     expect(out).toContain("&lt;script&gt;");
     expect(out).not.toContain("<script>alert(1)</script>");
+  });
+
+  it("exports a chat with a failed turn, a machine row and a title given by the person", async () => {
+    const mixed = {
+      ...debugging,
+      session: {
+        ...debugging.session,
+        title: "Title given by the person",
+        turns: 2,
+      },
+      messages: [
+        {
+          session_id: debugging.session.id,
+          seq: 1,
+          role: "user" as const,
+          text: "Run the migration and tell me what stopped.",
+          at: 1700000001000,
+        },
+        {
+          session_id: debugging.session.id,
+          seq: 2,
+          role: "system" as const,
+          text: "Machine context kept with the chat.",
+          at: 1700000001001,
+        },
+        {
+          session_id: debugging.session.id,
+          seq: 3,
+          role: "assistant" as const,
+          text: "error: migration failed while the ledger was locked",
+          at: 1700000001002,
+        },
+      ],
+      toolCalls: [
+        {
+          session_id: debugging.session.id,
+          seq: 3,
+          name: "run_migration",
+          input_summary: "run the ledger migration",
+          result_summary: "migration failed",
+          files: [],
+          status: "error" as const,
+          error: "ledger lock is held",
+        },
+      ],
+    };
+    const html = exportHtml(mixed, { redact: false });
+    await expect(exportHtmlAsync(mixed, { redact: false })).resolves.toBe(html);
+    expect(html).toContain("Title given by the person");
+    expect(html).toContain("Machine context kept with the chat.");
+    expect(html).toContain('data-block-kind="system"');
+    expect(html).toContain('data-error="true"');
+    expect(html).toContain('data-note-kind="error"');
+    expect(html).toContain("ledger lock is held");
+    const markdown = exportMarkdown(mixed, { redact: false });
+    expect(markdown).toContain("# Title given by the person");
+    expect(markdown).toContain("> Machine context kept with the chat.");
+    expect(markdown).toContain("[!] run_migration");
+  });
+
+  it("builds the progressive HTML export byte for byte as the synchronous one", async () => {
+    const rich = {
+      ...debugging,
+      messages: [
+        ...debugging.messages,
+        {
+          session_id: debugging.session.id,
+          seq: 991,
+          role: "assistant" as const,
+          text: [
+            "עברית و العربية ![picture <&>](https://example.com/pic.png)",
+            "",
+            "```ts",
+            "const quoted = \"double\"; // it's here",
+            "if (a < b && c > d) return `<tag>&`;",
+            "```",
+          ].join("\n"),
+          at: 1700000000991,
+        },
+      ],
+    };
+    for (const redact of [true, false]) {
+      for (const theme of ["dark", "light"] as const) {
+        const options = { redact, theme };
+        await expect(exportHtmlAsync(rich, options)).resolves.toBe(exportHtml(rich, options));
+      }
+    }
   });
 });
 

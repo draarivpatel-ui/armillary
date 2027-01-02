@@ -3,6 +3,7 @@
 # - https://github.com/google-gemini/gemini-cli
 # - https://geminicli.com/docs/cli/session-management/
 # - https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md
+# - GEMINI_CLI_HOME: https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/enterprise.md
 
 id = "gemini-cli"
 name = "Gemini CLI"
@@ -20,7 +21,9 @@ docs_url = "https://geminicli.com/docs/"
 # message's own rows: a checkpoint gives the order and the membership and brings new messages, but
 # its entry never overwrites the words, tool results or tokens the message already has, because the
 # writer can mask a long tool output with a short stand-in (updateMessagesFromHistory).
-adapter_version = "0.8.0-unverified"
+adapter_version = "0.12.1-unverified"
+# A subagent recording starts empty in its own file below the parent session's folder.
+children_count_own_usage = true
 
 [detection]
 binaries = ["gemini"]
@@ -30,29 +33,35 @@ version_args = ["--version"]
 
 [detection.paths.macos]
 data_folders = [
+    "$GEMINI_CLI_HOME/.gemini/tmp",
     "~/.gemini/tmp",
     "~/.cache/.gemini/tmp"
 ]
 config_files = [
+    "$GEMINI_CLI_HOME/.gemini/settings.json",
     "~/.gemini/settings.json",
     "~/.gemini/projects.json"
 ]
 
 [detection.paths.linux]
 data_folders = [
+    "$GEMINI_CLI_HOME/.gemini/tmp",
     "~/.gemini/tmp",
     "~/.cache/.gemini/tmp"
 ]
 config_files = [
+    "$GEMINI_CLI_HOME/.gemini/settings.json",
     "~/.gemini/settings.json",
     "~/.gemini/projects.json"
 ]
 
 [detection.paths.windows]
 data_folders = [
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp",
     "%USERPROFILE%\\.gemini\\tmp"
 ]
 config_files = [
+    "%GEMINI_CLI_HOME%\\.gemini\\settings.json",
     "%USERPROFILE%\\.gemini\\settings.json",
     "%USERPROFILE%\\.gemini\\projects.json"
 ]
@@ -66,18 +75,24 @@ fixture_paths = ["tmp/*/chats/session-*.jsonl", "tmp/*/chats/*/*.jsonl"]
 
 [history_sources.paths]
 macos = [
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/session-*.jsonl",
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
 ]
 linux = [
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/session-*.jsonl",
+    "$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.gemini/tmp/*/chats/*/*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
     "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
 ]
 windows = [
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp\\*\\chats\\session-*.jsonl",
+    "%GEMINI_CLI_HOME%\\.gemini\\tmp\\*\\chats\\*\\*.jsonl",
     "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\session-*.jsonl",
     "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\*\\*.jsonl"
 ]
@@ -106,6 +121,7 @@ timestamp_format = "iso8601"
 [history_sources.mapping.records.messages.role_map]
 user = "user"
 gemini = "assistant"
+system = "system"
 
 [history_sources.mapping.records.tool_calls]
 content_array_pointer = "/toolCalls"

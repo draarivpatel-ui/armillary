@@ -431,6 +431,11 @@ pub const BUILTINS: &[Builtin] = &[
         package: "A4",
         toml: include_str!("builtins/plandex.toml"),
     },
+    Builtin {
+        id: "pi",
+        package: "A4",
+        toml: include_str!("builtins/pi.toml"),
+    },
     // T3 Code agent orchestrator (history for providers Armillary does not already import).
     Builtin {
         id: "t3-code",

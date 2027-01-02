@@ -356,3 +356,49 @@
     width: 132px;
   }
 }
+
+/* ---------- Token use: a small accounting table before the day pages ---------- */
+.almanac-usage {
+  position: relative; margin-bottom: var(--space-5); padding: var(--space-4) 4px var(--space-5) 0;
+  border-top: var(--border-hairline);
+}
+.almanac-usage::before {
+  content: ""; position: absolute; top: -0.75px; left: 0; width: 48px; height: 0.75px;
+  background: var(--color-gilt-hairline);
+}
+.almanac-usage__head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: var(--space-4); margin-bottom: var(--space-3);
+}
+.almanac-usage__title {
+  flex: none; margin: 0; font-family: var(--font-display); font-size: var(--text-display-sm);
+  font-weight: 600; line-height: var(--line-height-tight); color: var(--color-star);
+}
+.almanac-usage__coverage, .almanac-usage__note {
+  margin: 0; font-size: var(--text-sm); font-variant-numeric: lining-nums tabular-nums;
+  color: var(--color-dust);
+}
+.almanac-usage__coverage { text-align: right; text-wrap: pretty; }
+.almanac-usage__note { font-size: var(--text-base); }
+.almanac-usage__note--error { color: var(--color-vermilion-text); }
+.almanac-usage__scroll { overflow-x: auto; scrollbar-gutter: stable; border-radius: var(--radius-xs); }
+.almanac-usage__scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.almanac-usage__table {
+  width: 100%; min-width: 620px; border-collapse: collapse; font-size: var(--text-sm);
+  font-variant-numeric: lining-nums tabular-nums; color: var(--color-star);
+}
+.almanac-usage__table th, .almanac-usage__table td {
+  padding: 7px 12px 7px 0; text-align: left; font-weight: 400;
+}
+.almanac-usage__table thead th {
+  padding-bottom: var(--space-2); color: var(--color-dust);
+  font-size: var(--text-xs); font-weight: 600;
+}
+.almanac-usage__table tbody tr { border-top: var(--border-hairline); }
+.almanac-usage__agent-row th { font-weight: 650; }
+.almanac-usage__model-row { border-top: none !important; color: var(--color-dust); }
+.almanac-usage__model-row th, .almanac-usage__model-row td {
+  color: var(--color-dust); font-size: var(--text-xs); font-weight: 400;
+}
+.almanac-usage__model-row th { padding-left: 22px; }
+.almanac-usage__numeric { text-align: right !important; white-space: nowrap; }

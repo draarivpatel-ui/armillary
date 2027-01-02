@@ -27,6 +27,7 @@ import { projectRootsOf, type ProjectRoot } from "../../api/hooks";
 import { useDisplayPath } from "../../api/paths";
 import { calculateVariableRange, useScrollWindow } from "./useVirtualList";
 import { DateRangePicker } from "./DateRangePicker";
+import { UsageTable } from "./UsageTable";
 import {
   buildDayLayout,
   fileBasename,
@@ -321,6 +322,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
   const [toDate, setToDate] = useState<string>("");
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const [usageRefresh, setUsageRefresh] = useState(0);
 
   const [activeId, setActiveId] = useState<string | null>(null);
 
@@ -353,13 +355,33 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     };
   }, [granted]);
 
-  // The status group becomes a server filter only when it is exactly one raw status in the data.
-  // Several raw statuses are queried unfiltered and matched by group on the client.
-  const serverStatus = useMemo(() => {
-    if (!selectedStatus) return "";
-    const raws = rawStatusesIn(selectedStatus, knownStatuses);
-    return raws.length === 1 ? raws[0] : "";
-  }, [selectedStatus, knownStatuses]);
+  // A displayed status group is an exact set of raw statuses. One uses the scalar filter;
+  // several use the multi-status form of the same sessions_query filter.
+  const serverStatuses = useMemo(
+    () => (selectedStatus ? rawStatusesIn(selectedStatus, knownStatuses) : null),
+    [selectedStatus, knownStatuses],
+  );
+  const serverStatus = serverStatuses && serverStatuses.length === 1 ? serverStatuses[0] : "";
+
+  // The archive filter behind both the session pages and the token count. The picker's YYYY-MM-DD
+  // days are local calendar days, like the day groups: local midnight to the next local midnight
+  // (`new Date("YYYY-MM-DD")` would be UTC midnight).
+  const sessionFilter = useMemo(() => {
+    const filter: SessionFilter = {};
+    if (selectedAgent) filter.agent = selectedAgent;
+    if (selectedProject) filter.project = selectedProject;
+    if (serverStatus) filter.status = serverStatus;
+    else if (serverStatuses && serverStatuses.length > 1) filter.statuses = serverStatuses;
+    if (selectedModel) filter.model = selectedModel;
+    const localMidnight = (iso: string, addDays = 0) => {
+      const [y, m, d] = iso.split("-").map(Number);
+      return new Date(y, m - 1, d + addDays).getTime();
+    };
+    if (fromDate) filter.from = localMidnight(fromDate);
+    if (toDate) filter.to = localMidnight(toDate, 1) - 1;
+    if (pinnedOnly) filter.pinned = true;
+    return filter;
+  }, [selectedAgent, selectedProject, serverStatus, serverStatuses, selectedModel, fromDate, toDate, pinnedOnly]);
 
   // Fetch sessions based on filters. selectedStatus is a dependency too, so every status change reloads
   // and resets the scroll like the other filters, even when the group needs no server filter.
@@ -368,25 +390,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     setLoading(true);
     setLoadError(null);
 
-    const filter: SessionFilter = {};
-
-    if (selectedAgent) filter.agent = selectedAgent;
-    if (selectedProject) filter.project = selectedProject;
-    if (serverStatus) filter.status = serverStatus;
-    if (selectedModel) filter.model = selectedModel;
-    // The picker's YYYY-MM-DD days are local calendar days, like the day groups: local midnight
-    // to the next local midnight (`new Date("YYYY-MM-DD")` would be UTC midnight).
-    const localMidnight = (iso: string, addDays = 0) => {
-      const [y, m, d] = iso.split("-").map(Number);
-      return new Date(y, m - 1, d + addDays).getTime();
-    };
-    if (fromDate) {
-      filter.from = localMidnight(fromDate);
-    }
-    if (toDate) {
-      filter.to = localMidnight(toDate, 1) - 1;
-    }
-    if (pinnedOnly) filter.pinned = true;
+    const filter = sessionFilter;
 
     const show = (res: { items: AlmanacSession[]; total: number }) => {
       setFetched(res.items);
@@ -447,7 +451,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     return () => {
       active = false;
     };
-  }, [selectedAgent, selectedProject, selectedStatus, serverStatus, selectedModel, fromDate, toDate, pinnedOnly, syncFromElement]);
+  }, [selectedStatus, sessionFilter, syncFromElement]);
 
   // The sessions the view shows: the fetched ones in the selected status group
   const sessions = useMemo(
@@ -552,6 +556,7 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
       setPinError(null);
       try {
         await sessionPinSet(id, next);
+        setUsageRefresh((key) => key + 1);
         if (pinnedOnly && !next) {
           // The row goes away. If it has the focus, the next one gets it, or the one before the last.
           const rows = Array.from(containerRef.current?.querySelectorAll<HTMLElement>("[data-session-id]") ?? []);
@@ -618,17 +623,15 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     onScroll(e);
   };
 
-  const sessionsLabel = truncated ? "sessions loaded" : "sessions";
+  const sessionsLabel = truncated ? "sessions loaded" : sessions.length === 1 ? "session" : "sessions";
 
   return (
     <section className="view almanac" aria-labelledby="almanac-title">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">History</p>
           <h2 id="almanac-title" className="view-title">
             The Almanac
           </h2>
-          <p className="view-lede">Every session with every agent, day by day.</p>
         </div>
         {loaded && !loadError && (
           <FigureGroup className="view-figures" aria-label="Summary">
@@ -745,6 +748,8 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
         onScroll={handleScroll}
         aria-busy={loading}
       >
+        <UsageTable filter={sessionFilter} refreshKey={usageRefresh} />
+
         {loading && (
           <p className="almanac-note" role="status">
             Loading sessions...

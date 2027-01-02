@@ -6,7 +6,7 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
-Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version. Checked again on 2026-12-30 for the joined Tauri and session export change: Tauri and its runtime moved to the 2.13 line, the dialog and filesystem plugins were added for the native save panel, and their dependency versions moved with them. The save panel also brought rfd. Eight further crate versions were added: newer block-buffer, cpufeatures, crypto-common, digest and sha2 copies beside their older ones, plus const-oid, hybrid-array and objc2-uniform-type-identifiers. The old bitflags 1.3.2 and png 0.17.16 copies no longer ship. The licence files of the replacement versions are the same as before, apart from copyright years and added RustCrypto attribution lines in the new digest and sha2 copies. Checked again on 2026-12-30 for version 0.1.11: no package was added, removed or moved to another version. Checked again on 2026-12-31 for version 0.1.12: no package was added, removed or moved to another version.
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version. Checked again on 2026-12-30 for the joined Tauri and session export change: Tauri and its runtime moved to the 2.13 line, the dialog and filesystem plugins were added for the native save panel, and their dependency versions moved with them. The save panel also brought rfd. Eight further crate versions were added: newer block-buffer, cpufeatures, crypto-common, digest and sha2 copies beside their older ones, plus const-oid, hybrid-array and objc2-uniform-type-identifiers. The old bitflags 1.3.2 and png 0.17.16 copies no longer ship. The licence files of the replacement versions are the same as before, apart from copyright years and added RustCrypto attribution lines in the new digest and sha2 copies. Checked again on 2026-12-30 for version 0.1.11: no package was added, removed or moved to another version. Checked again on 2026-12-31 for version 0.1.12: no package was added, removed or moved to another version. For version 0.1.13 (2027-01-03), the packages that ship in the app are unchanged. Only the tests use the updated ws package. For versions 0.1.14 (2027-01-04), 0.1.15 (2027-01-05) and 0.1.16 (2027-01-06), the packages that ship in the app are unchanged. Checked again on 2027-01-07 for version 0.2.0: the export file import added zip 9.10.1, constant_time_eq 0.6.2, typed-path 0.13.0, zeroize 1.9.2, zeroize_derive 1.5.0 and zlib-rs 0.6.8, with nix 0.32.0 beside the existing nix 0.28.0. cfg_aliases 0.2.2 is in the lock file but does not ship in the macOS app.
 
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
@@ -14,7 +14,7 @@ Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crat
 
 Where a package offers a choice of licences (for example "MIT OR Apache-2.0"), Armillary takes it under the first one it offers in this order of preference, MIT, Apache-2.0, Zlib, BSD-3-Clause, BSD-2-Clause, 0BSD, Unlicense, CC0-1.0, MIT-0. Where a package requires several licences together ("AND"), all of them are listed and honoured.
 
-In total there are 249 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 224, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
+In total there are 256 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 229, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 5, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 2.
 
 The Rust standard library is also compiled into the app. It is part of the Rust project and is offered under MIT OR Apache-2.0, and Armillary uses it under MIT (see the MIT text at the end). Copyright is held by the Rust project developers.
 
@@ -236,6 +236,13 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/chronotope/chrono
 - Copyright notices from its licence files:
   - Copyright (c) 2014, Kang Seonghoon.
+
+### constant_time_eq 0.6.2 (Rust crate)
+
+- Declared licence: `CC0-1.0 OR MIT-0 OR Apache-2.0`
+- Used under: Apache-2.0
+- Source: https://codeberg.org/cesarb/constant_time_eq
+- No copyright line in its licence files. The package lists its authors as Cesar Eduardo Barros.
 
 ### cookie 0.18.3 (Rust crate)
 
@@ -1015,6 +1022,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright (c) 2015 Jonathan Reem
 
 ### nix 0.28.0 (Rust crate)
+
+- Declared licence: `MIT`
+- Used under: MIT
+- Source: https://github.com/nix-rust/nix
+- Copyright notices from its licence files:
+  - Copyright (c) 2015 Carl Lerche + nix-rust Authors
+
+### nix 0.32.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1855,6 +1870,13 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright Individual contributors
   - Copyright (c) Individual contributors
 
+### typed-path 0.13.0 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/chipsenkbeil/typed-path
+- No copyright line in its licence files. The package lists its authors as Chip Senkbeil.
+
 ### typeid 1.0.3 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
@@ -2018,6 +2040,22 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright © 2020-2024 Unicode, Inc.
 - Full licence text: [text cde87abe221f](#text-cde87abe221f)
 
+### zeroize 1.9.2 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/utils
+- Copyright notices from its licence files:
+  - Copyright (c) 2018-2026 The RustCrypto Project Developers
+
+### zeroize_derive 1.5.0 (Rust crate)
+
+- Declared licence: `Apache-2.0 OR MIT`
+- Used under: MIT
+- Source: https://github.com/RustCrypto/utils
+- Copyright notices from its licence files:
+  - Copyright (c) 2019-2026 The RustCrypto Project Developers
+
 ### zerotrie 0.2.5 (Rust crate)
 
 - Declared licence: `Unicode-3.0`
@@ -2044,6 +2082,23 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright © 2020-2024 Unicode, Inc.
 - Full licence text: [text cde87abe221f](#text-cde87abe221f)
+
+### zip 9.10.1 (Rust crate)
+
+- Declared licence: `MIT`
+- Used under: MIT
+- Source: https://github.com/zip-rs/zip2
+- Copyright notices from its licence files:
+  - Copyright (c) 2014 Mathijs van de Nes
+
+### zlib-rs 0.6.8 (Rust crate)
+
+- Declared licence: `Zlib`
+- Used under: Zlib
+- Source: https://github.com/trifectatechfoundation/zlib-rs
+- Copyright notices from its licence files:
+  - (C) 2024 Trifecta Tech Foundation
+- Full licence text: [text e72111c52b7d](#text-e72111c52b7d)
 
 ### zmij 1.0.23 (Rust crate)
 
@@ -4645,6 +4700,32 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Text e72111c52b7d
+
+<a id="text-e72111c52b7d"></a>Used by: zlib-rs 0.6.8 (LICENSE)
+
+```text
+(C) 2024 Trifecta Tech Foundation 
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
 ```
 
 ### OFL-CommitMono.txt

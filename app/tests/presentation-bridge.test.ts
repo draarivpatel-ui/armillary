@@ -87,6 +87,13 @@ function fixture(): PresentationSnapshot {
     config_list: { agents: [{ id: "claude-code" }, { id: "codex-cli" }] },
     sessions,
     messages: msgs,
+    usage_report: {
+      rows: [
+        { agent_id: "claude-code", model: "claude-sonnet-4.5", input_tokens: 100, output_tokens: 20, sessions: 1, approximate: false },
+      ],
+      sessions_with_usage: 1,
+      sessions_total: 7,
+    },
     search: {
       limit: 50,
       entries: [
@@ -178,6 +185,15 @@ afterEach(() => {
 });
 
 describe("presentation bridge", () => {
+  it("lists chosen sources without offering real file access", async () => {
+    const agents = await call<{id: string; installed: boolean}[]>("agents_list");
+    for (const id of ["claude-export", "chatgpt-export"]) {
+      expect(agents.filter(a => a.id === id)).toMatchObject([{ installed: false, data_paths: [] }]);
+    }
+    await expect(call("export_file_import")).rejects.toMatchObject({ code: "unavailable_in_presentation" });
+    await expect(call("export_file_import_cancel")).resolves.toBeNull();
+  });
+
   it("reports a healthy sample archive that cannot be moved", async () => {
     await expect(call("archive_status")).resolves.toEqual({ ok: true, message: null, canMoveAside: false });
   });
@@ -199,6 +215,11 @@ describe("presentation bridge", () => {
     expect(page.items.map((s) => s.title)).toEqual(["Session 1", "Session 7"]);
     await expect(sessionsQuery({ limit: 500 })).rejects.toMatchObject({ code: "invalid_input" });
     expect(querySessions(fixture().sessions, { project: "/Users/fictional-dev/projects/nexus-gateway" }).total).toBe(2);
+  });
+
+  it("does not answer a multi-status usage query with the unfiltered snapshot report", async () => {
+    await expect(call("usage_report", { query: { statuses: ["done", "working"] } })).rejects.toMatchObject({ code: "not_in_snapshot" });
+    await expect(call("usage_report", { query: {} })).resolves.toMatchObject({ sessions_total: 7 });
   });
 
   it("keeps pin changes in the sample archive and its search answers", async () => {

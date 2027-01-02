@@ -939,7 +939,8 @@ function drawHoverCard(planet: OrreryPlanet, rc: RenderContext, projectName: str
   const turnsW = measure(ctx, turns, 7.5);
   ctx.font = '400 11px "Instrument Sans", system-ui, sans-serif';
   ctx.fillStyle = palette.dust;
-  const tail = projectName ? `turns  ·  ${projectName}` : 'turns';
+  const turnsWord = s.turns === 1 ? 'turn' : 'turns';
+  const tail = projectName ? `${turnsWord}  ·  ${projectName}` : turnsWord;
   ctx.fillText(tail, x + pad + turnsW + 5, y + 68);
   ctx.restore();
 }
