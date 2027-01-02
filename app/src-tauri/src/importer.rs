@@ -15,7 +15,7 @@ use armillary_model::{
     Agent, ContentBlock, ImportBatch, ImportDiagnostic, Message, NormalizedSession, ReadStatus,
 };
 use orrery_adapters::detection::detect_agent;
-use orrery_adapters::engine::AdapterEngine;
+use orrery_adapters::engine::{AdapterEngine, WatchedFiles};
 use orrery_adapters::env::{Environment, FileSystem};
 use orrery_adapters::{keeps_rollouts, AdapterDef};
 use orrery_archive::{Archive, ArchiveError};
@@ -1249,8 +1249,16 @@ fn project_basename(root: &str) -> String {
     }
 }
 
+/// Owned by one watcher, never shared with startup or Import now.
+#[derive(Default)]
+struct WatchHistory {
+    scope: Option<(u64, usize, bool, Vec<String>)>,
+    stores: HashMap<String, WatchedFiles>,
+}
+
 /// Imports adapter output into the archive through contract import batches.
 pub struct Importer {
+    watched: std::sync::Mutex<WatchHistory>,
     archive: Arc<Archive>,
     /// The cancel epoch this run started in; a later `cancel_running_imports` ends it.
     epoch: u64,
@@ -1350,6 +1358,7 @@ impl Importer {
         #[cfg(test)]
         let _cancel_guard = cancel_test_guard();
         Self {
+            watched: Default::default(),
             emptied: archive.emptied(),
             archive,
             epoch: IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst),
@@ -1374,6 +1383,7 @@ impl Importer {
     /// first file event arrives, so a stop during its debounce wait still cancels the run.
     pub(crate) fn with_epoch(archive: Arc<Archive>, epoch: u64) -> Self {
         Self {
+            watched: Default::default(),
             emptied: archive.emptied(),
             archive,
             epoch,
@@ -1446,7 +1456,7 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit)
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit, None)
     }
 
     /// `run_reporting` for the agents that `wanted` names. The notices of the other agents stay as they are.
@@ -1456,6 +1466,7 @@ impl Importer {
         wanted: &dyn Fn(&str) -> bool,
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
+        mut watched: Option<&mut WatchHistory>,
     ) -> Result<ImportSummary, String> {
         let _priority = self.archive.prioritize_import();
         // Fail early, and quietly, when the archive cannot be read at all.
@@ -1509,7 +1520,7 @@ impl Importer {
                 event(id, "progress", b.sessions_imported, b.sessions_known, b.error, Vec::new());
             };
 
-            match self.run_observed_seen(targets, Some(id), env, &|_| {}, &observer, &mut seen) {
+            match self.run_observed_seen(targets, Some(id), env, &|_| {}, &observer, &mut seen, watched.as_deref_mut()) {
                 Ok(agent) => {
                     let known = last.get().1.max(agent.sessions);
                     let projects = self.agent_projects(id)?;
@@ -1576,12 +1587,24 @@ impl Importer {
     }
 
     /// Only clear notices for the agents the watcher currently knows about.
-    fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
+    pub(crate) fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = shell_system_environment();
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
+        let mut history = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        let watched = if t3 {
+            None
+        } else {
+            let scope = self.archive.removed_sessions().ok()
+                .map(|removed| (self.epoch, self.archive.emptied(), self.aider_project_files, removed));
+            if scope.is_none() || scope != history.scope {
+                history.stores.clear();
+                history.scope = scope;
+            }
+            history.scope.is_some().then_some(&mut *history)
+        };
         let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
-            None => self.run_selected(targets, &wanted, &base_env, emit),
+            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit, watched),
+            None => self.run_selected(targets, &wanted, &base_env, emit, watched),
         };
     }
 
@@ -1607,7 +1630,7 @@ impl Importer {
         observe: &dyn Fn(BatchProgress),
     ) -> Result<ImportSummary, String> {
         let _priority = self.archive.prioritize_import();
-        self.run_observed_seen(targets, agent_filter, env, emit, observe, &mut Vec::new())
+        self.run_observed_seen(targets, agent_filter, env, emit, observe, &mut Vec::new(), None)
     }
 
     /// `run_observed`, also listing the source key of every batch it imported (`seen`).
@@ -1619,6 +1642,7 @@ impl Importer {
         emit: &dyn Fn(ImportProgress),
         observe: &dyn Fn(BatchProgress),
         seen: &mut Vec<String>,
+        mut watched: Option<&mut WatchHistory>,
     ) -> Result<ImportSummary, String> {
         let canonical = CanonicalHomeEnvironment { base: env };
         let env: &dyn Environment = &canonical;
@@ -1814,6 +1838,30 @@ impl Importer {
                         let again = self.archive.needs_reading(key).unwrap_or(true);
                         self.archive.source_checkpoint(key).ok().flatten().filter(|_| !again)
                     };
+                    // Moved homes compare files across stores. Their complete reads, like
+                    // archive-requested retries, must not use a single-store shortcut.
+                    let mut history = watched.as_deref_mut()
+                        .filter(|_| matches!(target.adapter.id.as_str(), "claude-code" | "codex-cli"))
+                        .and_then(|w| {
+                            let previous = w.stores.remove(&store.id);
+                            (!reread && copy_partners.is_empty()).then(|| previous.unwrap_or_default())
+                        });
+                    let prepared = history.as_mut().map(|files| self.reading(|| {
+                        files.batches(&target.adapter, source, &context, env, &|key| {
+                            let old = known(key)?;
+                            self.archive.diagnostics(key).ok()?.is_empty().then_some(old)
+                        })
+                    }));
+                    if let Some(files) = &history {
+                        for (key, id) in files.skipped() {
+                            seen.push(key.clone());
+                            if known_ids.insert(id.clone()) { agent_known += 1; }
+                            count_stored_session(
+                                &self.archive, id, &mut run_counted, &mut agent_counted,
+                                &mut total_sessions, &mut total_messages, &mut agent_imported,
+                            )?;
+                        }
+                    }
                     let mut import = |mut batches: Vec<ImportBatch>| -> Result<(), String> {
                         if reread {
                             // A module can yield batches for the whole store. Do not
@@ -2003,6 +2051,11 @@ impl Importer {
 
                             // One session of a database can be refused while the others are in.
                             let refused = outcome.reason.as_deref() == Some("conflicting_sequence");
+                            if !refused && (outcome.applied || outcome.reason.as_deref() == Some("replay")) {
+                                if let Some(files) = &mut history {
+                                    files.accept(&batch.source, &outcome.stored_sessions);
+                                }
+                            }
                             if other_file && refused && !outcome.applied {
                                 self.archive.remember_refused(&batch.source).map_err(|e| e.to_string())?;
                             }
@@ -2040,6 +2093,9 @@ impl Importer {
                     // Every file read checks the stop, so a stop mid-source ends the reading too.
                     let mut ended = Ok(());
                     let read = self.reading(|| {
+                        if let Some(result) = prepared {
+                            return result.map(|batches| { ended = import(batches); });
+                        }
                         // Plain file adapters can re-open only the noted manifest
                         // entries, with the same adapter and approved-root checks.
                         if reread && !codex && source.module.is_none() {
@@ -2065,6 +2121,11 @@ impl Importer {
                         return Err(IMPORT_CANCELLED.to_string());
                     }
                     ended?;
+                    if read.is_ok() {
+                        if let (Some(w), Some(files)) = (watched.as_deref_mut(), history) {
+                            w.stores.insert(store.id.clone(), files);
+                        }
+                    }
                     if let Err(e) = read {
                         let source_id = source.id.clone().unwrap_or_else(|| source.format.clone());
                         // The batch is keyed by (store, source_path), so give the unreadable
@@ -2138,6 +2199,40 @@ const T3_CODE: &str = "t3-code";
 
 /// Quiet time after which a burst of changes is over.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+const MAX_BURST: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Burst {
+    first: Option<(u64, std::time::Instant)>,
+    due: Option<std::time::Instant>,
+}
+
+impl Burst {
+    fn changed(&mut self, epoch: u64, now: std::time::Instant) {
+        let (_, start) = self.first.get_or_insert((epoch, now));
+        self.due = Some((now + DEBOUNCE).min(*start + MAX_BURST));
+    }
+
+    fn take_due(&mut self, now: std::time::Instant) -> Option<u64> {
+        if now < self.due? { return None; }
+        self.due = None;
+        self.first.take().map(|(epoch, _)| epoch)
+    }
+}
+
+#[test]
+fn a_burst_owes_one_pass_even_if_the_writer_never_pauses() {
+    let start = std::time::Instant::now();
+    let mut burst = Burst::default();
+    let mut passes = Vec::new();
+    for tick in 0..=2000 {
+        let now = start + Duration::from_millis(tick);
+        burst.changed(tick, now);
+        passes.extend(burst.take_due(now));
+    }
+    passes.extend(burst.take_due(start + MAX_BURST + DEBOUNCE));
+    assert_eq!(passes, [0], "one pass, still cancelled by a stop after the first event");
+}
 /// T3 Code writes while an agent types. Its threads are imported at most this often, and so that the
 /// import takes no more than a small part of the time (`T3_REST` times as long as the last one).
 const T3_GAP: Duration = Duration::from_secs(5);
@@ -2335,20 +2430,32 @@ pub(crate) fn watch_targets(
     let mut ignore_list = default_watcher_ignore_list();
     ignore_list.extend(extra_ignores);
 
-    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
+    // Keep at most one wake-up per lane during an import, not a queue of paths.
+    // The first event's epoch survives a burst, including a stop during the read.
+    let (agents_tx, agents_rx) = crossbeam_channel::bounded(1);
+    let (t3_tx, t3_rx) = crossbeam_channel::bounded(1);
+    let t3_dirs = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let event_dirs = t3_dirs.clone();
+    let event_ignores = ignore_list.clone();
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
-                let _ = notify_tx.send(event);
+                let epoch = current_epoch();
+                let dirs = event_dirs.lock().unwrap_or_else(|e| e.into_inner());
+                let change = change_of(&event.paths, &event_ignores, &dirs);
+                if change.agents { let _ = agents_tx.try_send(epoch); }
+                if change.t3 { let _ = t3_tx.try_send(epoch); }
             }
         },
         Config::default(),
     )
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
-    let thread_ignore_list = ignore_list.clone();
     let mut watched = std::collections::HashMap::<PathBuf, bool>::new();
     let mut update = move |targets: &[ImportTarget]| {
+        let dirs = targets.iter().filter(|t| t.adapter.id == T3_CODE)
+            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect();
+        *t3_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
         let mut watch_items = std::collections::HashMap::<PathBuf, bool>::new();
         for dir in targets.iter().flat_map(|t| &t.data_dirs) {
             let Ok(dir) = dir.canonicalize() else { continue };
@@ -2374,10 +2481,8 @@ pub(crate) fn watch_targets(
                 watched.insert(dir, recursive);
             }
         }
-        targets.iter().filter(|t| t.adapter.id == T3_CODE)
-            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect::<Vec<_>>()
     };
-    let mut t3_dirs = update(&targets);
+    update(&targets);
 
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
     let watcher_archive = archive.clone();
@@ -2388,12 +2493,12 @@ pub(crate) fn watch_targets(
         // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
         // that change cancels it. The other agents wait for silence among their own changes, whatever
         // T3 Code writes in the meantime.
-        let mut agents: Option<u64> = None;
-        let mut agents_after = std::time::Instant::now();
+        let mut agents = Burst::default();
         let mut t3: Option<u64> = None;
         let mut t3_after = std::time::Instant::now();
+        let mut watched_history = Default::default();
         loop {
-            let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
+            let due = [agents.due, t3.map(|_| t3_after)].into_iter().flatten().min();
             let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             let (change, epoch) = crossbeam_channel::select! {
                 recv(stop_rx) -> _ => break,
@@ -2422,7 +2527,7 @@ pub(crate) fn watch_targets(
                         && next.iter().any(|target| target.adapter.id == "aider")
                         && watcher_archive.projects().map(|projects| !projects.is_empty()).unwrap_or(false);
                     // Subscribe before importing, so edits during the first read are not lost.
-                    t3_dirs = update(&next);
+                    update(&next);
                     watcher_targets = next;
                     if refresh_aider {
                         let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
@@ -2435,17 +2540,19 @@ pub(crate) fn watch_targets(
                     }
                     (change, epoch)
                 },
-                recv(notify_rx) -> event => {
-                    let Ok(event) = event else { break };
-                    let epoch = current_epoch();
-                    (change_of(&event.paths, &thread_ignore_list, &t3_dirs), epoch)
+                recv(agents_rx) -> event => {
+                    let Ok(epoch) = event else { break };
+                    (Change { agents: true, t3: false }, epoch)
+                },
+                recv(t3_rx) -> event => {
+                    let Ok(epoch) = event else { break };
+                    (Change { agents: false, t3: true }, epoch)
                 }
             };
             if change != Change::default() {
                 let now = std::time::Instant::now();
                 if change.agents {
-                    agents.get_or_insert(epoch);
-                    agents_after = now + DEBOUNCE;
+                    agents.changed(epoch, now);
                 }
                 if change.t3 && t3.is_none() {
                     t3 = Some(epoch);
@@ -2458,7 +2565,7 @@ pub(crate) fn watch_targets(
                 break;
             }
             let now = std::time::Instant::now();
-            let (epoch, only_t3) = if let Some(epoch) = agents.take_if(|_| now >= agents_after) {
+            let (epoch, only_t3) = if let Some(epoch) = agents.take_due(now) {
                 (epoch, false)
             } else if let Some(epoch) = t3.take_if(|_| now >= t3_after) {
                 (epoch, true)
@@ -2466,14 +2573,16 @@ pub(crate) fn watch_targets(
                 continue;
             };
             // Re-import
-            let importer = Importer::with_epoch(watcher_archive.clone(), epoch)
+            let mut importer = Importer::with_epoch(watcher_archive.clone(), epoch)
                 .with_aider_project_files(aider_project_files);
             if importer.cancelled() {
                 continue;
             }
+            importer.watched = watched_history;
             importer.run_after_change(&watcher_targets, only_t3, &|p| {
                 let _ = watcher_progress_tx.send(p);
             });
+            watched_history = importer.watched;
             if only_t3 {
                 t3_after = std::time::Instant::now() + T3_GAP.max(now.elapsed() * T3_REST);
             }

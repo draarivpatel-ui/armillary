@@ -1,5 +1,5 @@
 use crate::adapter_spec::*;
-use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
+use crate::boundary::{digest, FileStamp, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
@@ -17,6 +17,9 @@ use std::{
 use walkdir::WalkDir;
 
 pub struct AdapterEngine;
+#[path = "watched.rs"]
+mod watched;
+pub use watched::WatchedFiles;
 /// Integration owns generation/revision counters. The same store is shared by
 /// all surfaces; installation identity describes the importer, not the session id.
 pub struct SourceContext {
@@ -137,7 +140,7 @@ impl AdapterEngine {
                     .to_string_lossy()
                     .replace('\\', "/");
                 batches.push(Self::read_source_guarded(
-                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed,
+                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed, &mut None,
                 ));
             }
         }
@@ -163,6 +166,14 @@ impl AdapterEngine {
                 &root,
             );
         }
+        let files = Self::source_files(source, context, env)?;
+        Self::read_manifest(adapter, source, context, env, &files)
+    }
+    fn source_files(
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        env: &dyn crate::env::Environment,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
         let mut files = BTreeSet::new();
         for approved in &context.approved_roots {
             let root = approved.canonicalize()?;
@@ -178,13 +189,7 @@ impl AdapterEngine {
                 }
             }
         }
-        Self::read_manifest(
-            adapter,
-            source,
-            context,
-            env,
-            &files.into_iter().collect::<Vec<_>>(),
-        )
+        Ok(files.into_iter().collect())
     }
     /// `source_batches` for an importer that keeps what it has. The batches come in parts, so that a
     /// large history is never in memory whole; `take` returns false to end the reading. `known` gives
@@ -216,6 +221,16 @@ impl AdapterEngine {
         context: &SourceContext,
         env: &dyn crate::env::Environment,
         files: &[PathBuf],
+    ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
+        Self::manifest(adapter, source, context, env, files, None)
+    }
+    fn manifest(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        env: &dyn crate::env::Environment,
+        files: &[PathBuf],
+        watch: Option<watched::Pass<'_>>,
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if !context.store.valid() {
@@ -262,13 +277,15 @@ impl AdapterEngine {
                 manifest.push((file, relative));
             }
         }
-        let mut batches = vec![];
-        for (file, relative) in manifest {
-            batches.push(Self::read_source_guarded(
-                adapter, source, context, &boundary, file, &relative, files, &prefix_shadowed,
-            ));
+        let read = |file: &Path, relative: &str, stamp: &mut Option<FileStamp>| {
+            Self::read_source_guarded(
+                adapter, source, context, &boundary, file, relative, files, &prefix_shadowed, stamp,
+            )
+        };
+        if let Some(watch) = watch {
+            return Ok(watch.read(&boundary, files, manifest, read));
         }
-        Ok(batches)
+        Ok(manifest.into_iter().map(|(file, relative)| read(file, &relative, &mut None)).collect())
     }
     /// Read one file without letting a reader panic stop the rest of the pass. The file gets a
     /// failed batch with a loud diagnostic; every other file is still read and delivered.
@@ -281,9 +298,10 @@ impl AdapterEngine {
         relative: &str,
         files: &[PathBuf],
         prefix_shadowed: &HashSet<PathBuf>,
+        stamp: &mut Option<FileStamp>,
     ) -> ImportBatch {
         let read = crate::modules::shared::guarded(|| {
-            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed)
+            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed, stamp)
         });
         match read {
             Ok(batch) => batch,
@@ -324,6 +342,7 @@ impl AdapterEngine {
         relative: &str,
         files: &[PathBuf],
         prefix_shadowed: &HashSet<PathBuf>,
+        stamp: &mut Option<FileStamp>,
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -369,7 +388,7 @@ impl AdapterEngine {
                 provenance.checkpoint.digest = checksum;
                 Raw::Rows(rows)
             } else {
-                let mut bytes = boundary.read(file)?;
+                let mut bytes = boundary.read_stamped(file, stamp)?;
                 if codex::keeps_rollouts(&adapter.id) {
                     bytes.bytes = codex::rollout_bytes(file, bytes.bytes)?;
                     let shortened;
@@ -435,6 +454,9 @@ impl AdapterEngine {
                             qwen::apply_sidecars(&mut rows, sidecars);
                         }
                         if codex::keeps_rollouts(&adapter.id) {
+                            if rows.first().is_some_and(|r| !r["payload"]["history_base"].is_null()) {
+                                *stamp = None;
+                            }
                             taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
                         }
