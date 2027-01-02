@@ -355,9 +355,9 @@ export function Folio(props: FolioProps) {
     return () => { for (const kind of kinds) document.removeEventListener(kind, track, true); };
   }, []);
 
-  const foldTitle = () => {
+  const foldTitle = (force = false) => {
     const heading = titleRef.current;
-    if (!heading || heading.matches(":focus")) return;
+    if (!heading || (!force && heading.matches(":focus"))) return;
     heading.scrollTop = 0;
     setTitleOpen(false);
   };
@@ -373,6 +373,16 @@ export function Folio(props: FolioProps) {
     document.addEventListener("pointerup", release);
     document.addEventListener("pointercancel", release);
   };
+
+  useEffect(() => {
+    if (!titleOpen) return;
+    const close = (event: MouseEvent) => {
+      const heading = titleRef.current;
+      if (heading && event.target instanceof Node && !heading.contains(event.target)) foldTitle(true);
+    };
+    document.addEventListener("contextmenu", close, true);
+    return () => document.removeEventListener("contextmenu", close, true);
+  }, [titleOpen]);
 
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {
@@ -488,10 +498,10 @@ export function Folio(props: FolioProps) {
                 </label>
               </div>
             )}
+            <output className="folio-status" role="status" aria-label={pinNote ? "Pin" : "Export"}>
+              {pinNote ?? ((props.exportEnabled ?? true) ? exportNote : "")}
+            </output>
           </div>
-          <output className="folio-status" role="status" aria-label={pinNote ? "Pin" : "Export"}>
-            {pinNote ?? ((props.exportEnabled ?? true) ? exportNote : "")}
-          </output>
         </div>
       ) : null}
 
