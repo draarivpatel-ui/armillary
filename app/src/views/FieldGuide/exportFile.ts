@@ -19,7 +19,7 @@ function update(phase: State["phase"], note: string): State {
 function resultLine(r: ExportImportResult) {
   const removed = r.removed ? `, ${r.removed} kept removed` : "";
   const answers = r.otherAnswers === 1 ? "1 other answer" : `${r.otherAnswers} other answers`;
-  return `${r.added} new, ${r.existing} already there, ${r.grown} extended, ${r.damaged} skipped as damaged${removed}, ${answers} left out.`;
+  return `${r.added} new, ${r.existing} already there, ${r.grown} grown, ${r.damaged} skipped as damaged${removed}, ${answers} left out.`;
 }
 
 export function useExportFile() {

@@ -65,13 +65,14 @@
     padding: var(--space-2) var(--space-3);
     .rail__brand, .rail__rule, .rail__marker, .rail-item__key, .rail__version { display: none; }
     .rail__nav { flex-direction: row; justify-content: space-between; }
-    .rail-item { justify-content: center; padding: var(--space-2); }
+    .rail-item { justify-content: center; padding: var(--space-2); height: 44px; }
     .rail-item__label { position: absolute; clip-path: inset(50%); }
     .rail__foot { flex-flow: row wrap; align-items: center; padding: var(--space-2) 0 0; }
     .rail__theme { width: auto; }
   }
   .stage:has(.view-layer[data-view="field-guide"]:not([inert])) { height: 100%; }
   .view.field-guide { padding: var(--space-4); gap: var(--space-4); }
+  .fg-actions button { min-height: 44px; }
 }
 
 /* ---------- Toolbar: one quiet row ---------- */

@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::fs::Metadata;
 use std::io::Read;
 use std::path::Path;
+use zip::unstable::read::ZipIterable;
 
 pub(crate) const TOO_LARGE: &str = "This export is too large to read safely.";
 const NOT_EXPORT: &str = "This file is not a ChatGPT or Claude export.";
@@ -148,30 +149,47 @@ pub fn scan_export(
         })
     };
     if ext == "zip" {
-        let mut archive = zip::ZipArchive::new(source.file).map_err(|_| ExportError::plain(NOT_ZIP))?;
-        if archive.len() > 10_000 || archive.decompressed_size().is_none_or(|n| n as u128 > (2 * GIB) as u128) {
+        // ZipArchive builds an index before len() can reject it. Walk the directory
+        // lazily instead, keeping only the selected headers in numeric order.
+        let mut archive =
+            ZipIterable::try_new(source.file, Default::default()).map_err(|_| ExportError::plain(NOT_ZIP))?;
+        if archive.len() > 10_000 {
             return Err(ExportError::plain(TOO_LARGE));
         }
+        let files = archive.files().map_err(|_| ExportError::plain(NOT_ZIP))?;
         let mut chosen = Vec::new();
-        for i in 0..archive.len() {
-            if let Some(Ok(name)) = archive.name_for_index(i) {
-                if let Some(n) = shard(&name) {
-                    chosen.push((n, i));
+        let mut first = None;
+        let mut total = 0u64;
+        let mut size = 0u64;
+        for file in files.by_ref() {
+            if cancel() {
+                return Err(ExportError::cancelled());
+            }
+            let file = file.map_err(|_| ExportError::plain(NOT_ZIP))?;
+            let start = file.central_header_start();
+            total = total.saturating_add(file.size());
+            if start - *first.get_or_insert(start) > 8 * 1024 * 1024 || total > 2 * GIB {
+                return Err(ExportError::plain(TOO_LARGE));
+            }
+            if let Some(n) = file.name().ok().and_then(|name| shard(&name)) {
+                size = size.saturating_add(file.size());
+                if size > GIB {
+                    return Err(ExportError::plain(TOO_LARGE));
                 }
+                chosen.push((n, file));
             }
         }
         if chosen.is_empty() {
             return Err(ExportError::plain(NOT_ZIP));
         }
-        chosen.sort_unstable();
-        let mut size = 0u64;
-        for (_, index) in chosen {
-            let mut entry =
-                archive.by_index(index).map_err(|_| ExportError::plain("This zip uses an unsupported format."))?;
-            size = size.saturating_add(entry.size());
-            if size > GIB {
-                return Err(ExportError::plain(TOO_LARGE));
+        chosen.sort_by_key(|(n, _)| *n);
+        for (_, file) in chosen {
+            if cancel() {
+                return Err(ExportError::cancelled());
             }
+            let mut entry = file
+                .with_reader(files.reader_mut(), Default::default())
+                .map_err(|_| ExportError::plain("This zip uses an unsupported format."))?;
             scan(&mut entry)?;
         }
     } else {

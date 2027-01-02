@@ -76,7 +76,7 @@ pub fn read_array(
                     tokens += 1;
                 }
             }
-            oversized |= item.len() == MAX_ITEM || tokens > MAX_TOKENS;
+            oversized |= item.len() == MAX_ITEM || tokens > MAX_TOKENS || depth > 120;
             if !oversized {
                 item.push(b);
             }

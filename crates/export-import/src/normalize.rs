@@ -96,7 +96,7 @@ fn claude_message(m: &Value) -> Option<ExportMessage> {
             }
         }
     }
-    if blocks.is_empty() {
+    if m["content"].as_array().is_none_or(Vec::is_empty) {
         if let Some(text) = text(&m["text"]) {
             blocks.push(ContentBlock::Text { text });
         }
@@ -172,7 +172,8 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
         }
         ExportService::Claude => {
             let list = v["chat_messages"].as_array()?;
-            let (messages, other_answers) = if let Some(leaf) = v["current_leaf_message_uuid"].as_str() {
+            let (messages, other_answers) = if v.get("current_leaf_message_uuid").is_some() {
+                let leaf = v["current_leaf_message_uuid"].as_str()?;
                 let mut nodes = HashMap::new();
                 for node in list {
                     if nodes.insert(node["uuid"].as_str()?, node).is_some() {
@@ -182,11 +183,12 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
                 active_messages(nodes, leaf, "parent_message_uuid", claude_message)?
             } else {
                 // Older flat exports have no leaf. Never merge sibling answers into one chat.
-                let mut parents = HashSet::new();
-                for node in list {
-                    if let Some(parent) = node["parent_message_uuid"].as_str() {
-                        if !parents.insert(parent) {
-                            return None;
+                if list.iter().any(|node| node["parent_message_uuid"].is_string()) {
+                    for (i, node) in list.iter().enumerate() {
+                        match node["parent_message_uuid"].as_str() {
+                            None | Some("00000000-0000-0000-0000-000000000000") if i == 0 => {}
+                            Some(p) if i > 0 && list[i - 1]["uuid"] == p => {}
+                            _ => return None,
                         }
                     }
                 }

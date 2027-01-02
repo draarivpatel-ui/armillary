@@ -32,7 +32,7 @@ describe("chosen export imports", () => {
     expect(screen.getByTestId("agent-card-claude-export")).toHaveTextContent("not live");
     button().focus();
     await userEvent.keyboard("{Enter}");
-    const result = await screen.findByText(/2 new, 1 already there, 3 extended, 1 skipped as damaged, 1 kept removed, 4 other answers left out/);
+    const result = await screen.findByText(/2 new, 1 already there, 3 grown, 1 skipped as damaged, 1 kept removed, 4 other answers left out/);
     expect(result).toHaveAttribute("role", "status");
     expect(button()).toHaveFocus();
     expect(shim?.calls.filter((c) => c.command.startsWith("export_file"))).toEqual([{ command: "export_file_import", args: {} }]);

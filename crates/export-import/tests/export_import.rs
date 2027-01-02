@@ -220,6 +220,37 @@ fn a_zip_without_conversations_gets_one_plain_sentence() {
 }
 
 #[test]
+fn too_many_headers_are_refused_even_when_names_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.zip");
+    let entries = vec![("conversations.json", b"[]".as_slice()); 10_001];
+    std::fs::write(&file, zip_with(&entries)).unwrap();
+    let error = scan_export(&file, &|| false, |_| panic!("read body")).unwrap_err();
+    assert_eq!(error.message, "This export is too large to read safely.");
+}
+
+#[test]
+fn incomplete_lineage_and_internal_only_blocks_never_become_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let list = serde_json::json!([
+        {"uuid":"a","chat_messages":[{"uuid":"q","sender":"human","text":"question"},
+            {"uuid":"r","parent_message_uuid":"absent","sender":"assistant","text":"reply"}]},
+        {"uuid":"b","current_leaf_message_uuid":null,"chat_messages":[{"sender":"human","text":"no leaf"}]},
+        {"uuid":"c","chat_messages":[{"sender":"assistant","text":"internal",
+            "content":[{"type":"thinking","thinking":"internal"}]}]},
+        {"uuid":"d","chat_messages":[{"sender":"human","text":"visible","content":[]}]}
+    ]);
+    std::fs::write(&file, serde_json::to_vec(&list).unwrap()).unwrap();
+    let summary = scan_export(&file, &|| false, |item| {
+        assert_eq!(item.parsed.native_id, "d");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((summary.damaged, summary.conversations), (3, 1));
+}
+
+#[test]
 fn wrong_compression_size_and_checksum_are_not_success() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.zip");

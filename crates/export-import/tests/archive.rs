@@ -109,8 +109,12 @@ fn another_source_for_the_same_service_does_not_duplicate_the_chat() {
     db.import_batch(&ImportBatch {
         source: session.provenance.clone(),
         sessions: vec![NormalizedSession { session, messages: seed.session_messages(&id).unwrap() }],
-        mode: ImportMode::Snapshot, read_status: ReadStatus::Complete, diagnostics: vec![], live_updates: vec![],
-    }).unwrap();
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        diagnostics: vec![],
+        live_updates: vec![],
+    })
+    .unwrap();
     assert_eq!(run(&db, &file, data).existing, 1);
     assert_eq!(db.stats().unwrap().messages, 1);
     assert_eq!(db.get_session(&id).unwrap().unwrap().provenance.source_path, "earlier.json");
