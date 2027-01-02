@@ -110,6 +110,7 @@ describe("watchLiveModel while the archive is busy", () => {
   const live = (id: string, state: string) => ({ session_id: id, state, since: 1, observed_at: 1, evidence: [], confidence: "high", process: null, expires_at: null });
   const row = (id: string) => ({ id, agent_id: "claude-code", title: `Title of ${id}`, project_root: "/p" });
   let update: (lives: unknown[]) => void;
+  let imported: (ids: string[]) => void;
   let held: Map<string, (row: unknown) => void>;
   let failedLookups: Map<string, unknown>;
   let models: LiveListResult[];
@@ -131,8 +132,9 @@ describe("watchLiveModel while the archive is busy", () => {
     held = new Map();
     failedLookups = new Map();
     models = [];
-    mockSubscribe.mockImplementation(async (_event: string, cb: (lives: unknown[]) => void) => {
-      update = cb;
+    mockSubscribe.mockImplementation(async (event: string, cb: (lives: unknown[]) => void) => {
+      if (event === "live:archive") imported = cb;
+      else update = cb;
       return () => {};
     });
     mockCall.mockImplementation((cmd: string, args?: { id?: string }) => {
@@ -171,6 +173,57 @@ describe("watchLiveModel while the archive is busy", () => {
     update([{ ...burst[0], expires_at: 900003 }, ...burst.slice(1)]);
     await vi.advanceTimersByTimeAsync(1);
     expect(requests.slice(200)).toEqual(["chat-0"]);
+  });
+
+  it("catches up when an import finishes after the file stopped changing", async () => {
+    const list = ["late", "early"].map((id) => ({ ...live(id, "done"), expires_at: 900001 }));
+    update(list);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("early");
+    await answer("late", null);
+    expect(titles()).toEqual(["Untitled session", "Title of early"]);
+    held.clear();
+    update(list);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held.size).toBe(0);
+    imported(["late"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect([...held.keys()]).toEqual(["late"]);
+    await answer("late");
+    expect(titles()).toEqual(["Title of late", "Title of early"]);
+    imported(["early"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await answer("early", { ...row("early"), turns: 9 });
+    expect(models.at(-1)?.sessions[1].turns).toBe(9);
+  });
+
+  it("does not cache a late answer across an import or a removal", async () => {
+    const chat = { ...live("one", "done"), expires_at: 900001 };
+    update([chat]);
+    await vi.advanceTimersByTimeAsync(1);
+    imported(["one"]);
+    const old = held.get("one");
+    await answer("one");
+    expect(held.get("one")).not.toBe(old);
+    update([removed("one")]);
+    await answer("one");
+    expect(titles()).toEqual(["Removed chat"]);
+    held.clear();
+    update([chat]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(titles()).toEqual(["Untitled session"]);
+    await answer("one");
+    expect(titles()).toEqual(["Title of one"]);
+  });
+
+  it("retires queued lookups when the view closes", async () => {
+    update(Array.from({ length: 200 }, (_, i) => live(String(i), "done")));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held.size).toBe(4);
+    off();
+    for (const [id, resolve] of held) resolve(row(id));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held.size).toBe(4);
   });
 
   it("shows that a chat needs you before its title is there", async () => {

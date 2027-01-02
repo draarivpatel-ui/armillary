@@ -409,7 +409,7 @@ export function getMockLiveList(): LiveListResult {
 }
 
 type SessionLookupAnswer =
-  | { id: string; revision: number; outcome: "row"; row: Session }
+  | { id: string; revision: number; outcome: "row"; row: Session | null }
   | { id: string; revision: number; outcome: "removed" }
   | { id: string; outcome: "unknown" };
 
@@ -418,28 +418,39 @@ function isSessionRemoved(error: unknown): boolean {
 }
 
 /** Archive rows can change between observations, even when the session ID stays the same. */
-async function lookupSessions(lives: Live[], revisionOf: (id: string) => number): Promise<SessionLookupAnswer[]> {
+async function lookupSessions(
+  lives: Live[],
+  revisionOf: (id: string) => number,
+  current = () => true,
+): Promise<SessionLookupAnswer[]> {
   const ids = new Set(lives.map((live) => live.session_id));
-  return Promise.all(
-    [...ids]
-      .filter((id) => !lives.some((live) => live.session_id === id && isRemovedLive(live)))
-      .map(async (id): Promise<SessionLookupAnswer> => {
-        const revision = revisionOf(id);
-        try {
-          const row = await sessionGet(id);
-          if (row) return { id, revision, outcome: "row", row };
-        } catch (error) {
-          if (isSessionRemoved(error)) return { id, revision, outcome: "removed" };
-        }
-        return { id, outcome: "unknown" };
-      }),
-  );
+  for (const live of lives) if (isRemovedLive(live)) ids.delete(live.session_id);
+  const pending = ids.values();
+  const answers: SessionLookupAnswer[] = [];
+  // Share one queue. A newer list can retire the rest without starting more blocking commands.
+  const worker = async () => {
+    while (current()) {
+      const next = pending.next();
+      if (next.done) return;
+      const id = next.value;
+      const revision = revisionOf(id);
+      try {
+        const row = await sessionGet(id);
+        answers.push({ id, revision, outcome: "row", row });
+      } catch (error) {
+        if (isSessionRemoved(error)) answers.push({ id, revision, outcome: "removed" });
+        else answers.push({ id, outcome: "unknown" });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, ids.size) }, worker));
+  return answers;
 }
 
 async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
   const sessions = new Map<string, Session>();
   for (const answer of await lookupSessions(lives, () => 0)) {
-    if (answer.outcome === "row") sessions.set(answer.id, answer.row);
+    if (answer.outcome === "row" && answer.row) sessions.set(answer.id, answer.row);
   }
   return sessions;
 }
@@ -479,11 +490,17 @@ export async function watchLiveModel(
   onError: (error: unknown) => void,
 ): Promise<Unsubscribe> {
   let latest = 0;
-  let titles = new Map<string, Session>();
+  const titles = new Map<string, Session>();
+  // expires_at is the file's last write plus the fixed live window, not the time of the poll.
+  // A committed import invalidates it separately: the archive can lag behind the last write.
+  const joined = new Map<string, number>();
+  let listed = new Map<string, Live>();
+  let nextRevision = 0;
   const archiveRevisions = new Map<string, number>();
   const revisionOf = (id: string) => archiveRevisions.get(id) ?? 0;
   const forgetArchiveRow = (id: string) => {
-    archiveRevisions.set(id, revisionOf(id) + 1);
+    archiveRevisions.set(id, ++nextRevision);
+    joined.delete(id);
     titles.delete(id);
   };
   let join: Promise<void> = Promise.resolve();
@@ -492,20 +509,51 @@ export async function watchLiveModel(
     const show = (sessions: Map<string, Session>) => {
       if (generation === latest) onModel({ ...buildLiveModel(lives, sessions, familyCache ?? new Map()), scanComplete });
     };
-    for (const live of lives) if (isRemovedLive(live)) forgetArchiveRow(live.session_id);
+    const snapshot = new Map(lives.map((live) => [live.session_id, live]));
+    for (const id of listed.keys()) {
+      if (!snapshot.has(id)) {
+        archiveRevisions.delete(id);
+        joined.delete(id);
+        titles.delete(id);
+      }
+    }
+    listed = snapshot;
+    for (const live of lives) {
+      if (isRemovedLive(live)) forgetArchiveRow(live.session_id);
+      else if (!archiveRevisions.has(live.session_id)) archiveRevisions.set(live.session_id, ++nextRevision);
+    }
     const early = setTimeout(() => show(titles), STATES_ALONE_MS);
     join = join.then(async () => {
       if (generation !== latest) return;
-      const [answers] = await Promise.all([lookupSessions(lives, revisionOf), familiesFor()]);
+      const needed = lives.filter((live) => live.expires_at == null || joined.get(live.session_id) !== live.expires_at);
+      const [answers] = await Promise.all([lookupSessions(needed, revisionOf, () => generation === latest), familiesFor()]);
       for (const answer of answers) {
+        if (answer.outcome === "unknown" || revisionOf(answer.id) !== answer.revision) continue;
         if (answer.outcome === "removed") forgetArchiveRow(answer.id);
-        else if (answer.outcome === "row" && revisionOf(answer.id) === answer.revision) titles.set(answer.id, answer.row);
+        else {
+          if (answer.row) titles.set(answer.id, answer.row);
+          const stamp = snapshot.get(answer.id)?.expires_at;
+          if (stamp != null) joined.set(answer.id, stamp);
+        }
       }
       show(titles);
     }).catch((error) => { if (generation === latest) onError(error); }).finally(() => clearTimeout(early));
   };
+  const offArchive = await subscribe<string[]>("live:archive", (ids) => {
+    let changed = false;
+    for (const id of ids) {
+      if (!listed.has(id)) continue;
+      archiveRevisions.set(id, ++nextRevision);
+      joined.delete(id);
+      changed = true;
+    }
+    if (changed) publish([...listed.values()], true);
+  });
   // A live:update can only exist after a scan finished, so updates are always complete answers.
-  const off = await onLiveUpdate((lives) => publish(lives, true));
+  const off = await onLiveUpdate((lives) => publish(lives, true)).catch((error) => {
+    offArchive();
+    throw error;
+  });
   if (!latest) {
     const ready = await liveScanReady();
     if (!latest && !isCoreAvailable()) {
@@ -517,7 +565,11 @@ export async function watchLiveModel(
   }
   return () => {
     latest += 1;
+    listed.clear();
+    archiveRevisions.clear();
+    joined.clear();
     titles.clear();
+    offArchive();
     off();
   };
 }

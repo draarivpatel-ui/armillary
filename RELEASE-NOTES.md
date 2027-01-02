@@ -1,3 +1,8 @@
+# Unreleased
+
+- When no agent is running and the live list is empty, Armillary looks through old chats less often. It still checks for running agents every two seconds.
+- The live view asks for at most four chat titles at a time and remembers them between updates.
+
 # Armillary 0.1.14
 
 4 January 2027
