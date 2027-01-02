@@ -100,6 +100,23 @@ describe("Folio presentation (DS)", () => {
     expect(title.scrollTop).toBe(0);
   });
 
+  it("keeps an open title open when the reader right-clicks inside it", () => {
+    const { container } = renderFolio(mockSessions.refactor);
+    const title = container.querySelector<HTMLElement>(".folio-head__title")!;
+    title.style.lineHeight = "35px";
+    Object.defineProperty(title, "clientHeight", { value: 105 });
+    Object.defineProperty(title, "scrollHeight", { value: 140 });
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    act(() => { title.focus(); });
+    expect(title).toHaveClass("is-open");
+    title.scrollTop = 40;
+
+    fireEvent.contextMenu(title);
+
+    expect(title).toHaveClass("is-open");
+    expect(title.scrollTop).toBe(40);
+  });
+
   it("lets a long export error wrap inside the window", () => {
     const rule = FOLIO_CSS.match(/\n\.folio-status \{([^}]*)\}/)?.[1] ?? "";
     expect(rule).toMatch(/overflow-wrap: anywhere/);

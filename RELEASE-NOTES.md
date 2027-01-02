@@ -2,7 +2,7 @@
 
 ## What changed since 0.2.0
 
-- **Narrow Almanac windows keep the date picker beside the other filters.** Session details use the width under the status mark, and the token table shortens long agent and model names instead of growing sideways. Full model names remain in tooltips.
+- **Narrow Almanac windows keep the date picker beside the other filters.** Session details use the width under the status mark, and the token table shortens long agent and model names instead of growing sideways. Full model names remain in tooltips, and the largest counts keep their space.
 - **The Folio export note stays with the export controls.** A right click outside an open long title folds it again.
 
 # Armillary 0.2.0

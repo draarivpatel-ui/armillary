@@ -397,7 +397,7 @@
   width: 100%; table-layout: fixed; border-collapse: collapse; font-size: var(--text-sm);
   font-variant-numeric: lining-nums tabular-nums; color: var(--color-star);
 }
-.almanac-usage__col-input, .almanac-usage__col-output { width: 144px; }
+.almanac-usage__col-input, .almanac-usage__col-output { width: 154px; }
 .almanac-usage__col-chats { width: 120px; }
 .almanac-usage__table tbody th {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
