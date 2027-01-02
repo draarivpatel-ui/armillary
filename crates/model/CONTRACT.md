@@ -61,6 +61,11 @@ installation, scan root or adapter ID for store identity. Reference namespaces a
 `claude-history` and `codex-history`. Different profiles or stores produce different
 IDs even when both native IDs are `1`. Adapter upgrades do not change IDs.
 
+Chosen exports use `chatgpt-export-history` and `claude-export-history` with
+the logical root `chosen-export-files` and profile `default`. Each conversation
+is one snapshot at `conversations/<session id>`, independent of file name,
+shard and position. No picker path or live state is recorded.
+
 `Agent` is catalogue metadata. `Install` has a separate installation ID, executable,
 version, profile, store IDs and logical paths. The session's installation is optional
 provenance, not part of its identity. Native session, message, parent and call IDs

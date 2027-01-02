@@ -1,3 +1,7 @@
+# Unreleased
+
+- The Field Guide can import a ChatGPT or Claude export from a ZIP or JSON file. Choose the file again to pick up new messages without adding the same chat twice.
+
 # Armillary 0.1.14
 
 4 January 2027

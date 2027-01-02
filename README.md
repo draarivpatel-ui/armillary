@@ -35,6 +35,12 @@ The Almanac reports input as each agent reported it and never adds input across 
 
 There are two themes (night, and a light "Day almanac") and a **first run**: an opening of about half a minute in which an armillary sphere assembles ring by ring, a plaque asks your permission, each agent it finds ignites as a star as its history imports, the stars form constellations named for your projects, and the view hands over to the Orrery. It is driven by the real detection and import, not a timer. You can replay it from the rail, skip it with Escape, and it has a reduced-motion version.
 
+### Bringing in ChatGPT and Claude chats
+
+In the Field Guide, choose **Import an export file** and pick a downloaded ZIP or its `conversations.json`. Armillary reads the current conversation, not alternate replies. It keeps attachment names, not the files. Search or filter by **ChatGPT export** or **Claude export**.
+
+You can cancel and choose the file again. Finished chats stay, matching chats can grow and removed chats stay removed. The two file sources are separate from installed agents. [Formats and limits](docs/export-import.md)
+
 ### Which agents are supported
 
 The catalogue has **82** built-in entries (the number of files in `crates/adapters/src/builtins`; the app reads the count from the registry). They are not all equal, and the Field Guide shows a coverage level for each (detect, history, live, config):
@@ -57,7 +63,7 @@ Armillary keeps everything local. There is no cloud component.
 - **What it never does:** open credential files, keys or tokens (also when a link points at one); follow a link out of an agent's folder or project; change your agents' files; send anything off your Mac.
 - **Where your data goes:** into one SQLite archive file in the app's own data folder, readable only by your user account. It is a plain, unencrypted copy of what was imported, so treat it like the originals. The archive keeps its copy of a transcript after an agent deletes its own file, until you remove that session from the archive or delete the archive.
 - **No network, no telemetry.** The app makes no network requests of its own, has no analytics and no update check, and its content security policy blocks connections other than to itself. Links you click, programs you start in the Launchpad and your login shell's startup files can use the network independently.
-- **Size limit:** each history file is read whole and skipped if it is over 64 MiB or holds more than 250,000 records (for T3 Code, which keeps everything in one database, this counts for each thread); the Field Guide shows "Skipped, too large" with the file's name.
+- **Size limit:** automatic imports skip history files over 64 MiB or 250,000 records (for T3 Code this counts for each thread). Files you choose use the [export limits](docs/export-import.md) instead.
 
 Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to know now: the credential protection works by file name and safe file reading, so a secret pasted inside an ordinary transcript is still copied into the archive; and the app has been exercised end to end on a synthetic home folder, not on a large set of real agent folders. It has not had an external security audit.
 
