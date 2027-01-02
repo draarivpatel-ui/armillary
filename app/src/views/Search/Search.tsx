@@ -299,11 +299,9 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     <section className="view search-view" aria-labelledby={titleId}>
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Archive</p>
           <h2 id={titleId} className="view-title">
             Search
           </h2>
-          <p className="view-lede">One box over every prompt, reply, tool call and file path you have archived.</p>
         </div>
       </header>
 

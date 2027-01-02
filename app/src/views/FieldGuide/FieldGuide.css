@@ -3,6 +3,7 @@
 /* ---------- Head: figures, actions, import progress ---------- */
 .fg-head-side {
   display: flex;
+  margin-left: auto;
   flex-direction: column;
   align-items: flex-end;
   gap: var(--space-3);
@@ -39,6 +40,15 @@
   margin: 0;
   font-size: var(--text-base);
   color: var(--color-dust);
+}
+
+#export-status:empty {
+  position: absolute;
+}
+
+#export-status {
+  line-height: var(--line-height-normal);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- Toolbar: one quiet row ---------- */
@@ -138,7 +148,7 @@
 /* ---------- Entries ---------- */
 .fg-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 0 var(--space-10);
   margin: 0;
   padding: 0;

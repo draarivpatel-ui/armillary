@@ -344,7 +344,6 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
           <ArmillaryMark size={34} className="rail__mark" />
           <div className="rail__brand-text">
             <h1 className="rail__wordmark">Armillary</h1>
-            <p className="rail__tagline">Observatory</p>
           </div>
         </div>
 
@@ -409,7 +408,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
             ) : (
               <span />
             )}
-            <span className="rail__version">v0.1.12</span>
+            <span className="rail__version">v0.2.1</span>
           </div>
         </div>
       </aside>

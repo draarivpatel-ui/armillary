@@ -45,19 +45,23 @@ describe("Orrery Live View & Client Integration", () => {
     const [waiting] = getMockLive();
     const shim = installIpcShim((command) => {
       if (command === "live_list") return [waiting];
-      if (command === "session_get") return { id: waiting.session_id, title: "Pending task", turns: 3 };
+      if (command === "session_get") return { id: waiting.session_id, title: "Pending task", turns: 1 };
       return [];
     });
     const view = render(<OrreryView />);
     try {
       const canvas = await screen.findByLabelText(/Orrery celestial/);
+      // The canvas is in the page a moment before it has the list and listens to keys.
+      await waitFor(() => expect((window as W).__armillaryLocators?.planet?.(waiting.session_id)).toBeTruthy());
       fireEvent.keyDown(canvas, { key: "ArrowRight" });
       fireEvent.keyDown(canvas, { key: "Enter" });
       expect(screen.getByText("Needs you")).toBeInTheDocument();
+      expect(document.body.textContent).toContain("1 turn");
+      expect(document.body.textContent).not.toContain("1 turns");
       await act(async () => { shim.emit("live:update", [{ ...waiting, state: "working" }]); });
       expect.soft(screen.queryByText("Working")).toBeInTheDocument();
       await act(async () => { shim.emit("live:update", []); });
-      expect(screen.queryByText("Selected session")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Open in Folio" })).toBeNull();
     } finally {
       view.unmount();
       shim.uninstall();

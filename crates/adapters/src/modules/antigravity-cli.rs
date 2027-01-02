@@ -39,7 +39,10 @@ pub fn process(
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     // 1. history.jsonl: the first prompt of a conversation has its start and gives it its title
     let mut history: HashMap<String, HistoryEntry> = HashMap::new();
-    if let Ok(history_bytes) = boundary.read(&root.join("history.jsonl")) {
+    let history_path = root.join("history.jsonl");
+    let history_read = super::shared::guarded(|| boundary.read(&history_path));
+    let history_panicked = history_read.is_err();
+    if let Ok(Ok(history_bytes)) = history_read {
         for line in String::from_utf8_lossy(crate::readers::without_utf8_bom(&history_bytes.bytes)).lines() {
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
@@ -60,6 +63,9 @@ pub fn process(
 
     // 2. Transcripts: brain/<uuid>/.system_generated/logs/transcript.jsonl
     let mut batches = Vec::new();
+    if history_panicked {
+        batches.push(super::shared::panic_file_batch(adapter, source, context, "history.jsonl"));
+    }
     for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if entry.file_type().is_dir() || is_credential_file(path) {
@@ -76,14 +82,14 @@ pub fn process(
             continue;
         };
         let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let one = super::shared::guarded(|| {
         let Ok(source_bytes) = boundary.read(path) else {
-            continue;
+            return None;
         };
         let transcript = match crate::readers::jsonl::parse_jsonl(&source_bytes.bytes[..]) {
             Ok(records) => records,
             Err(e) => {
-                batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         let about = history.get(uuid).cloned().unwrap_or_default();
@@ -120,7 +126,7 @@ pub fn process(
             } else {
                 source_bytes.file_identity.clone()
             },
-            source_path: relative,
+            source_path: relative.clone(),
             generation: context.generation,
             checkpoint: Checkpoint {
                 revision: context.revision,
@@ -141,14 +147,18 @@ pub fn process(
             tokens_in,
             tokens_out,
         );
-        batches.push(ImportBatch {
+        Some(ImportBatch {
             source: provenance,
             mode: ImportMode::Snapshot,
             read_status: ReadStatus::Complete,
             sessions: session.into_iter().collect(),
             diagnostics: vec![],
             live_updates: vec![],
-        });
+        })
+        }).unwrap_or_else(|e| Some(super::shared::failed_file_batch(adapter, source, context, &relative, &e)));
+        if let Some(batch) = one {
+            batches.push(batch);
+        }
     }
     batches.sort_by(|a, b| a.source.source_path.cmp(&b.source.source_path));
     Ok(batches)

@@ -74,7 +74,7 @@ export function ContentsRail({ entries, currentBlock, onJump }: ContentsRailProp
           </li>
         ))}
       </ul>
-      <p className="folio-rail__hint">Use the up and down arrows to move through the contents, Enter to open.</p>
+      <p className="folio-visually-hidden">Use the up and down arrows to move through the contents, Enter to open.</p>
     </nav>
   );
 }

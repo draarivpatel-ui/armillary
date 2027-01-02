@@ -14,7 +14,7 @@ use std::path::PathBuf;
 const GENERIC: &[&str] = &[
     "agent", "agy", "amp", "code", "continue", "copilot", "cosine", "crush", "cs", "cursor",
     "devin", "droid", "dsh", "goose", "gocode", "happy", "hermes", "i", "interpreter", "jan",
-    "jules", "junie", "kilo", "koda", "letta", "lms", "mentat", "nca", "pdx", "pool", "q", "roo",
+    "jules", "junie", "kilo", "koda", "letta", "lms", "mentat", "nca", "pdx", "pi", "pool", "q", "roo",
     "sweep", "tabby", "terry", "vibe", "void", "zed", "zero",
 ];
 
@@ -377,6 +377,9 @@ fn the_path_hit_is_never_executed_or_probed() {
         }
         fn read_dir(&self, p: &std::path::Path) -> Result<Vec<PathBuf>, std::io::Error> {
             self.0.read_dir(p)
+        }
+        fn read_file(&self, p: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
+            self.0.read_file(p)
         }
         fn which(&self, b: &str) -> Option<PathBuf> {
             self.0.which(b)

@@ -22,6 +22,9 @@ pub enum ReaderError {
     Limit(String),
     #[error("Retry source read: {0}")]
     Changed(String),
+    /// A reader panic carries no payload: diagnostics name the path and this fixed kind only.
+    #[error("reader failed unexpectedly")]
+    Panic,
 }
 pub fn read_jsonl(boundary: &ReadBoundary, path: &Path) -> Result<Vec<Value>, ReaderError> {
     let bytes = boundary.read(path)?;
@@ -61,7 +64,7 @@ pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
 }
 /// A line without its line break that ends before its JSON value does. It may end inside a letter, but
 /// bytes that can never be UTF-8 are damage and not a cut.
-fn is_cut_off(line: &[u8]) -> bool {
+pub(super) fn is_cut_off(line: &[u8]) -> bool {
     line.last() != Some(&b'\n')
         && !line.trim_ascii().is_empty()
         && std::str::from_utf8(line).err().is_none_or(|e| e.error_len().is_none())

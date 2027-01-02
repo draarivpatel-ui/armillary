@@ -1,0 +1,6 @@
+{"type":"session","id":"cccccccccccccccccccccccccccccccc","timestamp":"2026-12-28T09:00:00.000Z","cwd":"/tmp/pi-legacy","branchedFrom":"sessions/parent/2026-12-29T10-00-00-000Z_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl"}
+{"type":"message","timestamp":"2026-12-28T09:00:01.000Z","message":{"role":"user","content":"Legacy prompt","timestamp":1798448401000}}
+{"type":"message","timestamp":"2026-12-28T09:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Legacy answer"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":7,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":10,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":1798448402000}}
+{"type":"compaction","timestamp":"2026-12-28T09:00:03.000Z","summary":"The legacy beginning.","firstKeptEntryIndex":1,"tokensBefore":70}
+{"type":"message","timestamp":"2026-12-28T09:00:04.000Z","message":{"role":"user","content":"Continue after compaction","timestamp":1798448404000}}
+{"type":"message","timestamp":"2026-12-28T09:00:05.000Z","message":{"role":"bashExecution","command":"pytest -q","output":"1 failed","exitCode":1,"cancelled":false,"truncated":true,"fullOutputPath":"/tmp/pi-legacy/full-output.log","timestamp":1798448405000}}

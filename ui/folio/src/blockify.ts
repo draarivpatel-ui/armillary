@@ -69,7 +69,7 @@ export interface BlockPlan {
   toc: TocEntry[];
 }
 
-const ERROR_WORDS = /(^|\n)\s*(error|errors|failed|failure|exception|traceback|panic|crashed|unauthorized)\b|(FAIL|ERROR):/i;
+const ERROR_WORDS = /(^|\n)[^\S\n]*(error|errors|failed|failure|exception|traceback|panic|crashed|unauthorized)\b|(FAIL|ERROR):/i;
 
 function plainText(text: string): string {
   return text.replace(/`/g, "").replace(/\*\*/g, "").replace(/^#+\s*/, "");

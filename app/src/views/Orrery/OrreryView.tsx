@@ -174,6 +174,7 @@ export const OrreryView: React.FC = () => {
   const projects = liveData?.projects || [];
   const sessions = liveData?.sessions || [];
   const telemetry = liveData?.telemetry || EMPTY_MODEL.telemetry;
+  const lookingForAgents = isCoreAvailable() && liveData.scanComplete !== true && sessions.length === 0;
   const selectedSession = sessions.find((session) => session.id === selectedId);
   const selectedProject = selectedSession
     ? projects.find((p) => selectedSession.project_root === p.root)?.name
@@ -202,9 +203,7 @@ export const OrreryView: React.FC = () => {
     <section className="view view--orrery" aria-labelledby="orrery-title">
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Live</p>
           <h2 id="orrery-title" className="view-title">The Orrery</h2>
-          <p className="view-lede">Sessions running now, each circling the project it works in.</p>
         </div>
         <div className="orrery-head__aside">
           {mode === "mock" && (
@@ -237,10 +236,19 @@ export const OrreryView: React.FC = () => {
         ) : (
           <div className="orrery-empty">
             <ArmillaryMark size={56} className="orrery-empty__mark" />
-            <p className="orrery-empty__title">No agent is running right now.</p>
-            <p className="orrery-empty__body">
-              Sessions appear here while an agent works. Finished ones settle into the Almanac.
-            </p>
+            {lookingForAgents ? (
+              <>
+                <p className="orrery-empty__title">Looking for agents</p>
+                <p className="orrery-empty__body">The first look at your agents is on its way.</p>
+              </>
+            ) : (
+              <>
+                <p className="orrery-empty__title">No agent is running right now.</p>
+                <p className="orrery-empty__body">
+                  Sessions appear here while an agent works. Finished ones settle into the Almanac.
+                </p>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -261,14 +269,15 @@ export const OrreryView: React.FC = () => {
             style={{ color: `var(--family-${FAMILY[selectedSession.family] ?? "other"})` }}
           />
           <div className="orrery-selection__text">
-            <p className="orrery-selection__eyebrow">Selected session</p>
             <p className="orrery-selection__title">{selectedSession.title}</p>
             <p className="orrery-selection__meta">
               {[
                 selectedSession.agent_id,
                 selectedProject,
                 // a live session that is not archived yet has unknown turns (0 only sizes its planet)
-                selectedSession.archived === false ? "turns unknown" : `${selectedSession.turns} turns`,
+                selectedSession.archived === false
+                  ? "turns unknown"
+                  : `${selectedSession.turns} ${selectedSession.turns === 1 ? "turn" : "turns"}`,
               ]
                 .filter(Boolean)
                 .join("  ·  ")}
