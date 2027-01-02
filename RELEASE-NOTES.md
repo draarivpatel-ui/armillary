@@ -1,6 +1,6 @@
 # Unreleased
 
-- The Field Guide can import a ChatGPT or Claude export from a ZIP or JSON file. Choose the file again to pick up new messages without adding the same chat twice.
+- The Field Guide can import ChatGPT and Claude conversations from a ZIP or JSON file. A later export adds new messages only if the saved part still matches. If an earlier message changed, Armillary keeps the first copy and tells you how many chats changed.
 
 # Armillary 0.1.14
 

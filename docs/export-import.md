@@ -2,12 +2,21 @@
 
 For personal accounts on the web, request a download in [ChatGPT](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data) under Settings > Data controls > Export data, or in [Claude](https://support.claude.com/en/articles/9450526-export-your-claude-data) under Settings > Privacy > Export data.
 
-In the Field Guide, pick a ZIP or one JSON file. A ZIP may hold `conversations.json` or numbered parts such as `conversations-000.json`. If a ZIP contains another ZIP, choose the inner file yourself.
+In the Field Guide, choose **Import an export file**. If Claude sends a manifest, download `conversations-000.zip` from its list and pick that ZIP, not the manifest. Armillary never follows download links.
 
-Armillary reads visible questions and answers from the current ChatGPT branch and from Claude message lists. It follows Claude's current branch when one is named. It counts other visible answers without saving them. It skips damaged conversations, ambiguous branches and ChatGPT chats with no current message. It leaves out system messages, thinking, tool records and file contents.
+Choose one ZIP or one JSON file at a time. A ZIP can hold `conversations.json` or numbered parts such as `conversations-000.json`. If one ZIP contains another, take out the conversations ZIP first.
 
-Each service has its own chat IDs. Equal titles or matching words do not join chats across sources. A longer conversation extends the saved one only when the messages already there still match. A shorter or edited copy does not replace it. Removing a chat keeps it out of later imports from the same service.
+## What stays in the archive
 
-Cancel, closing the app or a file error can leave finished chats in the archive. Choose the export again to continue. A broken list or ZIP can stop the whole read.
+Armillary keeps questions and answers from one branch. For ChatGPT it follows the selected reply. Claude downloads usually do not mark a selection. After an edit or retry, Armillary follows the branch with the newest last message, which may not be the one you saw. File order breaks ties or fills in for missing times. Older lists without links stay in file order. The result counts other answers, not the questions on those branches.
 
-The reader accepts up to 1 GiB of conversation JSON and 100,000 entries in the conversation lists. A ZIP can have at most 10,000 entries and be at most 2 GiB before and after expansion. Its directory headers must start within 8 MiB of the first one. A conversation over 8 MiB, 120 levels deep or 200,000 structural markers is skipped. These formats were tested with invented data, not personal exports.
+Each service has its own chat IDs. A longer chat grows only if the saved messages still match. If a message changed, Armillary keeps the first copy and **leaves out later messages on the changed branch**. Shorter copies never cut a chat short. Removed chats stay removed. Keep your download. Importing again does not rebuild the first copy.
+
+## What is left out
+
+- This is a text archive. Voice transcripts and unnamed Claude pastes are text. Named files keep their names, not their contents. A photo may say "Image". Recordings, video, pictures and generated files are not copied.
+- ChatGPT Canvas documents and Claude artifacts, previews and widgets live outside ordinary replies. Armillary does not rebuild them. It skips tool calls, their output, thinking and hidden instructions so they do not look like your words or an answer. Code in ordinary message text stays.
+- Citations, search cards, charts and interactive controls are not recreated. You may see plain text or the service's own markers instead. Projects, settings, memories, ratings and shared links from other files are not imported.
+- Empty chats and chats with no visible messages are ignored. A broken chain or missing ChatGPT selection cannot be read reliably. Very large or complex chats, including those over 8 MiB, are skipped and counted separately.
+
+The limit is 1 GiB of conversation JSON and 100,000 chats per choice. A ZIP can hold 250,000 entries, including up to 10,000 conversation files. If the ZIP has too many entries, unzip it and pick the conversation JSON files one at a time. Cancel, closing the app or a file error can leave finished chats saved. Choose the file again to continue.
