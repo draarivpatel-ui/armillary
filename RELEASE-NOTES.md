@@ -6,10 +6,11 @@ This release is for Apple silicon Macs. Download `Armillary-0.1.15.dmg` or `Armi
 
 ## What changed since 0.1.14
 
-- **When Codex writes the end of a turn, as 0.102.0 and 0.180.0 do, a finished Codex chat in an open window reads idle within a couple of seconds**, instead of working for up to two minutes. One you broke off reads the same in every checked version. Codex 0.50.0 to 0.99.0 do not write that end, so a finished chat there can still show as working for up to two quiet minutes. A turn that goes on after one Esc, a new turn after one ended, a compaction and a `codex exec` turn still at work do not read idle while they are being written.
-- **A window that runs a `codex exec` for another folder no longer counts as an exec for its own folder while that run lives.** The run's own row in the other folder still does.
-- **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
-- **A long Folio title ends after three lines** instead of filling the window above the paper, with the whole text on hover. Screen readers and exports still get all of it. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
+- **A finished Codex chat in an open window reads idle on the next look**, usually within a couple of seconds, when Armillary can read the end of the turn. Codex 0.102.0 and 0.180.0 write that end. Codex 0.50.0 to 0.99.0 only write it for a turn you broke off, so a normal finish there can still show as working for two quiet minutes. An end record over 16 MiB can fall outside the part Armillary reads.
+- **When a Codex helper finishes, the window can show its parent at work again.** This applies when the helper names its parent, both are in the same folder and they share one window.
+- **A stopped `codex exec` no longer looks busy just because a run has its own chat in a subfolder.** A window that starts a run in another folder no longer counts as an exec in its own folder.
+- **Long unbroken words wrap inside the Folio paper and its contents.** Code blocks scroll sideways. File edits wrap.
+- **A long Folio title shows three lines.** Tab to it or click it to read the whole title. You can also hover over it. Screen readers and exports still get all of it. Titles that fit add no tab stop.
 - **The Orrery, The Almanac, Field Guide, Switchboard and Launchpad give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
 
 # Armillary 0.1.14

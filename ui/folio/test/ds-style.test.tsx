@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { screen } from "@testing-library/react";
 import { FOLIO_CSS } from "../src/styles/stylesheet";
 import { mockSessions } from "../src/data/mockSessions";
-import { renderFolio } from "./helpers";
+import { act, renderFolio } from "./helpers";
 
 describe("Folio presentation (DS)", () => {
   it("unrolls from the top: a sheet keyed to the session with a decorative roll", () => {
@@ -34,6 +34,25 @@ describe("Folio presentation (DS)", () => {
   it("wraps an unbroken title instead of letting it push the find controls away", () => {
     expect(FOLIO_CSS).toMatch(/\.folio-head > div:first-child \{[^}]*min-width: 0/);
     expect(FOLIO_CSS).toMatch(/\.folio-head__title \{[^}]*overflow-wrap: anywhere/);
+  });
+
+  it("only adds a clipped title to the tab order", () => {
+    const { container } = renderFolio(mockSessions.refactor);
+    const title = container.querySelector<HTMLElement>(".folio-head__title")!;
+    title.style.lineHeight = "35px";
+    const resize = (height: number) => {
+      Object.defineProperty(title, "clientHeight", { configurable: true, value: height });
+      act(() => { window.dispatchEvent(new Event("resize")); });
+    };
+    Object.defineProperty(title, "scrollHeight", { value: 140 });
+    resize(105);
+    expect(title.tabIndex).toBe(0);
+    title.focus();
+    resize(140);
+    expect(title).toHaveFocus();
+    act(() => { title.blur(); });
+    resize(138); // Slight font overhang, not a fourth line.
+    expect(title).not.toHaveAttribute("tabindex");
   });
 
   it("shows the whole title in the exported file and its print, however long it is", () => {

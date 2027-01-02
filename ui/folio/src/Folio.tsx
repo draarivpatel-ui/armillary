@@ -333,12 +333,29 @@ export function Folio(props: FolioProps) {
     setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
+  const title = titleLabel(session);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const measureTitle = useCallback(() => {
+    const heading = titleRef.current;
+    // While focused it is expanded, so measure again after it folds back up.
+    if (!heading || heading.matches(":focus")) return;
+    // Chromium can count a few pixels of ink below the last line. Look for a missing line.
+    const halfLine = parseFloat(getComputedStyle(heading).lineHeight) / 2 || 0;
+    setClipped(heading.scrollHeight > heading.clientHeight + halfLine);
+  }, []);
+  useLayoutEffect(measureTitle, [measureTitle, title]);
+
   // container resize, the narrow breakpoint, and web fonts arriving change line breaks and so heights
   useEffect(() => {
-    const onResize = () => relayout();
+    const onResize = () => {
+      measureTitle();
+      relayout();
+    };
     window.addEventListener("resize", onResize);
     const page = pageRef.current;
     const watcher = typeof ResizeObserver === "undefined" || !page ? null : new ResizeObserver(onResize);
+    if (watcher && titleRef.current) watcher.observe(titleRef.current);
     if (watcher && page) {
       watcher.observe(page);
       const scroller = page.closest(".folio-scroll");
@@ -356,7 +373,7 @@ export function Folio(props: FolioProps) {
       watcher?.disconnect();
       query?.removeEventListener?.("change", onResize);
     };
-  }, [relayout, enabled]);
+  }, [relayout, enabled, measureTitle]);
 
   return (
     <div
@@ -378,7 +395,9 @@ export function Folio(props: FolioProps) {
       <header className="folio-head">
         <div>
           {props.eyebrow && <p className="folio-head__eyebrow">{props.eyebrow}</p>}
-          <h1 className="folio-head__title" title={titleLabel(session)}>{titleLabel(session)}</h1>
+          <h1 ref={titleRef} className="folio-head__title" title={title} tabIndex={clipped ? 0 : undefined} onBlur={measureTitle}>
+            {title}
+          </h1>
           <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${session.turns === 1 ? "turn" : "turns"}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
         </div>
         <FindBar

@@ -1213,7 +1213,8 @@ impl Learned {
     }
 
     fn is_short(&self) -> bool {
-        let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
+        let header = self.header.iter()
+            .flat_map(|header| [&header.session_id, &header.cwd, &header.codex_parent]).flatten();
         let calls = self.turn.iter().flat_map(|turn| &turn.calls);
         header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
     }
@@ -1271,6 +1272,42 @@ struct SessionFile {
     own_processes: HashSet<u32>,
     /// A subagent transcript whose parent process is named exactly may share it with the parent chat.
     shares_parent_process: bool,
+}
+
+/// A finished helper wrote last, but the only window still belongs to the open chat
+/// that started it. A sibling still at work keeps its usual place ahead of the parent.
+fn codex_window_after_helper(
+    helper: &SessionFile,
+    window: &ProcessInfo,
+    pending: &[(std::cmp::Reverse<usize>, SessionFile, Vec<&ProcessInfo>)],
+    files: &mut [(PathBuf, Learned)],
+    stop: &dyn Fn() -> bool,
+) -> Option<usize> {
+    let parent = files[helper.index].1.header.as_ref()?.codex_parent.as_deref()?;
+    let fits = |chat: &SessionFile| chat.project_root == helper.project_root
+        && (window.started_at.is_none() || started_before(window, chat.mtime_ms));
+    let at = pending.iter().position(|(_, chat, _)| chat.native_id == parent && fits(chat))?;
+    if stop() || files[helper.index].1.codex_turn(&helper.file_path) != Turn::Ended
+        || !files[helper.index].1.turn.as_ref()?.end_written
+    {
+        return None;
+    }
+    let root = &pending[at].1;
+    if stop() || !matches!(files[root.index].1.codex_turn(&root.file_path), Turn::Open | Turn::InCall) {
+        return None;
+    }
+    for (i, (_, chat, _)) in pending[..at].iter().enumerate() {
+        let sibling = files[chat.index].1.header.as_ref().and_then(|h| h.codex_parent.as_ref());
+        if fits(chat) && sibling == Some(&root.native_id) {
+            if stop() {
+                return None;
+            }
+            if matches!(files[chat.index].1.codex_turn(&chat.file_path), Turn::Open | Turn::InCall) {
+                return Some(i);
+            }
+        }
+    }
+    Some(at)
 }
 
 type CanonicalResolver = fn(&str) -> Option<String>;
@@ -1655,10 +1692,12 @@ impl LiveDetector {
             let mut behind_another = Vec::new();
             for allow_resume in [false, true] {
                 let mut deferred = Vec::new();
-                for (depth, session, candidates) in claims {
+                let mut pending = claims.into_iter();
+                while let Some((depth, mut session, candidates)) = pending.next() {
                     if stop() {
                         return None;
                     }
+                    let mut eligible = 0;
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid) || session.shares_parent_process)
                         .filter(|p| !says.contains_key(&p.pid) || session.own_processes.contains(&p.pid))
@@ -1692,11 +1731,17 @@ impl LiveDetector {
                                 &self.path_cache,
                             ))
                         })
+                        .inspect(|_| eligible += 1)
                         .min_by_key(|p| (
                             p.cwd.as_ref().map(|cwd| cwd.components().count()),
                             std::cmp::Reverse(p.started_at),
                         ));
                     if let Some(p) = process {
+                        if eligible == 1 && !allow_resume && agent.agent_id == "codex-cli" {
+                            if let Some(at) = codex_window_after_helper(&session, p, pending.as_slice(), &mut files_seen, stop) {
+                                std::mem::swap(&mut session, &mut pending.as_mut_slice()[at].1);
+                            }
+                        }
                         if !session.shares_parent_process {
                             claimed_pids.insert(p.pid);
                             if let Some(started_at) = p.started_at {
@@ -1804,12 +1849,18 @@ impl LiveDetector {
                     (files_seen[index].1.codex_turn(&file_path), end_written)
                 });
                 let is_quiet = codex && is_alive && quiet_ms >= idle_threshold_ms;
+                // A process claimed in its own folder is no evidence for an exec above it.
+                // An old transcript that never claimed it must not hide a running exec.
                 let exec_is_gone = is_quiet
                     && files_seen[index].1.has_open_exec_turn(&file_path)
                     && !matching_processes_cached(agent, project_root.as_deref(), &running_processes, now_ms, &self.path_cache)
                         .iter()
-                        .any(|p| p.may_exec
-                            || resume_target_matches_session(p.resume.as_ref(), &native_id, &file_path, now_ms, &self.path_cache))
+                        .any(|p| {
+                            let claimed_elsewhere = claimed_pids.contains(&p.pid) && exact_owner_pids.contains(&p.pid)
+                                && !process_exactly_in_root(p, project_root.as_deref(), now_ms, &self.path_cache);
+                            (p.may_exec && !claimed_elsewhere)
+                                || resume_target_matches_session(p.resume.as_ref(), &native_id, &file_path, now_ms, &self.path_cache)
+                        })
                     && !running_processes.iter().any(|p| {
                         matches!(&p.resume, Some(ResumeTarget::Session(id)) if id == &native_id)
                     });
@@ -2454,6 +2505,7 @@ fn contract_session_id(
 pub struct SessionHeader {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
+    codex_parent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2469,12 +2521,15 @@ struct ClaudeRecordHeader {
 
 #[derive(Deserialize)]
 struct CodexRecordHeader {
+    #[serde(rename = "type")]
+    record_type: Option<String>,
     payload: Option<CodexPayloadHeader>,
 }
 
 #[derive(Deserialize)]
 struct CodexPayloadHeader {
     id: Option<String>,
+    source: Option<serde_json::Value>,
     cwd: Option<String>,
 }
 
@@ -2529,6 +2584,11 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> Option<SessionHeade
                 if let Some(payload) = parsed.payload {
                     if header.session_id.is_none() && payload.id.is_some() {
                         header.session_id = payload.id;
+                        if parsed.record_type.as_deref() == Some("session_meta") {
+                            header.codex_parent = payload.source.as_ref()
+                                .and_then(|source| source.pointer("/subagent/thread_spawn/parent_thread_id"))
+                                .and_then(|id| id.as_str()).filter(|id| !id.is_empty()).map(str::to_owned);
+                        }
                     }
                     if header.cwd.is_none() && payload.cwd.is_some() {
                         header.cwd = payload.cwd;
@@ -6845,6 +6905,149 @@ mod tests {
         let mut server = started_process(77, home.canonicalize().unwrap().to_str().unwrap(), start);
         server.binary = CODEX_SERVER.to_string();
         server
+    }
+
+    const EXEC_START: &str = concat!(
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"exec"}}}"#, "\n",
+    );
+
+    fn codex_spawn(home: &Path, id: &str, parent: &str, depth: u32, at: SystemTime) -> PathBuf {
+        let path = home.join("sessions").join(format!("rollout-{id}.jsonl"));
+        // Codex 0.102.0 names the parent under source. 0.180.0 also records the root
+        // session and can name the agent. The immediate parent need not be the root.
+        let mut meta = serde_json::json!({
+            "id": id, "cwd": "/proj",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": depth}}}
+        });
+        if depth > 1 {
+            meta["session_id"] = "root".into();
+            meta["parent_thread_id"] = parent.into();
+            meta["source"]["subagent"]["thread_spawn"]["agent_role"] = "worker".into();
+        }
+        fs::write(&path, format!("{{\"type\":\"session_meta\",\"payload\":{meta}}}\n")).unwrap();
+        add_codex_events(&path, &["task_started"], at);
+        path
+    }
+
+    fn check_codex_owner(detector: &mut LiveDetector, now: SystemTime, path: &Path, id: &str) {
+        let expected = expected_codex_session_id(detector, path, id);
+        let rows = detector.scan(ms(now));
+        let owner = rows.iter().find(|row| row.process.as_ref().is_some_and(|p| p.pid == 78)).unwrap();
+        assert_eq!(owner.session_id, expected, "expected {id} in the window, got {rows:?}");
+        assert_eq!(owner.state, LiveState::Working);
+    }
+
+    fn check_finished_helper(exec: bool, server: bool) {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let mut window = codex_window("/proj", before(now, 600));
+        window.may_exec = exec;
+        let mut processes = vec![window];
+        if server {
+            processes.push(codex_server(dir.path(), before(now, 600)));
+        }
+        let mut detector = codex_claim_detector(dir.path(), processes);
+        let root = codex_home(dir.path(), "sessions", "root", "/proj", 30, &[]);
+        if exec {
+            add_text(&root, EXEC_START, before(now, 30));
+        } else {
+            add_codex_events(&root, &["task_started"], before(now, 30));
+        }
+        add_text(&root, &codex_call("function_call", "run"), before(now, 25));
+        let child = codex_spawn(dir.path(), "child", "root", 1, before(now, 20));
+        check_codex_owner(&mut detector, now, &child, "child");
+        add_codex_events(&child, &["task_complete"], before(now, 10));
+        check_codex_owner(&mut detector, now, &root, "root");
+        let child_id = expected_codex_session_id(&detector, &child, "child");
+        assert!(!detector.scan(ms(now)).iter().any(|r| r.session_id == child_id && r.state == LiveState::Working));
+
+        // The child still sorts first, but its parent has ended too.
+        add_codex_events(&root, &["task_complete"], before(now, 10));
+        let rows = detector.scan(ms(now));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, child_id);
+        assert_eq!(rows[0].state, LiveState::Idle);
+    }
+
+    #[test]
+    fn a_finished_helper_returns_the_window_to_its_parent() {
+        check_finished_helper(false, false);
+        check_finished_helper(false, true);
+    }
+
+    #[test]
+    fn a_finished_helper_returns_the_window_to_exec() {
+        check_finished_helper(true, false);
+    }
+
+    #[test]
+    fn a_finished_helper_returns_the_window_to_exec_beside_a_server() {
+        check_finished_helper(true, true);
+    }
+
+    #[test]
+    fn a_finished_helper_returns_the_window_to_its_immediate_parent() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let root = codex_home(dir.path(), "sessions", "root", "/proj", 50, &["task_started"]);
+        let child = codex_spawn(dir.path(), "child", "root", 1, before(now, 40));
+        let nested = codex_spawn(dir.path(), "nested", "child", 2, before(now, 30));
+        add_codex_events(&nested, &["task_complete"], before(now, 20));
+        check_codex_owner(&mut detector, now, &child, "child");
+        add_codex_events(&child, &["task_complete"], before(now, 10));
+        check_codex_owner(&mut detector, now, &root, "root");
+    }
+
+    #[test]
+    fn a_finished_helper_leaves_a_busy_sibling_visible() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        let root = codex_home(dir.path(), "sessions", "root", "/proj", 50, &["task_started"]);
+        let first = codex_spawn(dir.path(), "first", "root", 1, before(now, 40));
+        let second = codex_spawn(dir.path(), "second", "root", 1, before(now, 30));
+        add_codex_events(&first, &["task_complete"], before(now, 20));
+        check_codex_owner(&mut detector, now, &second, "second");
+        add_codex_events(&second, &["task_complete"], before(now, 10));
+        check_codex_owner(&mut detector, now, &root, "root");
+    }
+
+    #[test]
+    fn a_finished_chat_without_a_spawn_keeps_its_window() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        codex_home(dir.path(), "sessions", "root", "/proj", 30, &["task_started"]);
+        let other = codex_home(dir.path(), "sessions", "other", "/proj", 10, &["task_complete"]);
+        let rows = detector.scan(ms(now));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, expected_codex_session_id(&detector, &other, "other"));
+        assert_eq!(rows[0].state, LiveState::Idle);
+    }
+
+    #[test]
+    fn an_exec_in_a_subfolder_does_not_keep_a_stopped_exec_working() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let mut exec = codex_window("/proj/sub", before(now, 600));
+        exec.may_exec = true;
+        let mut window = codex_window("/proj", before(now, 600));
+        window.pid = 79;
+        let mut detector = codex_claim_detector(dir.path(), vec![window, exec]);
+        let old = codex_home(dir.path(), "sessions", "old", "/proj", 150, &[]);
+        add_text(&old, EXEC_START, before(now, 150));
+        let new = codex_home(dir.path(), "sessions", "new", "/proj/sub", 140, &[]);
+        add_text(&new, EXEC_START, before(now, 140));
+        let old_id = expected_codex_session_id(&detector, &old, "old");
+        check_codex_owner(&mut detector, now, &new, "new");
+        let rows = detector.scan(ms(now));
+        assert_eq!(rows.iter().find(|r| r.session_id == old_id).unwrap().state, LiveState::Idle);
+
+        // A transcript older than the process cannot claim it for the subfolder.
+        add_codex_events(&new, &["task_complete"], before(now, 700));
+        let rows = detector.scan(ms(now));
+        assert_eq!(rows.iter().find(|r| r.session_id == old_id).unwrap().state, LiveState::Working);
     }
 
     /// A window that stays open in the folder of a killed `codex exec` never ran its turn.

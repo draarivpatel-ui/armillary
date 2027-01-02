@@ -116,12 +116,22 @@ const RULES = `
 
 .folio-head__meta { color: var(--dust); font-size: 14px; margin: 6px 0 0; }
 
-/* the exported file and its print show the whole title: the clamp is for the window, not the paper */
+/* Focus reveals the same full title as the exported file and its print. */
+.folio-shell .folio-head__title:focus,
 .folio-export-doc .folio-head__title {
   display: block;
   -webkit-line-clamp: unset;
   line-clamp: unset;
   overflow: visible;
+}
+
+.folio-shell .folio-head__title:focus {
+  outline: 2px solid var(--gilt);
+  outline-offset: 4px;
+  padding-block: 0.125em;
+  margin-block: -0.125em;
+  max-height: 60vh;
+  overflow: auto;
 }
 
 /* ---------- tools ---------- */
@@ -718,6 +728,8 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
 /* beside the find field there is too little room for the title, so the field goes below it */
 @media (max-width: 1240px) {
   .folio-head { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .folio-find { max-width: 100%; }
+  .folio-find .folio-status { flex: none; white-space: nowrap; }
 }
 
 @media (max-width: 960px) {
