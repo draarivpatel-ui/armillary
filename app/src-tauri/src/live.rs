@@ -471,24 +471,12 @@ impl CodexTurn {
     /// Long output can lie between the start and now, so a larger part of the file is read when the
     /// end of it names neither. `before` is the place in a file that only grew since.
     fn read(path: &Path, before: Option<Self>) -> Option<Self> {
-        Self::read_with_widening(path, before, true)
-    }
-
-    /// The fresh-file check at a look never goes past the last 64 KB. An unchanged fresh file is
-    /// read again because a coarse clock can hide a write, and the wide look would cost up to
-    /// 16 MB every two seconds for no new fact. Once the stamp is old the wide look runs once.
-    fn read_at_look(path: &Path, before: Option<Self>, fresh: bool) -> Option<Self> {
-        Self::read_with_widening(path, before, !fresh)
-    }
-
-    fn read_with_widening(path: &Path, before: Option<Self>, widening: bool) -> Option<Self> {
         let mut file = open_history_file(path)?;
         let len = file.metadata().ok()?.len();
         let before = before.filter(|before| {
             read_part(&mut file, before.read_to - before.mark.len() as u64, before.read_to)
                 .is_some_and(|bytes| bytes == before.mark)
         });
-        let has_before = before.is_some();
         let start = before.unwrap_or(Self {
             turn: Turn::Ended,
             calls: Vec::new(),
@@ -497,23 +485,12 @@ impl CodexTurn {
             read_to: 0,
             mark: Vec::new(),
         });
-        let windows: &[u64] = if widening { &[64 << 10, 1 << 20, 16 << 20] } else { &[64 << 10] };
-        for &window in windows {
+        for window in [64 << 10, 1 << 20, 16 << 20] {
             let from = len.saturating_sub(window).max(start.read_to);
             let mut lines = read_part(&mut file, from, len)?;
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
-            // Even a tail that starts after `read_to` is newer than what was read, so the state
-            // before it is still the one to go on from. What lies in the gap is read once it is old.
-            // A wide read still goes wider instead of trusting what it skipped. Only the bounded
-            // fresh read goes on from the old state over a gap; staying cheap is its whole point.
-            let use_before = if has_before {
-                !widening || from == start.read_to
-            } else {
-                from == 0
-            };
-            let unread_gap = use_before && from > start.read_to;
-            let found = match last_turn_over_gap(&lines, use_before.then_some(&start), unread_gap) {
-                scan if scan.turn == Turn::NotKnown && widening && from > start.read_to && window < 16 << 20 => continue,
+            let found = match last_turn(&lines, (from == start.read_to).then_some(&start)) {
+                scan if scan.turn == Turn::NotKnown && from > start.read_to && window < 16 << 20 => continue,
                 scan => scan,
             };
             let mark = if lines.is_empty() && from == start.read_to {
@@ -547,12 +524,6 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
 /// The state of the last turn in these lines, its calls without an output, and whether it is one
 /// of `codex exec`. `before` is what is known of the lines in front of them, if anything is.
 fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
-    last_turn_over_gap(lines, before, false)
-}
-
-/// `unread_gap` means lines were skipped since `before`. An open turn still goes on, but a written
-/// end is no longer trusted: the unseen lines can hold the input or context of the turn after it.
-fn last_turn_over_gap(lines: &[u8], before: Option<&CodexTurn>, unread_gap: bool) -> TailScan {
     let mut answered = HashSet::new();
     let mut open = Vec::new();
     // Input or context met before the first end on the way back stands after that end. Codex
@@ -603,7 +574,7 @@ fn last_turn_over_gap(lines: &[u8], before: Option<&CodexTurn>, unread_gap: bool
             turn: Turn::Ended,
             calls: Vec::new(),
             exec: false,
-            end_written: before.end_written && !work_after_end && !unread_gap,
+            end_written: before.end_written && !work_after_end,
         },
         Some(before) => TailScan {
             turn: before.turn,
@@ -1221,16 +1192,19 @@ impl Learned {
     fn look(agent_id: &str, path: &Path, stamp: &Stamp, now_ms: i64, before: Option<Learned>) -> Self {
         let same = before.as_ref().filter(|known| known.stamp == *stamp);
         let first_seen_ms = same.map_or(now_ms, |known| known.first_seen_ms.min(now_ms));
+        let fresh = now_unix_ms() - stamp.mtime_ms < COARSE_CLOCK_MS;
         match before {
             Some(known) if known.stamp == *stamp && !known.fresh && known.header.is_some() => Self { first_seen_ms, ..known },
             before => Self {
                 stamp: stamp.clone(),
-                fresh: now_unix_ms() - stamp.mtime_ms < COARSE_CLOCK_MS,
+                fresh,
                 first_seen_ms,
                 header: parse_session_header(agent_id, path),
                 waiting: None,
                 answered: None,
-                turn: before.filter(|known| stamp.grew_from(&known.stamp))
+                // While the file is fresh the last place is kept for an equal stamp too, so that a look
+                // reads only what came since. Once it is old, the whole tail is read one more time.
+                turn: before.filter(|known| stamp.grew_from(&known.stamp) || (fresh && known.stamp == *stamp))
                     .and_then(|known| known.turn)
                     .filter(|turn| !turn.mark.is_empty()),
                 turn_is_read: false,
@@ -1270,7 +1244,7 @@ impl Learned {
 
     fn read_codex_turn(&mut self, path: &Path) {
         if !self.turn_is_read {
-            self.turn = CodexTurn::read_at_look(path, self.turn.take(), self.fresh);
+            self.turn = CodexTurn::read(path, self.turn.take());
             self.turn_is_read = self.turn.is_some();
         }
     }
@@ -7375,17 +7349,15 @@ mod tests {
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
     }
 
-    /// A large write can put the input after a break-off outside the fresh 64 KB tail. What was
-    /// skipped is not proof that the old end is still clean, so its trust does not cross the gap.
+    /// A large write can put the input after a break-off far in front of the end of the file.
     #[test]
-    fn a_written_codex_end_is_not_trusted_over_an_unread_gap() {
+    fn a_long_old_codex_turn_after_a_breakoff_reads_working() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["turn_aborted"]);
         let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle);
-        let output = "x".repeat(70_000);
-        add_text(&path, &(old_codex_records_after_a_breakoff() + &output), now);
+        add_text(&path, &format!("{}{}\n", old_codex_records_after_a_breakoff(), "x".repeat(70_000)), now);
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
     }
 
@@ -7401,28 +7373,51 @@ mod tests {
         assert!(!read.end_written);
     }
 
-    /// A file whose stamp is still fresh is looked at again because a coarse clock can hide a write.
-    /// That check reads only the last 64 KB. Once the stamp is old the wider look can find the start.
+    /// A turn in Codex's server writes more than 64 KB within one look, and the file is then looked at
+    /// again unchanged. The start of the turn is found, and stays known.
     #[test]
-    fn a_fresh_codex_file_is_not_read_past_its_last_64_kb() {
+    fn a_long_codex_turn_in_the_server_reads_working_at_every_look() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let long = format!("{}\n", "x".repeat(70_000));
+        let server = || codex_server(dir.path(), before(now, 600));
+        let path = codex_home(dir.path(), "sessions", "chat", "/elsewhere", 0, &["task_started"]);
+        add_text(&path, &long, now);
+        let mut detector = codex_claim_detector(dir.path(), vec![server()]);
+        for look in 0..3 {
+            assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working, "look {look}");
+        }
+        // The same for a new turn in a chat that was known as ended.
+        add_codex_events(&path, &["task_complete"], now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Done);
+        add_codex_events(&path, &["task_started"], now);
+        add_text(&path, &long, now);
+        for look in 0..3 {
+            assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working, "second turn, look {look}");
+        }
+    }
+
+    /// An unchanged file that is still fresh is not read from the front of its tail again.
+    #[test]
+    fn a_fresh_unchanged_codex_file_keeps_its_place() {
         let dir = tempdir().unwrap();
         let now = SystemTime::now();
         let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["task_started"]);
         add_text(&path, &format!("{}\n", "x".repeat(70_000)), now);
         let stamp = Stamp::of(&fs::metadata(&path).unwrap());
-        let mut fresh = Learned::look("codex-cli", &path, &stamp, ms(now), None);
-        assert!(fresh.fresh);
-        assert_eq!(fresh.codex_turn(&path), Turn::NotKnown);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(now - Duration::from_secs(4))
-            .unwrap();
-        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
-        let mut older = Learned::look("codex-cli", &path, &stamp, ms(now), None);
-        assert!(!older.fresh);
-        assert_eq!(older.codex_turn(&path), Turn::Open);
+        let mut first = Learned::look("codex-cli", &path, &stamp, ms(now), None);
+        assert!(first.fresh);
+        assert_eq!(first.codex_turn(&path), Turn::Open);
+        let read_to = first.turn.as_ref().unwrap().read_to;
+        let mut again = Learned::look("codex-cli", &path, &stamp, ms(now), Some(first));
+        assert_eq!(again.turn.as_ref().map(|turn| turn.read_to), Some(read_to), "the next look goes on from here");
+        assert_eq!(again.codex_turn(&path), Turn::Open);
+        // Once the stamp is old, one look reads the tail without trusting the place.
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(4)).unwrap();
+        let old = Stamp::of(&fs::metadata(&path).unwrap());
+        let mut old_look = Learned::look("codex-cli", &path, &old, ms(now), Some(again));
+        assert!(!old_look.fresh && old_look.turn.is_none());
+        assert_eq!(old_look.codex_turn(&path), Turn::Open);
     }
 
     fn add_text(path: &Path, text: &str, mtime: SystemTime) {

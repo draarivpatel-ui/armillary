@@ -8,7 +8,7 @@ Unreleased.
 - **A window that runs a `codex exec` for another folder no longer counts as an exec for its own folder while that run lives.** The run's own row in the other folder still does.
 - **Long unbroken words wrap inside the Folio paper and its contents** instead of running past the edge. Code blocks and diffs keep their sideways scroll.
 - **A long Folio title ends after three lines** instead of filling the window above the paper, the whole text on hover and for screen readers as before. A Codex chat is titled by its first prompt, so titles are long. A short title looks exactly as it did.
-- **The Orrery, The Almanac, Field Guide, Switchboard, Launchpad and Search give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
+- **The Orrery, The Almanac, Field Guide, Switchboard and Launchpad give the figures beside their titles a row of their own before the lede is squeezed away** at 200 percent text size or in a narrow window.
 
 # Armillary 0.1.14
 
