@@ -14,7 +14,7 @@ name = "Crush"
 vendor = "Charm"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "0.3.0-unverified"
+adapter_version = "0.5.1-unverified"
 homepage = "https://charm.land/crush"
 docs_url = "https://github.com/charmbracelet/crush"
 coverage = "history"
@@ -28,14 +28,17 @@ fixture_paths = [".crush/crush.db"]
 
 [history_sources.paths]
 macos = [
+    "$CRUSH_DATA_DIR/crush.db",
     "./.crush/crush.db",
     "~/.local/share/crush/crush.db"
 ]
 linux = [
+    "$CRUSH_DATA_DIR/crush.db",
     "./.crush/crush.db",
     "~/.local/share/crush/crush.db"
 ]
 windows = [
+    "%CRUSH_DATA_DIR%\\crush.db",
     ".\\.crush\\crush.db",
     "%LOCALAPPDATA%\\crush\\crush.db"
 ]
@@ -49,6 +52,7 @@ version_args = ["--version"]
 [detection.paths.macos]
 data_folders = [
     "~/.local/share/crush",
+    "$CRUSH_DATA_DIR",
     "./.crush"
 ]
 config_files = [
@@ -61,6 +65,7 @@ config_files = [
 [detection.paths.linux]
 data_folders = [
     "~/.local/share/crush",
+    "$CRUSH_DATA_DIR",
     "./.crush"
 ]
 config_files = [
@@ -73,6 +78,7 @@ config_files = [
 [detection.paths.windows]
 data_folders = [
     "%LOCALAPPDATA%\\crush",
+    "%CRUSH_DATA_DIR%",
     ".\\.crush"
 ]
 config_files = [

@@ -1,9 +1,9 @@
 use crate::adapter_spec::*;
-use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
+use crate::boundary::{digest, FileStamp, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
-    codex, gemini,
+    claude, codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     qwen,
@@ -11,12 +11,15 @@ use crate::readers::{
 };
 use serde_json::Value;
 use std::{
-    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 
 pub struct AdapterEngine;
+#[path = "watched.rs"]
+mod watched;
+pub use watched::WatchedFiles;
 /// Integration owns generation/revision counters. The same store is shared by
 /// all surfaces; installation identity describes the importer, not the session id.
 pub struct SourceContext {
@@ -26,6 +29,46 @@ pub struct SourceContext {
     pub generation: u64,
     pub revision: u64,
 }
+fn history_boundary(adapter: &AdapterDef, approved_roots: &[PathBuf]) -> Result<ReadBoundary, ReaderError> {
+    if adapter.id == "aider" {
+        // Aider's history lives in project folders. Their names are user data, not agent
+        // credential-store names; the exact file below the root still gets the full check.
+        ReadBoundary::new_for_project_roots(approved_roots)
+    } else {
+        ReadBoundary::new(approved_roots)
+    }
+}
+
+fn canonical_or_same(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        path
+    } else {
+        path.canonicalize().unwrap_or(path)
+    }
+}
+
+fn aider_legacy_home(env: &dyn crate::env::Environment, root: &Path) -> bool {
+    env.home_dir().is_some_and(|home| {
+        let home = canonical_or_same(home);
+        let aider_home = canonical_or_same(home.join(".aider"));
+        root == aider_home.as_path()
+    })
+}
+
+fn aider_boundary(
+    adapter: &AdapterDef,
+    approved_roots: &[PathBuf],
+    env: &dyn crate::env::Environment,
+    root: &Path,
+) -> Result<ReadBoundary, ReaderError> {
+    let boundary = history_boundary(adapter, approved_roots)?;
+    Ok(if adapter.id == "aider" && aider_legacy_home(env, root) {
+        boundary.with_aider_legacy_home(true)
+    } else {
+        boundary
+    })
+}
+
 impl AdapterEngine {
     pub fn process_fixture_dir(
         adapter: &AdapterDef,
@@ -57,7 +100,7 @@ impl AdapterEngine {
             generation: 1,
             revision: 1,
         };
-        let boundary = ReadBoundary::new(&context.approved_roots)?;
+        let boundary = history_boundary(adapter, &context.approved_roots)?;
         let mut batches = vec![];
         for source in &adapter.history_sources {
             if let Some(module_name) = &source.module {
@@ -85,16 +128,19 @@ impl AdapterEngine {
                 .into());
             }
             let files = select_files(&root, &patterns)?;
+            let prefix_shadowed = codex::prefix_shadowed(&adapter.id, &files, &boundary);
             for file in &files {
-                if codex::shadowed(&adapter.id, file) {
+                if prefix_shadowed.contains(file)
+                    || codex::read_with_the_first(&adapter.id, file, &files, &boundary, &prefix_shadowed)
+                {
                     continue;
                 }
                 let relative = file
                     .strip_prefix(&root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                batches.push(Self::read_source(
-                    adapter, source, &context, &boundary, file, &relative, &files,
+                batches.push(Self::read_source_guarded(
+                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed, &mut None,
                 ));
             }
         }
@@ -109,8 +155,8 @@ impl AdapterEngine {
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if let Some(module_name) = &source.module {
-            let boundary = ReadBoundary::new(&context.approved_roots)?;
             let root = Path::new(&context.store.canonical_root).canonicalize()?;
+            let boundary = aider_boundary(adapter, &context.approved_roots, env, &root)?;
             return crate::modules::dispatch_module_batches(
                 module_name,
                 adapter,
@@ -120,6 +166,14 @@ impl AdapterEngine {
                 &root,
             );
         }
+        let files = Self::source_files(source, context, env)?;
+        Self::read_manifest(adapter, source, context, env, &files)
+    }
+    fn source_files(
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        env: &dyn crate::env::Environment,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
         let mut files = BTreeSet::new();
         for approved in &context.approved_roots {
             let root = approved.canonicalize()?;
@@ -135,13 +189,7 @@ impl AdapterEngine {
                 }
             }
         }
-        Self::read_manifest(
-            adapter,
-            source,
-            context,
-            env,
-            &files.into_iter().collect::<Vec<_>>(),
-        )
+        Ok(files.into_iter().collect())
     }
     /// `source_batches` for an importer that keeps what it has. The batches come in parts, so that a
     /// large history is never in memory whole; `take` returns false to end the reading. `known` gives
@@ -174,11 +222,21 @@ impl AdapterEngine {
         env: &dyn crate::env::Environment,
         files: &[PathBuf],
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
+        Self::manifest(adapter, source, context, env, files, None)
+    }
+    fn manifest(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        env: &dyn crate::env::Environment,
+        files: &[PathBuf],
+        watch: Option<watched::Pass<'_>>,
+    ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if !context.store.valid() {
             return Err("invalid store identity".into());
         }
-        let boundary = ReadBoundary::new(&context.approved_roots)?;
+        let boundary = history_boundary(adapter, &context.approved_roots)?;
         let store_root = Path::new(&context.store.canonical_root);
         let archive = context.approved_roots.iter().find(|path| {
             codex::keeps_rollouts(&adapter.id) && path.ends_with("archived_sessions")
@@ -186,6 +244,11 @@ impl AdapterEngine {
         });
         let root = if archive.is_some() { store_root.to_path_buf() } else { store_root.canonicalize()? };
         if let Some(module_name) = &source.module {
+            let boundary = if adapter.id == "aider" {
+                aider_boundary(adapter, &context.approved_roots, env, &root)?
+            } else {
+                boundary
+            };
             return crate::modules::dispatch_module_batches(
                 module_name,
                 adapter,
@@ -195,6 +258,7 @@ impl AdapterEngine {
                 &root,
             );
         }
+        let prefix_shadowed = codex::prefix_shadowed(&adapter.id, files, &boundary);
         let mut manifest = Vec::new();
         for file in files.iter().collect::<BTreeSet<_>>() {
             // Validate the entire manifest before resolving a fork against it.
@@ -207,17 +271,67 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !codex::shadowed(&adapter.id, file) {
+            if !prefix_shadowed.contains(file)
+                && !codex::read_with_the_first(&adapter.id, file, files, &boundary, &prefix_shadowed)
+            {
                 manifest.push((file, relative));
             }
         }
-        let mut batches = vec![];
-        for (file, relative) in manifest {
-            batches.push(Self::read_source(
-                adapter, source, context, &boundary, file, &relative, files,
-            ));
+        let read = |file: &Path, relative: &str, stamp: &mut Option<FileStamp>| {
+            Self::read_source_guarded(
+                adapter, source, context, &boundary, file, relative, files, &prefix_shadowed, stamp,
+            )
+        };
+        if let Some(watch) = watch {
+            return Ok(watch.read(&boundary, files, manifest, read));
         }
-        Ok(batches)
+        Ok(manifest.into_iter().map(|(file, relative)| read(file, &relative, &mut None)).collect())
+    }
+    /// Read one file without letting a reader panic stop the rest of the pass. The file gets a
+    /// failed batch with a loud diagnostic; every other file is still read and delivered.
+    fn read_source_guarded(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        boundary: &ReadBoundary,
+        file: &Path,
+        relative: &str,
+        files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
+        stamp: &mut Option<FileStamp>,
+    ) -> ImportBatch {
+        let read = crate::modules::shared::guarded(|| {
+            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed, stamp)
+        });
+        match read {
+            Ok(batch) => batch,
+            Err(error) => {
+                let provenance = SourceProvenance {
+                    store: context.store.clone(),
+                    source_id: source.id.clone().unwrap_or_else(|| source.format.clone()),
+                    adapter_id: adapter.id.clone(),
+                    adapter_version: adapter.adapter_version.clone(),
+                    source_path: relative.into(),
+                    file_identity: "unread".into(),
+                    generation: context.generation,
+                    checkpoint: Checkpoint {
+                        revision: context.revision,
+                        offset: 0,
+                        records: 0,
+                        digest: String::new(),
+                    },
+                };
+                let diagnostic = crate::modules::shared::failure_diagnostic(&provenance, relative, &error);
+                ImportBatch {
+                    source: provenance,
+                    mode: ImportMode::Snapshot,
+                    read_status: ReadStatus::Failed,
+                    sessions: vec![],
+                    diagnostics: vec![diagnostic],
+                    live_updates: vec![],
+                }
+            }
+        }
     }
     fn read_source(
         adapter: &AdapterDef,
@@ -227,6 +341,8 @@ impl AdapterEngine {
         file: &Path,
         relative: &str,
         files: &[PathBuf],
+        prefix_shadowed: &HashSet<PathBuf>,
+        stamp: &mut Option<FileStamp>,
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -244,6 +360,7 @@ impl AdapterEngine {
             },
         };
         let mut notices: Vec<ImportDiagnostic> = Vec::new();
+        let mut diagnostic_file = relative;
         let result = (|| -> Result<Vec<NormalizedSession>, ReaderError> {
             adapter
                 .validate()
@@ -255,6 +372,8 @@ impl AdapterEngine {
             }
             // Which records hold turns that were taken back, as the agent's own file says.
             let mut taken_back = Vec::<bool>::new();
+            let mut sidecar_project_root = None;
+            let mut qwen_sidecars = None;
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -269,13 +388,27 @@ impl AdapterEngine {
                 provenance.checkpoint.digest = checksum;
                 Raw::Rows(rows)
             } else {
-                let mut bytes = boundary.read(file)?;
-                if codex::keeps_rollouts(&adapter.id) && relative.ends_with(".jsonl.zst") {
-                    bytes.bytes = codex::decompress(&bytes.bytes)?;
-                }
+                let mut bytes = boundary.read_stamped(file, stamp)?;
                 if codex::keeps_rollouts(&adapter.id) {
-                    let (joined, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
-                    bytes.bytes = joined;
+                    bytes.bytes = codex::rollout_bytes(file, bytes.bytes)?;
+                    let shortened;
+                    if let Some(whole) = codex::with_reverts(file, &bytes.bytes, files, boundary, prefix_shadowed) {
+                        let whole = whole.map_err(|(path, error)| {
+                            diagnostic_file = path.file_name().and_then(|name| name.to_str()).unwrap_or(relative);
+                            error
+                        })?;
+                        (bytes.bytes, taken_back, shortened) = (whole.bytes, whole.taken_back, whole.shortened);
+                        for name in whole.damaged {
+                            notices.push(ImportDiagnostic {
+                                source_key: provenance.key(),
+                                code: "damaged_line".into(),
+                                message: format!("Read up to a damaged line in {name}"),
+                                retryable: true,
+                            });
+                        }
+                    } else {
+                        (bytes.bytes, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    }
                     if shortened {
                         // No parent copy has the part this fork starts from. The child's own rows
                         // still come in, and a later scan drops the notice when the parent is back.
@@ -293,14 +426,50 @@ impl AdapterEngine {
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
                 provenance.checkpoint.digest = digest(&bytes.bytes);
+                if adapter.id == "gemini-cli" {
+                    if let Some((root, sidecar_digest)) = gemini::project_root(file, boundary)? {
+                        sidecar_project_root = Some(root);
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, &sidecar_digest);
+                    }
+                }
+                if adapter.id == "qwen-code" {
+                    let sidecars = qwen::sidecars(file, boundary)?;
+                    for sidecar_digest in &sidecars.digests {
+                        crate::modules::shared::fold_digest(&mut provenance.checkpoint.digest, sidecar_digest);
+                    }
+                    for problem in &sidecars.problems {
+                        notices.push(ImportDiagnostic {
+                            source_key: provenance.key(),
+                            code: "damaged_sidecar".into(),
+                            message: problem.clone(),
+                            retryable: true,
+                        });
+                    }
+                    qwen_sidecars = Some(sidecars);
+                }
                 match source.format.as_str() {
                     "jsonl" => {
+                        // Only decoded bytes tell us whether the last record is complete.
+                        // An unterminated line can still parse successfully.
+                        if !bytes.bytes.ends_with(b"\n") {
+                            *stamp = None;
+                        }
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
+                        if let Some(sidecars) = &qwen_sidecars {
+                            qwen::apply_sidecars(&mut rows, sidecars);
+                        }
                         if codex::keeps_rollouts(&adapter.id) {
+                            if rows.first().is_some_and(|r| !r["payload"]["history_base"].is_null()) {
+                                *stamp = None;
+                            }
+                            taken_back.resize(rows.len(), false);
                             codex::project(&mut rows);
                         }
                         if adapter.id == "gemini-cli" {
                             taken_back = gemini::project(&mut rows, relative);
+                        }
+                        if adapter.id == "claude-code" {
+                            claude::project(&mut rows);
                         }
                         Raw::Rows(rows)
                     }
@@ -338,14 +507,22 @@ impl AdapterEngine {
             if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
                 taken_back = qwen::taken_back(rows);
             }
-            normalize(
+            let mut sessions = normalize(
                 adapter,
                 source,
                 &provenance,
                 context.installation_id.clone(),
                 raw,
                 &taken_back,
-            )
+            )?;
+            if let Some(root) = sidecar_project_root {
+                for session in &mut sessions {
+                    if session.session.project_root.as_deref().is_none_or(str::is_empty) {
+                        session.session.project_root = Some(root.clone());
+                    }
+                }
+            }
+            Ok(sessions)
         })();
         match result {
             Ok(sessions) => ImportBatch {
@@ -357,7 +534,7 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
+                let d = crate::modules::shared::failure_diagnostic(&provenance, diagnostic_file, &e);
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,
@@ -428,6 +605,47 @@ fn canonical_pattern(full: &Path) -> PathBuf {
         Err(_) => full.to_path_buf(),
     }
 }
+
+/// The end of a variable token at the start of a pattern, for `$NAME`, `${NAME}` or `%NAME%`.
+fn leading_env_token_end(pattern: &str) -> Option<usize> {
+    if pattern.starts_with("${") {
+        return pattern.find('}').map(|end| end + 1);
+    }
+    if pattern.starts_with('$') {
+        let end = pattern
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take_while(|(_, b)| b.is_ascii_alphanumeric() || **b == b'_')
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap_or(1);
+        return (end > 1).then_some(end);
+    }
+    if pattern.starts_with('%') {
+        return pattern[1..].find('%').map(|end| end + 2);
+    }
+    None
+}
+
+/// Escape only the part of a glob that came from a moved-home variable. The wildcards in the
+/// adapter's own pattern must stay wildcards, while a real folder named `work[1]` must stay one
+/// literal folder instead of becoming a character class or a pattern error.
+pub fn glob_text_for(pattern: &str, full: &Path, os: crate::env::TargetOs) -> Option<String> {
+    let text = full.to_str()?;
+    let Some(end) = leading_env_token_end(pattern) else {
+        return Some(text.to_string());
+    };
+    let mut remainder = pattern[end..].to_string();
+    if os == crate::env::TargetOs::Windows {
+        remainder = remainder.replace('/', "\\");
+    }
+    let Some(root) = text.strip_suffix(&remainder) else {
+        return Some(text.to_string());
+    };
+    Some(format!("{}{}", glob::Pattern::escape(root), remainder))
+}
 fn matches_source(
     source: &HistorySourceDef,
     context: &SourceContext,
@@ -443,20 +661,28 @@ fn matches_source(
     };
     for pattern in patterns {
         let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
-            // An optional Codex home is additional to the default location.
+            // Documented moved-home variables are additional to the default locations.
             Err(crate::path_expansion::PathError::UnresolvedEnv(name))
-                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
+                if crate::path_expansion::is_moved_home_var(&name) => continue,
             result => result?,
         };
-        let full = if expanded.is_absolute() {
+        let full = if crate::path_expansion::absolute_any_os(&expanded) {
             expanded
         } else {
+            if crate::path_expansion::env_rooted(pattern) {
+                continue;
+            }
             Path::new(&context.store.canonical_root).join(expanded)
         };
         // The walk yields canonical paths, so the pattern's literal prefix must be canonical too
         // (a HOME reached through a symlink, such as /tmp on macOS, would never match otherwise).
         let full = canonical_pattern(&full);
-        let pattern = glob::Pattern::new(full.to_str().ok_or("non-UTF-8 path pattern")?)?;
+        let Some(pattern_text) = glob_text_for(pattern, &full, env.os()) else {
+            continue;
+        };
+        let Ok(pattern) = glob::Pattern::new(&pattern_text) else {
+            continue;
+        };
         if pattern.matches_path_with(
             file,
             glob::MatchOptions {
@@ -603,6 +829,11 @@ fn normalize_apart(
         ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
         _ => None,
     });
+    // A running total counts the turns before these, too. It cannot say what these alone used.
+    for o in back.session.usage.observations.iter_mut().filter(|o| o.semantics == UsageSemantics::Cumulative) {
+        o.semantics = UsageSemantics::Unknown;
+    }
+    back.session.usage = Usage::from_observations(back.session.usage.observations).map_err(ReaderError::Parse)?;
     back.session.title = Some(match asked {
         Some(line) if line.chars().count() > 60 => {
             format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
@@ -630,6 +861,9 @@ fn filter(v: &Value, p: Option<&String>, expected: Option<&String>) -> bool {
         (Some(p), Some(e)) => resolve_pointer(v, p).and_then(Value::as_str) == Some(e.as_str()),
         _ => true,
     }
+}
+fn not_a_copy(v: &Value, p: Option<&String>) -> bool {
+    p.is_none_or(|p| pointer(v, Some(p)).is_none_or(Value::is_null))
 }
 fn record_matches(v: &Value, r: Option<&RecordsMappingDef>, expected: Option<&String>) -> bool {
     expected.is_none_or(|e| {
@@ -813,6 +1047,7 @@ fn normalize_one(
                     u.usage_filter_pointer.as_ref(),
                     u.usage_filter_value.as_ref(),
                 )
+                && not_a_copy(record, u.copied_record_pointer.as_ref())
         }) {
             let input = pointer(record, u.tokens_in_pointer.as_ref()).and_then(Value::as_u64);
             let output = pointer(record, u.tokens_out_pointer.as_ref()).and_then(Value::as_u64);
@@ -870,12 +1105,41 @@ fn normalize_one(
             title: string(get(s.and_then(|s| s.title.as_ref()))),
             started_at,
             ended_at,
-            model: string(get(s.and_then(|s| s.model.as_ref()))).or_else(|| {
-                let (s, r) = (s?, r?);
-                let kind = s.model_match_type.as_ref()?;
-                let named = records.iter().filter(|v| record_matches(v, Some(r), Some(kind)));
-                named.into_iter().find_map(|v| string(pointer(v, s.model.as_ref())))
-            }),
+            model: {
+                // A copied answer in a fork still names the model that wrote it in the parent.
+                // Only an answer that belongs to this chat itself proves its model. A fork without
+                // such an answer is unknown-model, never the parent's model.
+                let copied_pointer = r
+                    .and_then(|r| r.usage.as_ref())
+                    .and_then(|u| u.copied_record_pointer.as_ref());
+                let model_of = |v: &Value| {
+                    string(pointer(v, s.and_then(|s| s.model.as_ref())))
+                        .filter(|model| model != "<synthetic>")
+                };
+                let has_copied = metadata.iter().any(|v| !not_a_copy(v, copied_pointer))
+                    || records.iter().any(|v| !not_a_copy(v, copied_pointer));
+                let direct_own = metadata
+                    .iter()
+                    .filter(|v| not_a_copy(v, copied_pointer))
+                    .find_map(|v| model_of(v));
+                let direct = (!has_copied).then(|| metadata.iter().find_map(|v| model_of(v))).flatten();
+                direct_own.or(direct).or_else(|| {
+                    let (s, r) = (s?, r?);
+                    let kind = s.model_match_type.as_ref()?;
+                    records
+                        .iter()
+                        .filter(|v| record_matches(v, Some(r), Some(kind)) && not_a_copy(v, copied_pointer))
+                        .find_map(|v| model_of(v))
+                        .or_else(|| {
+                            (!has_copied).then(|| {
+                                records
+                                    .iter()
+                                    .filter(|v| record_matches(v, Some(r), Some(kind)))
+                                    .find_map(|v| model_of(v))
+                            }).flatten()
+                        })
+                })
+            },
             status,
             completion,
             turns,
@@ -1284,6 +1548,92 @@ mod tests {
         // A file outside the pattern still does not match.
         let other = real_home.join(".agent/other/s.jsonl");
         assert!(!matches_source(&source("~/.agent/projects/**/*.jsonl"), &ctx, &env, &other).unwrap());
+    }
+
+
+    #[test]
+    fn a_missing_documented_home_variable_is_optional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap());
+        let ctx = context(&root);
+        let file = root.join("anything.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a missing moved-home variable must skip its pattern, not fail the scan"
+        );
+    }
+
+    #[test]
+    fn a_relative_documented_home_variable_never_matches_inside_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "moved");
+        let ctx = context(&root);
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "a relative moved-home value is ignored; it must not become a folder inside the archive root"
+        );
+    }
+
+    #[test]
+    fn an_empty_documented_home_variable_behaves_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", "");
+        let ctx = context(&root);
+        let file = root.join("projects/p/s.jsonl");
+        assert!(
+            !matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "an empty moved-home value is ignored"
+        );
+    }
+
+    #[test]
+    fn glob_metacharacters_in_a_moved_home_value_stay_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("moved[1]/projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let env = MockEnvironment::new(TargetOs::Macos, root.to_str().unwrap())
+            .with_var("CLAUDE_CONFIG_DIR", root.join("moved[1]").to_str().unwrap());
+        let ctx = context(&root);
+        assert!(
+            matches_source(
+                &source("$CLAUDE_CONFIG_DIR/projects/**/*.jsonl"),
+                &ctx,
+                &env,
+                &file,
+            )
+            .unwrap(),
+            "the bracket in the real folder name must not become glob syntax"
+        );
     }
 
     #[test]

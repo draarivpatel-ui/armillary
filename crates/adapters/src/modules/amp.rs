@@ -4,7 +4,8 @@
 // - https://ampcode.com/manual/security
 // - https://ampcode.com/manual/settings
 // - https://ampcode.com/manual/cli
-// - https://github.com/holgern/toktrail/blob/main/toktrail/adapters/amp.py
+// - npm package @sourcegraph/amp 0.0.1767211275-g453f32 (dist/main.js appends one
+//   usageLedger event for every inference:completed usage object)
 
 use super::shared::{failed_file_batch, make_provenance};
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
@@ -69,25 +70,23 @@ pub fn parse_batches(
     threads.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (relative, path) in threads {
+        let one = super::shared::guarded(|| {
         let bytes = match boundary.read(&path) {
             Ok(b) => b,
             Err(e) => {
-                batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         let doc = match crate::readers::json::parse_json(&bytes.bytes) {
             Ok(d) => d,
             Err(e) => {
                 let e = ReaderError::Parse(format!("thread is not valid JSON: {e}"));
-                batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-                continue;
+                return Some(failed_file_batch(adapter, source, context, &relative, &e));
             }
         };
         if doc.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
             let e = ReaderError::Parse("thread has no string id".into());
-            batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-            continue;
+            return Some(failed_file_batch(adapter, source, context, &relative, &e));
         }
         let records = doc
             .get("messages")
@@ -104,17 +103,20 @@ pub fn parse_batches(
         );
         let Some(session) = parse_amp_thread(adapter, &provenance, &doc) else {
             let e = ReaderError::Parse("thread could not be normalized".into());
-            batches.push(failed_file_batch(adapter, source, context, &relative, &e));
-            continue;
+            return Some(failed_file_batch(adapter, source, context, &relative, &e));
         };
-        batches.push(ImportBatch {
+        Some(ImportBatch {
             source: provenance,
             mode: ImportMode::Snapshot,
             read_status: ReadStatus::Complete,
             sessions: vec![session],
             diagnostics: vec![],
             live_updates: vec![],
-        });
+        })
+        }).unwrap_or_else(|e| Some(failed_file_batch(adapter, source, context, &relative, &e)));
+        if let Some(batch) = one {
+            batches.push(batch);
+        }
     }
     Ok(batches)
 }
@@ -162,7 +164,7 @@ fn parse_amp_thread(
                                 provenance.generation,
                                 (idx + 1) as u32,
                             ),
-                            semantics: UsageSemantics::Cumulative,
+                            semantics: UsageSemantics::Delta,
                             input_tokens: inp,
                             output_tokens: out,
                             at: ended_at,
@@ -209,7 +211,7 @@ fn parse_amp_thread(
                                 provenance.generation,
                                 (idx + 1) as u32,
                             ),
-                            semantics: UsageSemantics::Cumulative,
+                            semantics: UsageSemantics::Delta,
                             input_tokens: inp,
                             output_tokens: out,
                             at: None,

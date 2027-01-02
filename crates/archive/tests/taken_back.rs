@@ -62,6 +62,41 @@ fn held(archive: &Archive) -> Vec<(bool, Vec<u32>, Option<u64>)> {
     held
 }
 
+
+fn as_goose(batch: &mut ImportBatch) {
+    batch.source.adapter_id = "goose".into();
+    for part in &mut batch.sessions {
+        part.session.agent_id = "goose".into();
+        part.session.provenance = batch.source.clone();
+    }
+}
+
+/// Approval bookkeeping rows can have no content at all. When a newer reading no longer writes
+/// them into its taken-back session, the stored rows must still not be deleted into nothing.
+#[test]
+fn contentless_rows_already_taken_back_survive_a_reading_that_omits_them() {
+    let archive = archive();
+    archive.register_agent(&agent("goose")).unwrap();
+    let mut before = read("a", 4, &[3, 4], (1, 1), true);
+    as_goose(&mut before);
+    for m in &mut before.sessions[1].messages {
+        m.blocks = vec![ContentBlock::Text { text: String::new() }];
+    }
+    archive.import_batch(&before).unwrap();
+    let taken = before.sessions[1].session.id.clone();
+    assert_eq!(archive.session_messages(&taken).unwrap().len(), 2);
+
+    let mut now = read("a", 4, &[3, 4], (2, 1), true);
+    as_goose(&mut now);
+    now.sessions[1].messages.clear();
+    now.sessions[1].session.turns = 0;
+    let outcome = archive.import_batch(&now).unwrap();
+    assert!(outcome.applied, "{outcome:?}");
+    let kept = archive.session_messages(&taken).unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().all(|m| m.blocks.iter().all(|b| b.search_text().is_empty())), "{kept:?}");
+}
+
 #[test]
 fn turns_the_archive_has_in_the_conversation_move_out_of_it() {
     for named in [true, false] {
