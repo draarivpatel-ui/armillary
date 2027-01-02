@@ -1,6 +1,6 @@
 use armillary_model::{
     normalized_message_id, normalized_session_id, stable_id, stable_session_id, taken_back_id, ContentBlock,
-    ImportDiagnostic, Message, NormalizedSession, Session, SourceProvenance, StoreIdentity, Usage,
+    Message, NormalizedSession, Session, SourceProvenance, StoreIdentity, Usage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -123,7 +123,7 @@ fn chatgpt_blocks(message: &Value) -> Vec<ContentBlock> {
             }
         }
         // Reasoning, memory and custom instructions are not the conversation's visible replies.
-        "thoughts" | "reasoning_recap" | "user_editable_context" | "model_editable_context" => {}
+        "thoughts" | "reasoning_recap" | "user_editable_context" | "model_editable_context" | "system_error" => {}
         _ => {
             if content.get("parts").is_some() {
                 chatgpt_parts(content.get("parts"), &mut blocks);
@@ -161,15 +161,9 @@ fn chatgpt_message(node_id: &str, value: &Value) -> Option<ExportMessage> {
 }
 
 fn active_chatgpt_nodes(mapping: &serde_json::Map<String, Value>, current: Option<&str>) -> Result<Vec<String>, String> {
-    let mut cursor = current.map(str::to_owned);
-    if cursor.as_deref().is_none_or(|id| !mapping.contains_key(id)) {
-        cursor = mapping
-            .iter()
-            .filter(|(_, n)| n.get("children").and_then(Value::as_array).is_none_or(|c| c.is_empty()))
-            .map(|(id, _)| id.clone())
-            .max();
-    }
-    let Some(mut id) = cursor else { return Err("the conversation has no current message".into()) };
+    let Some(mut id) = current.map(str::to_owned).filter(|id| mapping.contains_key(id)) else {
+        return Err("the conversation has no current message".into());
+    };
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     loop {
@@ -280,23 +274,28 @@ fn claude_blocks(message: &Value) -> Vec<ContentBlock> {
             }
         }
     }
-    if blocks.is_empty() {
-        if let Some(s) = text(message.get("text")) {
-            blocks.push(ContentBlock::Text { text: s });
+    if let Some(top) = text(message.get("text")) {
+        let has_text = blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
+        if !has_text {
+            blocks.push(ContentBlock::Text { text: top });
         }
     }
     for key in ["attachments", "files"] {
         for item in message.get(key).and_then(Value::as_array).into_iter().flatten() {
             let name = text(item.get("file_name")).or_else(|| text(item.get("name")));
             let mime = text(item.get("file_type")).or_else(|| text(item.get("mime_type")));
-            blocks.push(attachment(name, mime, None, "attachment"));
+            let reference = text(item.get("path")).or_else(|| text(item.get("preview_url"))).or_else(|| text(item.get("url")));
+            blocks.push(attachment(name, mime, reference, "attachment"));
         }
     }
     nonempty_blocks(blocks)
 }
 
 fn claude_message(index: usize, value: &Value) -> Option<ExportMessage> {
-    let sender = value.get("sender").and_then(Value::as_str)?;
+    let sender = value
+        .get("sender")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("role").and_then(Value::as_str))?;
     let role = match sender {
         "human" => "user",
         other => other,
@@ -342,7 +341,11 @@ fn claude_active_indexes(list: &[Value], leaf: Option<&str>) -> Result<(Vec<usiz
 
 pub fn parse_claude(value: &Value) -> Result<ParsedConversation, String> {
     let native_id = text(value.get("uuid")).ok_or("the conversation has no uuid")?;
-    let list = value.get("chat_messages").and_then(Value::as_array).ok_or("the conversation has no chat_messages list")?;
+    let list = value
+        .get("chat_messages")
+        .or_else(|| value.get("messages"))
+        .and_then(Value::as_array)
+        .ok_or("the conversation has no chat_messages list")?;
     let (active_ids, active) = claude_active_indexes(list, value.get("current_leaf_message_uuid").and_then(Value::as_str))?;
     let mut messages = Vec::new();
     let mut branches = Vec::new();
@@ -455,9 +458,4 @@ pub fn normalized_sessions(
     );
     branch.session.model = branch.session.model.take().or_else(|| parsed.model.clone());
     vec![main, branch]
-}
-
-#[allow(dead_code)]
-fn _diagnostic(source_key: String, code: &str, message: String) -> ImportDiagnostic {
-    ImportDiagnostic { source_key, code: code.into(), message, retryable: false }
 }

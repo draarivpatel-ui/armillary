@@ -88,7 +88,7 @@ struct ScanState {
 }
 
 fn classify(value: &Value) -> Option<ExportService> {
-    if value.get("chat_messages").is_some() {
+    if value.get("chat_messages").is_some() || value.get("messages").is_some() && value.get("uuid").is_some() {
         return Some(ExportService::Claude);
     }
     if value.get("mapping").is_some()
@@ -102,12 +102,12 @@ fn classify(value: &Value) -> Option<ExportService> {
 }
 
 fn scan_json<R: Read>(
-    reader: R,
+    mut reader: R,
     state: &mut ScanState,
     cancel: &dyn Fn() -> bool,
     visit: &mut dyn FnMut(ScannedConversation) -> Result<(), ExportError>,
 ) -> Result<(), ExportError> {
-    for object in JsonObjects::new(reader) {
+    for object in JsonObjects::new(&mut reader) {
         if cancel() {
             return Err(ExportError::cancelled());
         }
@@ -157,6 +157,8 @@ fn scan_json<R: Read>(
             parsed,
         })?;
     }
+    // Reach the compressed stream's end too: zip verifies the entry checksum there.
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(ExportError::io)?;
     Ok(())
 }
 
