@@ -504,7 +504,11 @@ impl CodexTurn {
             lines.truncate(lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
             // Even a tail that starts after `read_to` is newer than what was read, so the state
             // before it is still the one to go on from. What lies in the gap is read once it is old.
-            let found = match last_turn(&lines, has_before.then_some(&start)) {
+            // A wide read still goes wider instead of trusting what it skipped. Only the bounded
+            // fresh read goes on from the old state over a gap; staying cheap is its whole point.
+            let use_before = has_before && (!widening || from == start.read_to);
+            let unread_gap = use_before && from > start.read_to;
+            let found = match last_turn_over_gap(&lines, use_before.then_some(&start), unread_gap) {
                 scan if scan.turn == Turn::NotKnown && widening && from > start.read_to && window < 16 << 20 => continue,
                 scan => scan,
             };
@@ -539,6 +543,12 @@ fn read_part(file: &mut fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
 /// The state of the last turn in these lines, its calls without an output, and whether it is one
 /// of `codex exec`. `before` is what is known of the lines in front of them, if anything is.
 fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
+    last_turn_over_gap(lines, before, false)
+}
+
+/// `unread_gap` means lines were skipped since `before`. An open turn still goes on, but a written
+/// end is no longer trusted: the unseen lines can hold the input or context of the turn after it.
+fn last_turn_over_gap(lines: &[u8], before: Option<&CodexTurn>, unread_gap: bool) -> TailScan {
     let mut answered = HashSet::new();
     let mut open = Vec::new();
     // Input or context met before the first end on the way back stands after that end. Codex
@@ -589,7 +599,7 @@ fn last_turn(lines: &[u8], before: Option<&CodexTurn>) -> TailScan {
             turn: Turn::Ended,
             calls: Vec::new(),
             exec: false,
-            end_written: before.end_written && !work_after_end,
+            end_written: before.end_written && !work_after_end && !unread_gap,
         },
         Some(before) => TailScan {
             turn: before.turn,
@@ -7358,6 +7368,20 @@ mod tests {
         let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle);
         add_text(&path, &old_codex_records_after_a_breakoff(), now);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
+    }
+
+    /// A large write can put the input after a break-off outside the fresh 64 KB tail. What was
+    /// skipped is not proof that the old end is still clean, so its trust does not cross the gap.
+    #[test]
+    fn a_written_codex_end_is_not_trusted_over_an_unread_gap() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = codex_home(dir.path(), "sessions", "chat", "/proj", 0, &["turn_aborted"]);
+        let mut detector = codex_claim_detector(dir.path(), vec![codex_window("/proj", before(now, 600))]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Idle);
+        let output = "x".repeat(70_000);
+        add_text(&path, &(old_codex_records_after_a_breakoff() + &output), now);
         assert_eq!(detector.scan(ms(now))[0].state, LiveState::Working);
     }
 
