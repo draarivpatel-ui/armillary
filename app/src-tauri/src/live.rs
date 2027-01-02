@@ -506,7 +506,11 @@ impl CodexTurn {
             // before it is still the one to go on from. What lies in the gap is read once it is old.
             // A wide read still goes wider instead of trusting what it skipped. Only the bounded
             // fresh read goes on from the old state over a gap; staying cheap is its whole point.
-            let use_before = has_before && (!widening || from == start.read_to);
+            let use_before = if has_before {
+                !widening || from == start.read_to
+            } else {
+                from == 0
+            };
             let unread_gap = use_before && from > start.read_to;
             let found = match last_turn_over_gap(&lines, use_before.then_some(&start), unread_gap) {
                 scan if scan.turn == Turn::NotKnown && widening && from > start.read_to && window < 16 << 20 => continue,
