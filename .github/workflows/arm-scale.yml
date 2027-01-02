@@ -48,7 +48,7 @@ jobs:
           import sys
           import uuid
           from pathlib import Path
-        
+          
           BASE = "/Users/fictional-dev/projects"
           END = dt.datetime(2026, 12, 30, 18, 0, tzinfo=dt.timezone.utc)
           START = dt.datetime(2025, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
@@ -61,36 +61,36 @@ jobs:
           REGULAR_BASE_MESSAGES = 79
           REGULAR_PLUS_TWO = True
           EXTRA_SINGLE_CHATS = 3243
-        
-        
+          
+          
           def dumps(obj):
               return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        
-        
+          
+          
           def det_uuid(text):
               return str(uuid.uuid5(uuid.NAMESPACE_URL, "arm-scale/" + text))
-        
-        
+          
+          
           def iso(ms):
               return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        
-        
+          
+          
           def iso_day(ms):
               return iso(ms)[:10]
-        
-        
+          
+          
           def project_cwd(n):
               return f"{BASE}/project-{n:03d}"
-        
-        
+          
+          
           def claude_slug(cwd):
               return cwd.replace("/", "-")
-        
-        
+          
+          
           def stable_token(agent, chat, i):
               return hashlib.sha256(f"arm-scale-token-{agent}-{chat}-{i}".encode()).hexdigest()[:10]
-        
-        
+          
+          
           def filler(agent, chat, i, long=False):
               seed = int(hashlib.sha256(f"arm-scale-{agent}-{chat}-{i}".encode()).hexdigest()[:12], 16)
               project = chat % 300
@@ -114,14 +114,14 @@ jobs:
                       parts.append("ab")
                   n += 1
               return " ".join(parts)
-        
-        
+          
+          
           def chat_start(agent, chat):
               span = SPAN_MS - 8 * 24 * 3600 * 1000
               mixed = (chat * 7919 + len(agent) * 104729) % span
               return int(START.timestamp() * 1000) + mixed
-        
-        
+          
+          
           def usage(i):
               return {
                   "input_tokens": 900 + (i * 37) % 700,
@@ -130,71 +130,109 @@ jobs:
                   "output_tokens": 160 + (i * 13) % 420,
                   "service_tier": "standard",
               }
-        
-        
+          
+          
           def write_jsonl(path, records):
               path.parent.mkdir(parents=True, exist_ok=True)
               with open(path, "w", encoding="utf-8", newline="\n") as f:
                   for rec in records:
                       f.write(dumps(rec) + "\n")
-        
-        
+          
+          
           def claude_records(agent, chat, nmessages, start, huge=False):
               sid = det_uuid(f"claude/{chat}/{'huge' if huge else 'chat'}")
               cwd = project_cwd(chat % 300)
               records = []
               prev = None
-              for i in range(nmessages):
-                  uid = det_uuid(f"claude/{chat}/{huge}/{i}")
+          
+              def add_record(produced, kind, content, model=None):
+                  nonlocal prev
+                  uid = det_uuid(f"claude/{chat}/{huge}/{produced}")
                   base = {"parentUuid": prev, "isSidechain": False, "userType": "external", "cwd": cwd,
                           "sessionId": sid, "version": "2.1.4", "gitBranch": "main", "uuid": uid,
-                          "timestamp": iso(start + i * 1000)}
+                          "timestamp": iso(start + produced * 1000)}
                   prev = uid
-                  long = i % 17 == 6
-                  text = filler("claude", chat, i, long)
-                  if i % 2 == 0:
-                      rec = {**base, "type": "user", "message": {"role": "user", "content": text}}
+                  if kind == "user":
+                      return {**base, "type": "user", "message": {"role": "user", "content": content}}
+                  return {**base, "type": "assistant", "requestId": "req_" + stable_token("claude", chat, produced),
+                          "message": {"id": "msg_" + stable_token("claude", chat, produced), "type": "message", "role": "assistant",
+                                      "model": model or ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"][chat % 3],
+                                      "content": content, "stop_reason": "end_turn", "stop_sequence": None,
+                                      "usage": usage(produced)}}
+          
+              produced = 0
+              step = 0
+              while produced < nmessages:
+                  make_tool_pair = step % 19 == 5 and produced + 2 <= nmessages
+                  if make_tool_pair:
+                      text = filler("claude", chat, step, False)
+                      call_id = "toolu_" + stable_token("claude", chat, step)
+                      records.append(add_record(produced, "assistant", [
+                          {"type": "text", "text": text},
+                          {"type": "tool_use", "id": call_id, "name": "Bash",
+                           "input": {"command": f"python3 check.py --case {step}", "description": "run the invented check"}}
+                      ]))
+                      produced += 1
+                      output = filler("claude", chat, step + 100000, True)
+                      records.append(add_record(produced, "user", [
+                          {"type": "tool_result", "tool_use_id": call_id, "content": output, "is_error": False}
+                      ]))
+                      produced += 1
                   else:
-                      content = [{"type": "text", "text": text}]
-                      if i % 19 == 5:
-                          content.append({"type": "tool_use", "id": "toolu_" + stable_token("claude", chat, i),
-                                          "name": "Bash", "input": {"command": f"python3 check.py --case {i}", "description": "run the invented check"}})
-                      rec = {**base, "type": "assistant", "requestId": "req_" + stable_token("claude", chat, i),
-                             "message": {"id": "msg_" + stable_token("claude", chat, i), "type": "message", "role": "assistant",
-                                         "model": ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"][chat % 3],
-                                         "content": content, "stop_reason": "end_turn", "stop_sequence": None,
-                                         "usage": usage(i)}}
-                  records.append(rec)
+                      text = filler("claude", chat, step, step % 17 == 6)
+                      if produced % 2 == 0:
+                          records.append(add_record(produced, "user", text))
+                      else:
+                          records.append(add_record(produced, "assistant", [{"type": "text", "text": text}]))
+                      produced += 1
+                  step += 1
               return sid, cwd, records
-        
-        
+          
+          
           def codex_records(agent, chat, nmessages, start, huge=False):
               sid = det_uuid(f"codex/{chat}/{'huge' if huge else 'chat'}")
               cwd = project_cwd(chat % 300)
+              model = ["gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex"][chat % 3]
               records = [{"timestamp": iso(start), "type": "session_meta",
-                          "payload": {"id": sid, "timestamp": iso(start), "cwd": cwd, "originator": "codex_cli_rs",
-                                      "cli_version": "0.162.1", "model": ["gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex"][chat % 3],
-                                      "model_provider": "openai", "source": "cli"}}]
-              # The meta record is not an archived message. The loop below writes exactly nmessages event records.
-              for i in range(nmessages):
-                  at = iso(start + (i + 1) * 1000)
-                  long = i % 17 == 6
-                  text = filler("codex", chat, i, long)
-                  if i % 2 == 0:
-                      item = {"id": f"item_{chat}_{i}", "type": "user_message", "content": text}
-                  elif i % 19 == 5:
-                      item = {"id": f"item_{chat}_{i}", "type": "command_execution",
-                              "command": f"python3 check.py --case {i}", "aggregated_output": text,
-                              "exit_code": 0, "stdout": text, "stderr": "", "status": "completed"}
+                          "payload": {"session_id": sid, "id": sid, "timestamp": iso(start), "cwd": cwd, "originator": "codex_cli_rs",
+                                      "cli_version": "0.180.0", "model_provider": "openai", "source": "cli"}},
+                         {"timestamp": iso(start + 1), "type": "turn_context", "payload": {"cwd": cwd, "model": model}}]
+              produced = 0
+              step = 0
+              while produced < nmessages:
+                  at = iso(start + (produced + 1) * 1000)
+                  make_tool_pair = step % 19 == 5 and produced + 2 <= nmessages
+                  if make_tool_pair:
+                      call_id = "call_" + stable_token("codex", chat, step)
+                      records.append({"timestamp": at, "type": "response_item",
+                                      "payload": {"type": "function_call", "name": "exec_command",
+                                                  "arguments": dumps({"cmd": f"python3 check.py --case {step}"}), "call_id": call_id}})
+                      produced += 1
+                      at = iso(start + (produced + 1) * 1000)
+                      output = filler("codex", chat, step + 100000, True)
+                      records.append({"timestamp": at, "type": "response_item",
+                                      "payload": {"type": "function_call_output", "call_id": call_id, "output": output}})
+                      produced += 1
                   else:
-                      item = {"id": f"item_{chat}_{i}", "type": "agent_message", "text": text}
-                  records.append({"timestamp": at, "type": "event_msg",
-                                  "payload": {"type": "item_completed", "item": item, "timestamp": at}})
-              records.append({"timestamp": iso(start + (nmessages + 1) * 1000), "type": "event_msg",
-                              "payload": {"type": "session_completed", "timestamp": iso(start + (nmessages + 1) * 1000)}})
+                      text = filler("codex", chat, step, step % 17 == 6)
+                      if produced % 2 == 0:
+                          payload = {"type": "user_message", "message": text, "images": None, "local_images": [], "text_elements": []}
+                      else:
+                          payload = {"type": "agent_message", "message": text}
+                      records.append({"timestamp": at, "type": "event_msg", "payload": payload})
+                      produced += 1
+                  step += 1
+              end_at = iso(start + (nmessages + 1) * 1000)
+              records.append({"timestamp": end_at, "type": "event_msg",
+                              "payload": {"type": "token_count", "info": {"total_token_usage": {
+                                  "input_tokens": 2000 + chat, "cached_input_tokens": chat % 100,
+                                  "output_tokens": 500 + chat % 300, "reasoning_output_tokens": 0,
+                                  "total_tokens": 2500 + chat}}}})
+              records.append({"timestamp": end_at, "type": "event_msg",
+                              "payload": {"type": "session_completed", "timestamp": end_at}})
               return sid, cwd, records
-        
-        
+          
+          
           def gemini_records(agent, chat, nmessages, start, huge=False):
               sid = det_uuid(f"gemini/{chat}/{'huge' if huge else 'chat'}")
               cwd = project_cwd(chat % 300)
@@ -204,8 +242,9 @@ jobs:
               for i in range(nmessages):
                   text = filler("gemini", chat, i, i % 17 == 6)
                   typ = "user" if i % 2 == 0 else "gemini"
+                  content = [{"text": text}] if typ == "user" else text
                   rec = {"id": det_uuid(f"gemini/{chat}/{huge}/{i}"), "timestamp": iso(start + (i + 1) * 1000),
-                         "type": typ, "content": text}
+                         "type": typ, "content": content}
                   if typ == "gemini":
                       rec["model"] = ["gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash"][chat % 3]
                       rec["tokens"] = {"input": 1000 + i % 500, "output": 180 + i % 300, "cached": i % 100,
@@ -219,14 +258,14 @@ jobs:
                                                "displayName": "Run Shell Command"}]
                   records.append(rec)
               return sid, cwd, phash, records
-        
-        
+          
+          
           def regular_plan():
               for agent in AGENTS:
                   for chat in range(COUNTS[agent]):
                       yield agent, chat
-        
-        
+          
+          
           def write_file_chat(job):
               agent, chat, nmessages, huge = job
               start = chat_start(agent, chat) if not huge else int((END - dt.timedelta(days=4)).timestamp() * 1000)
@@ -244,8 +283,8 @@ jobs:
               write_jsonl(path, records)
               return {"agent": agent, "chat": chat, "huge": huge, "native_id": sid, "path": str(path), "messages": nmessages,
                       "start": start, "cwd": cwd}
-        
-        
+          
+          
           def create_goose(home, entries):
               d = home / ".local" / "share" / "goose" / "sessions"
               d.mkdir(parents=True, exist_ok=True)
@@ -280,8 +319,8 @@ jobs:
                   entries.append({"agent": "goose", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
               conn.commit()
               conn.close()
-        
-        
+          
+          
           def create_opencode(home, entries):
               d = home / ".local" / "share" / "opencode"
               d.mkdir(parents=True, exist_ok=True)
@@ -309,8 +348,8 @@ jobs:
                   entries.append({"agent": "opencode", "chat": chat, "huge": False, "native_id": sid, "path": str(path), "messages": SQLITE_MESSAGES, "start": start, "cwd": cwd})
               conn.commit()
               conn.close()
-        
-        
+          
+          
           def append_live(home):
               manifest = json.loads((home / "heavy-manifest.json").read_text())
               item = next(e for e in manifest["sessions"] if e.get("append_target"))
@@ -329,8 +368,8 @@ jobs:
               with open(path, "a", encoding="utf-8", newline="\n") as f:
                   f.write(dumps(rec) + "\n")
               print(path)
-        
-        
+          
+          
           def generate(home, small=False):
               home.mkdir(parents=True, exist_ok=True)
               entries = []
@@ -365,8 +404,8 @@ jobs:
                           "expected_file_messages": sum(e["messages"] for e in entries)}
               (home / "heavy-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
               print(json.dumps({"home": str(home), "sessions": len(entries), "source_messages": manifest["expected_file_messages"]}))
-        
-        
+          
+          
           def main():
               p = argparse.ArgumentParser()
               p.add_argument("home")
@@ -378,8 +417,8 @@ jobs:
                   append_live(home)
               else:
                   generate(home, args.small)
-        
-        
+          
+          
           if __name__ == "__main__":
               main()
           MAKEPY
@@ -396,18 +435,18 @@ jobs:
           use std::path::{Path, PathBuf};
           use std::sync::Arc;
           use std::time::{Duration, Instant};
-        
+          
           type AnyResult<T> = Result<T, Box<dyn Error>>;
           const END_MS: i64 = 1_798_653_600_000;
           const HUGE_OFFSET: u32 = 19_800;
-        
+          
           fn main() {
               if let Err(e) = run() {
                   eprintln!("arm-scale: {e}");
                   std::process::exit(1);
               }
           }
-        
+          
           fn run() -> AnyResult<()> {
               let args: Vec<String> = std::env::args().collect();
               if args.len() < 4 {
@@ -434,17 +473,17 @@ jobs:
               }
               Ok(())
           }
-        
+          
           fn rss_mb() -> Option<f64> {
               let status = fs::read_to_string("/proc/self/status").ok()?;
               let kb = status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().nth(0)?.parse::<f64>().ok())?;
               Some(kb / 1024.0)
           }
-        
+          
           fn file_size(path: &Path) -> u64 {
               fs::metadata(path).map(|m| m.len()).unwrap_or(0)
           }
-        
+          
           fn timing(times: &[f64]) -> Value {
               let mut sorted = times.to_vec();
               sorted.sort_by(|a, b| a.total_cmp(b));
@@ -457,7 +496,7 @@ jobs:
                   "runs": times.len(),
               })
           }
-        
+          
           fn root_for(home: &Path, agent: &str) -> PathBuf {
               match agent {
                   "claude-code" => home.join(".claude/projects"),
@@ -468,7 +507,7 @@ jobs:
                   other => panic!("no root for {other}"),
               }
           }
-        
+          
           fn context_for(adapter: &orrery_adapters::AdapterDef, root: &Path) -> SourceContext {
               let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
               let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
@@ -480,7 +519,7 @@ jobs:
                   revision: 1,
               }
           }
-        
+          
           fn prepare_batch(archive: &Archive, batch: &mut ImportBatch) -> AnyResult<()> {
               let key = batch.source.key();
               if let Some(old) = archive.source_checkpoint(&key)? {
@@ -519,7 +558,7 @@ jobs:
               }
               Ok(())
           }
-        
+          
           fn import_agent(archive: &Arc<Archive>, home: &Path, agent_id: &str, env: &MockEnvironment) -> AnyResult<Value> {
               let adapter = get_builtin_adapter(agent_id).ok_or_else(|| format!("missing adapter {agent_id}"))?;
               archive.register_agent(&Agent {
@@ -538,7 +577,7 @@ jobs:
               let mut imported_sessions = 0u64;
               let mut batches_seen = 0u64;
               let mut failure: Option<String> = None;
-              let known = |_: &str| None;
+              let known = |key: &str| archive.source_checkpoint(key).ok().flatten();
               let mut take = |batches: Vec<ImportBatch>| {
                   if failure.is_some() {
                       return false;
@@ -591,7 +630,7 @@ jobs:
                   "rss_mb_after": rss_mb(),
               }))
           }
-        
+          
           fn import_all(home: &Path, archive_path: &Path) -> AnyResult<Value> {
               let started = Instant::now();
               let archive = Arc::new(Archive::open(archive_path)?);
@@ -619,7 +658,7 @@ jobs:
                   "rss_mb_after": rss_mb(),
               }))
           }
-        
+          
           fn load_sessions_all(archive: &Archive, filter: &SessionFilter, max: u32) -> AnyResult<Page<armillary_model::Session>> {
               let mut items = Vec::new();
               let mut total = 0u64;
@@ -637,11 +676,11 @@ jobs:
               }
               Ok(Page { items, total, limit: 200, offset: 0 })
           }
-        
+          
           fn search_json(hits: &orrery_archive::SearchHits) -> Value {
               json!({"newest_first": hits.newest_first, "hits": &hits.hits})
           }
-        
+          
           fn search_case(archive: &Archive, query: &str, filter: &SearchFilter, runs: usize) -> AnyResult<Value> {
               let mut times = Vec::new();
               let mut answer = None;
@@ -653,7 +692,7 @@ jobs:
               }
               Ok(json!({"timing": timing(&times), "answer": answer.unwrap_or(Value::Null)}))
           }
-        
+          
           fn sessions_case(archive: &Archive, filter: &SessionFilter, runs: usize) -> AnyResult<Value> {
               let mut times = Vec::new();
               let mut count = 0usize;
@@ -667,7 +706,7 @@ jobs:
               }
               Ok(json!({"timing": timing(&times), "loaded": count, "total": total}))
           }
-        
+          
           fn huge_session_id(home: &Path) -> AnyResult<String> {
               let manifest: Value = serde_json::from_slice(&fs::read(home.join("heavy-manifest.json"))?)?;
               let entry = manifest["sessions"].as_array().and_then(|sessions| {
@@ -678,7 +717,7 @@ jobs:
               let context = context_for(&adapter, &root_for(home, "claude-code"));
               Ok(stable_session_id(&context.store.id, native))
           }
-        
+          
           fn measure(home: &Path, archive_path: &Path) -> AnyResult<Value> {
               let mut open_times = Vec::new();
               let mut first_page_times = Vec::new();
@@ -695,7 +734,7 @@ jobs:
                   assert_eq!(page.limit, 50);
                   drop(archive);
               }
-        
+          
               let archive = Archive::open(archive_path)?;
               let rss_after_open = rss_mb();
               let project0 = "/Users/fictional-dev/projects/project-000".to_string();
@@ -718,7 +757,7 @@ jobs:
               for prefix in ["z", "zq", "zqx", "zqxr", "zqxra", "zqxrar", "zqxrare", "zqxraren", "zqxrarene", "zqxrarenee"] {
                   typing.insert(prefix.to_string(), search_case(&archive, prefix, &SearchFilter::default(), 5)?);
               }
-        
+          
               let mut almanac = Map::new();
               let filter_cases: Vec<(&str, SessionFilter)> = vec![
                   ("all", SessionFilter::default()),
@@ -737,7 +776,7 @@ jobs:
                   oldest_times.push(started.elapsed().as_secs_f64() * 1000.0);
                   assert!(page.items.len() <= 200);
               }
-        
+          
               let mut usage_times = Vec::new();
               let mut usage_answer = Value::Null;
               for _ in 0..5 {
@@ -746,7 +785,7 @@ jobs:
                   usage_times.push(started.elapsed().as_secs_f64() * 1000.0);
                   usage_answer = serde_json::to_value(&report)?;
               }
-        
+          
               let huge = huge_session_id(home)?;
               let mut folio_first = Vec::new();
               let mut folio_end = Vec::new();
@@ -775,7 +814,7 @@ jobs:
                   }
                   folio_all.push(started.elapsed().as_secs_f64() * 1000.0);
               }
-        
+          
               Ok(json!({
                   "archive_bytes": file_size(archive_path),
                   "open_core": {"timing": timing(&open_times), "rss_mb_each": open_rss},
@@ -797,7 +836,7 @@ jobs:
                   "rss_mb_end": rss_mb(),
               }))
           }
-        
+          
           fn update_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
               let archive = Arc::new(Archive::open(archive_path)?);
               let _priority = archive.prioritize_import();
@@ -835,7 +874,7 @@ jobs:
                   "rss_mb_after": rss_mb(),
               }))
           }
-        
+          
           fn remove_one(home: &Path, archive_path: &Path) -> AnyResult<Value> {
               let archive = Archive::open(archive_path)?;
               let huge = huge_session_id(home)?;
@@ -872,7 +911,7 @@ jobs:
                   "rss_mb_after": rss_mb(),
               }))
           }
-        
+          
           fn fingerprint(home: &Path, archive_path: &Path) -> AnyResult<Value> {
               let archive = Archive::open(archive_path)?;
               let project0 = "/Users/fictional-dev/projects/project-000".to_string();
