@@ -46,6 +46,8 @@ function getKindLabel(kind: string): string {
       return "IDE Agents";
     case "cloud":
       return "Cloud Agents";
+    case "export":
+      return "Export files";
     case "ide_extension":
       return "IDE Extensions";
     case "tui":
@@ -498,7 +500,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const kindCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const agent of agents) {
-      if (matches(agent, "kind")) {
+      if (agent.kind !== "export" && matches(agent, "kind")) {
         const k = agent.kind.toLowerCase();
         counts[k] = (counts[k] ?? 0) + 1;
       }
@@ -573,7 +575,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
         <div className="fg-head-side">
           {loaded && (
             <FigureGroup className="view-figures" aria-label="Registry summary">
-              <Figure value={agents.length} label="agents" />
+              <Figure value={agents.filter((a) => a.kind !== "export").length} label="agents" />
               <Figure value={installedCount} label="installed" tone="success" />
             </FigureGroup>
           )}
@@ -674,7 +676,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
         </div>
 
         <div className="fg-chips" role="group" aria-label="Kind">
-          {kinds.map((kind) => (
+          {kinds.filter((kind) => kind !== "export").map((kind) => (
             <FilterChip
               key={kind}
               label={getKindChipLabel(kind)}
@@ -750,7 +752,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                       if (e.target === e.currentTarget) setFocusedId(agent.id);
                     }}
                     onKeyDown={(e) => handleCardKeyDown(e, agent.id, agent.docs_url)}
-                    aria-label={`${agent.name} by ${agent.vendor}, ${agent.id.endsWith("-export") ? "export file, not watched" : agent.installed ? "installed" : "not installed"}`}
+                    aria-label={`${agent.name} by ${agent.vendor}, ${agent.kind === "export" ? "export file, not watched" : agent.installed ? "installed" : "not installed"}`}
                   >
                     <div className="fg-entry__row">
                       <Medallion family={agent.family} />
@@ -766,7 +768,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
                               <Mark tone="success" shape="dot">Installed</Mark>
                               {agent.version && <span className="fg-entry__version">{agent.version}</span>}
                             </>
-                          ) : agent.id.endsWith("-export") ? (
+                          ) : agent.kind === "export" ? (
                             <Mark tone="neutral" shape="ring">Export file</Mark>
                           ) : (
                             <Mark tone="neutral" shape="ring">Not on this Mac</Mark>

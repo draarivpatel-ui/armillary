@@ -31,7 +31,7 @@ impl ExportService {
             name: name.into(),
             vendor: vendor.into(),
             family: family.into(),
-            kind: "cloud".into(),
+            kind: "export".into(),
         }
     }
     pub fn store_namespace(self) -> &'static str {
@@ -65,6 +65,7 @@ pub struct ScanSummary {
     pub files: u32,
     pub conversations: u32,
     pub damaged: u32,
+    pub too_large: u32,
     pub other_answers: u32,
 }
 
@@ -117,18 +118,24 @@ pub fn scan_export(
         .and_then(|root| root.open(path))
         .map_err(|_| ExportError::plain("Armillary cannot open this file."))?;
     let before = source.metadata;
-    if before.len() > if ext == "zip" { 2 * GIB } else { GIB } {
+    if ext == "json" && before.len() > GIB {
         return Err(ExportError::plain(TOO_LARGE));
     }
     let mut summary = ScanSummary::default();
     let mut recognized = false;
+    let mut records = 0;
     let mut remaining = GIB;
     let mut scan = |input: &mut dyn Read| {
         summary.files += 1;
         read_array(input, &mut remaining, cancel, |bytes| {
-            if summary.conversations + summary.damaged >= 100_000 {
+            records += 1;
+            if records > 100_000 {
                 return Err(ExportError::plain(TOO_LARGE));
             }
+            let Some(bytes) = bytes else {
+                summary.too_large += 1;
+                return Ok(());
+            };
             let value = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
             let service = if value["mapping"].is_object() {
                 Some(ExportService::ChatGpt)
@@ -138,13 +145,21 @@ pub fn scan_export(
                 None
             };
             recognized |= service.is_some();
+            if value["mapping"].as_object().is_some_and(|m| m.is_empty())
+                || value["chat_messages"].as_array().is_some_and(|m| m.is_empty())
+            {
+                return Ok(());
+            }
             let Some((service, parsed)) = service.and_then(|s| parse(s, &value).map(|chat| (s, chat))) else {
                 summary.damaged += 1;
                 return Ok(());
             };
+            summary.other_answers += parsed.other_answers;
+            if parsed.messages.is_empty() {
+                return Ok(());
+            }
             unchanged(path, &before)?;
             summary.conversations += 1;
-            summary.other_answers += parsed.other_answers;
             visit(ScannedConversation { service, parsed, raw_digest: digest(bytes), raw_len: bytes.len() as u64 })
         })
     };
@@ -153,13 +168,13 @@ pub fn scan_export(
         // lazily instead, keeping only the selected headers in numeric order.
         let mut archive =
             ZipIterable::try_new(source.file, Default::default()).map_err(|_| ExportError::plain(NOT_ZIP))?;
-        if archive.len() > 10_000 {
-            return Err(ExportError::plain(TOO_LARGE));
+        let crowded = || ExportError::plain("This ZIP has too many entries, so unzip it and choose the conversation JSON.");
+        if archive.len() > 250_000 {
+            return Err(crowded());
         }
         let files = archive.files().map_err(|_| ExportError::plain(NOT_ZIP))?;
         let mut chosen = Vec::new();
         let mut first = None;
-        let mut total = 0u64;
         let mut size = 0u64;
         for file in files.by_ref() {
             if cancel() {
@@ -167,13 +182,12 @@ pub fn scan_export(
             }
             let file = file.map_err(|_| ExportError::plain(NOT_ZIP))?;
             let start = file.central_header_start();
-            total = total.saturating_add(file.size());
-            if start - *first.get_or_insert(start) > 8 * 1024 * 1024 || total > 2 * GIB {
-                return Err(ExportError::plain(TOO_LARGE));
+            if start.saturating_sub(*first.get_or_insert(start)) > 64 * 1024 * 1024 {
+                return Err(crowded());
             }
             if let Some(n) = file.name().ok().and_then(|name| shard(&name)) {
                 size = size.saturating_add(file.size());
-                if size > GIB {
+                if chosen.len() >= 10_000 || size > GIB {
                     return Err(ExportError::plain(TOO_LARGE));
                 }
                 chosen.push((n, file));
@@ -196,7 +210,7 @@ pub fn scan_export(
         scan(&mut { source.file })?;
     }
     unchanged(path, &before)?;
-    if !recognized {
+    if !recognized && summary.too_large == 0 {
         return Err(ExportError::plain(NOT_EXPORT));
     }
     Ok(summary)

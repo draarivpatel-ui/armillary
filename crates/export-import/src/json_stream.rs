@@ -10,7 +10,7 @@ pub fn read_array(
     mut input: impl Read,
     remaining: &mut u64,
     cancel: &dyn Fn() -> bool,
-    mut visit: impl FnMut(&[u8]) -> Result<(), ExportError>,
+    mut visit: impl FnMut(Option<&[u8]>) -> Result<(), ExportError>,
 ) -> Result<(), ExportError> {
     let invalid = || ExportError::plain("The conversation list is incomplete or damaged.");
     let mut buffer = [0; 32 * 1024];
@@ -57,7 +57,7 @@ pub fn read_array(
                     if cancel() {
                         return Err(ExportError::cancelled());
                     }
-                    visit(if oversized { &[] } else { &item })?;
+                    visit((!oversized).then_some(item.as_slice()))?;
                     item.clear();
                     tokens = 0;
                     oversized = false;

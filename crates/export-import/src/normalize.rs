@@ -47,7 +47,7 @@ fn attachment(name: String, mime_type: Option<String>) -> ContentBlock {
     ContentBlock::Attachment { reference: name.clone(), label: Some(name), mime_type }
 }
 
-fn chatgpt_message(m: &Value) -> Option<ExportMessage> {
+fn chatgpt_message(m: &Value, before_tool: bool) -> Option<ExportMessage> {
     let role = m["author"]["role"].as_str()?;
     if !matches!(role, "user" | "assistant")
         || m["hidden"] == true
@@ -55,27 +55,48 @@ fn chatgpt_message(m: &Value) -> Option<ExportMessage> {
         || m["metadata"]["is_thinking_preamble_message"] == true
         || m["channel"] == "analysis"
         || m["recipient"].as_str().is_some_and(|to| to != "all")
+        || (role == "assistant" && m["recipient"].is_null() && before_tool)
     {
         return None;
     }
     let content = &m["content"];
     let mut blocks = Vec::new();
+    let files = m["metadata"]["attachments"].as_array().into_iter().flatten();
     match content["content_type"].as_str()? {
         "text" | "multimodal_text" => {
+            let mut named = HashSet::new();
+            let mut unnamed_ids = 0;
+            for file in files.clone().filter(|f| f["name"].as_str().is_some_and(|s| !s.is_empty())) {
+                if let Some(id) = file["id"].as_str() {
+                    named.insert(id);
+                } else if file["mime_type"].as_str().is_some_and(|s| s.starts_with("image/")) {
+                    unnamed_ids += 1;
+                }
+            }
             for part in content["parts"].as_array()? {
-                if let Some(text) = text(part) {
+                let body = if part["content_type"] == "audio_transcription" { &part["text"] } else { part };
+                if let Some(text) = text(body) {
                     blocks.push(ContentBlock::Text { text });
-                } else if part["asset_pointer"].is_string() || part["content_type"] == "image_asset_pointer" {
+                } else if part["content_type"] == "image_asset_pointer" {
+                    let id = part["asset_pointer"].as_str().and_then(|s| s.rsplit('/').next());
+                    if id.is_some_and(|id| named.contains(id)) {
+                        continue;
+                    }
+                    if unnamed_ids > 0 {
+                        unnamed_ids -= 1;
+                        continue;
+                    }
                     blocks.push(attachment("Image".into(), None));
                 }
             }
         }
-        "code" => {
+        // Assistant code records are tool requests. Visible Markdown code lives in text parts.
+        "code" if role == "user" => {
             blocks.push(ContentBlock::Code { code: text(&content["text"])?, language: text(&content["language"]) })
         }
         _ => return None,
     }
-    for file in m["metadata"]["attachments"].as_array().into_iter().flatten() {
+    for file in files {
         if let Some(name) = text(&file["name"]) {
             blocks.push(attachment(name, text(&file["mime_type"])));
         }
@@ -96,7 +117,7 @@ fn claude_message(m: &Value) -> Option<ExportMessage> {
     };
     let mut blocks = Vec::new();
     for part in m["content"].as_array().into_iter().flatten() {
-        if part["type"] == "text" {
+        if part["type"] == "text" || part["type"] == "voice_note" {
             if let Some(text) = text(&part["text"]) {
                 blocks.push(ContentBlock::Text { text });
             }
@@ -107,10 +128,17 @@ fn claude_message(m: &Value) -> Option<ExportMessage> {
             blocks.push(ContentBlock::Text { text });
         }
     }
+    let mut names = HashSet::new();
     for key in ["attachments", "files"] {
         for file in m[key].as_array().into_iter().flatten() {
-            if let Some(name) = text(&file["file_name"]) {
-                blocks.push(attachment(name, text(&file["file_type"])));
+            if let Some(name) = file["file_name"].as_str().filter(|s| !s.is_empty()) {
+                if names.insert(name) {
+                    blocks.push(attachment(name.into(), text(&file["file_type"])));
+                }
+            } else if role == "user" && key == "attachments" {
+                if let Some(text) = text(&file["extracted_content"]) {
+                    blocks.push(ContentBlock::Text { text });
+                }
             }
         }
     }
@@ -122,7 +150,11 @@ fn claude_message(m: &Value) -> Option<ExportMessage> {
     })
 }
 
-// Follow parent pointers, not timestamps or the ordering of siblings in the file.
+fn claude_root(parent: &str) -> bool {
+    matches!(parent, "00000000-0000-4000-8000-000000000000" | "00000000-0000-0000-0000-000000000000")
+}
+
+// Once a leaf is selected, only parent pointers determine the transcript.
 fn branch<'a>(nodes: &HashMap<&'a str, &'a Value>, leaf: &'a str, parent: &str) -> Option<Vec<&'a str>> {
     let mut path = Vec::new();
     let mut id = leaf;
@@ -132,11 +164,9 @@ fn branch<'a>(nodes: &HashMap<&'a str, &'a Value>, leaf: &'a str, parent: &str) 
         if path.len() > nodes.len() {
             return None;
         }
-        match &node[parent] {
+        match node.get(parent)? {
             Value::Null => break,
-            Value::String(p) if parent == "parent_message_uuid" && p == "00000000-0000-0000-0000-000000000000" => {
-                break
-            }
+            Value::String(p) if parent == "parent_message_uuid" && claude_root(p) => break,
             Value::String(p) => id = p,
             _ => return None,
         }
@@ -149,24 +179,63 @@ fn active_messages<'a>(
     nodes: HashMap<&'a str, &'a Value>,
     leaf: &'a str,
     parent: &str,
-    read: impl Fn(&Value) -> Option<ExportMessage>,
+    read: impl Fn(&str, &Value) -> Option<ExportMessage>,
 ) -> Option<(Vec<ExportMessage>, u32)> {
     let path = branch(&nodes, leaf, parent)?;
-    let messages = path.iter().filter_map(|id| read(nodes[id])).collect();
+    let messages = path.iter().filter_map(|id| read(id, nodes[id])).collect();
     let active: HashSet<_> = path.into_iter().collect();
     let other = nodes
         .into_iter()
-        .filter(|(id, node)| !active.contains(id) && read(node).is_some_and(|m| m.role == "assistant"))
+        .filter(|(id, node)| !active.contains(id) && read(id, node).is_some_and(|m| m.role == "assistant"))
         .count();
     Some((messages, other as u32))
+}
+
+fn claude_messages(v: &Value) -> Option<(Vec<ExportMessage>, u32)> {
+    let list = v["chat_messages"].as_array()?;
+    let selected = v.get("current_leaf_message_uuid").filter(|id| !id.is_null());
+    if selected.is_none() && list.iter().all(|m| m.get("parent_message_uuid").is_none()) {
+        return Some((list.iter().filter_map(claude_message).collect(), 0));
+    }
+    let mut nodes = HashMap::new();
+    let mut parents = HashSet::new();
+    for node in list {
+        let id = node["uuid"].as_str()?;
+        if id.is_empty() || claude_root(id) || nodes.insert(id, node).is_some() {
+            return None;
+        }
+        if let Some(parent) = node["parent_message_uuid"].as_str() {
+            parents.insert(parent);
+        }
+    }
+    let leaf = if let Some(id) = selected {
+        id.as_str()?
+    } else {
+        // Keep full timestamp precision for retries. Later file order breaks ties
+        // and decides between leaves when a time is absent.
+        let time = |m: &Value| chrono::DateTime::parse_from_rfc3339(m["created_at"].as_str()?).ok();
+        let latest = list.iter()
+            .filter(|m| !parents.contains(m["uuid"].as_str().unwrap_or_default()))
+            .reduce(|a, b| match (time(a), time(b)) {
+                (Some(x), Some(y)) if x > y => a,
+                _ => b,
+            })?;
+        latest["uuid"].as_str()?
+    };
+    active_messages(nodes, leaf, "parent_message_uuid", |_, m| claude_message(m))
 }
 
 pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversation> {
     let mut chat = match service {
         ExportService::ChatGpt => {
-            let nodes = v["mapping"].as_object()?.iter().map(|(id, n)| (id.as_str(), n)).collect();
-            let (messages, other_answers) =
-                active_messages(nodes, v["current_node"].as_str()?, "parent", |n| chatgpt_message(&n["message"]))?;
+            let mapping = v["mapping"].as_object()?;
+            let nodes = mapping.iter().map(|(id, n)| (id.as_str(), n)).collect();
+            // Some exports omit recipient. A tool result still identifies its request by parent.
+            let requests: HashSet<_> = mapping.values()
+                .filter(|n| n["message"]["author"]["role"] == "tool")
+                .filter_map(|n| n["parent"].as_str()).collect();
+            let (messages, other_answers) = active_messages(nodes, v["current_node"].as_str()?, "parent",
+                |id, n| chatgpt_message(&n["message"], requests.contains(id)))?;
             ParsedConversation {
                 native_id: text(&v["conversation_id"]).or_else(|| text(&v["id"]))?,
                 title: text(&v["title"]),
@@ -177,29 +246,7 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
             }
         }
         ExportService::Claude => {
-            let list = v["chat_messages"].as_array()?;
-            let (messages, other_answers) = if v.get("current_leaf_message_uuid").is_some() {
-                let leaf = v["current_leaf_message_uuid"].as_str()?;
-                let mut nodes = HashMap::new();
-                for node in list {
-                    if nodes.insert(node["uuid"].as_str()?, node).is_some() {
-                        return None;
-                    }
-                }
-                active_messages(nodes, leaf, "parent_message_uuid", claude_message)?
-            } else {
-                // Older flat exports have no leaf. Never merge sibling answers into one chat.
-                if list.iter().any(|node| node["parent_message_uuid"].is_string()) {
-                    for (i, node) in list.iter().enumerate() {
-                        match node["parent_message_uuid"].as_str() {
-                            None | Some("00000000-0000-0000-0000-000000000000") if i == 0 => {}
-                            Some(p) if i > 0 && list[i - 1]["uuid"] == p => {}
-                            _ => return None,
-                        }
-                    }
-                }
-                (list.iter().filter_map(claude_message).collect(), 0)
-            };
+            let (messages, other_answers) = claude_messages(v)?;
             ParsedConversation {
                 native_id: text(&v["uuid"])?,
                 title: text(&v["name"]),
@@ -211,9 +258,7 @@ pub(crate) fn parse(service: ExportService, v: &Value) -> Option<ParsedConversat
         }
     };
     let mut ids = HashSet::new();
-    if chat.messages.is_empty()
-        || chat.messages.iter().filter_map(|m| m.native_id.as_ref()).any(|id| !ids.insert(id))
-    {
+    if chat.messages.iter().filter_map(|m| m.native_id.as_ref()).any(|id| !ids.insert(id)) {
         return None;
     }
     chat.started_at = chat.started_at.or_else(|| chat.messages.iter().find_map(|m| m.at));

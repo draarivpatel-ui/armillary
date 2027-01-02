@@ -16,8 +16,10 @@ pub struct ImportResult {
     pub added: u32,
     pub existing: u32,
     pub grown: u32,
+    pub changed: u32,
     pub removed: u32,
     pub damaged: u32,
+    pub too_large: u32,
     pub other_answers: u32,
 }
 
@@ -64,19 +66,19 @@ fn store(
     }
     let mut chat = normalize::normalize(item.parsed, source.clone());
     if let Some(old) = &previous {
-        if archive.session_message_count(&id)? as usize >= chat.messages.len() {
-            result.existing += 1;
-            return Ok(());
-        }
-        // A longer but edited branch is not an extension. Keep the first transcript
-        // intact, including its original times when an export supplies them later.
+        // Compare the overlap before classifying even a shorter or same-length copy.
         let kept = archive.session_messages(&id)?;
+        let grows = chat.messages.len() > kept.len();
         for (before, now) in kept.into_iter().zip(&mut chat.messages) {
             if before.native_id != now.native_id || before.role != now.role || before.blocks != now.blocks {
-                result.existing += 1;
+                result.changed += 1;
                 return Ok(());
             }
             now.at = before.at;
+        }
+        if !grows {
+            result.existing += 1;
+            return Ok(());
         }
         chat.session.title = old.title.clone().or(chat.session.title);
         chat.session.started_at = old.started_at.or(chat.session.started_at);
@@ -128,6 +130,7 @@ pub fn import_export(
         Ok(())
     })?;
     result.damaged += summary.damaged;
+    result.too_large = summary.too_large;
     result.other_answers = summary.other_answers;
     Ok(result)
 }

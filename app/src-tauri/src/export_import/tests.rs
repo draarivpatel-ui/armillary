@@ -12,6 +12,10 @@ fn one_native_picker_at_a_time_and_only_with_consent() {
     let denied = import_with_picker(&archive, dir, || panic!("picker opened"), |_| {}).unwrap_err();
     assert_eq!(denied.code, "consent_required");
     write_consented(dir);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = import_with_picker(&archive, dir, || panic!("interrupted picker"), |_| {});
+    }));
+    assert!(panic.is_err());
     let attempt = import_with_picker(
         &archive,
         dir,

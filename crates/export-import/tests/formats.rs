@@ -67,6 +67,27 @@ fn retry_uses_the_newest_leaf_not_the_last_record() {
 }
 
 #[test]
+fn flat_lists_keep_file_order_and_broken_trees_do_not_guess() {
+    let (summary, chats) = scan(json!([
+        {"uuid":"flat","current_leaf_message_uuid":null,"chat_messages":[
+            {"uuid":"q","sender":"human","text":"first","created_at":"2026-09-03T00:00:00Z"},
+            {"uuid":"a","sender":"assistant","text":"second","created_at":"2026-09-02T00:00:00Z"}]},
+        {"uuid":"cycle","chat_messages":[
+            {"uuid":"q","sender":"human","text":"loop","parent_message_uuid":"a"},
+            {"uuid":"a","sender":"assistant","text":"loop","parent_message_uuid":"q"}]},
+        {"uuid":"fork","chat_messages":[
+            {"uuid":"q","sender":"human","text":"one","parent_message_uuid":null},
+            {"uuid":"a","sender":"assistant","text":"two","parent_message_uuid":"q"},
+            {"uuid":"q2","sender":"human","text":"revised","parent_message_uuid":null}]}
+    ]));
+    assert_eq!((summary.damaged, summary.other_answers, chats.len()), (1, 1, 2));
+    assert_eq!(chats[0].messages[0].blocks, [words("first")]);
+    assert_eq!(chats[0].messages[1].blocks, [words("second")]);
+    assert_eq!(chats[1].messages.len(), 1);
+    assert_eq!(chats[1].messages[0].blocks, [words("revised")]);
+}
+
+#[test]
 fn spoken_words_survive_both_directions_without_audio_labels() {
     let (_, chats) = scan(json!([{"id":"voice","current_node":"a","mapping":{
         "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[

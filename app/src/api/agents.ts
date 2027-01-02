@@ -45,7 +45,7 @@ export const EXPORT_SOURCES: AgentWithInstall[] = [
   { id: "chatgpt-export", name: "ChatGPT export", vendor: "OpenAI", family: "openai" },
   { id: "claude-export", name: "Claude export", vendor: "Anthropic", family: "anthropic" },
 ].map((agent) => ({
-  ...agent, kind: "cloud", installed: false, coverage: ["history"], data_paths: [], default_data_paths: [],
+  ...agent, kind: "export", installed: false, coverage: ["history"], data_paths: [], default_data_paths: [],
   detection_note: "Only files you choose. No folder is watched.",
 }));
 

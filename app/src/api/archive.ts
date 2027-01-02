@@ -971,8 +971,10 @@ export interface ExportImportResult {
   added: number;
   existing: number;
   grown: number;
+  changed: number;
   removed: number;
   damaged: number;
+  tooLarge: number;
   otherAnswers: number;
 }
 

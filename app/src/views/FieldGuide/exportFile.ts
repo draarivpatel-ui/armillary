@@ -17,9 +17,17 @@ function update(phase: State["phase"], note: string): State {
 }
 
 function resultLine(r: ExportImportResult) {
-  const removed = r.removed ? `, ${r.removed} kept removed` : "";
-  const answers = r.otherAnswers === 1 ? "1 other answer" : `${r.otherAnswers} other answers`;
-  return `${r.added} new, ${r.existing} already there, ${r.grown} grown, ${r.damaged} skipped as damaged${removed}, ${answers} left out.`;
+  const parts = [
+    r.added && `${r.added} new`,
+    r.existing && `${r.existing} already there`,
+    r.grown && `${r.grown} extended`,
+    r.changed && `${r.changed} changed (first copy kept)`,
+    r.removed && `${r.removed} kept removed`,
+    r.tooLarge && `${r.tooLarge} too large`,
+    r.damaged && `${r.damaged} could not be read`,
+    r.otherAnswers && `${r.otherAnswers} other ${r.otherAnswers === 1 ? "answer" : "answers"} left out`,
+  ].filter(Boolean);
+  return parts.length ? `${parts.join(", ")}.` : "No visible messages to import.";
 }
 
 export function useExportFile() {

@@ -103,7 +103,7 @@ fn claude_export_prefers_content_and_keeps_file_names_only() {
         "uuid":"claude-1","name":"Invented Claude chat","created_at":"2026-03-15T10:00:00.000000Z",
         "updated_at":"2026-03-15T10:05:00.000000Z","model":"claude-invented","current_leaf_message_uuid":"c2",
         "chat_messages":[
-            {"uuid":"c1","parent_message_uuid":"00000000-0000-0000-0000-000000000000","sender":"human","created_at":"2026-03-15T10:00:01.000000Z",
+            {"uuid":"c1","parent_message_uuid":"00000000-0000-4000-8000-000000000000","sender":"human","created_at":"2026-03-15T10:00:01.000000Z",
              "text":"fallback must not win","content":[{"type":"text","text":"Exact human words"},{"type":"thinking","thinking":"not shown"}],
              "attachments":[{"file_name":"notes.txt","file_size":10,"file_type":"text/plain","extracted_content":"do not copy"}]},
             {"uuid":"c2","parent_message_uuid":"c1","sender":"assistant","created_at":"2026-03-15T10:01:01.000000Z",
@@ -250,7 +250,7 @@ fn a_zip_without_conversations_gets_one_plain_sentence() {
 }
 
 #[test]
-fn too_many_headers_are_refused_even_when_names_repeat() {
+fn too_many_conversation_shards_are_refused_even_when_names_repeat() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.zip");
     let entries = vec![("conversations.json", b"[]".as_slice()); 10_001];
@@ -260,13 +260,29 @@ fn too_many_headers_are_refused_even_when_names_repeat() {
 }
 
 #[test]
+fn unused_media_do_not_spend_the_conversation_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.zip");
+    let json = serde_json::to_vec(&chatgpt_export()).unwrap();
+    let mut entries = vec![("media/audio", b"".as_slice()); 10_001];
+    entries.push(("conversations.json", &json));
+    let mut zip = zip_with(&entries);
+    // Unopened media claim more than 2 GiB. No large allocation in this fixture.
+    let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    zip[cd + 24..cd + 28].copy_from_slice(&3_000_000_000u32.to_le_bytes());
+    std::fs::write(&file, zip).unwrap();
+    let summary = scan_export(&file, &|| false, |_| Ok(())).unwrap();
+    assert_eq!((summary.files, summary.conversations), (1, 1));
+}
+
+#[test]
 fn incomplete_lineage_and_internal_only_blocks_never_become_transcripts() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("export.json");
     let list = serde_json::json!([
         {"uuid":"a","chat_messages":[{"uuid":"q","sender":"human","text":"question"},
             {"uuid":"r","parent_message_uuid":"absent","sender":"assistant","text":"reply"}]},
-        {"uuid":"b","current_leaf_message_uuid":null,"chat_messages":[{"sender":"human","text":"no leaf"}]},
+        {"uuid":"b","current_leaf_message_uuid":"absent","chat_messages":[{"uuid":"q","sender":"human","text":"no leaf"}]},
         {"uuid":"c","chat_messages":[{"sender":"assistant","text":"internal",
             "content":[{"type":"thinking","thinking":"internal"}]}]},
         {"uuid":"d","chat_messages":[{"sender":"human","text":"visible","content":[]}]}
@@ -277,7 +293,7 @@ fn incomplete_lineage_and_internal_only_blocks_never_become_transcripts() {
         Ok(())
     })
     .unwrap();
-    assert_eq!((summary.damaged, summary.conversations), (3, 1));
+    assert_eq!((summary.damaged, summary.conversations), (2, 1));
 }
 
 #[test]
@@ -316,7 +332,10 @@ fn damage_is_local_and_large_messages_keep_whitespace_and_escapes() {
         Ok(())
     })
     .unwrap();
-    assert_eq!((summary.conversations, summary.damaged), (1, 2));
+    assert_eq!((summary.conversations, summary.damaged, summary.too_large), (1, 1, 1));
+    std::fs::write(&file, format!("[{}]", item(&"x".repeat(8 * 1024 * 1024)))).unwrap();
+    let only = scan_export(&file, &|| false, |_| panic!("too large")).unwrap();
+    assert_eq!((only.damaged, only.too_large), (0, 1));
 }
 
 #[test]

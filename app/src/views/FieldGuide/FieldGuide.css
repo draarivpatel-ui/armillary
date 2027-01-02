@@ -56,25 +56,6 @@
   .fg-actions { justify-content: flex-start; }
 }
 
-@media (max-width: 700px) {
-  .app-shell:has(.rail-item--active[data-view-key="field-guide"]) {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-  .rail:has(.rail-item--active[data-view-key="field-guide"]) {
-    padding: var(--space-2) var(--space-3);
-    .rail__brand, .rail__rule, .rail__marker, .rail-item__key, .rail__version { display: none; }
-    .rail__nav { flex-direction: row; justify-content: space-between; }
-    .rail-item { justify-content: center; padding: var(--space-2); height: 44px; }
-    .rail-item__label { position: absolute; clip-path: inset(50%); }
-    .rail__foot { flex-flow: row wrap; align-items: center; padding: var(--space-2) 0 0; }
-    .rail__theme { width: auto; }
-  }
-  .stage:has(.view-layer[data-view="field-guide"]:not([inert])) { height: 100%; }
-  .view.field-guide { padding: var(--space-4); gap: var(--space-4); }
-  .fg-actions button { min-height: 44px; }
-}
-
 /* ---------- Toolbar: one quiet row ---------- */
 .fg-toolbar {
   display: flex;

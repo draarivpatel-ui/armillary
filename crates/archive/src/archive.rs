@@ -1598,7 +1598,7 @@ impl Archive {
         };
         let tools:u64=conn.query_row("SELECT count(*) FROM messages,json_each(messages.payload,'$.blocks') WHERE json_extract(json_each.value,'$.type')='tool_call'",[],|r|r.get::<_,i64>(0))? as u64;
         Ok(ArchiveStats {
-            agents: count("agents")?,
+            agents: count("agents WHERE kind <> 'export'")?,
             installs: count("installs")?,
             sessions: count("sessions")?,
             messages: count("messages")?,

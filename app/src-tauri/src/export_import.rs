@@ -4,7 +4,7 @@ use orrery_archive::Archive;
 use orrery_export_import::{import_export, ImportResult};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
@@ -20,7 +20,11 @@ pub fn import_with_picker(
     pick: impl FnOnce() -> Option<PathBuf>,
     progress: impl Fn(u32),
 ) -> Result<Option<ImportResult>, ApiError> {
-    let _guard = PICKER.try_lock().map_err(|_| ApiError::invalid("An export import is already running."))?;
+    let _guard = match PICKER.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err(ApiError::invalid("An export import is already running.")),
+    };
     let epoch = CANCEL.load(Ordering::SeqCst);
     let global = current_epoch();
     consent::require(data_dir)?;

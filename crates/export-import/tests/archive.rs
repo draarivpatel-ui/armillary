@@ -47,9 +47,12 @@ fn reordered_exports_grow_only_matching_prefixes_and_never_restore_removed_chats
     assert_eq!(full.len(), 2);
     assert_eq!(full[0], before[0]);
     assert_eq!(run(&db, &file, json!([a])).existing, 1);
+    let shorter_edit = run(&db, &file, json!([chat("a", "changed")]));
+    assert_eq!((shorter_edit.changed, shorter_edit.existing), (1, 0));
     longer["chat_messages"][0]["text"] = json!("edited");
+    assert_eq!(run(&db, &file, json!([longer])).changed, 1);
     longer["chat_messages"].as_array_mut().unwrap().push(json!({"uuid":"c","sender":"human","text":"tail"}));
-    assert_eq!(run(&db, &file, json!([longer])).existing, 1);
+    assert_eq!(run(&db, &file, json!([longer])).changed, 1);
     assert_eq!(db.session_messages(&id).unwrap(), full);
     assert!(db.remove_session(&id).unwrap());
     assert_eq!(run(&db, &file, json!([a])).removed, 1);

@@ -45,13 +45,13 @@ describe("chosen export imports", () => {
   });
 
   it("opens only on request and never passes a path to the core", async () => {
-    setup(() => ({ added: 2, existing: 1, grown: 3, removed: 1, damaged: 1, otherAnswers: 4 }));
+    setup(() => ({ added: 2, existing: 1, grown: 3, changed: 1, removed: 1, damaged: 1, tooLarge: 0, otherAnswers: 4 }));
     expect(shim?.calls.some((c) => c.command.startsWith("export_file"))).toBe(false);
     expect(screen.getByTestId("agent-card-chatgpt-export")).toHaveAccessibleName(/not watched/);
     expect(screen.getByTestId("agent-card-claude-export")).toHaveTextContent("not live");
     button().focus();
     await userEvent.keyboard("{Enter}");
-    const result = await screen.findByText(/2 new, 1 already there, 3 grown, 1 skipped as damaged, 1 kept removed, 4 other answers left out/);
+    const result = await screen.findByText("2 new, 1 already there, 3 extended, 1 changed (first copy kept), 1 kept removed, 1 could not be read, 4 other answers left out.");
     expect(result).toHaveAttribute("role", "status");
     expect(button()).toHaveFocus();
     expect(shim?.calls.filter((c) => c.command.startsWith("export_file"))).toEqual([{ command: "export_file_import", args: {} }]);
