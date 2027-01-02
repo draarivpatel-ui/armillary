@@ -1,6 +1,6 @@
 # Armillary privacy
 
-Version 0.1.15. Every statement below names where it comes from. Where something was not verified, it says so.
+Version 0.1.16. Every statement below names where it comes from. Where something was not verified, it says so.
 
 The short version: Armillary reads the history your AI agents already keep on your Mac, copies it into one archive file on your Mac, and shows it to you. The app itself makes no network requests and has no telemetry or analytics. Nothing is read until you say yes on the first-run screen.
 

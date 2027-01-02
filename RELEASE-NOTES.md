@@ -1,3 +1,15 @@
+# Armillary 0.1.16
+
+6 January 2027
+
+This release is for Apple silicon Macs. Download `Armillary-0.1.16.dmg` or `Armillary-0.1.16.app.zip` from the [v0.1.16 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.16). The app is unsigned and not notarized. See [Install](README.md#install) for the first time you open it.
+
+## What changed since 0.1.15
+
+- When no agent is seen and the live view is empty, Armillary checks old chats less often. A finished chat from an agent it cannot see, for example in a container, can take up to ten seconds to appear.
+- The live view loads a few chat titles at a time, and reloads one only when its chat changes.
+- While one chat is busy, Armillary no longer rereads your finished main Claude Code and Codex chats. Side chats, copies, other agents and moved Claude or Codex folders are read as before.
+
 # Armillary 0.1.15
 
 5 January 2027
