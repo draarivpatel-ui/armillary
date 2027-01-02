@@ -3,7 +3,8 @@
 .obs-date-range-control {
   position: relative;
   display: inline-block;
-  width: 216px;
+  /* Fits the widest range, "Mar 28, 2026 to May 26, 2028", on one line. Larger text wraps. */
+  width: 250px;
 }
 
 .obs-date-range-field {
