@@ -275,7 +275,9 @@ export const OrreryView: React.FC = () => {
                 selectedSession.agent_id,
                 selectedProject,
                 // a live session that is not archived yet has unknown turns (0 only sizes its planet)
-                selectedSession.archived === false ? "turns unknown" : `${selectedSession.turns} turns`,
+                selectedSession.archived === false
+                  ? "turns unknown"
+                  : `${selectedSession.turns} ${selectedSession.turns === 1 ? "turn" : "turns"}`,
               ]
                 .filter(Boolean)
                 .join("  ·  ")}

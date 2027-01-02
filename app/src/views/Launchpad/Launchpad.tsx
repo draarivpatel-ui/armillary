@@ -224,8 +224,16 @@ export const Launchpad: React.FC = () => {
         </div>
         {agentsLoaded && (
           <FigureGroup className="view-figures" aria-label="Summary">
-            <Figure value={installedCount} label="CLI agents installed" />
-            {sessions.length > 0 && <Figure value={sessions.length} label="terminals open" />}
+            <Figure
+              value={installedCount}
+              label={installedCount === 1 ? "CLI agent installed" : "CLI agents installed"}
+            />
+            {sessions.length > 0 && (
+              <Figure
+                value={sessions.length}
+                label={sessions.length === 1 ? "terminal open" : "terminals open"}
+              />
+            )}
           </FigureGroup>
         )}
       </header>

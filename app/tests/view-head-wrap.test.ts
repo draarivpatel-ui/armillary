@@ -32,4 +32,9 @@ describe("The view head at 200 percent text size", () => {
     const headRoomAt960Px = 960 - 232 - 80 - 24;
     expect(roomPx + widestRealFiguresPx).toBeLessThanOrEqual(headRoomAt960Px);
   });
+
+  it("keeps the Field Guide buttons at the edge when their side drops below the title", () => {
+    const fieldGuide = fs.readFileSync(path.resolve(__dirname, "../src/views/FieldGuide/FieldGuide.css"), "utf-8");
+    expect(fieldGuide).toMatch(/\.fg-head-side \{[^}]*margin-left:\s*auto/s);
+  });
 });
