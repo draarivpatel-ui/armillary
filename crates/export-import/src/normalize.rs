@@ -254,7 +254,9 @@ fn active_messages<'a>(
     let mut child_keys = HashMap::new();
     for (&id, &node) in &nodes {
         if let Some(parent_id) = node.get(parent).and_then(Value::as_str) {
-            child_keys.entry(parent_id).or_insert(id);
+            // The map has no order. The smallest id keeps the count the same in every run.
+            let child = child_keys.entry(parent_id).or_insert(id);
+            *child = (*child).min(id);
         }
     }
     for (&id, &node) in &nodes {

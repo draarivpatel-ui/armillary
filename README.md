@@ -37,7 +37,7 @@ There are two themes (night, and a light "Day almanac") and a **first run**: an 
 
 ### Bringing in ChatGPT and Claude chats
 
-In the Field Guide, choose **Import an export file** and pick the conversations ZIP or its `conversations.json`. For a Claude download with a manifest, pick `conversations-000.zip`, not the manifest. Search or filter by **ChatGPT export** or **Claude export**.
+In the Field Guide, choose **Import an export file** and pick the conversations ZIP or its `conversations.json`. For a Claude download with a manifest, pick `conversations-000.zip` and any other conversations ZIP in its list, one at a time, not the manifest. Search or filter by **ChatGPT export** or **Claude export**.
 
 Armillary saves one branch per chat, not every retry. You can cancel and choose the file again. Matching chats can grow, edited copies do not replace the original and removed chats stay removed. [What gets saved and what gets left out](docs/export-import.md)
 

@@ -50,12 +50,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 1010px) {
-  .field-guide .view-head { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
-  .fg-head-side { align-items: flex-start; }
-  .fg-actions { justify-content: flex-start; }
-}
-
 /* ---------- Toolbar: one quiet row ---------- */
 .fg-toolbar {
   display: flex;

@@ -2,7 +2,7 @@
 
 For personal accounts on the web, request a download in [ChatGPT](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data) under Settings > Data controls > Export data, or in [Claude](https://support.claude.com/en/articles/9450526-export-your-claude-data) under Settings > Privacy > Export data.
 
-In the Field Guide, choose **Import an export file**. If Claude sends a manifest, download `conversations-000.zip` from its list and pick that ZIP, not the manifest. Armillary never follows download links.
+In the Field Guide, choose **Import an export file**. If Claude sends a manifest, download `conversations-000.zip` from its list and pick that ZIP, not the manifest. If the list has more than one conversations ZIP, pick each one, one at a time. Armillary never follows download links.
 
 Choose one ZIP or one JSON file at a time. A ZIP can hold `conversations.json` or numbered parts such as `conversations-000.json`. If one ZIP contains another, take out the conversations ZIP first.
 
