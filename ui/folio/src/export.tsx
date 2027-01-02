@@ -73,6 +73,10 @@ export function modelLabel(session: Pick<Session, "model">): string {
   return session.model === null || session.model === "" ? "model unknown" : session.model;
 }
 
+export function turnsWord(turns: number): string {
+  return turns === 1 ? "turn" : "turns";
+}
+
 export function tokensLabel(session: Pick<Session, "tokens_in" | "tokens_out">): string {
   if (session.tokens_in === null || session.tokens_out === null) return "tokens unknown";
   return `${session.tokens_in.toLocaleString("en-US")} in / ${session.tokens_out.toLocaleString("en-US")} out`;
@@ -190,7 +194,7 @@ function usageLine(session: NormalizedSession["session"]): string {
     `**model** ${modelLabel(session)}`,
     `**agent** ${agentLabel(session.agent_id)}`,
     tokensLabel(session),
-    `${session.turns} turns`,
+    `${session.turns} ${turnsWord(session.turns)}`,
     formatDuration(session.started_at, session.ended_at, session.status),
   ].join(" . ");
 }
@@ -332,9 +336,9 @@ async function renderArticleHtmlProgressively(prepared: PreparedHtml): Promise<s
 
 function renderPageHtml(prepared: PreparedHtml, articleHtml: string): string {
   const { source, theme } = prepared;
-  const meta = `${agentLabel(source.session.agent_id)} . ${modelLabel(source.session)} . ${source.session.turns} turns`;
+  const meta = `${agentLabel(source.session.agent_id)} . ${modelLabel(source.session)} . ${source.session.turns} ${turnsWord(source.session.turns)}`;
   const duration = formatDuration(source.session.started_at, source.session.ended_at, source.session.status);
-  return `<div class="folio-shell folio-shell--no-rail" data-theme="${theme}"><header class="folio-head"><div><h1 class="folio-head__title">${escapeHtmlText(titleLabel(source.session))}</h1><p class="folio-head__meta">${escapeHtmlText(meta)}</p></div></header><article class="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">${articleHtml}</article><footer class="folio-foot" role="contentinfo"><span class="folio-foot__model">${escapeHtmlText(modelLabel(source.session))}</span><span class="folio-foot__count">${escapeHtmlText(tokensLabel(source.session))}</span><span class="folio-foot__item">${escapeHtmlText(`${source.session.turns} turns`)}</span><span class="folio-foot__item">${escapeHtmlText(duration)}</span></footer></div>`;
+  return `<div class="folio-shell folio-shell--no-rail" data-theme="${theme}"><header class="folio-head"><div><h1 class="folio-head__title">${escapeHtmlText(titleLabel(source.session))}</h1><p class="folio-head__meta">${escapeHtmlText(meta)}</p></div></header><article class="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">${articleHtml}</article><footer class="folio-foot" role="contentinfo"><span class="folio-foot__model">${escapeHtmlText(modelLabel(source.session))}</span><span class="folio-foot__count">${escapeHtmlText(tokensLabel(source.session))}</span><span class="folio-foot__item">${escapeHtmlText(`${source.session.turns} ${turnsWord(source.session.turns)}`)}</span><span class="folio-foot__item">${escapeHtmlText(duration)}</span></footer></div>`;
 }
 
 function htmlDocument(prepared: PreparedHtml, page: string): string {

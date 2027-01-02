@@ -128,10 +128,13 @@ export const Switchboard: React.FC<SwitchboardProps> = ({ initialSnapshot }) => 
         </div>
         <FigureGroup className="view-figures" aria-label="Summary">
           <Figure value={snapshot.agents.length} label="agents" />
-          <Figure value={snapshot.serverMatrix.length} label="MCP servers" />
+          <Figure
+            value={snapshot.serverMatrix.length}
+            label={snapshot.serverMatrix.length === 1 ? "MCP server" : "MCP servers"}
+          />
           <Figure
             value={differing}
-            label="differ"
+            label={differing === 1 ? "differs" : "differ"}
             tone={differing > 0 ? "gilt" : "default"}
             title="Servers whose configuration differs across agents"
           />

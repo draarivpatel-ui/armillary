@@ -17,6 +17,7 @@ import {
   modelLabel,
   titleLabel,
   tokensLabel,
+  turnsWord,
   type ExportFormat,
   type ExportResult,
   type ExportSaveAnswer,
@@ -431,7 +432,7 @@ export function Folio(props: FolioProps) {
           >
             {title}
           </h1>
-          <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${session.turns === 1 ? "turn" : "turns"}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
+          <p className="folio-head__meta">{`${modelLabel(session)}  \u00B7  ${session.turns} ${turnsWord(session.turns)}  \u00B7  ${plan.blocks.length} ${plan.blocks.length === 1 ? "block" : "blocks"}`}</p>
         </div>
         <FindBar
           query={query}
@@ -557,7 +558,7 @@ export function Folio(props: FolioProps) {
           </span>
         )}
         <span className="folio-foot__item">
-          <span className="folio-foot__figure">{session.turns}</span> turns
+          <span className="folio-foot__figure">{session.turns}</span> {turnsWord(session.turns)}
         </span>
         <span className="folio-foot__item">{agentLabel(session.agent_id)}</span>
         <span className="folio-foot__item">{formatDuration(session.started_at, session.ended_at, session.status)}</span>

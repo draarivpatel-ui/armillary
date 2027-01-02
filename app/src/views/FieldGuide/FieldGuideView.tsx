@@ -358,7 +358,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
         return;
       }
       setIsImporting(true);
-      setImportProgress(`Importing ${p.agentId} (${p.sessionsImported} of ${p.sessionsKnown} sessions)`);
+      setImportProgress(`Importing ${p.agentId} (${p.sessionsImported} of ${p.sessionsKnown} ${p.sessionsKnown === 1 ? "session" : "sessions"})`);
       setImportFraction(p.sessionsKnown > 0 ? Math.min(1, p.sessionsImported / p.sessionsKnown) : null);
     }).then(
       (off) => {

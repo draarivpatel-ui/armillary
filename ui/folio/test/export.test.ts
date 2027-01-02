@@ -22,6 +22,15 @@ it.each([["chatgpt-export", "ChatGPT export"], ["claude-export", "Claude export"
   },
 );
 
+it.each([[1, "1 turn"], [2, "2 turns"]])("writes %i as %s in the reader and both exports", (turns, label) => {
+  const chat = { ...refactor, session: { ...refactor.session, turns } };
+  renderFolio(chat);
+  for (const text of [screen.getByRole("group", { name: "Session details" }).textContent, exportMarkdown(chat), exportHtml(chat)]) {
+    expect(text).toContain(label);
+    expect(text).not.toContain("1 turns");
+  }
+});
+
 const toolOnly = {
   ...refactor,
   messages: [],

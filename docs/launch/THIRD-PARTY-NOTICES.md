@@ -6,7 +6,7 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
-Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version. Checked again on 2026-12-30 for the joined Tauri and session export change: Tauri and its runtime moved to the 2.13 line, the dialog and filesystem plugins were added for the native save panel, and their dependency versions moved with them. The save panel also brought rfd. Eight further crate versions were added: newer block-buffer, cpufeatures, crypto-common, digest and sha2 copies beside their older ones, plus const-oid, hybrid-array and objc2-uniform-type-identifiers. The old bitflags 1.3.2 and png 0.17.16 copies no longer ship. The licence files of the replacement versions are the same as before, apart from copyright years and added RustCrypto attribution lines in the new digest and sha2 copies. Checked again on 2026-12-30 for version 0.1.11: no package was added, removed or moved to another version. Checked again on 2026-12-31 for version 0.1.12: no package was added, removed or moved to another version. For version 0.1.13 (2027-01-03), the packages that ship in the app are unchanged. Only the tests use the updated ws package. For versions 0.1.14 (2027-01-04), 0.1.15 (2027-01-05) and 0.1.16 (2027-01-06), the packages that ship in the app are unchanged. Checked again on 2027-01-07 for version 0.2.0: the export file import added zip 9.10.1, constant_time_eq 0.6.2, typed-path 0.13.0, zeroize 1.9.2, zeroize_derive 1.5.0 and zlib-rs 0.6.8, with nix 0.32.0 beside the existing nix 0.28.0; base64 moved to the already listed 0.23.1 copy only, so base64 0.21.7 and swift-rs 1.0.9 no longer ship; cfg_aliases 0.2.2 is in the lock file but does not ship in the macOS app.
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version. Checked again on 2026-12-30 for version 0.1.10: no package was added, removed or moved to another version. Checked again on 2026-12-30 for the joined Tauri and session export change: Tauri and its runtime moved to the 2.13 line, the dialog and filesystem plugins were added for the native save panel, and their dependency versions moved with them. The save panel also brought rfd. Eight further crate versions were added: newer block-buffer, cpufeatures, crypto-common, digest and sha2 copies beside their older ones, plus const-oid, hybrid-array and objc2-uniform-type-identifiers. The old bitflags 1.3.2 and png 0.17.16 copies no longer ship. The licence files of the replacement versions are the same as before, apart from copyright years and added RustCrypto attribution lines in the new digest and sha2 copies. Checked again on 2026-12-30 for version 0.1.11: no package was added, removed or moved to another version. Checked again on 2026-12-31 for version 0.1.12: no package was added, removed or moved to another version. For version 0.1.13 (2027-01-03), the packages that ship in the app are unchanged. Only the tests use the updated ws package. For versions 0.1.14 (2027-01-04), 0.1.15 (2027-01-05) and 0.1.16 (2027-01-06), the packages that ship in the app are unchanged. Checked again on 2027-01-07 for version 0.2.0: the export file import added zip 9.10.1, constant_time_eq 0.6.2, typed-path 0.13.0, zeroize 1.9.2, zeroize_derive 1.5.0 and zlib-rs 0.6.8, with nix 0.32.0 beside the existing nix 0.28.0. cfg_aliases 0.2.2 is in the lock file but does not ship in the macOS app.
 
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
@@ -14,7 +14,7 @@ Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crat
 
 Where a package offers a choice of licences (for example "MIT OR Apache-2.0"), Armillary takes it under the first one it offers in this order of preference, MIT, Apache-2.0, Zlib, BSD-3-Clause, BSD-2-Clause, 0BSD, Unlicense, CC0-1.0, MIT-0. Where a package requires several licences together ("AND"), all of them are listed and honoured.
 
-In total there are 254 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 227, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 5, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 2.
+In total there are 256 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 229, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 5, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 2.
 
 The Rust standard library is also compiled into the app. It is part of the Rust project and is offered under MIT OR Apache-2.0, and Armillary uses it under MIT (see the MIT text at the end). Copyright is held by the Rust project developers.
 
@@ -92,6 +92,14 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Used under: MIT
 - Source: https://github.com/dtolnay/anyhow
 - No copyright line in its licence files. The package lists its authors as David Tolnay.
+
+### base64 0.21.7 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/marshallpierce/rust-base64
+- Copyright notices from its licence files:
+  - Copyright (c) 2015 Alice Maz
 
 ### base64 0.23.1 (Rust crate)
 
@@ -1597,6 +1605,15 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright (c) 2015 Danny Guo
   - Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>
   - Copyright (c) 2018 Akash Kurdekar
+
+### swift-rs 1.0.9 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/Brendonovich/swift-rs
+- Copyright notices from its licence files:
+  - Copyright 2023 The swift-rs developers
+  - Copyright (c) 2023 The swift-rs Developers
 
 ### syn 2.0.119 (Rust crate)
 
