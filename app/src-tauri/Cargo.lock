@@ -2334,6 +2334,7 @@ dependencies = [
  "objc2-web-kit",
  "orrery-adapters",
  "orrery-archive",
+ "orrery-export-import",
  "portable-pty",
  "rusqlite",
  "serde",
@@ -2357,6 +2358,19 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "orrery-export-import"
+version = "0.1.0"
+dependencies = [
+ "armillary-model",
+ "chrono",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "tempfile",
 ]
 
 [[package]]

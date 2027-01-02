@@ -967,6 +967,65 @@ export async function searchHits(query: string, filter?: SearchFilter): Promise<
   return (await searchPage(query, filter)).items;
 }
 
+
+export interface ExportFilePreview {
+  path: string;
+  fileName: string;
+  service: "chatgpt" | "claude";
+  serviceName: string;
+  conversations: number;
+  newConversations: number;
+  firstAt?: number | null;
+  lastAt?: number | null;
+  damaged: number;
+  branchMessages: number;
+  files: number;
+}
+
+export interface ExportFilePreviewAnswer {
+  status: "preview" | "cancelled";
+  preview?: ExportFilePreview;
+}
+
+export interface ExportImportResult {
+  status: string;
+  service: "chatgpt" | "claude";
+  serviceName: string;
+  conversations: number;
+  storedConversations: number;
+  branchSessions: number;
+  branchMessages: number;
+  damaged: number;
+  batches: number;
+}
+
+export interface ExportImportProgress {
+  phase: string;
+  service?: string | null;
+  conversations: number;
+  storedConversations: number;
+  damaged: number;
+}
+
+/** Choose one ChatGPT or Claude export in the system file window and read its preview. Needs a core. */
+export async function exportFilePreview(): Promise<ExportFilePreviewAnswer> {
+  return call<ExportFilePreviewAnswer>("export_file_preview");
+}
+
+/** Import the export file whose preview the core just made. Progress arrives on onExportImportProgress. */
+export async function importExportFile(path: string): Promise<ExportImportResult> {
+  return call<ExportImportResult>("export_file_import", { path });
+}
+
+/** Ask the running export-file import to stop. */
+export async function cancelExportFileImport(): Promise<void> {
+  return call<void>("export_file_import_cancel");
+}
+
+export function onExportImportProgress(handler: (progress: ExportImportProgress) => void): Promise<Unsubscribe> {
+  return subscribe<ExportImportProgress>("export-import:progress", handler);
+}
+
 /** Run an import now (all agents, or one). Progress arrives on onImportProgress. Needs a core. */
 export async function importNow(agentId?: string | null): Promise<ImportSummary> {
   return call<ImportSummary>("import_now", { agentId: agentId ?? null });

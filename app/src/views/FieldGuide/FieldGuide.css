@@ -41,6 +41,65 @@
   color: var(--color-dust);
 }
 
+
+/* ---------- Chosen export preview and import ---------- */
+.fg-export {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-4) 0;
+  border-top: var(--border-hairline);
+  border-bottom: var(--border-hairline);
+}
+
+.fg-export__main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.fg-export__title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--color-star);
+}
+
+.fg-export__line,
+.fg-export__detail {
+  margin: 0;
+  font-size: var(--text-base);
+  line-height: 1.45;
+  color: var(--color-dust);
+}
+
+.fg-export__detail {
+  font-size: var(--text-sm);
+}
+
+.fg-export__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .fg-export {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .fg-export__actions {
+    justify-content: flex-start;
+  }
+}
+
 /* ---------- Toolbar: one quiet row ---------- */
 .fg-toolbar {
   display: flex;

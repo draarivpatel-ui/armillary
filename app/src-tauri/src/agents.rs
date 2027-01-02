@@ -115,6 +115,42 @@ pub fn load_builtin_specs() -> Vec<AdapterDef> {
     specs
 }
 
+
+fn export_source_entries() -> Vec<AgentEntry> {
+    vec![
+        AgentEntry {
+            id: "chatgpt-export".into(),
+            name: "ChatGPT export".into(),
+            vendor: "OpenAI".into(),
+            family: "openai".into(),
+            kind: "cloud".into(),
+            installed: false,
+            version: None,
+            data_paths: vec![],
+            default_data_paths: vec![],
+            coverage: vec!["history".into()],
+            docs_url: Some("https://help.openai.com/".into()),
+            homepage: Some("https://chatgpt.com/".into()),
+            detection_note: Some("Import a downloaded export file from the button above.".into()),
+        },
+        AgentEntry {
+            id: "claude-export".into(),
+            name: "Claude export".into(),
+            vendor: "Anthropic".into(),
+            family: "anthropic".into(),
+            kind: "cloud".into(),
+            installed: false,
+            version: None,
+            data_paths: vec![],
+            default_data_paths: vec![],
+            coverage: vec!["history".into()],
+            docs_url: Some("https://support.claude.com/".into()),
+            homepage: Some("https://claude.ai/".into()),
+            detection_note: Some("Import a downloaded export file from the button above.".into()),
+        },
+    ]
+}
+
 pub fn agents_list_with_env(
     env: &dyn Environment,
     fs: &dyn FileSystem,
@@ -153,6 +189,7 @@ pub fn agents_list_with_env(
         });
     }
 
+    entries.extend(export_source_entries());
     Ok(entries)
 }
 
