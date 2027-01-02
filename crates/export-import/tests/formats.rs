@@ -58,17 +58,24 @@ fn interactive_reply_uses_readable_markdown_not_widget_code() {
 }
 
 #[test]
-fn only_complete_assistant_citations_are_removed() {
+fn complete_assistant_entities_use_their_name_and_highlight_marks_go() {
     let cite = "\u{e200}cite\u{e202}turn0search3\u{e202}turn2news1\u{e201}";
     let file = "\u{e200}filecite\u{e202}turn1file0\u{e201}";
-    let other = "\u{e200}entity\u{e202}[\"place\",\"Lake\"]\u{e201}\u{e200}cite\u{e202}unfinished";
+    let entity = "\u{e200}entity\u{e202}[\"place\",\"Lake\",{\"extra\":true}]\u{e201}";
+    let short_entity = "\u{e200}entity\u{e202}[\"place\"]\u{e201}";
+    let unfinished = "\u{e200}entity\u{e202}[\"place\",\"Mars\"]";
+    let highlighted = "\u{e203}ringed\u{e204}";
+    let user_text = format!("{cite}{entity}{highlighted}");
     let (_, chats) = scan(json!([{"id":"sources","current_node":"a","mapping":{
-        "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":[cite]}}},
+        "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":[user_text.clone()]}}},
         "a":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text",
-            "parts":[format!("A{cite}{file} B\n{other}"),cite]}}}
+            "parts":[format!("A{cite}{file} B\n{entity} near {highlighted}\n{short_entity}\n{unfinished}"),cite]}}}
     }}]));
-    assert_eq!(chats[0].messages[0].blocks, [words(cite)]);
-    assert_eq!(chats[0].messages[1].blocks, [words(&format!("A B\n{other}"))]);
+    assert_eq!(chats[0].messages[0].blocks, [words(&user_text)]);
+    assert_eq!(
+        chats[0].messages[1].blocks,
+        [words(&format!("A B\nLake near ringed\n{short_entity}\n{unfinished}"))]
+    );
 }
 
 #[test]
@@ -237,15 +244,38 @@ fn ordinary_text_objects_and_voice_notes_survive_while_flagged_progress_notes_do
 }
 
 #[test]
-fn thinking_is_not_evidence_that_the_previous_answer_was_a_progress_note() {
+fn thinking_after_a_text_marks_it_as_a_progress_note() {
     let (_, chats) = scan(json!([{"id":"runs","current_node":"b","mapping":{
         "a":{"parent":null,"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["First"]}}},
         "t":{"parent":"a","message":{"author":{"role":"assistant"},"content":{"content_type":"reasoning_recap"}}},
         "b":{"parent":"t","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Second"]}}},
         "tool":{"parent":"a","message":{"author":{"role":"tool"},"content":{"content_type":"execution_output"}}}
     }}]));
+    assert_eq!(chats[0].messages.len(), 1);
+    assert_eq!(chats[0].messages[0].blocks, [words("Second")]);
+
+    let (_, control) = scan(json!([{"id":"control","current_node":"u","mapping":{
+        "a":{"parent":null,"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Visible"]}}},
+        "u":{"parent":"a","message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["thanks"]}}},
+        "tool":{"parent":"a","message":{"author":{"role":"tool"},"content":{"content_type":"execution_output"}}}
+    }}]));
+    assert_eq!(control[0].messages.len(), 2);
+    assert_eq!(control[0].messages[0].blocks, [words("Visible")]);
+}
+
+#[test]
+fn other_branch_notes_and_requests_are_not_counted_as_answers() {
+    let (summary, chats) = scan(json!([{"id":"branches","current_node":"final","mapping":{
+        "q":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["draw"]}}},
+        "final":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Chosen"]}}},
+        "note":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["checking"]}}},
+        "think":{"parent":"note","message":{"author":{"role":"assistant"},"content":{"content_type":"thoughts"}}},
+        "request":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["I will run it"]}}},
+        "tool":{"parent":"request","message":{"author":{"role":"tool"},"content":{"content_type":"execution_output"}}},
+        "alternative":{"parent":"q","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Alternative"]}}}
+    }}]));
     assert_eq!(chats[0].messages.len(), 2);
-    assert_eq!(chats[0].messages[0].blocks, [words("First")]);
+    assert_eq!(summary.other_answers, 1);
 }
 
 #[test]

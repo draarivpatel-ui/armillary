@@ -50,6 +50,18 @@ describe("chosen export imports", () => {
     expect(await screen.findByText("3,000 new chats, 12 removed chats left out, 1,001 other answers left out.")).toHaveAttribute("role", "status");
   });
 
+  it("says when two chats got new messages", async () => {
+    setup(() => ({ added: 0, existing: 0, grown: 2, removed: 0, damaged: 0, tooLarge: 0, changed: 0, otherAnswers: 0 }));
+    await userEvent.click(button());
+    expect(await screen.findByText("2 chats got new messages.")).toHaveAttribute("role", "status");
+  });
+
+  it("says when one chat got new messages", async () => {
+    setup(() => ({ added: 0, existing: 0, grown: 1, removed: 0, damaged: 0, tooLarge: 0, changed: 0, otherAnswers: 0 }));
+    await userEvent.click(button());
+    expect(await screen.findByText("1 chat got new messages.")).toHaveAttribute("role", "status");
+  });
+
   it("opens only on request and never passes a path to the core", async () => {
     setup(() => ({ added: 2, existing: 1, grown: 3, changed: 1, removed: 1, damaged: 1, tooLarge: 0, otherAnswers: 4 }));
     expect(shim?.calls.some((c) => c.command.startsWith("export_file"))).toBe(false);
@@ -57,7 +69,7 @@ describe("chosen export imports", () => {
     expect(screen.getByTestId("agent-card-claude-export")).toHaveTextContent("not live");
     button().focus();
     await userEvent.keyboard("{Enter}");
-    const result = await screen.findByText("2 new chats, 1 chat already there, 3 chats extended, 1 changed chat (first copy kept), 1 removed chat left out, 1 chat could not be read, 4 other answers left out.");
+    const result = await screen.findByText("2 new chats, 1 chat already there, 3 chats got new messages, 1 changed chat (first copy kept), 1 removed chat left out, 1 chat could not be read, 4 other answers left out.");
     expect(result).toHaveAttribute("role", "status");
     expect(button()).toHaveFocus();
     expect(shim?.calls.filter((c) => c.command.startsWith("export_file"))).toEqual([{ command: "export_file_import", args: {} }]);
