@@ -1241,7 +1241,8 @@ impl Learned {
     fn is_short(&self) -> bool {
         let header = self.header.iter().flat_map(|header| [&header.session_id, &header.cwd]).flatten();
         let calls = self.turn.iter().flat_map(|turn| &turn.calls);
-        header.chain(calls).map(|text| text.len()).sum::<usize>() <= MAX_LEARNED_TEXT
+        let text: usize = header.chain(calls).map(|text| text.len()).sum::<usize>();
+        text <= MAX_LEARNED_TEXT
     }
 
     fn is_waiting(&mut self, agent_id: &str, path: &Path) -> bool {
