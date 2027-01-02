@@ -5,7 +5,7 @@ mod scan;
 pub use normalize::{export_store, stable_session_id_for, ExportMessage, ParsedConversation};
 pub use scan::{scan_export, ExportError, ExportService, ScanSummary, ScannedConversation};
 
-use armillary_model::{Checkpoint, ContentBlock, ImportBatch, ImportMode, ReadStatus, SourceProvenance};
+use armillary_model::{Checkpoint, ImportBatch, ImportMode, ReadStatus, SourceProvenance};
 use orrery_archive::{Archive, ArchiveError};
 use serde::Serialize;
 use std::path::Path;
@@ -48,7 +48,7 @@ fn store(
         store: export_store(item.service),
         source_id: agent.id.clone(),
         adapter_id: agent.id,
-        adapter_version: "1.1.0".into(),
+        adapter_version: "1.0.0".into(),
         source_path: format!("conversations/{id}"),
         file_identity: id.clone(),
         generation: 1,
@@ -68,32 +68,11 @@ fn store(
     if let Some(old) = &previous {
         // Compare the overlap before classifying even a shorter or same-length copy.
         let kept = archive.session_messages(&id)?;
-        // Only a known older reading of this source can gain blocks. IDs alone
-        // cannot distinguish a better reading from an edit that reused an ID.
-        let upgrade = old.provenance.adapter_version == "1.0.0"
-            && old.provenance.key() == source.key()
-            && chat.messages.len() >= kept.len()
-            && kept.iter().all(|m| m.native_id.is_some());
-        let same_record = old.provenance.checkpoint.digest == source.checkpoint.digest;
-        let retains = |old: &ContentBlock, new: &ContentBlock| match (old, new) {
-            // A longer string could be an edit. Only fill it out from identical source bytes.
-            (ContentBlock::Text { text: a }, ContentBlock::Text { text: b }) if same_record => b.starts_with(a),
-            _ => old == new,
-        };
-        let mut grows = chat.messages.len() > kept.len();
+        let grows = chat.messages.len() > kept.len();
         for (before, now) in kept.into_iter().zip(&mut chat.messages) {
-            if before.native_id != now.native_id || before.role != now.role {
+            if before.native_id != now.native_id || before.role != now.role || before.blocks != now.blocks {
                 result.changed += 1;
                 return Ok(());
-            }
-            if before.blocks != now.blocks {
-                // Every saved part must still be here in order, including repeated blocks.
-                let mut blocks = now.blocks.iter();
-                if !upgrade || !before.blocks.iter().all(|old| blocks.any(|new| retains(old, new))) {
-                    result.changed += 1;
-                    return Ok(());
-                }
-                grows = true;
             }
             now.at = before.at;
         }

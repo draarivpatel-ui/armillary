@@ -48,10 +48,10 @@ fn attachment(name: String, mime_type: Option<String>) -> ContentBlock {
 }
 
 fn answer_text(body: &str) -> String {
-    if !body.contains('\u{e200}') {
+    if !body.contains('\u{e200}') && !body.contains('\u{e203}') && !body.contains('\u{e204}') {
         return body.to_owned();
     }
-    // Only complete citation spans are disposable. Other marker kinds can carry visible words.
+    // Only complete spans change. Entities contribute their name, citations nothing.
     let mut answer = String::with_capacity(body.len());
     for span in body.split_inclusive('\u{e201}') {
         if let Some((before, marker)) = span.rsplit_once('\u{e200}') {
@@ -60,10 +60,23 @@ fn answer_text(body: &str) -> String {
                 answer.push_str(before);
                 continue;
             }
+            if let Some(payload) = marker
+                .strip_prefix("entity\u{e202}")
+                .and_then(|payload| payload.strip_suffix('\u{e201}'))
+            {
+                let name = serde_json::from_str::<Value>(payload)
+                    .ok()
+                    .and_then(|items| items.as_array()?.get(1)?.as_str().map(str::to_owned));
+                if let Some(name) = name {
+                    answer.push_str(before);
+                    answer.push_str(&name);
+                    continue;
+                }
+            }
         }
         answer.push_str(span);
     }
-    answer
+    answer.chars().filter(|c| !matches!(c, '\u{e203}' | '\u{e204}')).collect()
 }
 
 fn chatgpt_message(m: &Value, next: Option<&Value>) -> Option<ExportMessage> {
@@ -77,7 +90,13 @@ fn chatgpt_message(m: &Value, next: Option<&Value>) -> Option<ExportMessage> {
         && content["content_type"] == "text"
         && markdown.is_none()
         && m["recipient"].is_null()
-        && next.is_some_and(|n| n["message"]["author"]["role"] == "tool");
+        && next.is_some_and(|n| {
+            n["message"]["author"]["role"] == "tool"
+                || matches!(
+                    n["message"]["content"]["content_type"].as_str(),
+                    Some("thoughts") | Some("reasoning_recap")
+                )
+        });
     let preamble = m["metadata"]["is_thinking_preamble_message"] == true;
     if !matches!(role, "user" | "assistant")
         || m["hidden"] == true
@@ -232,9 +251,28 @@ fn active_messages<'a>(
         .filter_map(|(i, id)| read(nodes[id], path.get(i + 1).map(|next| nodes[next])))
         .collect();
     let active: HashSet<_> = path.into_iter().collect();
+    let mut child_keys = HashMap::new();
+    for (&id, &node) in &nodes {
+        if let Some(parent_id) = node.get(parent).and_then(Value::as_str) {
+            child_keys.entry(parent_id).or_insert(id);
+        }
+    }
+    for (&id, &node) in &nodes {
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            if let Some(child) = children.iter().filter_map(Value::as_str).find(|child| nodes.contains_key(*child)) {
+                child_keys.insert(id, child);
+            }
+        }
+    }
+    let child_nodes: HashMap<_, _> = child_keys
+        .into_iter()
+        .filter_map(|(id, child)| nodes.get(child).map(|node| (id, *node)))
+        .collect();
     let other = nodes
         .into_iter()
-        .filter(|(id, node)| !active.contains(id) && read(node, None).is_some_and(|m| m.role == "assistant"))
+        .filter(|(id, node)| {
+            !active.contains(id) && read(node, child_nodes.get(id).copied()).is_some_and(|m| m.role == "assistant")
+        })
         .count();
     Some((messages, other as u32))
 }

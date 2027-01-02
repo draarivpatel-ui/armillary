@@ -10,9 +10,9 @@ Choose one ZIP or one JSON file at a time. A ZIP can hold `conversations.json` o
 
 Armillary keeps questions and answers from one branch. For ChatGPT it follows the selected reply. Claude downloads usually do not mark a selection. After an edit or retry, Armillary follows the branch with the newest last message, which may not be the one you saw. File order breaks ties or fills in for missing times. Older lists without links stay in file order. The result counts other answers, not the questions on those branches.
 
-Each service has its own chat IDs. Shorter copies never cut a chat short. Removed chats stay removed. Keep your download. A newer reader can add missing parts if the message IDs and speakers still match and every saved part stays in order. It can finish clipped text only from the original, unchanged record.
+Each service has its own chat IDs. Shorter copies never cut a chat short. Removed chats stay removed. Keep your download. A longer chat grows only if the saved messages still match.
 
-If a saved part would be lost or replaced, Armillary keeps the first copy and **leaves out later messages on that branch**. Updating Armillary or removing the chat will not repair it. Only starting with an empty archive lets you import it afresh.
+If a saved part would be lost or replaced, Armillary keeps the first copy and **leaves out later messages on that branch**. Updating Armillary or removing the chat will not repair it. Only starting with an empty archive lets you import it afresh. Delete archive and reset also throws away every other saved chat, including ones whose original files are gone.
 
 ## What is left out
 

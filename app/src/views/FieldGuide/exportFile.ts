@@ -22,7 +22,7 @@ function resultLine(r: ExportImportResult) {
   const parts = [
     r.added && chats(r.added, "new "),
     r.existing && `${chats(r.existing)} already there`,
-    r.grown && `${chats(r.grown)} extended`,
+    r.grown && `${chats(r.grown)} got new messages`,
     r.changed && `${chats(r.changed, "changed ")} (${r.changed === 1 ? "first copy" : "first copies"} kept)`,
     r.removed && `${chats(r.removed, "removed ")} left out`,
     r.tooLarge && `${chats(r.tooLarge)} too large`,
