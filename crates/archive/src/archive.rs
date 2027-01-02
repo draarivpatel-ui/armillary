@@ -1885,8 +1885,8 @@ fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result
     Ok(())
 }
 
-/// Shortens a line for a title without leaving a piece of a word. Export recognizes a key by its
-/// shape and would let half of one through. None when the line is one long word.
+/// Shortens a line for a title without leaving a piece of a word, so that every word in it is still
+/// whole for what reads the title later. None when the line is one long word.
 fn short_line(line: &str) -> Option<String> {
     if line.chars().count() <= 60 {
         return Some(line.to_owned());

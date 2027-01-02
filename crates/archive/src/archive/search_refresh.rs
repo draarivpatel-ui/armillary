@@ -112,12 +112,11 @@ impl Archive {
             return Ok(Step::Retry);
         }
         let Some((db, copies)) = worker else {
-            let guard = match self.conn.try_lock() {
-                Ok(guard) => guard,
+            let path = match self.conn.try_lock() {
+                Ok(guard) => guard.path().map(str::to_owned),
                 Err(TryLockError::WouldBlock) => return Ok(Step::Retry),
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::Poisoned(e)) => e.into_inner().path().map(str::to_owned),
             };
-            let path = guard.path().map(str::to_owned);
             let Some(path) = path.filter(|p| !p.is_empty()) else {
                 return Ok(Step::Done);
             };
