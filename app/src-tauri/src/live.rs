@@ -2116,6 +2116,8 @@ fn open_history_file(path: &Path) -> Option<fs::File> {
 
 /// Collect session files under a history root. Links (to files or folders) are never followed.
 fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, Stamp)>) {
+    #[cfg(test)]
+    tests::DIRECTORIES.with(|count| count.set(count.get() + 1));
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2138,6 +2140,8 @@ fn find_session_files_recursively(dir: &Path, out: &mut Vec<(PathBuf, Stamp)>) {
                 }
                 if let Some(ext) = path.extension() {
                     if ext == "jsonl" || ext == "json" {
+                        #[cfg(test)]
+                        tests::FILE_LOOKS.with(|count| count.set(count.get() + 1));
                         if let Ok(meta) = fs::symlink_metadata(&path) {
                             out.push((path, Stamp::of(&meta)));
                         }
@@ -7370,6 +7374,28 @@ mod tests {
     thread_local! {
         /// How many history files this test opened.
         static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static DIRECTORIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static FILE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn an_empty_live_window_does_not_walk_old_history_on_every_tick() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        for i in 0..64 {
+            write_claude_session(dir.path(), &format!("{i}.jsonl"), &format!("chat-{i}"), "/old", false, before(now, 9000));
+        }
+        let mut detector = claim_detector(dir.path(), vec![]);
+        let mut look = |at| {
+            DIRECTORIES.with(|n| n.set(0));
+            FILE_LOOKS.with(|n| n.set(0));
+            let opens = opened_by(|| assert!(detector.scan(at).is_empty()));
+            (DIRECTORIES.with(|n| n.get()), FILE_LOOKS.with(|n| n.get()), opens)
+        };
+        let first = look(ms(now));
+        let second = look(ms(now) + 2000);
+        assert_eq!((first.0, first.1), (1, 64));
+        assert_eq!(second, (0, 0, 0), "(directories, file looks, opens) first {first:?}, second {second:?}");
     }
 
     thread_local! {

@@ -149,6 +149,30 @@ describe("watchLiveModel while the archive is busy", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it("joins a burst four at a time and only looks up changed files again", async () => {
+    const burst = Array.from({ length: 200 }, (_, i) => ({ ...live(`chat-${i}`, "done"), expires_at: 900001 }));
+    let active = 0;
+    let peak = 0;
+    const requests: string[] = [];
+    mockCall.mockImplementation(async (cmd: string, args: { id: string }) => {
+      if (cmd !== "session_get") return [];
+      requests.push(args.id);
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active -= 1;
+      return row(args.id);
+    });
+    update(burst);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(titles()).toEqual(burst.map((s) => `Title of ${s.session_id}`));
+    update(burst.map((s) => ({ ...s, observed_at: 2 })));
+    await vi.advanceTimersByTimeAsync(1);
+    expect([peak, requests.length]).toEqual([4, 200]);
+    update([{ ...burst[0], expires_at: 900003 }, ...burst.slice(1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests.slice(200)).toEqual(["chat-0"]);
+  });
+
   it("shows that a chat needs you before its title is there", async () => {
     update([live("one", "waiting")]);
     await vi.advanceTimersByTimeAsync(300);
