@@ -1,4 +1,4 @@
-use armillary_model::ContentBlock;
+use armillary_model::{ContentBlock, ImportBatch, ImportMode, NormalizedSession, ReadStatus};
 use orrery_archive::{Archive, SearchFilter, SessionFilter};
 use orrery_export_import::{import_export, stable_session_id_for, ExportService, ImportResult};
 use serde_json::{json, Value};
@@ -92,6 +92,28 @@ fn service_namespaces_search_statistics_and_live_are_independent() {
             assert_eq!(message.at, Some(1700000000125));
         }
     }
+}
+
+#[test]
+fn another_source_for_the_same_service_does_not_duplicate_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.json");
+    let seed = Archive::in_memory().unwrap();
+    let data = json!([chat("a", "kept once")]);
+    run(&seed, &file, data.clone());
+    let id = stable_session_id_for(ExportService::Claude, "a");
+    let mut session = seed.get_session(&id).unwrap().unwrap();
+    session.provenance.source_path = "earlier.json".into();
+    let db = Archive::in_memory().unwrap();
+    db.register_agent(&ExportService::Claude.agent()).unwrap();
+    db.import_batch(&ImportBatch {
+        source: session.provenance.clone(),
+        sessions: vec![NormalizedSession { session, messages: seed.session_messages(&id).unwrap() }],
+        mode: ImportMode::Snapshot, read_status: ReadStatus::Complete, diagnostics: vec![], live_updates: vec![],
+    }).unwrap();
+    assert_eq!(run(&db, &file, data).existing, 1);
+    assert_eq!(db.stats().unwrap().messages, 1);
+    assert_eq!(db.get_session(&id).unwrap().unwrap().provenance.source_path, "earlier.json");
 }
 
 #[test]

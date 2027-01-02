@@ -1,12 +1,6 @@
-#[path = "../src/archive_api.rs"]
-mod archive_api;
-#[path = "../src/export_import.rs"]
-mod export_import;
-#[path = "../src/importer.rs"]
-mod importer;
-
-use archive_api::testkit::{tmp, write_consented, write_declined};
-use export_import::{export_file_import_cancel, import_with_picker};
+use super::{export_file_import_cancel, import_with_picker};
+use crate::archive_api::testkit::{tmp, write_consented, write_declined};
+use crate::importer;
 use orrery_archive::Archive;
 
 #[test]

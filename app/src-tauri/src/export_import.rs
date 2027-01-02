@@ -8,6 +8,9 @@ use std::sync::Mutex;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
+#[cfg(test)]
+mod tests;
+
 static CANCEL: AtomicU64 = AtomicU64::new(0);
 static PICKER: Mutex<()> = Mutex::new(());
 
