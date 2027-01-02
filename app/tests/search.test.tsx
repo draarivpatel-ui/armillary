@@ -87,10 +87,8 @@ describe("Search View (SPEC 2.7)", () => {
     render(<SearchView initialQuery="design" />);
 
     expect(screen.getByRole("heading", { level: 2, name: "Search" })).toBeInTheDocument();
-    expect(screen.getByText("Archive")).toBeInTheDocument();
-    expect(
-      screen.getByText("One box over every prompt, reply, tool call and file path you have archived."),
-    ).toBeInTheDocument();
+    expect(document.querySelector(".view-eyebrow")).toBeNull();
+    expect(document.querySelector(".view-lede")).toBeNull();
 
     const box = screen.getByRole("searchbox", { name: /Search/i });
     expect(box).toHaveValue("design");
@@ -553,5 +551,15 @@ describe("Search View (SPEC 2.7)", () => {
     expect(textLight).not.toContain("—");
     expect(textLight).not.toContain("–");
     expect(CSS).not.toMatch(/[–—]/);
+  });
+
+  it("keeps the hit count and pin reachable when a project name is long", () => {
+    const css = readFileSync(path.resolve(__dirname, "../src/views/Search/Search.css"), "utf8");
+    expect(css).toMatch(/\.search-group__meta \{[^}]*flex: none/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*max-width: 35%/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*overflow: hidden/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*white-space: nowrap/);
+    expect(css).toMatch(/\.search-group__meta \{[^}]*text-overflow: ellipsis/);
+    expect(css).toMatch(/\.search-group__count \{[^}]*flex: none/);
   });
 });

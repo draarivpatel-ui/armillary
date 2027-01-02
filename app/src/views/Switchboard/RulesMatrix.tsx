@@ -32,7 +32,7 @@ const RuleRow: React.FC<{ rule: RulesFile }> = ({ rule }) => {
       <p className="sb-rule__path sb-mono">{displayPath(rule.path)}</p>
       {rule.exists && (
         <p className="sb-rule__meta">
-          {rule.scope} scope, {rule.lineCount} lines
+          {rule.scope} scope, {rule.lineCount} {rule.lineCount === 1 ? "line" : "lines"}
           {rule.truncated ? ", preview shortened" : ""}
           {rule.maskedValues > 0 ? `, ${rule.maskedValues} secret value${rule.maskedValues === 1 ? "" : "s"} hidden` : ""}
         </p>

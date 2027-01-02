@@ -132,7 +132,7 @@
   --text-4xl: 36px;
 
   /* Display scale (Cormorant): titles, day names and numerals */
-  --text-2xs: 11px;            /* small caps eyebrows only, never body */
+  --text-2xs: 11px;            /* small engraved labels only, never body */
   --text-display-sm: 24px;
   --text-display-md: 32px;
   --text-display-lg: 40px;

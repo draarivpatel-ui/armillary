@@ -118,12 +118,10 @@ describe("Launchpad View", () => {
 
   it("heads the view with the shell chrome, one h2, and no demo or PTY pills", async () => {
     render(<Launchpad />);
-    expect(screen.getByText("Terminals")).toBeInTheDocument();
+    expect(document.querySelector(".view-eyebrow")).toBeNull();
     expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(1);
     expect(screen.getByRole("heading", { name: /^The Launchpad$/i, level: 2 })).toBeInTheDocument();
-    expect(
-      screen.getByText("Start an installed agent in a terminal, inside one of your projects."),
-    ).toBeInTheDocument();
+    expect(document.querySelector(".view-lede")).toBeNull();
     await screen.findByRole("radio", { name: /Claude Code/ });
     const text = document.body.textContent ?? "";
     expect(text).not.toMatch(/demo data|PTY|pseudoterminal|About the Launchpad/i);
@@ -134,7 +132,7 @@ describe("Launchpad View", () => {
     await screen.findByRole("radio", { name: /Claude Code/ });
     const figures = screen.getByRole("group", { name: /Summary/i });
     expect(within(figures).getByText("2")).toBeInTheDocument();
-    expect(within(figures).getByText(/installed/i)).toBeInTheDocument();
+    expect(within(figures).getByText("CLI agents installed")).toBeInTheDocument();
   });
 
   it("never auto-runs any terminal or pty session on initial render", async () => {
@@ -311,6 +309,7 @@ describe("Launchpad View", () => {
       );
     });
     expect(await screen.findByTestId("xterm-terminal-container")).toBeInTheDocument();
+    expect(within(screen.getByRole("group", { name: /Summary/i })).getByText("terminal open")).toBeInTheDocument();
   });
 
   it("explains a failed launch in plain words, without the error class or the core's repeated clause", async () => {
@@ -336,6 +335,7 @@ describe("Launchpad View", () => {
     const line = alert.closest("[role='alert']") ?? alert.parentElement!;
     expect(line.textContent).toContain("That project folder does not exist: /Users/test/project");
     expect(line.textContent).not.toMatch(/ApiError|Working directory does not exist or is not a directory/);
+    expect(within(screen.getByRole("group", { name: /Summary/i })).getByText("CLI agent installed")).toBeInTheDocument();
   });
 
   it("shows other launch failures by their own message, without the error class name", async () => {

@@ -6,6 +6,7 @@ import { fetchLiveList, type LiveListResult } from "../api/live";
 import { TauriFirstRunSource, resetInCore, statusFromCore } from "./events";
 import { firstRunForced, readLocalStatus, shouldShowFirstRun, writeLocalStatus } from "./status";
 import { computeHandoffTarget, type OrreryStageHook } from "./target";
+import { forgetExportFile } from "../views/FieldGuide/exportFile";
 
 export interface FirstRunGateApi {
   replay: () => void;
@@ -242,6 +243,7 @@ export function FirstRunGate({
   const deleteArchive = useCallback(async () => {
     // Errors propagate: the confirmation shows them and nothing here changes.
     if (isCoreAvailable()) await call("archive_delete");
+    forgetExportFile();
     try {
       window.localStorage.clear();
     } catch {

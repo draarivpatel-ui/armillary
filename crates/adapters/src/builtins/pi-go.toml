@@ -17,18 +17,21 @@ app_bundles = []
 
 [detection.paths.macos]
 data_folders = [
+    "$PI_SESSIONS_DIR",
     "~/.config/pi-go"
 ]
 config_files = []
 
 [detection.paths.linux]
 data_folders = [
+    "$PI_SESSIONS_DIR",
     "~/.config/pi-go"
 ]
 config_files = []
 
 [detection.paths.windows]
 data_folders = [
+    "%PI_SESSIONS_DIR%",
     "%APPDATA%\\pi-go"
 ]
 config_files = []

@@ -8,7 +8,10 @@ import {
   setArchiveClient,
   resetArchiveClient,
   createMockArchiveClient,
+  createSyntheticUsage,
   type Session,
+  type UsageFilter,
+  type UsageReportRow,
 } from "../src/api/archive";
 import { calculateVariableRange } from "../src/views/Almanac/useVirtualList";
 import { formatSessionDuration } from "../src/views/Almanac/layout";
@@ -73,7 +76,7 @@ describe("Almanac view", () => {
   });
 
   describe("head", () => {
-    it("uses the shell chrome: History eyebrow, one h2, a lede and honest figures, no pills", async () => {
+    it("uses the shell chrome: one h2, a plain title and honest figures, no pills", async () => {
       useFixture();
       const { container } = render(<AlmanacView />);
       await loaded();
@@ -83,8 +86,8 @@ describe("Almanac view", () => {
       expect(container.querySelector("main")).toBeNull();
       expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(1);
       expect(screen.getByRole("heading", { name: "The Almanac", level: 2 })).toBeInTheDocument();
-      expect(section!.querySelector(".view-eyebrow")?.textContent).toBe("History");
-      expect(section!.querySelector(".view-lede")?.textContent).toBe("Every session with every agent, day by day.");
+      expect(section!.querySelector(".view-eyebrow")).toBeNull();
+      expect(section!.querySelector(".view-lede")).toBeNull();
 
       const figures = screen.getByRole("group", { name: "Summary" });
       const labels = Array.from(figures.querySelectorAll(".obs-figure")).map((f) => [
@@ -309,19 +312,26 @@ describe("Almanac view", () => {
         expect(sent.every((s) => s === "idle")).toBe(true);
       });
 
-      it("queries without a status when the group is several raw statuses, and filters by group", async () => {
+      it("sends the exact raw statuses of a merged group to sessions and token use", async () => {
         const client = createMockArchiveClient(merged());
         const spy = vi.spyOn(client, "sessions_query");
+        const usageSpy = vi.spyOn(client, "usage_report");
         setArchiveClient(client);
         render(<AlmanacView />);
         await loaded();
 
         const before = spy.mock.calls.length;
+        const usageBefore = usageSpy.mock.calls.length;
         await userEvent.click(within(screen.getByRole("radiogroup", { name: "Status" })).getByRole("radio", { name: "Finished" }));
         await waitFor(() => expect(screen.getAllByTestId("almanac-session-item")).toHaveLength(2));
         const sent = spy.mock.calls.slice(before).map(([f]) => f);
         expect(sent.length).toBeGreaterThan(0);
         expect(sent.every((f) => f?.status === undefined)).toBe(true);
+        expect(sent.every((f) => [...(f?.statuses ?? [])].sort().join(",") === "completed,done")).toBe(true);
+        await waitFor(() => {
+          const usageSent = usageSpy.mock.calls.slice(usageBefore).map(([f]) => f);
+          expect(usageSent.some((f) => [...(f?.statuses ?? [])].sort().join(",") === "completed,done")).toBe(true);
+        });
       });
 
       it("marks each row by its group, keeps the raw status on data-status, and shows Open durations as in progress", async () => {
@@ -355,6 +365,110 @@ describe("Almanac view", () => {
         expectMark("r7", "in_progress", "open", ["obs-mark--gilt"], "Open");
         expect(within(row("r7")).getByTestId("session-duration")).toHaveTextContent("in progress");
       });
+    });
+  });
+
+  describe("token use", () => {
+    function useUsageFixture(sessions: Session[]) {
+      const client = createMockArchiveClient(sessions);
+      client.usage_report = async (filter: UsageFilter = {}) => {
+        const matching = sessions.filter((s) => filter.project == null || s.project_root === filter.project);
+        const rows: UsageReportRow[] = [];
+        let counted = 0;
+        for (const s of matching) {
+          const input = s.usage.input_tokens;
+          const output = s.usage.output_tokens;
+          if (input == null || output == null) continue;
+          counted += 1;
+          const row = rows.find((r) => r.agent_id === s.agent_id && r.model === s.model);
+          if (row) {
+            row.input_tokens = (row.input_tokens ?? 0) + input;
+            row.output_tokens = (row.output_tokens ?? 0) + output;
+            row.sessions += 1;
+          } else {
+            rows.push({ agent_id: s.agent_id, model: s.model ?? null, input_tokens: input, output_tokens: output, sessions: 1, approximate: false });
+          }
+        }
+        return { rows, sessions_with_usage: counted, sessions_total: matching.length };
+      };
+      setArchiveClient(client);
+      return client;
+    }
+
+    function usageFixture(): Session[] {
+      return [
+        session("u1", { title: "First counted chat", usage: createSyntheticUsage(100, 20) }),
+        session("u2", {
+          title: "Second counted chat",
+          project_root: "/srv/beta",
+          started_at: T - DAY,
+          ended_at: T - DAY + 10 * 60_000,
+          usage: createSyntheticUsage(200, 50),
+        }),
+      ];
+    }
+
+    it("shows one accessible agent row with its model underneath and honest coverage", async () => {
+      useUsageFixture(usageFixture());
+      render(<AlmanacView />);
+      await loaded();
+
+      await waitFor(() => expect(screen.getAllByTestId("almanac-usage-agent")).toHaveLength(1));
+      expect(screen.getByRole("heading", { name: "Token use", level: 3 })).toBeInTheDocument();
+      expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("2 of 2 chats counted, all chats that match your filters");
+      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("300");
+      expect(screen.getAllByTestId("almanac-usage-model")).toHaveLength(1);
+      expect(screen.queryByTestId("almanac-usage-day")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("almanac-usage-total-input")).not.toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Token use by agent" })).toHaveAttribute("tabindex", "0");
+      expect(screen.getByRole("table", { name: "Input as reported and output tokens by agent and model" })).toBeInTheDocument();
+      expect(screen.getByRole("columnheader", { name: "Input as reported" })).toBeInTheDocument();
+    });
+
+    it("says when no token counts are usable instead of treating unknown as zero", async () => {
+      useFixture();
+      render(<AlmanacView />);
+      await loaded();
+
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("0 of 5 chats counted"));
+      expect(screen.getByText("Token use is unknown for the chats that match your filters.")).toBeInTheDocument();
+      expect(screen.queryByTestId("almanac-usage-agent")).not.toBeInTheDocument();
+    });
+
+    it("has an explicit empty-archive state", async () => {
+      useFixture([]);
+      render(<AlmanacView />);
+
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("0 of 0 chats counted"));
+      expect(screen.getByText("No sessions match your filters.")).toBeInTheDocument();
+    });
+
+    it("follows the project filter", async () => {
+      useUsageFixture(usageFixture());
+      render(<AlmanacView />);
+      await loaded();
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("2 of 2 chats counted"));
+
+      const project = screen.getByRole("combobox", { name: "Project" });
+      fireEvent.change(project, { target: { value: "/srv/beta" } });
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("1 of 1 chats counted"));
+      expect(screen.getByTestId("almanac-usage-input")).toHaveTextContent("200");
+      expect(screen.getAllByTestId("almanac-usage-agent")).toHaveLength(1);
+    });
+
+    it("debounces rapid filter changes into one fresh request", async () => {
+      const client = useUsageFixture(usageFixture());
+      const spy = vi.spyOn(client, "usage_report");
+      render(<AlmanacView />);
+      await loaded();
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("2 of 2 chats counted"));
+      const before = spy.mock.calls.length;
+
+      const project = screen.getByRole("combobox", { name: "Project" });
+      fireEvent.change(project, { target: { value: "/srv/beta" } });
+      fireEvent.change(project, { target: { value: "/work/alpha" } });
+      await waitFor(() => expect(screen.getByTestId("almanac-usage-coverage")).toHaveTextContent("1 of 1 chats counted"));
+      expect(spy.mock.calls.length).toBe(before + 1);
     });
   });
 

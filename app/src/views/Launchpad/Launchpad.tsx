@@ -218,16 +218,22 @@ export const Launchpad: React.FC = () => {
     <section className="view launchpad-view" aria-labelledby={titleId}>
       <header className="view-head">
         <div>
-          <p className="view-eyebrow">Terminals</p>
           <h2 id={titleId} className="view-title">
             The Launchpad
           </h2>
-          <p className="view-lede">Start an installed agent in a terminal, inside one of your projects.</p>
         </div>
         {agentsLoaded && (
           <FigureGroup className="view-figures" aria-label="Summary">
-            <Figure value={installedCount} label="CLI agents installed" />
-            {sessions.length > 0 && <Figure value={sessions.length} label="terminals open" />}
+            <Figure
+              value={installedCount}
+              label={installedCount === 1 ? "CLI agent installed" : "CLI agents installed"}
+            />
+            {sessions.length > 0 && (
+              <Figure
+                value={sessions.length}
+                label={sessions.length === 1 ? "terminal open" : "terminals open"}
+              />
+            )}
           </FigureGroup>
         )}
       </header>

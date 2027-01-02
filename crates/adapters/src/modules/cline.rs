@@ -55,7 +55,8 @@ pub fn parse_batches(
                 let stem = file_name.trim_end_matches(".json");
                 let messages_path = parent.join(format!("{stem}.messages.json"));
                 if messages_path.exists() && !is_credential_file(&messages_path) {
-                    if let Some(batch) = parse_cli_session(
+                    let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+                    match super::shared::guarded(|| parse_cli_session(
                         adapter,
                         source,
                         context,
@@ -63,8 +64,10 @@ pub fn parse_batches(
                         root,
                         path,
                         &messages_path,
-                    ) {
-                        batches.push(batch);
+                    )) {
+                        Ok(Some(batch)) => batches.push(batch),
+                        Ok(None) => {}
+                        Err(_) => batches.push(super::shared::panic_file_batch(adapter, source, context, &relative)),
                     }
                 }
             }
@@ -83,7 +86,8 @@ pub fn parse_batches(
         let meta_path = path.join("task_metadata.json");
 
         if ui_path.exists() || api_path.exists() {
-            if let Some(batch) = parse_task_dir(
+            let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            match super::shared::guarded(|| parse_task_dir(
                 adapter,
                 source,
                 context,
@@ -93,8 +97,10 @@ pub fn parse_batches(
                 &ui_path,
                 &api_path,
                 &meta_path,
-            ) {
-                batches.push(batch);
+            )) {
+                Ok(Some(batch)) => batches.push(batch),
+                Ok(None) => {}
+                Err(_) => batches.push(super::shared::panic_file_batch(adapter, source, context, &relative)),
             }
         }
     }
@@ -103,13 +109,14 @@ pub fn parse_batches(
     // tokens that only the task has.
 
     // Keep an empty manifest as a summary only when there is no transcript.
-    let mut seen_ids: HashSet<_> = batches.iter().map(|b| &b.sessions[0])
+    let mut seen_ids: HashSet<_> = batches.iter().filter_map(|b| b.sessions.first())
         .filter(|n| !n.messages.is_empty()).map(|n| n.session.id.clone()).collect();
     batches.retain(|b| {
-        let n = &b.sessions[0];
-        !n.messages.is_empty() || !seen_ids.contains(&n.session.id)
+        b.sessions.first().is_none_or(|n| {
+            !n.messages.is_empty() || !seen_ids.contains(&n.session.id)
+        })
     });
-    seen_ids.extend(batches.iter().map(|b| b.sessions[0].session.id.clone()));
+    seen_ids.extend(batches.iter().filter_map(|b| b.sessions.first()).map(|n| n.session.id.clone()));
 
     // 3. Scan for SQLite sessions.db if present
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -124,15 +131,30 @@ pub fn parse_batches(
         };
 
         if name == "sessions.db" {
-            if let Ok(db_batches) =
+            let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            match super::shared::guarded(|| {
                 parse_sqlite_sessions(adapter, source, context, boundary, root, path)
-            {
-                for mut b in db_batches {
-                    // Prefer transcripts over database summaries, even in the same batch.
-                    b.sessions.retain(|s| seen_ids.insert(s.session.id.clone()));
-                    if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() || !b.diagnostics.is_empty() {
-                        batches.push(b);
+            }) {
+                Ok(Ok(db_batches)) => {
+                    for mut b in db_batches {
+                        // Prefer transcripts over database summaries, even in the same batch.
+                        b.sessions.retain(|s| seen_ids.insert(s.session.id.clone()));
+                        if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() || !b.diagnostics.is_empty() {
+                            batches.push(b);
+                        }
                     }
+                }
+                Ok(Err(error)) => {
+                    batches.push(super::shared::failed_file_batch(
+                        adapter,
+                        source,
+                        context,
+                        &relative,
+                        &crate::readers::jsonl::ReaderError::Parse(error.to_string()),
+                    ));
+                }
+                Err(_) => {
+                    batches.push(super::shared::panic_file_batch(adapter, source, context, &relative));
                 }
             }
         }

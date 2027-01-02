@@ -4,11 +4,14 @@ mod agents;
 pub mod archive_api;
 mod config_scan;
 mod export;
+mod export_import;
 mod firstrun;
 pub mod importer;
 pub mod launch;
 pub mod live;
 mod pty;
+#[cfg(all(test, unix, debug_assertions))]
+mod watched_files;
 // Validation is unit-tested in a default `cargo test`; the WKWebView snapshot itself needs `--features capture`.
 #[cfg(any(feature = "capture", test))]
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
@@ -50,20 +53,26 @@ fn main() {
             agents::agents_list,
             config_scan::config_list,
             live::live_list,
+            live::live_scan_ready,
             pty::pty_open,
             pty::pty_write,
             pty::pty_resize,
             pty::pty_close,
             archive_api::import_now,
+            export_import::export_file_import,
+            export_import::export_file_import_cancel,
             archive_api::sessions_query,
             archive_api::projects_list,
             archive_api::session_get,
             archive_api::session_pin_set,
             archive_api::session_remove,
+            archive_api::usage_report,
             archive_api::messages_page,
             archive_api::search,
             export::export_save,
             firstrun::firstrun_status,
+            firstrun::aider_project_files_status,
+            firstrun::aider_project_files_set,
             firstrun::firstrun_plan,
             firstrun::firstrun_consent,
             firstrun::firstrun_scan,

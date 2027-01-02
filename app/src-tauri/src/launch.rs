@@ -134,23 +134,61 @@ fn search_upkeep(
 /// Start everything that reads the user's agent folders: discovery, the file watcher, the live
 /// detector and one initial import. Idempotent: a second call does nothing until a stop. Must only
 /// be called after consent (the caller checks `consent_recorded` or `services_allowed_at_launch`).
+/// Discovery itself runs here on a worker too: a missing network disk must never hold the window.
 pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if !SERVICES.claim() {
+        return;
+    }
+    let epoch = crate::importer::current_epoch();
+    let app = app.clone();
+    let worker = std::thread::Builder::new()
+        .name("agent-discovery".into())
+        .spawn(move || start_background_services_worker(&app, epoch));
+    if worker.is_err() {
+        SERVICES.stop();
+    }
+}
+
+fn start_background_services_worker<R: tauri::Runtime>(app: &tauri::AppHandle<R>, epoch: u64) {
     use tauri::{Emitter, Manager};
     let Some(state) = app.try_state::<CoreState>() else {
         // The archive state is registered in setup; without it there is nothing to start.
         trace("services_start skipped: no archive state");
+        SERVICES.stop();
         return;
     };
-    if !SERVICES.claim() {
+    if crate::importer::current_epoch() != epoch {
         return;
     }
-    // Read first: a stop from here on cancels the initial import below (R2P-2).
-    let epoch = crate::importer::current_epoch();
-    let archive = state.archive.clone();
-    let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
-    let targets = crate::importer::discover_targets(detect_env.as_ref(), detect_fs.as_ref());
+    let scope = std::env::var(crate::archive_api::scope::SCOPE_VAR).ok();
+    let told_login_shell = crate::archive_api::app_data_dir_of(app)
+        .map(|dir| crate::archive_api::consent::told_login_shell(&dir))
+        .unwrap_or(false);
+    if !crate::archive_api::scope::home_scope_from(scope.as_deref()) && told_login_shell {
+        orrery_adapters::shell_env::prepare();
+        // This is already the discovery worker, never the window. Give a normal shell one short
+        // chance to answer before the first discovery instead of waiting for the minute refresh.
+        orrery_adapters::shell_env::wait_ready(std::time::Duration::from_secs(5));
+    }
+    // The epoch came from the claiming thread: a stop before this worker woke or while the
+    // shell answer was waited for cannot start discovery after consent was withdrawn. A stale
+    // worker does not call SERVICES.stop(), because that slot may already belong to a later consent.
     if crate::importer::current_epoch() != epoch {
-        SERVICES.stop();
+        return;
+    }
+    let archive = state.archive.clone();
+    let data_dir = crate::archive_api::app_data_dir_of(app).ok();
+    let aider_project_files = data_dir
+        .as_deref()
+        .is_some_and(crate::archive_api::consent::project_files_told);
+    let (detect_env, detect_fs) = crate::archive_api::scope::detection_env();
+    let targets = crate::importer::discover_targets_with_archive(
+        detect_env.as_ref(),
+        detect_fs.as_ref(),
+        &archive,
+        aider_project_files,
+    );
+    if crate::importer::current_epoch() != epoch {
         return;
     }
     state.set_targets(targets.clone());
@@ -158,16 +196,22 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
     // Debounced file watcher, forwarding import:progress events.
     let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
+    let discover_archive = archive.clone();
+    let discover_data_dir = data_dir.clone();
     let watcher = crate::importer::watch_targets(
         archive.clone(),
         targets.clone(),
         progress_tx,
         Vec::new(),
         crossbeam_channel::tick(std::time::Duration::from_secs(60)),
-        || {
+        move || {
             let (env, fs) = crate::archive_api::scope::detection_env();
-            crate::importer::discover_targets(env.as_ref(), fs.as_ref())
+            let allowed = discover_data_dir
+                .as_deref()
+                .is_some_and(crate::archive_api::consent::project_files_told);
+            crate::importer::discover_targets_with_archive(env.as_ref(), fs.as_ref(), &discover_archive, allowed)
         },
+        aider_project_files,
     ).ok();
     let forwarding = watcher.is_some();
     // Reserve the launch import's turn before either thread can start.
@@ -202,6 +246,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 let _ = app_handle.emit("import:progress", &p);
             };
             let result = crate::importer::Importer::with_epoch(archive, epoch)
+                .with_aider_project_files(aider_project_files)
                 .run_reporting_inferred(&targets, None, &emit);
             match result {
                 Ok(s) => trace(&format!(
@@ -219,7 +264,9 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 pub fn stop_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
     crate::importer::cancel_running_imports();
+    orrery_adapters::shell_env::cancel();
     let stopped = SERVICES.stop();
+    crate::live::clear_cached_live_scan();
     if let Some(state) = app.try_state::<CoreState>() {
         state.set_targets(Vec::new());
     }

@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, TryLockError,
@@ -22,6 +22,7 @@ use std::{
 mod search;
 mod search_refresh;
 mod sweep;
+pub mod usage;
 pub use search::{SearchHits, SessionHead};
 pub use search_refresh::ImportGuard;
 
@@ -54,6 +55,7 @@ pub struct SessionFilter {
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub status: Option<String>,
+    pub statuses: Option<Vec<String>>,
     pub model: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -107,11 +109,16 @@ pub struct ImportOutcome {
     pub reason: Option<String>,
     /// The sessions that did not come in, when the reason is `conflicting_sequence`.
     pub refused: Vec<String>,
+    /// The ids under which the sessions of this reading are really stored, after any copy split.
+    pub stored_sessions: Vec<String>,
 }
 pub struct Archive {
     conn: Mutex<Connection>,
     imports: AtomicUsize,
+    file_path: Mutex<Option<PathBuf>>,
     removed_sessions_cache: Mutex<Vec<String>>,
+    /// Content-free invalidations for the live window. None means refresh every listed row.
+    changed_sessions: Mutex<Option<HashSet<String>>>,
     /// Held to write, and by the sweep after a removal. Always taken before `conn`.
     turn: Mutex<()>,
     /// Writes that a person waits for. They end a running sweep instead of waiting for it.
@@ -174,7 +181,7 @@ impl Archive {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| ArchiveError::Invalid(e.to_string()))?;
         }
-        if create {
+        let archive = if create {
             Self::init(Connection::open(path)?)
         } else {
             use rusqlite::OpenFlags;
@@ -182,7 +189,9 @@ impl Archive {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?)
-        }
+        }?;
+        archive.set_file_path(path);
+        Ok(archive)
     }
     /// Replace the in-memory fallback only after the existing file opens successfully.
     pub fn retry_open(&self, path: &Path) -> Result<()> {
@@ -194,6 +203,7 @@ impl Archive {
         let reopened = Self::open_file(path, false)?;
         self.clear_removed_sessions_cache();
         *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.set_file_path(path);
         Ok(())
     }
     /// Delete archive and reset (R2-REV-3): close the database file, delete it with its -wal,
@@ -224,6 +234,7 @@ impl Archive {
         }
         let fresh = Self::open(path)?;
         *guard = fresh.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.set_file_path(path);
         Ok(())
     }
     fn init(mut conn: Connection) -> Result<Self> {
@@ -319,7 +330,9 @@ impl Archive {
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
+            file_path: Mutex::new(None),
             removed_sessions_cache: Mutex::new(Vec::new()),
+            changed_sessions: Mutex::new(Some(HashSet::new())),
             turn: Mutex::new(()),
             urgent: Arc::default(),
             sweeping: Mutex::new(()),
@@ -336,23 +349,24 @@ impl Archive {
         let _waiting = Urgent::new(&self.urgent);
         self.to_write()
     }
+    /// The connection, for a read. Writes already take a poisoned lock for the same reason:
+    /// one panic must not make the archive unreadable until the app restarts.
+    fn to_read(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn schema_version(&self) -> Result<u32> {
-        Ok(self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+        Ok(self.to_read().query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
     /// The archive file this handle opened, when it is not the in-memory fallback. The app owns what
     /// it moves aside; the archive crate only reports where the live file is.
-    pub fn path(&self) -> Option<std::path::PathBuf> {
-        self.conn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(std::path::PathBuf::from)
+    pub fn path(&self) -> Option<PathBuf> {
+        self.file_path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_file_path(&self, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        *self.file_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     }
     pub fn register_agent(&self, agent: &Agent) -> Result<()> {
         if agent.id.is_empty() {
@@ -369,7 +383,7 @@ impl Archive {
         Ok(())
     }
     pub fn agents(&self) -> Result<Vec<Agent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare("SELECT id,name,vendor,family,kind FROM agents ORDER BY id")?;
         let out = stmt
             .query_map([], |r| {
@@ -401,7 +415,7 @@ impl Archive {
         if session_ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         if !has_pins(&conn)? {
             return Ok(HashSet::new());
         }
@@ -417,12 +431,26 @@ impl Archive {
     /// `import_batch`, unless the archive was emptied after `emptied` was read. A batch can wait for seconds for
     /// its turn to write, and what was read before a reset must not come into the new archive.
     pub fn import_batch_since(&self, batch: &ImportBatch, emptied: usize) -> Result<ImportOutcome> {
-        self.write_batch(batch, Some(emptied))
+        self.write_batch(batch, Some(emptied), &[])
+    }
+    /// `import_batch_since`, with the stores that form a default/moved pair with the batch's
+    /// store, so the removal question can reach across them inside the write transaction.
+    pub fn import_batch_since_paired(
+        &self,
+        batch: &ImportBatch,
+        emptied: usize,
+        partners: &[StoreIdentity],
+    ) -> Result<ImportOutcome> {
+        self.write_batch(batch, Some(emptied), partners)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
-        self.write_batch(batch, None)
+        self.write_batch(batch, None, &[])
     }
-    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>) -> Result<ImportOutcome> {
+    /// `import_batch`, with the paired stores, see `import_batch_since_paired`.
+    pub fn import_batch_paired(&self, batch: &ImportBatch, partners: &[StoreIdentity]) -> Result<ImportOutcome> {
+        self.write_batch(batch, None, partners)
+    }
+    fn write_batch(&self, batch: &ImportBatch, since: Option<usize>, partners: &[StoreIdentity]) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.to_write();
         if since.is_some_and(|since| since != self.emptied()) {
@@ -448,7 +476,11 @@ impl Archive {
         }
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
-        let result = Self::apply_batch(&tx, batch, Pass { again, ..Pass::default() }, &mut notice);
+        let histories = aider_histories(&tx, batch)?;
+        // Filing a continuation under a new id does not mean the reader lost the original.
+        let listed = histories.as_ref().map(|_| batch.sessions.as_slice());
+        let batch = histories.as_ref().unwrap_or(batch);
+        let result = Self::apply_batch(&tx, batch, Pass { again, partners, listed, ..Pass::default() }, &mut notice);
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
             Err(_) => notice.is_some(),
@@ -477,8 +509,32 @@ impl Archive {
                 request_reading(&tx, &batch.source.key())?;
             }
             tx.commit()?;
+            if let Ok(outcome) = &result {
+                if outcome.applied {
+                    let mut pending = self.changed_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ids) = pending.as_mut() {
+                        for id in &outcome.stored_sessions {
+                            if ids.len() >= 20_000 {
+                                *pending = None;
+                                break;
+                            }
+                            ids.insert(id.clone());
+                        }
+                    }
+                }
+            }
         }
         result
+    }
+    /// One consumer, the background detector. If a writer is adding ids, take them next time.
+    /// Never take the connection or wait for an import here.
+    pub fn take_changed_sessions(&self) -> Option<HashSet<String>> {
+        let mut pending = match self.changed_sessions.try_lock() {
+            Ok(pending) => pending,
+            Err(TryLockError::WouldBlock) => return Some(HashSet::new()),
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        pending.replace(HashSet::new())
     }
     fn apply_batch(
         tx: &Transaction<'_>,
@@ -516,7 +572,7 @@ impl Archive {
         // A removed conversation is treated as absent from every later reading, while the source
         // checkpoint still advances. Keeping the complete list in `pass` preserves the ownership rules
         // for the conversations that remain in the batch.
-        let removed = removed_in_batch(tx, batch)?;
+        let removed = removed_in_batch(tx, batch, pass.partners)?;
         if !removed.is_empty() {
             let filtered = without_removed(batch, &removed);
             let listed = pass.listed.unwrap_or(&batch.sessions);
@@ -588,12 +644,15 @@ impl Archive {
                         applied: rest.applied || tried.applied,
                         sessions: rest.sessions + tried.sessions,
                         reason: if refused(&rest) { rest.reason } else { tried.reason },
-                        refused: [rest.refused, tried.refused].concat(),
+                        refused: [rest.refused.clone(), tried.refused.clone()].concat(),
+                        stored_sessions: [rest.stored_sessions, tried.stored_sessions].concat(),
                     });
                 }
-                if !pass.waiting {
-                    verify_replay(tx, batch)?;
-                }
+                let omitted = if pass.waiting {
+                    BTreeSet::new()
+                } else {
+                    verify_replay(tx, batch, !again && !pass.partners.is_empty())?
+                };
                 if !again && !pass.waiting {
                     // A requested read can be refused at an already accepted checkpoint.
                     // Recheck conflicts with restored rows until the copies agree. A replay
@@ -610,7 +669,13 @@ impl Archive {
                             }
                         }
                     }
-                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
+                    let mut stored_sessions = replay_stored_ids(tx, &key, batch)?;
+                    stored_sessions.retain(|id| !omitted.contains(id));
+                    return Ok(ImportOutcome {
+                        reason: Some("replay".into()),
+                        stored_sessions,
+                        ..Default::default()
+                    });
                 }
                 replay = !pass.waiting;
             }
@@ -708,6 +773,12 @@ impl Archive {
         } else {
             (batch, replay)
         };
+        let removed = removed_in_batch(tx, batch, pass.partners)?;
+        if !removed.is_empty() {
+            let filtered = without_removed(batch, &removed);
+            let listed = pass.listed.unwrap_or(&shared.sessions);
+            return Self::apply_batch(tx, &filtered, Pass { listed: Some(listed), ..pass }, notice);
+        }
         let pin_copies: HashMap<String, String> = if went_another_way {
             shared
                 .sessions
@@ -963,6 +1034,7 @@ impl Archive {
                 read_others_again(tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
+                let mut kept_empty = Vec::new();
                 if deletes_turns(&session) {
                     // Replace by id as part of the usual deletion. Only the missing rows remain
                     // to be read, even when an edit left the number of messages unchanged.
@@ -973,6 +1045,8 @@ impl Archive {
                     let mut rest = tx.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND session_id=?2
                         AND source_generation=?3 AND restored=0 ORDER BY seq")?;
                     let gone: Vec<Message> = decode_rows(&mut rest, params![key, session.id, batch.source.generation as i64])?;
+                    let (empty, gone): (Vec<Message>, Vec<Message>) = gone.into_iter().partition(|m| !has_visible_content(m));
+                    kept_empty = empty.into_iter().map(|m| m.id).collect();
                     if !gone.is_empty() {
                         removed.insert(session.id.clone(), gone);
                         read_others_again(tx, &key, &session.id)?;
@@ -984,8 +1058,9 @@ impl Archive {
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
                 tx.run(
-                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3",
-                    params![key, session.id, batch.source.generation as i64],
+                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3
+                     AND id NOT IN (SELECT value FROM json_each(?4))",
+                    params![key, session.id, batch.source.generation as i64, serde_json::to_string(&kept_empty)?],
                 )?;
             }
             if carried_on.contains(&session.id) {
@@ -1067,6 +1142,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
+                stored_sessions: replay_stored_ids(tx, &key, batch)?,
                 ..Default::default()
             });
         }
@@ -1076,11 +1152,12 @@ impl Archive {
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
+            stored_sessions: batch.sessions.iter().map(|n| n.session.id.clone()).collect(),
             ..Default::default()
         })
     }
     pub fn source_checkpoint(&self, key: &str) -> Result<Option<SourceProvenance>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let p: Option<String> = conn
             .one(
                 "SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0",
@@ -1093,22 +1170,30 @@ impl Archive {
     }
     /// Whether a source has to be read whole although it did not change, see `read_again` in the schema.
     pub fn needs_reading(&self, key: &str) -> Result<bool> {
-        is_read_again(&self.conn.lock().unwrap(), key)
+        is_read_again(&self.to_read(), key)
     }
     /// How many sessions and messages the archive keeps from a source, for an importer that does not read an
     /// unchanged source again.
     pub fn source_totals(&self, key: &str) -> Result<(u32, u32)> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare_cached(
             "SELECT (SELECT count(*) FROM source_sessions WHERE source_key=?1),
                     (SELECT count(*) FROM messages WHERE source_key=?1)",
         )?;
         Ok(s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
+    /// The distinct stored documents a source is linked to. Importers use these ids, rather than
+    /// per-source row counts, so one document shared by sources is counted once.
+    pub fn source_session_ids(&self, key: &str) -> Result<Vec<String>> {
+        let conn = self.to_read();
+        let mut s = conn.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
+        let ids = s.query_map(params![key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
     /// The project folders of all sessions that came through one importer, also those it files under
     /// another agent.
     pub fn projects_of_adapter(&self, adapter_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare_cached(
             "SELECT DISTINCT project_root FROM sessions
              WHERE project_root IS NOT NULL AND json_extract(payload,'$.provenance.adapter_id')=?1",
@@ -1118,7 +1203,7 @@ impl Archive {
     }
     /// The project folders of all sessions of an agent.
     pub fn projects_of_agent(&self, agent_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn
             .prepare("SELECT DISTINCT project_root FROM sessions WHERE agent_id=?1 AND project_root IS NOT NULL")?;
         let out = s.query_map(params![agent_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1127,7 +1212,7 @@ impl Archive {
     /// Whether this reading still has every message and token accepted from its source in `generation`. An importer
     /// asks before it takes the smaller numbers of a newer reader for a truncated file.
     pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
-        holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
+        holds_accepted(&self.to_read(), key, generation, sessions)
     }
     /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
     /// in. Without it, a later reading that is longer again would pass for the accepted file that went on, and would
@@ -1287,14 +1372,14 @@ impl Archive {
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare_cached("SELECT payload FROM import_diagnostics WHERE source_key=?1 ORDER BY id")?;
         decode_rows(&mut s, params![key])
     }
     /// Newest diagnostics first across all sources; `limit` is clamped to 1..=500.
     pub fn recent_diagnostics(&self, limit: u32) -> Result<Vec<ImportDiagnostic>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s =
             conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC LIMIT ?1")?;
         decode_rows(&mut s, params![limit.clamp(1, 500)])
@@ -1315,8 +1400,9 @@ impl Archive {
         keep: &std::collections::HashSet<String>,
         was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
-        let conn = self.to_write();
-        let rows: Vec<(i64, String, Option<String>, String)> = conn
+        let mut conn = self.to_write();
+        let tx = writing(&mut conn)?;
+        let rows: Vec<(i64, String, Option<String>, String)> = tx
             .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1324,17 +1410,18 @@ impl Archive {
         for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
             if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
-                conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
+                tx.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
         }
+        tx.commit()?;
         Ok(dropped)
     }
     /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
     /// Guide's notices never fall out of its list behind newer diagnostics.
     pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
         let all: Vec<ImportDiagnostic> = decode_rows(&mut s, [])?;
         Ok(all
@@ -1345,19 +1432,19 @@ impl Archive {
             .collect())
     }
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let conn = self.conn.lock().unwrap();
-        let p: Option<String> = conn
-            .query_row(
-                "SELECT payload FROM sessions WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        p.map(|p| serde_json::from_str(&p).map_err(Into::into))
-            .transpose()
+        let conn = self.to_read();
+        let mut session = stored_session(&conn, id)?;
+        if let Some(s) = &mut session {
+            check_pi_link(&conn, s)?;
+        }
+        Ok(session)
+    }
+    /// Replay compares the recorded link, even when the parent is no longer visible.
+    pub(crate) fn session_as_stored(&self, id: &str) -> Result<Option<Session>> {
+        stored_session(&self.to_read(), id)
     }
     pub fn session_removed(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM removed_sessions WHERE session_id=?1",
             params![id],
@@ -1368,7 +1455,7 @@ impl Archive {
     /// Every content-free stable id whose session was removed, ordered by id. Live detection uses
     /// these markers without reading the removed conversation back.
     pub fn removed_sessions(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let rows = read_removed_sessions(&conn)?;
         self.store_removed_sessions_cache(&rows);
         Ok(rows)
@@ -1397,13 +1484,14 @@ impl Archive {
     }
     fn clear_removed_sessions_cache(&self) {
         self.removed_sessions_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.changed_sessions.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     pub fn session_messages(&self, id: &str) -> Result<Vec<Message>> {
-        load_messages(&self.conn.lock().unwrap(), id)
+        load_messages(&self.to_read(), id)
     }
     /// One stored message by its id (the id search hits carry).
     pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let p: Option<String> = conn
             .query_row("SELECT payload FROM messages WHERE id=?1", params![id], |r| r.get(0))
             .optional()?;
@@ -1412,7 +1500,7 @@ impl Archive {
     /// Smallest and largest message time per session, for every id passed (an id with no known
     /// message time gets `SessionActivity::default()`). Unknown times are ignored, never zero.
     pub fn session_activity<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, SessionActivity>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare(
             // Apart, each is one step in the index. Together they read every time of the session.
             "SELECT (SELECT MIN(at) FROM messages WHERE session_id=?1),(SELECT MAX(at) FROM messages WHERE session_id=?1)",
@@ -1431,7 +1519,7 @@ impl Archive {
     /// `FIRST_TEXT_MAX_CHARS` characters. Sessions without such a message have no entry.
     pub fn first_user_texts<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, String>> {
         const FIRST_TEXT_SCAN: u32 = 100;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut stmt = conn.prepare(
             "SELECT payload FROM messages WHERE session_id=?1 AND json_extract(payload,'$.role')='user' ORDER BY seq LIMIT ?2",
         )?;
@@ -1455,12 +1543,12 @@ impl Archive {
     }
     /// Count a shared session after import without decoding its messages.
     pub fn session_message_count(&self, id: &str) -> Result<u32> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         Ok(conn.one("SELECT count(*) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?)
     }
     pub fn messages_page(&self, id: &str, limit: u32, offset: u32) -> Result<Page<Message>> {
         let limit = limit.clamp(1, 200);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let total: u64 = conn.query_row(
             "SELECT count(*) FROM messages WHERE session_id=?1",
             params![id],
@@ -1478,7 +1566,7 @@ impl Archive {
     }
     /// Every known project with the number of its sessions, without reading their records.
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare(
             "SELECT project_root,count(*) FROM sessions WHERE project_root<>'' GROUP BY project_root ORDER BY project_root",
         )?;
@@ -1488,36 +1576,33 @@ impl Archive {
     pub fn sessions_query(&self, f: &SessionFilter) -> Result<Page<Session>> {
         let limit = f.limit.unwrap_or(50).clamp(1, 200);
         let offset = f.offset.unwrap_or(0);
-        let conn = self.conn.lock().unwrap();
-        const WHERE:&str="WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR started_at<=?4) AND (?5 IS NULL OR status=?5) AND (?6 IS NULL OR model=?6)";
-        let pin = match f.pinned {
-            None => "",
-            Some(wanted) if !has_pins(&conn)? => if wanted { " AND 0" } else { "" },
-            Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
-            Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
-        };
-        let filter = format!("{WHERE}{pin}");
+        let conn = self.to_read();
+        let filter = session_filter_where(&conn, f)?;
         let total: u64 = conn.query_row(
             &format!("SELECT count(*) FROM sessions {filter}"),
-            params![f.agent, f.project, f.from, f.to, f.status, f.model],
+            params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f)],
             |r| r.get::<_, i64>(0),
         )? as u64;
         // Pick the rows first. A record holds the usage of every message, so sorting whole records is slow.
         let mut s = conn.prepare(&format!(
-            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8) ORDER BY started_at DESC,id"
+            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {filter} ORDER BY started_at DESC,id LIMIT ?8 OFFSET ?9) ORDER BY started_at DESC,id"
         ))?;
+        let mut items: Vec<Session> = decode_rows(
+            &mut s,
+            params![f.agent, f.project, f.from, f.to, f.status, f.model, statuses_json(f), limit, offset],
+        )?;
+        for item in &mut items {
+            check_pi_link(&conn, item)?;
+        }
         Ok(Page {
-            items: decode_rows(
-                &mut s,
-                params![f.agent, f.project, f.from, f.to, f.status, f.model, limit, offset],
-            )?,
+            items,
             total,
             limit,
             offset,
         })
     }
     pub fn live_list(&self) -> Result<Vec<Live>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let mut s = conn.prepare("SELECT payload FROM live ORDER BY observed_at DESC")?;
         decode_rows(&mut s, [])
     }
@@ -1531,7 +1616,7 @@ impl Archive {
         Ok(())
     }
     pub fn stats(&self) -> Result<ArchiveStats> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.to_read();
         let count = |table: &str| -> Result<u64> {
             Ok(
                 conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
@@ -1541,7 +1626,7 @@ impl Archive {
         };
         let tools:u64=conn.query_row("SELECT count(*) FROM messages,json_each(messages.payload,'$.blocks') WHERE json_extract(json_each.value,'$.type')='tool_call'",[],|r|r.get::<_,i64>(0))? as u64;
         Ok(ArchiveStats {
-            agents: count("agents")?,
+            agents: count("agents WHERE kind <> 'export'")?,
             installs: count("installs")?,
             sessions: count("sessions")?,
             messages: count("messages")?,
@@ -1661,6 +1746,83 @@ fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<(
     )?;
     Ok(())
 }
+/// Aider appends to a Markdown file. A new chat can hide a cut in an earlier one from
+/// the file checkpoint. Compare each chat before replay and removal checks, not just
+/// when the whole file shrank. Aider has no undo records or native message ids.
+fn aider_histories(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<ImportBatch>> {
+    let source = &batch.source;
+    if source.adapter_id != "aider" || batch.read_status != ReadStatus::Complete || !matches!(batch.mode, ImportMode::Snapshot) {
+        return Ok(None);
+    }
+    let prefix = |a: &[Message], b: &[Message]| {
+        a.len() <= b.len() && a.iter().zip(b).enumerate().all(|(i, (x, y))| {
+            if x.role != y.role {
+                return false;
+            }
+            if x.blocks == y.blocks {
+                return true;
+            }
+            // Only the last block can still be growing. Spaces in a prompt are typed text.
+            let Some((last, rest)) = x.blocks.split_last() else { return false };
+            i + 1 == a.len() && y.blocks.starts_with(rest) && y.blocks.get(rest.len()).is_some_and(|next| {
+                last == next || matches!((last, next),
+                    (ContentBlock::Text { text: before }, ContentBlock::Text { text: after }) if after.starts_with(before))
+            })
+        })
+    };
+    let key = source.key();
+    let mut changed = None;
+    let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    for (index, reading) in batch.sessions.iter().enumerate() {
+        let Some(native) = &reading.session.native_id else { continue };
+        let mut first_removed = None;
+        // The first full reading keeps its id. A different continuation gets its
+        // own entry, not a reply to a question from the abandoned continuation.
+        for number in 0u64.. {
+            let mut name = if number == 0 { native.clone() } else { format!("{native}#continued-{number}") };
+            let mut id = stable_session_id(&source.store.id, &name);
+            let mut fuller = None;
+            if let Some(old) = stored_session(tx, &id)? {
+                if old.provenance.key() != key || old.provenance.adapter_id != "aider" {
+                    break;
+                }
+                let stored = load_messages(tx, &id)?;
+                if !prefix(&stored, &reading.messages) {
+                    if !prefix(&reading.messages, &stored) {
+                        continue;
+                    }
+                    fuller = Some((old, stored));
+                }
+            } else if removed.exists([&id])? {
+                // An already archived continuation can still grow after removal of
+                // the original. Never assign an unknown reading past a removal.
+                first_removed.get_or_insert((name, id));
+                continue;
+            } else if let Some(mark) = first_removed {
+                (name, id) = mark;
+            }
+            if fuller.is_none() && id == reading.session.id {
+                break;
+            }
+            let n = &mut changed.get_or_insert_with(|| batch.clone()).sessions[index];
+            if let Some((old, stored)) = fuller {
+                n.session = old;
+                n.session.provenance = source.clone();
+                n.messages = stored;
+            } else {
+                n.session.id = id;
+                n.session.native_id = Some(name);
+            }
+            for m in &mut n.messages {
+                m.session_id.clone_from(&n.session.id);
+                m.id = normalized_message_id(&n.session.id, None, &key, source.generation, m.seq);
+            }
+            break;
+        }
+    }
+    Ok(changed)
+}
+
 /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
 fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
     let kept: u32 = tx.one(
@@ -1677,7 +1839,7 @@ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
     Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
 }
-/// A non-growing rewrite cannot discard a different sequence while another live file still has the session.
+/// A rewrite cannot discard a different sequence while another live file still has the session.
 /// Unlike a prefix shortening, it cannot recover the missing messages by reading that file again.
 fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<Option<u32>> {
     let kept: u32 = tx.one(
@@ -1687,7 +1849,7 @@ fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normali
         params![normalized.session.id, key, generation as i64],
         |r| r.get(0),
     )?;
-    if kept == 0 || normalized.messages.len() > kept as usize {
+    if kept == 0 {
         return Ok(None);
     }
     let mut stmt = tx.prepare_cached(
@@ -1723,6 +1885,19 @@ fn put_archive_rows_behind(tx: &Transaction<'_>, id: &str, after: u32) -> Result
     Ok(())
 }
 
+/// Shortens a line for a title. A run of plain letters, digits and `_-+.` that crosses the cut is
+/// left out whole, so a title does not end in half of one. None when nothing is left.
+fn short_line(line: &str) -> Option<String> {
+    if line.chars().count() <= 60 {
+        return Some(line.to_owned());
+    }
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.');
+    let cut: String = line.chars().take(57).collect();
+    let crosses = line.chars().nth(57).is_some_and(|c| part(c) && c != '.');
+    let whole = if crosses { cut.trim_end_matches(part) } else { &cut }.trim_end();
+    (!whole.is_empty()).then(|| format!("{whole}..."))
+}
+
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
     if session.native_parent_id.as_deref().map(taken_back_id) == session.native_id {
         put_archive_rows_behind(tx, &session.id, 0)?;
@@ -1743,8 +1918,10 @@ fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
             _ => None,
         });
         session.title = Some(match asked {
-            Some(line) if line.chars().count() > 60 => format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end()),
-            Some(line) => format!("Taken back: {line}"),
+            Some(line) => match short_line(line) {
+                Some(line) => format!("Taken back: {line}"),
+                None => "Taken back turns".into(),
+            },
             None => "Taken back turns".into(),
         });
     }
@@ -2825,14 +3002,34 @@ fn remove_diagnostic_mentions(tx: &Transaction<'_>, sessions: &[Session]) -> Res
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    for (row, payload) in rows {
-        let mentions = serde_json::from_str::<ImportDiagnostic>(&payload)
-            .ok()
-            .is_some_and(|d| matches!(d.code.as_str(), "conflict" | "conflicting_sequence")
-                && needles.iter().any(|n| d.message.contains(n)));
-        if mentions {
-            tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
+    let mut delete = BTreeSet::new();
+    let mut technical: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut file_notices = Vec::new();
+    for (row, payload) in &rows {
+        let Ok(d) = serde_json::from_str::<ImportDiagnostic>(payload) else { continue };
+        match d.code.as_str() {
+            "conflicting_sequence" => {
+                let names_removed = needles.iter().any(|n| d.message.contains(n));
+                let counts = technical.entry(d.source_key.clone()).or_default();
+                counts.0 += 1;
+                if names_removed {
+                    counts.1 += 1;
+                    delete.insert(*row);
+                }
+            }
+            "conflict" => file_notices.push((*row, d.source_key)),
+            _ => {}
         }
+    }
+    // The file notice stands for every technical conflict of that file. It goes only when those
+    // notices are all for removed chats; one conflict that remains belongs in the notice.
+    for (row, source) in file_notices {
+        if technical.get(&source).is_some_and(|counts| counts.1 > 0 && counts.1 == counts.0) {
+            delete.insert(row);
+        }
+    }
+    for row in delete {
+        tx.run("DELETE FROM import_diagnostics WHERE id=?1", params![row])?;
     }
     Ok(())
 }
@@ -2911,14 +3108,102 @@ struct Pass<'a> {
     waiting: bool,
     /// Every session of the reading, when this batch has only some of them.
     listed: Option<&'a [NormalizedSession]>,
+    /// The stores that form a default/moved pair with this batch's store. Only the importer
+    /// knows them; the removal question across paired folders is asked with them inside the
+    /// write transaction, so a removal made while the import ran is seen.
+    partners: &'a [StoreIdentity],
 }
-/// Sessions in this reading whose content-free ids are remembered as removed.
-fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<BTreeSet<String>> {
+/// Whether this source already links the document whose durable id is made from its file.
+/// The title is presentation only and is never part of recognition.
+fn source_has_saved_copy(tx: &Transaction<'_>, key: &str, session: &Session) -> Result<bool> {
+    if session.native_id.is_none() {
+        return Ok(false);
+    }
+    let copy = copy_id(session);
+    if copy == session.id {
+        return Ok(false);
+    }
+    Ok(tx.prepare_cached(
+        "SELECT 1 FROM source_sessions JOIN sessions ON sessions.id=source_sessions.session_id
+         WHERE source_sessions.source_key=?1 AND source_sessions.session_id=?2 AND sessions.native_id IS NULL",
+    )?.exists(params![key, copy])?)
+}
+/// The stored documents an unchanged reading stands for. A copy that went another way keeps that
+/// identity in a replay of one chat, before the copy split is considered again for a changed reading.
+fn replay_stored_ids(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut removed = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
+    let one_chat = batch.sessions.len() == 1;
+    for n in &batch.sessions {
+        let copy = copy_id(&n.session);
+        if one_chat && n.session.native_id.is_some() && copy != n.session.id {
+            if removed.exists(params![copy])? {
+                continue;
+            }
+            if source_has_saved_copy(tx, key, &n.session)? {
+                ids.push(copy);
+                continue;
+            }
+        }
+        ids.push(n.session.id.clone());
+    }
+    Ok(ids)
+}
+/// Sessions in this reading whose content-free ids are remembered as removed. The question is
+/// asked here, inside the write transaction, in one place: a removal made while the import was
+/// still reading its folders is seen. A paired folder's mark counts as well, unless the agent's
+/// ids are only unique inside one database, and it never counts against a session this store
+/// already holds as a chat of its own.
+fn removed_in_batch(tx: &Transaction<'_>, batch: &ImportBatch, partners: &[StoreIdentity]) -> Result<BTreeSet<String>> {
     let mut removed = BTreeSet::new();
     let mut stmt = tx.prepare_cached("SELECT 1 FROM removed_sessions WHERE session_id=?1")?;
     for n in &batch.sessions {
         if stmt.exists(params![n.session.id.as_str()])? {
             removed.insert(n.session.id.clone());
+        }
+    }
+    if partners.is_empty() {
+        return Ok(removed);
+    }
+    for n in &batch.sessions {
+        if removed.contains(&n.session.id)
+            || crate::moved_home::IDS_UNIQUE_ONLY_PER_DATABASE.contains(&n.session.agent_id.as_str())
+        {
+            continue;
+        }
+        let Some(native) = n.session.native_id.as_deref() else {
+            continue;
+        };
+        if stored_session(tx, &n.session.id)?.is_some() {
+            continue;
+        }
+        for partner in partners {
+            if partner.namespace != batch.source.store.namespace
+                || partner.profile_id != batch.source.store.profile_id
+            {
+                continue;
+            }
+            let other_id = stable_session_id(&partner.id, native);
+            if stmt.exists(params![other_id.as_str()])? {
+                // A mark on the partner's taken-back part can come from removing the partner's
+                // whole chat, and then it says nothing about this folder's part. It counts only
+                // when the partner's chat itself is not marked: a part removed alone stays away,
+                // while the part of a chat that lives on comes in.
+                if let Some(main_native) = native.strip_suffix("#taken-back") {
+                    let partner_main = stable_session_id(&partner.id, main_native);
+                    let whole_removed = stmt.exists(params![partner_main.as_str()])?;
+                    let main_here = stable_session_id(&batch.source.store.id, main_native);
+                    if whole_removed && stored_session(tx, &main_here)?.is_some() {
+                        continue;
+                    }
+                    if !whole_removed {
+                        // Preserve a standalone removal even if the other chat is removed later.
+                        tx.run("INSERT OR IGNORE INTO removed_sessions(session_id) VALUES(?1)", params![n.session.id])?;
+                    }
+                }
+                removed.insert(n.session.id.clone());
+                break;
+            }
         }
     }
     Ok(removed)
@@ -3252,6 +3537,22 @@ fn against_other_file(
 fn keeps_branches(source: &SourceProvenance) -> bool {
     matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
 }
+fn statuses_json(f: &SessionFilter) -> Option<String> {
+    f.statuses
+        .as_ref()
+        .map(|statuses| serde_json::to_string(statuses).expect("status strings serialize"))
+}
+fn session_filter_where(conn: &Connection, f: &SessionFilter) -> Result<String> {
+    const WHERE:&str="WHERE (?1 IS NULL OR sessions.agent_id=?1) AND (?2 IS NULL OR sessions.project_root=?2) AND (?3 IS NULL OR sessions.started_at>=?3) AND (?4 IS NULL OR sessions.started_at<=?4) AND (?5 IS NULL OR sessions.status=?5) AND (?6 IS NULL OR sessions.model=?6) AND (?7 IS NULL OR sessions.status IN (SELECT value FROM json_each(?7)))";
+    let pin = match f.pinned {
+        None => "",
+        Some(wanted) if !has_pins(conn)? => if wanted { " AND 0" } else { "" },
+        Some(true) => " AND sessions.id IN (SELECT session_id FROM session_pins)",
+        Some(false) => " AND sessions.id NOT IN (SELECT session_id FROM session_pins)",
+    };
+    Ok(format!("{WHERE}{pin}"))
+}
+
 fn has_pins(conn: &Connection) -> Result<bool> {
     Ok(conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_pins'")?.exists([])?)
 }
@@ -3369,7 +3670,7 @@ fn removed_turns(
                     m.at.is_some() && m.at == new.at && still_says(&m, new, false)
                 }));
                 returned |= same;
-                if same || !live.contains_key(mid) || (other && reading.is_some()) {
+                if (same || !live.contains_key(mid) || (other && reading.is_some())) && has_visible_content(&m) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
                     if !renumbered && (!same || other) && !hidden(&m) { gone.push(m); }
                 }
@@ -3391,7 +3692,7 @@ fn removed_turns(
             let mut rows = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2
                 AND restored=0 AND source_generation=?4 AND id NOT IN (SELECT value FROM json_each(?3)) ORDER BY seq")?;
             for m in decode_rows::<Message, _>(&mut rows, params![s.id, key, serde_json::to_string(&ids)?, batch.source.generation as i64])? {
-                if m.native_id.is_some() && !hidden(&m) {
+                if m.native_id.is_some() && !hidden(&m) && has_visible_content(&m) {
                     tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
                     gone.push(m);
                 }
@@ -3402,6 +3703,22 @@ fn removed_turns(
         }
     }
     Ok(removed)
+}
+
+
+/// Whether a row shows anything a person can read. A database can hold approval bookkeeping rows
+/// with no content at all; omitting them in a newer reader must never create an empty chat.
+fn has_visible_content(message: &Message) -> bool {
+    message.blocks.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        ContentBlock::Code { code, .. } => !code.trim().is_empty(),
+        ContentBlock::Checklist { items } => items.iter().any(|item| !item.text.trim().is_empty()),
+        ContentBlock::ToolCall { .. }
+        | ContentBlock::ToolResult { .. }
+        | ContentBlock::Edit { .. }
+        | ContentBlock::Error { .. }
+        | ContentBlock::Attachment { .. } => true,
+    })
 }
 
 /// All three databases count tokens per conversation, without a count for the removed part.
@@ -3420,6 +3737,10 @@ fn keep_apart(tx: &Transaction<'_>, s: &Session, gone: Vec<Message>) -> Result<(
     if !is_taken_back_in(&back, s) || back.provenance.key() != key {
         // Another live file owns the session for these rows. Without it this import
         // behaves as it did before taken back rows were kept apart.
+        return Ok(());
+    }
+    let gone: Vec<Message> = gone.into_iter().filter(has_visible_content).collect();
+    if gone.is_empty() {
         return Ok(());
     }
     write_session(tx, &back)?;
@@ -3895,16 +4216,37 @@ fn without_ids(m: &Message) -> Message {
     }
     m
 }
+/// A Pi parent may still be on its way or have been removed. Keep the reader's
+/// evidence for replay and usage, but never offer a link to a missing chat.
+fn check_pi_link(conn: &Connection, session: &mut Session) -> Result<()> {
+    if session.provenance.adapter_id == "pi" {
+        if let Some(id) = &session.parent_id {
+            if *id == session.id || !conn.prepare_cached("SELECT 1 FROM sessions WHERE id=?1")?.exists([id])? {
+                session.parent_id = None;
+                session.native_parent_id = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
         .one("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
         .optional()?;
     Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
 }
-fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
+fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch, paired_replay: bool) -> Result<BTreeSet<String>> {
+    let mut omitted = BTreeSet::new();
     for n in &b.sessions {
         let Some(current) = stored_session(tx, &n.session.id)? else {
             if keeps_branches(&b.source) && stored_session(tx, &copy_id(&n.session))?.is_some() {
+                continue;
+            }
+            // A copy left out at this checkpoint can outlive its partner. A read-only
+            // replay neither imports it nor counts it as an archived session.
+            if paired_replay {
+                omitted.insert(n.session.id.clone());
                 continue;
             }
             return invalid("checkpoint replay contains an unknown session");
@@ -3950,7 +4292,7 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         }
     }
     // Identical update/remove actions are harmless; replay does not apply them.
-    Ok(())
+    Ok(omitted)
 }
 /// Whether something newer is known about a live session. A reading that is tried again can have been made before it.
 fn is_older_than_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<bool> {
@@ -4278,4 +4620,83 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
     }
     tx.execute_batch("DROP TABLE legacy_live; DROP TABLE legacy_messages; DROP TABLE legacy_tool_calls; DROP TABLE legacy_sessions; DROP TABLE legacy_installs; DROP TABLE legacy_search_rows; DROP TABLE legacy_search_index;")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_inside_the_archive_lock_stops_no_later_read() {
+        let a = Archive::in_memory().unwrap();
+        a.register_agent(&Agent {
+            id: "test".into(),
+            name: "test".into(),
+            vendor: "Synthetic".into(),
+            family: "other".into(),
+            kind: "cli".into(),
+        })
+        .unwrap();
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _conn = a.conn.lock().unwrap();
+                panic!("a synthetic fault while the archive lock is held");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        assert_eq!(a.schema_version().unwrap(), schema::LATEST_VERSION);
+        assert_eq!(a.agents().unwrap()[0].id, "test");
+        assert_eq!(a.stats().unwrap().agents, 1);
+        assert!(a.source_session_ids("missing").unwrap().is_empty());
+        assert!(a.messages_page("missing", 1, 0).unwrap().items.is_empty());
+        assert!(a.session_heads(&["missing"]).unwrap().is_empty());
+        assert!(a.search("needle", &SearchFilter::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fault_while_retaining_diagnostics_shows_no_half_finished_cleanup() {
+        let a = Archive::in_memory().unwrap();
+        {
+            let mut conn = a.to_write();
+            let tx = writing(&mut conn).unwrap();
+            for message in ["first notice", "second notice"] {
+                diagnostic(
+                    &tx,
+                    "test",
+                    &ImportDiagnostic {
+                        source_key: "gone".into(),
+                        code: "stale".into(),
+                        message: message.into(),
+                        retryable: false,
+                    },
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+
+        let calls = AtomicUsize::new(0);
+        let was_read = |_: Option<&str>| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("a synthetic fault while diagnostic retention holds the archive lock");
+            }
+            true
+        };
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _ = a.retain_diagnostics(&["stale"], &HashSet::new(), &was_read);
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        assert_eq!(a.diagnostics("gone").unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics(10).unwrap().len(), 2);
+        assert_eq!(a.recent_diagnostics_keeping(1, &["stale"]).unwrap().len(), 2);
+        assert_eq!(a.retain_diagnostics(&["stale"], &HashSet::new(), &|_| true).unwrap(), 2);
+        assert!(a.diagnostics("gone").unwrap().is_empty());
+    }
 }

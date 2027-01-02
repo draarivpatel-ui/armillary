@@ -48,7 +48,7 @@ impl Archive {
 
     /// Sets what fits the number of imports. Without it an import is only slower.
     fn set_room(&self) {
-        let Ok(conn) = self.conn.lock() else { return };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // Counted under the lock, so that the last guard to come or go decides.
         if self.imports.load(Ordering::SeqCst) != 0 && has_space(free_space(&conn)) {
             let _ = conn.execute_batch(IMPORTING);
@@ -115,7 +115,7 @@ impl Archive {
             let path = match self.conn.try_lock() {
                 Ok(guard) => guard.path().map(str::to_owned),
                 Err(TryLockError::WouldBlock) => return Ok(Step::Retry),
-                Err(TryLockError::Poisoned(_)) => return Ok(Step::Done),
+                Err(TryLockError::Poisoned(e)) => e.into_inner().path().map(str::to_owned),
             };
             let Some(path) = path.filter(|p| !p.is_empty()) else {
                 return Ok(Step::Done);
@@ -610,5 +610,44 @@ mod tests {
             .unwrap()
             .exists([])
             .unwrap());
+    }
+
+    #[test]
+    fn a_poisoned_archive_lock_still_makes_room_for_an_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let a = Arc::new(Archive::open(&path).unwrap());
+        assert!(has_space(free_space(&a.conn.lock().unwrap())), "this test needs 1 GB of free disk space");
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _conn = a.conn.lock().unwrap();
+                panic!("a synthetic fault while the archive lock is held");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        let _import = a.prioritize_import();
+        let conn = a.conn.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(conn.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -32768);
+    }
+
+    #[test]
+    fn a_poisoned_archive_lock_does_not_end_search_refresh_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let a = Arc::new(Archive::open(&path).unwrap());
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _conn = a.conn.lock().unwrap();
+                panic!("a synthetic fault while the archive lock is held");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && a.conn.is_poisoned());
+
+        a.refresh_search(|| false).unwrap();
+        let other = Connection::open(&path).unwrap();
+        assert!(other.prepare(HAS_SEARCH_VERSION).unwrap().exists([]).unwrap());
     }
 }

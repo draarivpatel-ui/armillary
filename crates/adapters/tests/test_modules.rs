@@ -37,6 +37,7 @@ fn make_dummy_adapter(id: &str) -> (AdapterDef, HistorySourceDef) {
         coverage: Some("history".to_string()),
         detection: Default::default(),
         adapter_version: "1.0.0".to_string(),
+        children_count_own_usage: false,
         store_namespace: Some(id.to_string()),
         history_sources: vec![source.clone()],
     };
