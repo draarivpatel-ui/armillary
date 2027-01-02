@@ -1,3 +1,10 @@
+# Unreleased
+
+## What changed since 0.2.1
+
+- **The Almanac date filter shows a long range in full.** Before, the end of a range such as Dec 28, 2026 to Jan 2, 2027 was cut off.
+- **The title of taken back turns is no longer cut in the middle of a word.**
+
 # Armillary 0.2.1
 
 8 January 2027

@@ -435,22 +435,25 @@ fn a_long_chat_does_not_take_long() {
 }
 
 #[test]
-fn a_taken_back_title_masks_a_key_before_cutting_it() {
-    let archive = archive();
-    archive.register_agent(&agent("goose")).unwrap();
-    let mut now = read("a", 3, &[1], (1, 1), true);
-    as_goose(&mut now);
+fn a_taken_back_title_never_ends_in_a_piece_of_a_word() {
     let key = ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"].concat();
-    let line = format!("{} {} trailing words", "x".repeat(44), key);
-    now.sessions[1].messages[0].blocks = vec![ContentBlock::Text { text: line }];
-    assert!(archive.import_batch(&now).unwrap().applied);
-
-    let taken = now.sessions[1].session.id.clone();
-    let page = archive.sessions_query(&SessionFilter::default()).unwrap();
-    let session = page.items.iter().find(|s| s.id == taken).unwrap();
-    let title = session.title.as_deref().unwrap_or_default();
-    assert!(title.contains("[masked key]"), "the key is masked before the title is cut: {title}");
-    for piece in ["tskey-", "auth-", "A1b2", "C3d4", "E5f6", "G7h8", "I9j0"] {
-        assert!(!title.contains(piece), "a piece of the key stays readable in {title}");
+    let forty = "x".repeat(40);
+    for (line, title) in [
+        (format!("{forty} use {key} now"), format!("Taken back: {forty} use...")),
+        (format!("{key}{key}"), "Taken back turns".into()),
+        (format!("{} and more words", "x".repeat(57)), format!("Taken back: {}...", "x".repeat(57))),
+        ("\u{8a71}".repeat(70), format!("Taken back: {}...", "\u{8a71}".repeat(57))),
+        ("short words stay".into(), "Taken back: short words stay".into()),
+    ] {
+        let archive = archive();
+        archive.register_agent(&agent("goose")).unwrap();
+        let mut now = read("a", 3, &[1], (1, 1), true);
+        as_goose(&mut now);
+        now.sessions[1].messages[0].blocks = vec![ContentBlock::Text { text: line }];
+        assert!(archive.import_batch(&now).unwrap().applied);
+        let taken = now.sessions[1].session.id.clone();
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        let session = page.items.iter().find(|s| s.id == taken).unwrap();
+        assert_eq!(session.title.as_deref(), Some(title.as_str()));
     }
 }
