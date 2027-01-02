@@ -203,6 +203,23 @@ fn split_deflated_zip_is_streamed_in_order() {
 }
 
 #[test]
+fn a_nested_privacy_zip_is_read() {
+    let json = serde_json::to_vec(&serde_json::json!([{"uuid":"nested","name":"Nested","created_at":"2026-01-03T00:00:00Z","chat_messages":[]}])).unwrap();
+    let inner = zip_with(&[("conversations.json", &json)]);
+    let outer = zip_with(&[("User Online Activity/invented.zip", &inner)]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("privacy.zip");
+    std::fs::write(&file, outer).unwrap();
+    let mut ids = Vec::new();
+    let summary = scan_export(&file, &|| false, |item| {
+        ids.push(item.parsed.native_id);
+        Ok(())
+    }).unwrap();
+    assert_eq!(summary.files, 1);
+    assert_eq!(ids, vec!["nested"]);
+}
+
+#[test]
 fn a_zip_without_conversations_gets_one_plain_sentence() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("other.zip");

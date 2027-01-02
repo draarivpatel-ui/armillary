@@ -1,6 +1,7 @@
 use crate::json_stream::{JsonObject, JsonObjects};
 use crate::normalize::{parse_chatgpt, parse_claude, sha256_hex, ParsedConversation};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -173,6 +174,70 @@ fn is_zip(file: &mut File) -> Result<bool, ExportError> {
     Ok(read >= 2 && magic[0] == b'P' && magic[1] == b'K')
 }
 
+fn scan_zip_archive<R: Read + Seek>(
+    zip_file: R,
+    state: &mut ScanState,
+    cancel: &dyn Fn() -> bool,
+    visit: &mut dyn FnMut(ScannedConversation) -> Result<(), ExportError>,
+    depth: u32,
+    uncompressed: &mut u64,
+) -> Result<(), ExportError> {
+    let mut archive = zip::ZipArchive::new(zip_file).map_err(|_| ExportError::plain("This zip is not a ChatGPT or Claude export."))?;
+    if archive.len() > 10_000 || archive.decompressed_size().unwrap_or(0) > 2 * 1024 * 1024 * 1024 {
+        return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
+    }
+    let mut chosen = Vec::new();
+    let mut nested = Vec::new();
+    for index in 0..archive.len() {
+        let Some(Ok(name)) = archive.name_for_index(index) else { continue };
+        let path = name.replace('\\', "/");
+        let lower = path.to_ascii_lowercase();
+        let base = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+        if base == "conversations.json" {
+            chosen.push((0, 0, index));
+        } else if let Some(number) = base.strip_prefix("conversations-").and_then(|n| n.strip_suffix(".json")) {
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+                chosen.push((1, number.parse::<u64>().unwrap_or(u64::MAX), index));
+            }
+        } else if depth == 0 && lower.ends_with(".zip") {
+            let priority = if lower.contains("user online activity/") { 0 } else { 1 };
+            nested.push((priority, index));
+        }
+    }
+    chosen.sort_by_key(|(kind, number, index)| (*kind, *number, *index));
+    if chosen.is_empty() {
+        nested.sort_unstable();
+        let Some((_, index)) = nested.first().copied() else {
+            return Err(ExportError::plain("This zip is not a ChatGPT or Claude export."));
+        };
+        let mut reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
+        let cap = 256 * 1024 * 1024u64;
+        if reader.size() > cap {
+            return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
+        }
+        let mut bytes = Vec::new();
+        reader.by_ref().take(cap + 1).read_to_end(&mut bytes).map_err(ExportError::io)?;
+        if bytes.len() as u64 > cap {
+            return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
+        }
+        drop(reader);
+        return scan_zip_archive(std::io::Cursor::new(bytes), state, cancel, visit, depth + 1, uncompressed);
+    }
+    state.summary.files = state.summary.files.saturating_add(chosen.len() as u32);
+    for (_, _, index) in chosen {
+        if cancel() {
+            return Err(ExportError::cancelled());
+        }
+        let reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
+        *uncompressed = uncompressed.saturating_add(reader.size());
+        if *uncompressed > 1024 * 1024 * 1024 {
+            return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
+        }
+        scan_json(reader, state, cancel, visit)?;
+    }
+    Ok(())
+}
+
 /// Read a chosen export file as a stream and call `visit` for every sound conversation.
 /// Damaged conversations are counted and skipped. Nothing is written or copied.
 pub fn scan_export(
@@ -186,40 +251,8 @@ pub fn scan_export(
     let mut file = File::open(path).map_err(ExportError::io)?;
     let mut state = ScanState { service: None, summary: ScanSummary::default(), objects_digest: Sha256::new() };
     if is_zip(&mut file)? {
-        let mut archive = zip::ZipArchive::new(file).map_err(|_| ExportError::plain("This zip is not a ChatGPT or Claude export."))?;
-        if archive.len() > 10_000 || archive.decompressed_size().unwrap_or(0) > 2 * 1024 * 1024 * 1024 {
-            return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
-        }
-        let mut chosen = Vec::new();
-        for index in 0..archive.len() {
-            let Some(Ok(name)) = archive.name_for_index(index) else { continue };
-            let base = name.replace('\\', "/");
-            let base = base.rsplit('/').next().unwrap_or(base.as_str()).to_string();
-            if base == "conversations.json" {
-                chosen.push((0, 0, index));
-            } else if let Some(number) = base.strip_prefix("conversations-").and_then(|n| n.strip_suffix(".json")) {
-                if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
-                    chosen.push((1, number.parse::<u64>().unwrap_or(u64::MAX), index));
-                }
-            }
-        }
-        chosen.sort_by_key(|(kind, number, index)| (*kind, *number, *index));
-        if chosen.is_empty() {
-            return Err(ExportError::plain("This zip is not a ChatGPT or Claude export."));
-        }
-        state.summary.files = chosen.len() as u32;
         let mut uncompressed = 0u64;
-        for (_, _, index) in chosen {
-            if cancel() {
-                return Err(ExportError::cancelled());
-            }
-            let reader = archive.by_index(index).map_err(|_| ExportError::plain("This zip uses a compression Armillary cannot read."))?;
-            uncompressed = uncompressed.saturating_add(reader.size());
-            if uncompressed > 1024 * 1024 * 1024 {
-                return Err(ExportError::plain("This zip unpacks into far too much for Armillary to read safely."));
-            }
-            scan_json(reader, &mut state, cancel, &mut visit)?;
-        }
+        scan_zip_archive(file, &mut state, cancel, &mut visit, 0, &mut uncompressed)?;
     } else {
         state.summary.files = 1;
         scan_json(&mut file, &mut state, cancel, &mut visit)?;

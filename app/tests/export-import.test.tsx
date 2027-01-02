@@ -63,6 +63,8 @@ describe("export file import in the Field Guide", () => {
           serviceName: "ChatGPT",
           conversations: 3,
           storedConversations: 3,
+          newConversations: 2,
+          reimportedConversations: 1,
           branchSessions: 1,
           branchMessages: 4,
           damaged: 1,
@@ -83,7 +85,7 @@ describe("export file import in the Field Guide", () => {
 
     await userEvent.click(screen.getByTestId("export-preview-import"));
     expect(await screen.findByTestId("export-import-result")).toHaveTextContent(
-      "3 conversations in the archive, 1 damaged conversation was skipped, 4 messages kept in branches not current.",
+      "2 new conversations, 1 conversation already there, 1 damaged conversation was skipped, 4 messages kept in branches not current.",
     );
     expect(calls.find((c) => c.command === "export_file_import")?.args).toEqual({ path: "/tmp/invented.zip" });
     expect(fake.listenerCount("export-import:progress")).toBeGreaterThan(0);
