@@ -11,6 +11,7 @@ describe("The view head at 200 percent text size", () => {
     expect(head).toMatch(/flex-wrap:\s*wrap/);
     // the title column asks for room of its own, so the wrap happens before the title is squeezed
     expect(css).toMatch(/\.view-head > :first-child \{[^}]*flex:\s*1 1/s);
+    expect(css).toMatch(/\.view-head > :first-child \{[^}]*align-self:\s*flex-start/s);
   });
 
   it("keeps the figures beside the title where there is room, aligned as before", () => {

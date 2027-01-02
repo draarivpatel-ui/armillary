@@ -289,7 +289,6 @@ const RULES = `
 .folio-toc__link[aria-current="true"] { color: var(--gilt-text); background: linear-gradient(to right, rgba(201, 162, 74, 0.08), transparent 85%); }
 .folio-toc__link[aria-current="true"]::before { background: var(--gilt); }
 
-.folio-rail__hint { color: var(--dust); font-size: 12px; line-height: 1.5; margin: 20px 10px 0; }
 
 /* ---------- the sheet (scroll area) and its unroll ---------- */
 .folio-sheet {

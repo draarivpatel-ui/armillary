@@ -128,7 +128,7 @@ export const Switchboard: React.FC<SwitchboardProps> = ({ initialSnapshot }) => 
         </div>
         <FigureGroup className="view-figures" aria-label="Summary">
           <Figure value={snapshot.agents.length} label="agents" />
-          <Figure value={snapshot.serverMatrix.length} label="servers" />
+          <Figure value={snapshot.serverMatrix.length} label="MCP servers" />
           <Figure
             value={differing}
             label="differ"

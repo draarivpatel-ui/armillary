@@ -66,6 +66,13 @@ describe("contents rail", () => {
     expect(rows().some((row) => row.getAttribute("data-current") === "true")).toBe(true);
   });
 
+  it("keeps the arrow-key instructions available without painting them", () => {
+    renderFolio(mockSessions.refactor);
+    const hint = screen.getByText("Use the up and down arrows to move through the contents, Enter to open.");
+    expect(hint).toHaveClass("folio-visually-hidden");
+    expect(hint).not.toHaveClass("folio-rail__hint");
+  });
+
   it("is a labelled navigation landmark", () => {
     renderFolio(mockSessions.refactor);
     expect(tocNav()).toHaveAccessibleName("Session contents");

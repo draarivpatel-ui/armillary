@@ -71,7 +71,7 @@ describe("Switchboard Acceptance Tests", () => {
       const value = (label: string) =>
         within(figures).getByText(label).parentElement!.querySelector(".obs-figure__value")!.textContent;
       expect(value("agents")).toBe("8");
-      expect(value("servers")).toBe("20");
+      expect(value("MCP servers")).toBe("20");
       // context7, github and linear are wired differently from agent to agent
       expect(value("differ")).toBe("3");
     });

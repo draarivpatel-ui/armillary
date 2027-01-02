@@ -385,6 +385,7 @@ textarea,
    leaves room even for that widest counting, with 19 pixels to spare. */
 .view-head > :first-child {
   flex: 1 1 16rem;
+  align-self: flex-start;
 }
 
 /* The engraved rule under every view title: a hairline whose first stretch is gilt, with a diamond. */
