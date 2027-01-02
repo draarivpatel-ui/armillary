@@ -340,7 +340,8 @@ jobs:
           
               conn.execute("CREATE INDEX idx_message_session ON message(session_id, time_created)")
               conn.execute("CREATE INDEX idx_part_message ON part(message_id)")
-              conn.execute("CREATE INDEX idx_part_session ON part(session_id, time_created)")    for chat in range(count):
+              conn.execute("CREATE INDEX idx_part_session ON part(session_id, time_created)")
+              for chat in range(count):
                   start = chat_start("opencode", chat)
                   sid = "ses_" + hashlib.sha256(f"arm-scale-opencode-{chat}".encode()).hexdigest()[:22]
                   cwd = project_cwd(chat % 300)
