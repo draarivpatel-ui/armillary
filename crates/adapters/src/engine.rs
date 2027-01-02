@@ -29,6 +29,7 @@ pub struct SourceContext {
     pub generation: u64,
     pub revision: u64,
 }
+const PART_FILES: usize = 64;
 fn history_boundary(adapter: &AdapterDef, approved_roots: &[PathBuf]) -> Result<ReadBoundary, ReaderError> {
     if adapter.id == "aider" {
         // Aider's history lives in project folders. Their names are user data, not agent
@@ -140,7 +141,7 @@ impl AdapterEngine {
                     .to_string_lossy()
                     .replace('\\', "/");
                 batches.push(Self::read_source_guarded(
-                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed, &mut None,
+                    adapter, source, &context, &boundary, file, &relative, &files, &prefix_shadowed, &mut None, None,
                 ));
             }
         }
@@ -208,8 +209,16 @@ impl AdapterEngine {
             let boundary = ReadBoundary::new(&context.approved_roots)?;
             let root = Path::new(&context.store.canonical_root).canonicalize()?;
             crate::modules::t3_code::read_batches(adapter, source, context, &boundary, &root, known, take);
-        } else {
+        } else if source.module.is_some() {
             take(Self::source_batches(adapter, source, context, env)?);
+        } else {
+            let mut files = Self::source_files(source, context, env)?;
+            files.sort();
+            for part in files.chunks(PART_FILES) {
+                if !take(Self::manifest(adapter, source, context, env, &files, None, Some(part), Some(known), true)?) {
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -222,7 +231,7 @@ impl AdapterEngine {
         env: &dyn crate::env::Environment,
         files: &[PathBuf],
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
-        Self::manifest(adapter, source, context, env, files, None)
+        Self::manifest(adapter, source, context, env, files, None, None, None, false)
     }
     fn manifest(
         adapter: &AdapterDef,
@@ -231,6 +240,9 @@ impl AdapterEngine {
         env: &dyn crate::env::Environment,
         files: &[PathBuf],
         watch: Option<watched::Pass<'_>>,
+        selected: Option<&[PathBuf]>,
+        known: Option<&dyn Fn(&str) -> Option<SourceProvenance>>,
+        manifest_already_validated: bool,
     ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
         adapter.validate()?;
         if !context.store.valid() {
@@ -259,9 +271,15 @@ impl AdapterEngine {
             );
         }
         let prefix_shadowed = codex::prefix_shadowed(&adapter.id, files, &boundary);
+        let wanted: BTreeSet<&PathBuf> = selected.unwrap_or(files).iter().collect();
         let mut manifest = Vec::new();
         for file in files.iter().collect::<BTreeSet<_>>() {
-            // Validate the entire manifest before resolving a fork against it.
+            let wanted_file = wanted.contains(file);
+            if manifest_already_validated && !wanted_file {
+                continue;
+            }
+            // Validate a caller-supplied manifest before resolving a fork against it. In a chunked
+            // pass the other files are already declared because source_files discovered them.
             let relative = if let Some(path) = archive.and_then(|dir| file.strip_prefix(dir).ok()) {
                 Path::new("archived_sessions").join(path)
             } else {
@@ -271,7 +289,8 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
-            if !prefix_shadowed.contains(file)
+            if wanted_file
+                && !prefix_shadowed.contains(file)
                 && !codex::read_with_the_first(&adapter.id, file, files, &boundary, &prefix_shadowed)
             {
                 manifest.push((file, relative));
@@ -279,7 +298,7 @@ impl AdapterEngine {
         }
         let read = |file: &Path, relative: &str, stamp: &mut Option<FileStamp>| {
             Self::read_source_guarded(
-                adapter, source, context, &boundary, file, relative, files, &prefix_shadowed, stamp,
+                adapter, source, context, &boundary, file, relative, files, &prefix_shadowed, stamp, known,
             )
         };
         if let Some(watch) = watch {
@@ -299,9 +318,10 @@ impl AdapterEngine {
         files: &[PathBuf],
         prefix_shadowed: &HashSet<PathBuf>,
         stamp: &mut Option<FileStamp>,
+        known: Option<&dyn Fn(&str) -> Option<SourceProvenance>>,
     ) -> ImportBatch {
         let read = crate::modules::shared::guarded(|| {
-            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed, stamp)
+            Self::read_source(adapter, source, context, boundary, file, relative, files, prefix_shadowed, stamp, known)
         });
         match read {
             Ok(batch) => batch,
@@ -343,6 +363,7 @@ impl AdapterEngine {
         files: &[PathBuf],
         prefix_shadowed: &HashSet<PathBuf>,
         stamp: &mut Option<FileStamp>,
+        known: Option<&dyn Fn(&str) -> Option<SourceProvenance>>,
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -446,6 +467,20 @@ impl AdapterEngine {
                         });
                     }
                     qwen_sidecars = Some(sidecars);
+                }
+                if notices.is_empty() {
+                    if let Some(old) = known.and_then(|known| known(&provenance.key())) {
+                        let unchanged = old.adapter_version == provenance.adapter_version
+                            && old.file_identity == provenance.file_identity
+                            && old.checkpoint.offset == provenance.checkpoint.offset
+                            && old.checkpoint.digest == provenance.checkpoint.digest;
+                        if unchanged {
+                            provenance.generation = old.generation;
+                            provenance.checkpoint.revision = old.checkpoint.revision;
+                            provenance.checkpoint.records = old.checkpoint.records;
+                            return Ok(vec![]);
+                        }
+                    }
                 }
                 match source.format.as_str() {
                     "jsonl" => {
