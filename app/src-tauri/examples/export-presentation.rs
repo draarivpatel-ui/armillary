@@ -463,6 +463,7 @@ fn read_process_table(home: &Path) -> Option<Vec<ProcessInfo>> {
                     started_at: r["started_at"].as_i64(),
                     resume: None,
                     may_exec: false,
+                    dropped_children: Vec::new(),
                 })
             })
             .collect(),

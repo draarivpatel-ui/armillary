@@ -1543,7 +1543,7 @@ pub struct LiveDetector {
     /// By agent and file, and only for files the last look found.
     learned: HashMap<(usize, PathBuf), Learned>,
     /// Which files a process holds open for writing. In tests a fake answers.
-    open_files_of: Box<dyn Fn(u32) -> Option<Vec<(PathBuf, bool)>>>,
+    open_files_of: Box<dyn Fn(u32) -> Option<Vec<(PathBuf, bool)>> + Send>,
 }
 
 impl LiveDetector {
@@ -1964,9 +1964,8 @@ impl LiveDetector {
                 // and that process started before the question line's own time, so the writer that
                 // asked is the process that still holds the file. Anything less, another window of
                 // the folder, a reader, a server, a system that cannot tell, reads as before.
-                let asking = turn_read
-                    .and_then(|(_, _, question)| question)
-                    .is_some_and(|(_, question_ms)| {
+                let question = turn_read.as_ref().and_then(|(_, _, question)| question.clone());
+                let asking = question.is_some_and(|(_, question_ms)| {
                         let canonical = fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
                         let mut probed: HashMap<u32, Option<Vec<(PathBuf, bool)>>> = HashMap::new();
                         running_processes
